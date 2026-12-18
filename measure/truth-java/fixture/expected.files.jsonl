@@ -1,0 +1,17 @@
+{"project":"docs","file":"docs/Broken.java","why":"syntax error"}
+{"project":null,"file":"docs/Sample.java","why":"package does not match path"}
+{"project":"src/main/java","file":"src/main/java/app/Main.java","why":""}
+{"project":"src/main/java","file":"src/main/java/app/Report.java","why":""}
+{"project":"src/main/java","file":"src/main/java/module-info.java","why":"module-info"}
+{"project":"src/main/java","file":"src/main/java/shape/Base.java","why":""}
+{"project":"src/main/java","file":"src/main/java/shape/Circle.java","why":""}
+{"project":"src/main/java","file":"src/main/java/shape/Kind.java","why":""}
+{"project":"src/main/java","file":"src/main/java/shape/Shape.java","why":""}
+{"project":"src/main/java","file":"src/main/java/shape/Shapes.java","why":""}
+{"project":"src/main/java","file":"src/main/java/shape/Square.java","why":""}
+{"project":"src/main/java","file":"src/main/java/shape/Version.java","why":""}
+{"project":"src/main/java","file":"src/main/java/shape/package-info.java","why":""}
+{"project":"src/test/java","file":"src/test/java/app/Doubts.java","why":""}
+{"project":"src/test/java","file":"src/test/java/app/MainTest.java","why":""}
+{"project":"src/test/java","file":"src/test/java/app/Shadowed.java","why":""}
+{"project":"src/test/java","file":"src/test/java/shape/Version.java","why":"duplicate class"}

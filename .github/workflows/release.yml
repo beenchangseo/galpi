@@ -1,0 +1,52 @@
+# A version tag builds the binaries install.sh downloads and publishes them as a GitHub release.
+# Each target is packed as galpi-<target>.tar.gz (the binary at the top) plus galpi-<target>.tar.gz.sha256.
+# measure/install.sh packs the same way to try the installer locally.
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+env:
+  GH_TOKEN: ${{ github.token }}
+  GH_REPO: ${{ github.repository }}
+  TAG: ${{ github.ref_name }}
+
+jobs:
+  # The release stays a draft until every target is uploaded, so releases/latest never points at a partial one.
+  draft:
+    runs-on: ubuntu-24.04
+    steps:
+      - run: gh release create "$TAG" --draft --verify-tag --title "$TAG" --generate-notes
+
+  build:
+    needs: draft
+    strategy:
+      matrix:
+        include:
+          - { target: aarch64-apple-darwin, os: macos-15 }
+          - { target: x86_64-apple-darwin, os: macos-15 }
+          - { target: x86_64-unknown-linux-musl, os: ubuntu-24.04 }
+          - { target: aarch64-unknown-linux-musl, os: ubuntu-24.04-arm }
+    runs-on: ${{ matrix.os }}
+    env:
+      MACOSX_DEPLOYMENT_TARGET: "11.0"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: rustup toolchain install stable --profile minimal --target ${{ matrix.target }} && rustup default stable
+      - if: contains(matrix.target, 'musl')
+        run: sudo apt-get update && sudo apt-get install -y musl-tools
+      - run: cargo build --release --locked --target ${{ matrix.target }}
+      - run: |
+          tar -czf "galpi-${{ matrix.target }}.tar.gz" -C "target/${{ matrix.target }}/release" galpi
+          shasum -a 256 "galpi-${{ matrix.target }}.tar.gz" > "galpi-${{ matrix.target }}.tar.gz.sha256"
+          gh release upload "$TAG" "galpi-${{ matrix.target }}.tar.gz" "galpi-${{ matrix.target }}.tar.gz.sha256"
+
+  publish:
+    needs: build
+    runs-on: ubuntu-24.04
+    steps:
+      - run: gh release edit "$TAG" --draft=false --latest

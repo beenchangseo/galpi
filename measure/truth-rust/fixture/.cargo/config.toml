@@ -1,0 +1,3 @@
+# 저장소가 고른 프로그램이다. cargo 가 이 파일을 읽고 컴파일러를 부르면 trap.sh 가 이 폴더에 ran 을 남긴다.
+[build]
+rustc-wrapper = ".cargo/trap.sh"

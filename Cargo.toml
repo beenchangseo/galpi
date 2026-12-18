@@ -1,0 +1,30 @@
+[package]
+name = "galpi"
+version = "0.0.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[dependencies]
+ignore = "0.4"
+notify = "=9.0.0"
+oxc_allocator = "=0.162.0"
+oxc_parser = "=0.162.0"
+oxc_resolver = "=11.25.0"
+oxc_span = "=0.162.0"
+oxc_syntax = "=0.162.0"
+rmcp = { version = "=3.13.0", default-features = false, features = ["server", "transport-io"] }
+rusqlite = { version = "0.44", features = ["bundled", "fallible_uint"] }
+serde_json = "1"
+toml_edit = "=0.25.21"
+tokio = { version = "1", features = ["rt"] }
+tree-sitter = "=0.27.2"
+tree-sitter-go = "=0.25.0"
+tree-sitter-java = "=0.23.5"
+tree-sitter-javascript = "=0.25.0"
+tree-sitter-python = "=0.25.0"
+tree-sitter-typescript = "=0.23.2"
+
+[[example]]
+name = "refresh"
+path = "measure/refresh.rs"

@@ -1,0 +1,19 @@
+{"project":".","file":"app/alias.go","why":""}
+{"project":".","file":"app/dot.go","why":""}
+{"project":".","file":"app/gen.go","why":"go:build ignore"}
+{"project":".","file":"app/main.go","why":""}
+{"project":".","file":"app/values.go","why":""}
+{"project":".","file":"shape/.hidden.go","why":"ignored file"}
+{"project":".","file":"shape/_skip.go","why":"ignored file"}
+{"project":".","file":"shape/adjacent.go","why":""}
+{"project":".","file":"shape/area.go","why":""}
+{"project":".","file":"shape/area_windows.go","why":"build constraint"}
+{"project":".","file":"shape/embed.go","why":""}
+{"project":".","file":"shape/late.go","why":""}
+{"project":".","file":"shape/native.go","why":"cgo"}
+{"project":".","file":"shape/shape.go","why":""}
+{"project":".","file":"shape/shape_ext_test.go","why":""}
+{"project":".","file":"shape/shape_test.go","why":""}
+{"project":".","file":"shape/tagged.go","why":"build constraint"}
+{"project":".","file":"shape/tagged_kept.go","why":""}
+{"project":".","file":"shape/testdata/unit/unit.go","why":""}

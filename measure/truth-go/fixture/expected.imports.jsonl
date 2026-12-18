@@ -1,0 +1,11 @@
+{"project":".","file":"app/alias.go","spec":"example.com/fixture/shape","target":"shape","r":true}
+{"project":".","file":"app/dot.go","spec":"example.com/fixture/shape","target":"shape","r":true}
+{"project":".","file":"app/main.go","spec":"example.com/fixture/shape","target":"shape","r":true}
+{"project":".","file":"app/main.go","spec":"fmt","target":null,"r":true}
+{"project":".","file":"app/values.go","spec":"example.com/fixture/shape","target":"shape","r":true}
+{"project":".","file":"shape/area.go","spec":"strconv","target":null,"r":true}
+{"project":".","file":"shape/shape.go","spec":"strings","target":null,"r":true}
+{"project":".","file":"shape/shape_ext_test.go","spec":"example.com/fixture/shape","target":"shape","r":true}
+{"project":".","file":"shape/shape_ext_test.go","spec":"example.com/fixture/shape/testdata/unit","target":"shape/testdata/unit","r":true}
+{"project":".","file":"shape/shape_ext_test.go","spec":"testing","target":null,"r":true}
+{"project":".","file":"shape/shape_test.go","spec":"testing","target":null,"r":true}

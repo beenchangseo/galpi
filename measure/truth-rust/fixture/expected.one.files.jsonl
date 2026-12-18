@@ -1,0 +1,12 @@
+{"project":"app","file":"app/src/main.rs","crate":"app","target":"bin","off":1,"why":""}
+{"project":"app","file":"app/src/orphan.rs","crate":null,"target":null,"off":0,"why":"not in module tree"}
+{"project":"app","file":"app/src/util.rs","crate":"app","target":"bin","off":0,"why":""}
+{"project":"app","file":"app/src/util/odd.rs","crate":"app","target":"bin","off":2,"why":""}
+{"project":"app","file":"app/tests/smoke.rs","crate":"smoke","target":"test","off":0,"why":""}
+{"project":"marks","file":"marks/src/lib.rs","crate":"marks","target":"proc-macro","off":0,"why":""}
+{"project":"shape","file":"shape/build.rs","crate":"build-script-build","target":"custom-build","off":0,"why":""}
+{"project":"shape","file":"shape/src/area.rs","crate":"shape","target":"lib","off":0,"why":""}
+{"project":"shape","file":"shape/src/lib.rs","crate":"shape","target":"lib","off":2,"why":""}
+{"project":"shape","file":"shape/src/odd/units_impl.rs","crate":"shape","target":"lib","off":0,"why":""}
+{"project":"shape","file":"shape/src/solid/mod.rs","crate":"shape","target":"lib","off":0,"why":""}
+{"project":"shape","file":"shape/src/win.rs","crate":"shape","target":"lib","off":0,"why":"cfg"}

@@ -1,0 +1,15 @@
+# 이름 저장소 커밋  (커밋은 2026-12-14 의 기본 브랜치 끝)
+# 받기: sh ../import-resolve/fetch-corpus.sh <.corpus 폴더> "$PWD/corpus.txt"
+# rust-fd 는 크레이트 하나다. rust-ripgrep 과 rust-helix 는 서로를 부르는 크레이트 여럿의 워크스페이스다.
+# rust-serde 는 트레이트와 제네릭이 많고, 빌드 스크립트가 만든 파일을 include! 하고, 제 워크스페이스의 derive 매크로를 시험에서 쓴다.
+# rust-tokio 는 macro_rules! 로 감싼 항목이 많고, 시험 함수 대부분에 속성 매크로가 붙고, foo.rs 와 foo/mod.rs 와 #[path] 가 다 있다.
+# rust-helix 는 rust-toolchain.toml 이 다른 판(1.90.0)을 적고 .cargo/config.toml 이 --cfg 를 준다. 두 파일을 따르지 않는지 볼 자료다.
+# rust-rust-analyzer 는 파일이 1,500개를 넘고 .cargo/config.toml 이 링커와 환경 변수를 적는다.
+# rust-tokio 의 정답은 기본 설정 다섯에 저장소만의 cfg 를 켠 설정 둘을 더해 만든다. 기본 설정만으로는 풀지 못한 곳이 19.80% 고 더하면 6.83% 다.
+#   TRUTH_RUST_CONFIGS="aarch64-apple-darwin,test aarch64-apple-darwin,test,all-features x86_64-unknown-linux-gnu,test,all-features x86_64-pc-windows-msvc,test,all-features aarch64-apple-darwin x86_64-unknown-linux-gnu,test,all-features,cfg=tokio_unstable x86_64-unknown-linux-gnu,test,all-features,cfg=tokio_unstable,cfg=loom"
+rust-fd sharkdp/fd d5e53849ce96ee1dd8a9a8daa50942bc820d7811
+rust-ripgrep BurntSushi/ripgrep 3e85c6c148fdce38a99ceeb9d2780dc7b03b4a4f
+rust-serde serde-rs/serde 0233d417233589e5429d6235cacdb93d738d543a
+rust-helix helix-editor/helix ffcec2edeb996a0169ca50e5d3e707cf1a1fb4b4
+rust-tokio tokio-rs/tokio c0187b1b035d88c25f42d1fc3e60011791ad8196
+rust-rust-analyzer rust-lang/rust-analyzer ff273878e4617eb21b16406673b1fa4faa5b6632

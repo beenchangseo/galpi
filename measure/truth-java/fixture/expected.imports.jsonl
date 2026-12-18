@@ -1,0 +1,24 @@
+{"project":"src/main/java","file":"src/main/java/app/Main.java","spec":"java.util.List","target":null,"r":true}
+{"project":"src/main/java","file":"src/main/java/app/Main.java","spec":"shape.*","target":"src/main/java/shape","r":true}
+{"project":"src/main/java","file":"src/main/java/app/Main.java","spec":"shape.Shapes.Counter","target":"src/main/java/shape/Shapes.java","r":true}
+{"project":"src/main/java","file":"src/main/java/app/Main.java","spec":"static shape.Kind.of","target":"src/main/java/shape/Kind.java","r":true}
+{"project":"src/main/java","file":"src/main/java/app/Main.java","spec":"static shape.Shapes.*","target":"src/main/java/shape/Shapes.java","r":true}
+{"project":"src/main/java","file":"src/main/java/app/Report.java","spec":"java.util.ArrayList","target":null,"r":true}
+{"project":"src/main/java","file":"src/main/java/app/Report.java","spec":"java.util.List","target":null,"r":true}
+{"project":"src/main/java","file":"src/main/java/app/Report.java","spec":"shape.Shape","target":"src/main/java/shape/Shape.java","r":true}
+{"project":"src/main/java","file":"src/main/java/app/Report.java","spec":"shape.Square","target":"src/main/java/shape/Square.java","r":true}
+{"project":"src/main/java","file":"src/main/java/shape/Shapes.java","spec":"java.util.ArrayList","target":null,"r":true}
+{"project":"src/main/java","file":"src/main/java/shape/Shapes.java","spec":"java.util.List","target":null,"r":true}
+{"project":"src/main/java","file":"src/main/java/shape/Shapes.java","spec":"java.util.function.Function","target":null,"r":true}
+{"project":"src/main/java","file":"src/main/java/shape/package-info.java","spec":"app.*","target":"src/main/java/app","r":true}
+{"project":"src/main/java","file":"src/main/java/shape/package-info.java","spec":"app.*","target":"src/test/java/app","r":true}
+{"project":"src/test/java","file":"src/test/java/app/Doubts.java","spec":"lib.Gadget","target":null,"r":false}
+{"project":"src/test/java","file":"src/test/java/app/Doubts.java","spec":"shape.Shapes","target":"src/main/java/shape/Shapes.java","r":true}
+{"project":"src/test/java","file":"src/test/java/app/MainTest.java","spec":"lib.Gadget","target":null,"r":false}
+{"project":"src/test/java","file":"src/test/java/app/MainTest.java","spec":"shape.Square","target":"src/main/java/shape/Square.java","r":true}
+{"project":"src/test/java","file":"src/test/java/app/MainTest.java","spec":"shape.Version","target":null,"r":false}
+{"project":"src/test/java","file":"src/test/java/app/MainTest.java","spec":"static lib.Asserts.*","target":null,"r":false}
+{"project":"src/test/java","file":"src/test/java/app/MainTest.java","spec":"static lib.Checks.show","target":null,"r":false}
+{"project":"src/test/java","file":"src/test/java/app/MainTest.java","spec":"static shape.Kind.of","target":"src/main/java/shape/Kind.java","r":true}
+{"project":"src/test/java","file":"src/test/java/app/MainTest.java","spec":"static shape.Shapes.*","target":"src/main/java/shape/Shapes.java","r":true}
+{"project":"src/test/java","file":"src/test/java/app/Shadowed.java","spec":"lib.Report","target":null,"r":false}

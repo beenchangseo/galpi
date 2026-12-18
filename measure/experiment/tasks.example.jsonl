@@ -1,0 +1,2 @@
+{"instance_id":"example__toy-1","repo":"example/toy","base_commit":"4ca5da40bc6eeabf05f78c7625a71500cbd86d52","problem_statement":"`area(width, height)` in `src/shape.ts` returns the sum of its arguments. It should return their product."}
+{"instance_id":"example__toy-2","repo":"example/toy","base_commit":"5af26f73c60a4114aa270c963752ed2eef5095cc","problem_statement":"`greet(name)` in `src/greet.ts` should end its greeting with an exclamation mark."}

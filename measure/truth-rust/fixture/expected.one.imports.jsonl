@@ -1,0 +1,27 @@
+{"project":"app","file":"app/src/main.rs","spec":"marks::Label","target":"marks/src/lib.rs","r":true}
+{"project":"app","file":"app/src/main.rs","spec":"mod util","target":"app/src/util.rs","r":true}
+{"project":"app","file":"app/src/main.rs","spec":"shape::Circle","target":"shape/src/lib.rs","r":true}
+{"project":"app","file":"app/src/main.rs","spec":"shape::Cube","target":"shape/src/solid/mod.rs","r":true}
+{"project":"app","file":"app/src/main.rs","spec":"shape::Kind","target":"shape/src/lib.rs","r":true}
+{"project":"app","file":"app/src/main.rs","spec":"shape::Kind::*","target":"shape/src/lib.rs","r":true}
+{"project":"app","file":"app/src/main.rs","spec":"shape::Rect","target":"shape/src/lib.rs","r":true}
+{"project":"app","file":"app/src/main.rs","spec":"shape::Shape","target":"shape/src/lib.rs","r":true}
+{"project":"app","file":"app/src/main.rs","spec":"shape::solid::*","target":"shape/src/solid/mod.rs","r":true}
+{"project":"app","file":"app/src/main.rs","spec":"shape::units::Meters","target":"shape/src/odd/units_impl.rs","r":true}
+{"project":"app","file":"app/src/main.rs","spec":"shape::units::to_cm","target":"shape/src/odd/units_impl.rs","r":true}
+{"project":"app","file":"app/src/util.rs","spec":"mod odd","target":"app/src/util/odd.rs","r":true}
+{"project":"app","file":"app/src/util/odd.rs","spec":"shape::Circle","target":"shape/src/lib.rs","r":true}
+{"project":"app","file":"app/src/util/odd.rs","spec":"shape::Shape","target":"shape/src/lib.rs","r":true}
+{"project":"app","file":"app/tests/smoke.rs","spec":"shape::Shape","target":"shape/src/lib.rs","r":true}
+{"project":"marks","file":"marks/src/lib.rs","spec":"proc_macro::TokenStream","target":null,"r":true}
+{"project":"marks","file":"marks/src/lib.rs","spec":"proc_macro::TokenTree","target":null,"r":true}
+{"project":"shape","file":"shape/build.rs","spec":"std::path::Path","target":null,"r":true}
+{"project":"shape","file":"shape/src/area.rs","spec":"std::f64::consts::PI","target":null,"r":true}
+{"project":"shape","file":"shape/src/lib.rs","spec":"crate::area::circle_area","target":"shape/src/area.rs","r":true}
+{"project":"shape","file":"shape/src/lib.rs","spec":"crate::solid::Cube","target":"shape/src/solid/mod.rs","r":true}
+{"project":"shape","file":"shape/src/lib.rs","spec":"mod area","target":"shape/src/area.rs","r":true}
+{"project":"shape","file":"shape/src/lib.rs","spec":"mod solid","target":"shape/src/solid/mod.rs","r":true}
+{"project":"shape","file":"shape/src/lib.rs","spec":"mod units","target":"shape/src/odd/units_impl.rs","r":true}
+{"project":"shape","file":"shape/src/lib.rs","spec":"mod win","target":null,"r":false,"u":"cfg"}
+{"project":"shape","file":"shape/src/solid/mod.rs","spec":"crate::Circle","target":"shape/src/lib.rs","r":true}
+{"project":"shape","file":"shape/src/solid/mod.rs","spec":"crate::Shape","target":"shape/src/lib.rs","r":true}

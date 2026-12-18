@@ -1,0 +1,15 @@
+[package]
+name = "import-resolve"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+oxc_allocator = "=0.162.0"
+oxc_ast = "=0.162.0"
+oxc_ast_visit = "=0.162.0"
+oxc_parser = "=0.162.0"
+oxc_resolver = "=11.25.0"
+oxc_span = "=0.162.0"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

@@ -1,0 +1,8 @@
+{
+  "name": "import-resolve-baseline",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "typescript": "6.0.3"
+  }
+}

@@ -1,0 +1,10 @@
+# 이름 저장소 커밋  (커밋은 2026-12-14 의 기본 브랜치 끝. java-rxjava 만 3.x 브랜치의 끝이다)
+# 받기: sh ../import-resolve/fetch-corpus.sh <.corpus 폴더> "$PWD/corpus.txt"
+# java-gson, java-netty 는 모듈이 여럿인 Maven 빌드다. java-junit, java-rxjava 는 소스 묶음(main, test, testFixtures, jmh)이 여럿인 Gradle 빌드다.
+# java-rxjava 의 기본 브랜치(4.x)는 Java 26 이 있어야 읽힌다. 정답 도구의 JDK 는 21 이라 Java 8 로 적힌 3.x 를 쓴다.
+java-petclinic spring-projects/spring-petclinic 1a87d2987d2cb7bd4247859db286b068cad1c40c
+java-gson google/gson b222bd63834fe33649c621ecf25b8b1d1f9b0640
+java-commons-lang apache/commons-lang db55c3ebc71468243514c2c6a54cd36029e328b9
+java-junit junit-team/junit-framework fd3ffd0740826d04a5c406629d5428109a92873c
+java-rxjava ReactiveX/RxJava 17a04aad824a1bd76c57b69883b7b82e46b39fdf
+java-netty netty/netty 21826d6172131871ee1660d3cc4f35e391417b5b
