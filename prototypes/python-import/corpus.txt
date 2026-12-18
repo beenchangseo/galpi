@@ -1,8 +1,0 @@
-# 이름 저장소 커밋  (커밋은 2026-12-11 의 기본 브랜치 끝)
-py-flask pallets/flask 49943b5a94413a530761350f04e896f76e8d620e
-py-pytest pytest-dev/pytest 29fb1dbcbb1355b15a60022a5670f3c8620789f8
-py-fastapi fastapi/fastapi db70c3c1a3369c2a0ae26ceb92239abaf305e17b
-py-sqlalchemy sqlalchemy/sqlalchemy c3c8a1f40d787ae9e693de7130454f491589daf9
-py-django django/django 27c5302811c4141416842c28ab675a35681187b4
-py-langchain langchain-ai/langchain 8026ff076cee81e111c2deea4ab9e20d5c254fa7
-py-home-assistant home-assistant/core e3b166d4a5c9fb2eafe6ba9376f15f9fb4008c4f

@@ -5,7 +5,7 @@
 //	<앞머리>.truth.jsonl    호출하는 곳마다 한 줄. truth-go 와 같은 꼴이라 calls-compare.mjs 가 그대로 읽는다.
 //	    파일(f), 줄(l), 이름(n), 이름만으로 불렀는지(x), 언제나 0(j), 답이 있는지(r), 저장소 밖 선언이 있는지(o), 선언들(d).
 //	    선언은 [파일, 이름, 줄, 종류, 정의인가, 선언의 첫 줄, 끝 줄, 언제나 0] 이고 저장소 안의 것만 적는다.
-//	<앞머리>.imports.jsonl  import 선언마다 한 줄. prototypes/import-resolve/compare.mjs 가 읽는 정답의 꼴이다.
+//	<앞머리>.imports.jsonl  import 선언마다 한 줄. measure/imports-compare.mjs 가 읽는 정답의 꼴이다.
 //	    소스 뿌리(project), 파일(file), 적힌 이름(spec, static 이면 앞에 "static "), 대상(target), javac 가 그 타입이나 패키지를 찾았는지(r).
 //	    대상은 이름이 타입을 가리키면 그 타입을 적은 파일이다(import a.b.C, import static a.B.m, import static a.B.*, import a.B.*).
 //	    패키지를 가리키면(import a.b.*) 그 패키지의 읽은 파일이 있는 폴더다. 폴더가 여럿이면 폴더마다 한 줄이다. 저장소 밖이면 null 이다.

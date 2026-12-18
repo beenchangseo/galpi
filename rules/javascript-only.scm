@@ -1,6 +1,6 @@
-; JavaScript 문법에만 있는 마디다. TypeScript 문법은 같은 것을 다른 이름으로 부른다(typescript.scm).
+; Nodes that exist only in the JavaScript grammar. The TypeScript grammar names the same things differently (typescript.scm).
 
-; 클래스 속성에 담은 함수는 메서드로 읽는다.
+; Functions held in class properties are read as methods.
 (field_definition
   property: (property_identifier) @name
   value: [(arrow_function) (function_expression)]) @definition.method
@@ -8,20 +8,20 @@
 (field_definition) @this.scope
 (field_definition "static") @static
 
-; 변수에 바로 담은 객체의 함수는 그 변수의 멤버다. 변수 이름에서 바로 부른다.
+; Functions of an object held directly in a variable are that variable's members, called directly on the variable name.
 (variable_declarator value: (object) @members.static)
 
-; 적힌 타입. JavaScript 에는 타입을 적는 자리가 없다. new T() 로 담은 값의 T 와 extends 에 적은 이름만 읽는다(typescript.scm).
+; Written types. JavaScript has no place to write types; only the T of a value held from new T() and names written after extends are read (typescript.scm).
 (variable_declarator name: (identifier) @typed value: (new_expression constructor: (identifier) @type))
-; 함수가 돌려준 값을 담은 변수. 타입은 부른 함수가 돌려주는 타입이다(javascript.scm 의 "돌려주는 값").
+; Variables holding a function's result. The type is the called function's return type ("returned values" in javascript.scm).
 (variable_declarator name: (identifier) @valued value: (_) @value)
-; 속성은 타입을 읽지 못해도 이름을 적어 둔다. 그 이름의 멤버를 조상에서 찾지 않으려는 것이다.
+; Properties record their name even when the type cannot be read, so members of that name are not looked up in ancestors.
 (field_definition property: (property_identifier) @field)
 (field_definition property: (property_identifier) @field value: (new_expression constructor: (identifier) @type))
-; 함수가 돌려준 값을 담은 속성. 같은 클래스 안의 this.x.f() 는 그 값을 낸 호출을 거친다.
+; Properties holding a function's result. this.x.f() in the same class goes through the call that produced it.
 (field_definition property: (property_identifier) @valued value: (_) @value)
 (field_definition value: (identifier) @base.name)
-; 배열의 원소를 하나씩 받는 내장 메서드에 넘긴 함수의 첫 매개변수는 그 배열의 원소다(typescript.scm 과 같다).
+; The first parameter of a function passed to a built-in method that receives array elements one by one is that array's element (same as typescript.scm).
 (call_expression
   function: (member_expression object: (_) @value property: (property_identifier) @_each)
   arguments: (arguments . [

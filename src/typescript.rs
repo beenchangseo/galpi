@@ -1,4 +1,4 @@
-//! TypeScript 와 JavaScript 가 import 를 풀며 읽은 설정을 갱신 쪽에 알려 준다.
+//! Tells the refresh side which config files TypeScript and JavaScript import resolution read.
 use std::{
     collections::BTreeSet,
     io,
@@ -19,9 +19,9 @@ struct TrackedFiles {
 }
 
 impl TrackedFiles {
-    /// 읽으려던 설정을 적는다. `found` 는 그 파일을 읽었는지다.
-    /// 없는 파일 가운데 이름으로 알아보는 설정(`lang::is_config`)은 적지 않는다. 생기면 그 이름의 알림이 다시 풀게 한다.
-    /// 해석기는 폴더마다 `package.json` 을 읽어 보므로, 적으면 폴더 수만큼 쓰이지 않는 줄이 쌓인다.
+    /// Records a config file the resolver tried to read. `found` says whether the file was read.
+    /// Missing files whose name marks them as config (`lang::is_config`) are not recorded: if one appears, a notification for that name triggers re-resolution.
+    /// The resolver tries `package.json` in every folder, so recording those would pile up one unused row per folder.
     fn record(&self, path: &Path, found: bool) {
         if !found && path.file_name().and_then(|name| name.to_str()).is_some_and(lang::is_config) {
             return;
@@ -38,14 +38,14 @@ impl FileSystem for TrackedFiles {
     }
 
     fn read(&self, path: &Path) -> io::Result<Vec<u8>> {
-        // oxc_resolver 는 이 길로 package.json 을 읽는다.
+        // oxc_resolver reads package.json through this path.
         let read = self.os.read(path);
         self.record(path, read.is_ok());
         read
     }
 
     fn read_to_string(&self, path: &Path) -> io::Result<String> {
-        // 이 길로 tsconfig 와 extends, references 로 닿은 설정을 읽는다.
+        // tsconfig, and configs reached through extends and references, are read through this path.
         let read = self.os.read_to_string(path);
         self.record(path, read.is_ok());
         if let Ok(target) = self.os.canonicalize(path)
@@ -83,9 +83,9 @@ impl TypeScriptImports {
         let reading = ReadPaths::default();
         let fs = TrackedFiles { root: root.to_path_buf(), reads: reading.clone(), os: FileSystemOs::new() };
         let resolver = ResolverGeneric::new_with_file_system(fs, ResolveOptions {
-            // 파일을 실제로 적어 둔 설정 파일만 그 파일의 설정으로 본다(design.md 3절).
+            // Only a config file that actually lists the file counts as that file's config.
             tsconfig: Some(TsconfigDiscovery::AutoStrict),
-            // ponytail: import 조건 하나만 쓴다. require() 와 node16 의 파일별 조건은 가르지 않는다.
+            // ponytail: one import condition only. require() and node16 per-file conditions are not told apart.
             condition_names: vec!["import".into()],
             ..ResolveOptions::default()
         });

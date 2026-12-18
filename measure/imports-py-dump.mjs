@@ -1,14 +1,14 @@
-// 엔진이 Python import 를 이은 파일을 시제품(prototypes/python-import)의 대조 도구가 읽는 꼴로 낸다.
-// 사용: node imports-py-dump.mjs <색인 sqlite> <결과 jsonl>
-//   그 대조 도구(compare.mjs)는 pyright 가 파일마다 이은 import 대상 파일과 견준다(docs/prototype-python.md).
-//   엔진은 프로젝트별 뿌리만 쓰므로 basic 과 scoped 에 같은 값을 적는다.
+// Emits the files the engine linked Python imports to, in the shape measure/truth-python-import/compare.mjs reads.
+// Usage: node imports-py-dump.mjs <index sqlite> <output jsonl>
+//   That comparison checks them against the import target files pyright linked per file.
+//   The engine uses only per-project roots, so basic and scoped get the same value.
 import fs from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 
 const [dbPath, outPath] = process.argv.slice(2);
 const db = new DatabaseSync(dbPath, { readOnly: true });
-// 호출이나 타입 이름을 따라가려고 엔진이 덧붙인 줄(m.f 를 가져온 것으로 적은 줄)은 import 문이 아니다. 부르는 이름에 점이 있고 통째로 가져온 것이 아닌 줄이다.
+// Rows the engine added to follow calls and type names (rows recording m.f as imported) are not import statements: the called name has a dot and the row is not a whole-module import.
 const rows = db.prepare(`
     SELECT f.path AS file, i.spec, i.name, t.path AS target, i.other, d.path AS def, i.def_name
       FROM import i JOIN file f ON f.id = i.file LEFT JOIN file t ON t.id = i.target LEFT JOIN file d ON d.id = i.def_file
@@ -18,11 +18,11 @@ const files = new Map(db.prepare("SELECT path FROM file WHERE path LIKE '%.py' O
 for (const r of rows) {
     const here = files.get(r.file);
     here.imports++;
-    // 색인하지 않는 파일(.pyi)도 이은 것이다. 이름 공유 패키지(폴더)는 파일이 아니라 뺀다.
+    // Unindexed files (.pyi) are linked too. Namespace packages (folders) are not files, so they are left out.
     const target = r.target ?? (r.other && /\.pyi?$/.test(r.other) ? r.other : null);
     if (target) here.targets.add(target);
     else if (!r.other && !r.spec.startsWith('.')) here.unresolved.add(r.spec);
-    // from 패키지 import 이름 에서 이름이 하위 모듈이면 그 모듈도 이은 것이다.
+    // In from package import name, if name is a submodule, that module is linked too.
     if (r.def && r.def_name === '*' && r.name !== '*' && r.name !== '') here.targets.add(r.def);
     if (r.name === '*' && target && path.basename(target).startsWith('__init__.')) here.star.add(path.dirname(target));
 }

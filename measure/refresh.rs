@@ -1,7 +1,7 @@
-// 파일을 고친 뒤 그래프에 반영하는 데 걸리는 시간을 엔진으로 잰다(docs/design.md 5절).
-// 사용: refresh <저장소 복사본> <색인 파일>
-// 복사본의 파일을 실제로 고쳤다가 되돌린다. 내려받은 원본(.corpus/)에는 쓰지 않는다. measure/refresh.sh 가 복사본을 만든다.
-// 고친 뒤의 그래프가 맞는지는 같은 상태에서 처음부터 다시 색인한 그래프와 한 줄씩 견주어 확인한다.
+// Measures, through the engine, the time to reflect a file edit in the graph.
+// Usage: refresh <repository copy> <index file>
+// Really edits files in the copy and reverts them. Never writes to the downloaded originals (.corpus/). measure/refresh.sh makes the copy.
+// Whether the graph after an edit is right is checked line by line against a graph re-indexed from scratch in the same state.
 use std::{
     fs,
     path::{Path, PathBuf},
@@ -15,7 +15,7 @@ use galpi::{
 
 const ROUNDS: usize = 10;
 
-/// 파일 하나에 할 일. None 은 지우기다.
+/// What to do to one file. None means delete.
 type Change = (PathBuf, Option<String>);
 
 struct Edit {
@@ -23,22 +23,22 @@ struct Edit {
     shown: String,
     apply: Vec<Change>,
     revert: Vec<Change>,
-    /// 끝점에서 물어볼 (파일, 이름). 다른 파일이 이 이름을 쓰는 곳 수가 수정 뒤 0, 되돌린 뒤 처음 값이어야 한다.
+    /// (file, name) to ask at the end point. The number of other files using this name must be 0 after the edit and the original value after reverting.
     probe: Option<(String, String)>,
 }
 
 fn carry_out(changes: &[Change]) -> Vec<PathBuf> {
     for (path, content) in changes {
         match content {
-            Some(content) => fs::write(path, content).expect("쓰기"),
-            None => fs::remove_file(path).expect("지우기"),
+            Some(content) => fs::write(path, content).expect("write"),
+            None => fs::remove_file(path).expect("delete"),
         }
     }
     changes.iter().map(|(path, _)| path.clone()).collect()
 }
 
-/// `export <종류> <이름>` 선언을 찾아 이름만 바꾼 소스를 돌려준다.
-/// 그런 선언이 없거나 둘 이상이면(함수 겹쳐 쓰기) None 이다. 하나만 바꾸면 그 이름이 여전히 내보내지기 때문이다.
+/// Finds an `export <kind> <name>` declaration and returns the source with only that name changed.
+/// None if there is no such declaration or more than one (function overloads), since renaming only one would leave the name exported.
 fn rename_export(source: &str, name: &str) -> Option<String> {
     let found: Vec<usize> = ["class ", "abstract class ", "function ", "async function ", "const ", "interface ", "type ", "enum ", "const enum ", "namespace "]
         .iter()
@@ -63,8 +63,8 @@ fn median(times: &mut [Duration]) -> (Duration, Duration) {
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let [dir, db_path] = &args[..] else { panic!("사용: refresh <저장소 복사본> <색인 파일>") };
-    assert!(!Path::new(dir).components().any(|part| part.as_os_str() == ".corpus"), "내려받은 원본은 고치지 않는다. 복사본을 준다");
+    let [dir, db_path] = &args[..] else { panic!("usage: refresh <repository copy> <index file>") };
+    assert!(!Path::new(dir).components().any(|part| part.as_os_str() == ".corpus"), "the downloaded originals are never edited; pass a copy");
     let db_path = PathBuf::from(db_path);
     let forget = |path: &Path| {
         for suffix in ["", "-wal", "-shm"] {
@@ -72,32 +72,32 @@ fn main() {
         }
     };
     forget(&db_path);
-    let name = Path::new(dir).file_name().expect("폴더 이름").to_string_lossy().to_string();
+    let name = Path::new(dir).file_name().expect("folder name").to_string_lossy().to_string();
 
-    let mut index = Index::open(Path::new(dir), &db_path).expect("색인 열기");
+    let mut index = Index::open(Path::new(dir), &db_path).expect("open index");
     let started = Instant::now();
-    index.sync(Scan::Everything).expect("처음 색인");
+    index.sync(Scan::Everything).expect("first index");
     let cold = started.elapsed();
-    // 대상을 거친 호출을 가려 둔다. 색인 명령이 처음 색인 끝에 하는 일이다.
+    // Settle calls through operands. This is what the index command does at the end of the first index.
     let started = Instant::now();
-    index.settle_all().expect("호출 가리기");
+    index.settle_all().expect("settle calls");
     let settled = started.elapsed();
     let started = Instant::now();
-    let again = index.sync(Scan::Everything).expect("전체 점검");
+    let again = index.sync(Scan::Everything).expect("full check");
     let warm = started.elapsed();
-    assert!(!again.changed, "바뀐 것이 없으면 그래프도 그대로다");
+    assert!(!again.changed, "nothing changed, so the graph stays the same");
     let root = index.root().to_path_buf();
-    let original = index.dump().expect("늘어놓기");
-    let count = |table: &str| index.db().query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| row.get::<_, i64>(0)).expect("세기");
-    println!("\n### {name}: 처음 색인\n");
-    println!("| 코드 파일 | 정의 | 호출 | 가져오는 이름 | 처음 색인 (ms) | 호출 가리기 (ms) | 바뀐 것 없이 전체 점검 (ms) | 색인 파일 크기 (MB) |");
+    let original = index.dump().expect("dump");
+    let count = |table: &str| index.db().query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| row.get::<_, i64>(0)).expect("count");
+    println!("\n### {name}: first index\n");
+    println!("| code files | definitions | calls | imported names | first index (ms) | settle calls (ms) | full check with no changes (ms) | index file size (MB) |");
     println!("| --- | --- | --- | --- | --- | --- | --- | --- |");
     let size = fs::metadata(&db_path).map_or(0, |found| found.len()) + fs::metadata(format!("{}-wal", db_path.display())).map_or(0, |found| found.len());
     println!("| {} | {} | {} | {} | {} | {} | {} | {} |", count("file"), count("symbol"), count("call"), count("import"), ms(cold), ms(settled), ms(warm), size / 1_000_000);
 
-    // 고칠 파일을 그래프에서 고른다.
+    // Pick the files to edit from the graph.
     let top = |sql: &str| -> Vec<(String, String, i64)> {
-        index.db().prepare(sql).expect("질의").query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?))).expect("질의").collect::<Result<_, _>>().expect("질의")
+        index.db().prepare(sql).expect("query").query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?))).expect("query").collect::<Result<_, _>>().expect("query")
     };
     let read = |rel: &str| fs::read_to_string(root.join(rel)).ok();
     let renamable = |candidates: Vec<(String, String, i64)>| {
@@ -111,27 +111,27 @@ fn main() {
         "SELECT f.path, i.def_name, COUNT(*) FROM import i JOIN file f ON f.id = i.def_file
           WHERE i.def_file != i.target AND i.def_name NOT IN ('', '*', 'default') GROUP BY 1, 2 ORDER BY 3 DESC, 1, 2 LIMIT 50",
     ));
-    let paths: Vec<String> = index.db().prepare("SELECT path FROM file ORDER BY path").expect("질의").query_map([], |row| row.get(0)).expect("질의").collect::<Result<_, _>>().expect("질의");
-    let largest = paths.iter().max_by_key(|rel| fs::metadata(root.join(rel)).map_or(0, |found| found.len())).expect("파일이 하나 이상").clone();
+    let paths: Vec<String> = index.db().prepare("SELECT path FROM file ORDER BY path").expect("query").query_map([], |row| row.get(0)).expect("query").collect::<Result<_, _>>().expect("query");
+    let largest = paths.iter().max_by_key(|rel| fs::metadata(root.join(rel)).map_or(0, |found| found.len())).expect("at least one file").clone();
     let unused: Option<String> = top("SELECT path, '', 0 FROM file WHERE id NOT IN (SELECT target FROM import WHERE target IS NOT NULL) ORDER BY path LIMIT 1")
         .pop()
         .map(|(rel, _, _)| rel);
-    // 가장 위에 있는 설정 파일.
+    // The topmost config file.
     let config = ["tsconfig.json", "src/tsconfig.json"].into_iter().find(|rel| root.join(rel).is_file());
 
     let whole = |rel: &str, content: Option<String>| -> Vec<Change> { vec![(root.join(rel), content)] };
-    let appended = |rel: &str, tail: &str| Some(format!("{}{tail}", read(rel).expect("읽기")));
+    let appended = |rel: &str, tail: &str| Some(format!("{}{tail}", read(rel).expect("read")));
     let mut edits: Vec<Edit> = Vec::new();
     if let Some((renamed, rel, name, uses)) = &most_used {
         edits.push(Edit {
-            label: format!("가장 많이 쓰이는 내보내기의 이름을 바꿈 (`{name}`, 쓰는 곳 {uses})"),
+            label: format!("rename the most-used export (`{name}`, {uses} uses)"),
             shown: rel.clone(),
             apply: whole(rel, Some(renamed.clone())),
             revert: whole(rel, read(rel)),
             probe: Some((rel.clone(), name.clone())),
         });
         edits.push(Edit {
-            label: "같은 파일에서 내보내지 않는 함수만 더함".to_string(),
+            label: "add only a non-exported function in the same file".to_string(),
             shown: rel.clone(),
             apply: whole(rel, appended(rel, "\nfunction __added() { return 1; }\n")),
             revert: whole(rel, read(rel)),
@@ -140,7 +140,7 @@ fn main() {
     }
     if let Some((renamed, rel, name, uses)) = &through_reexport {
         edits.push(Edit {
-            label: format!("다시 내보내기를 거쳐 가장 많이 쓰이는 이름을 바꿈 (`{name}`, 거쳐 쓰는 곳 {uses})"),
+            label: format!("rename the most-used name through a re-export (`{name}`, {uses} uses through it)"),
             shown: rel.clone(),
             apply: whole(rel, Some(renamed.clone())),
             revert: whole(rel, read(rel)),
@@ -148,7 +148,7 @@ fn main() {
         });
     }
     edits.push(Edit {
-        label: "가장 큰 파일에서 내보내지 않는 함수만 더함".to_string(),
+        label: "add only a non-exported function to the largest file".to_string(),
         shown: largest.clone(),
         apply: whole(&largest, appended(&largest, "\nfunction __added() { return 1; }\n")),
         revert: whole(&largest, read(&largest)),
@@ -156,7 +156,7 @@ fn main() {
     });
     if let Some(rel) = &unused {
         edits.push(Edit {
-            label: "아무도 가져오지 않는 파일에 내보내기를 더함".to_string(),
+            label: "add an export to a file nobody imports".to_string(),
             shown: rel.clone(),
             apply: whole(rel, appended(rel, "\nexport const __added = 1;\n")),
             revert: whole(rel, read(rel)),
@@ -165,7 +165,7 @@ fn main() {
     }
     if let Some(rel) = config {
         edits.push(Edit {
-            label: "설정 파일을 고침 (뜻은 그대로, 빈 줄만 더함)".to_string(),
+            label: "edit the config file (same meaning, only a blank line added)".to_string(),
             shown: rel.to_string(),
             apply: whole(rel, appended(rel, "\n")),
             revert: whole(rel, read(rel)),
@@ -177,14 +177,14 @@ fn main() {
         let stem = file.rsplit_once('.').map_or(file, |(stem, _)| stem);
         let added = if folder.is_empty() { "__added.ts".to_string() } else { format!("{folder}/__added.ts") };
         edits.push(Edit {
-            label: "파일을 더함 (되돌리기는 그 파일 삭제)".to_string(),
+            label: "add a file (revert deletes it)".to_string(),
             shown: added.clone(),
             apply: whole(&added, Some(format!("import {{ {name} }} from './{stem}';\nexport function __added() {{ return {name}; }}\n"))),
             revert: whole(&added, None),
             probe: None,
         });
         edits.push(Edit {
-            label: "가장 많이 쓰이는 파일을 지움 (되돌리기는 그 파일 되살림)".to_string(),
+            label: "delete the most-used file (revert restores it)".to_string(),
             shown: rel.clone(),
             apply: whole(rel, None),
             revert: whole(rel, read(rel)),
@@ -192,8 +192,8 @@ fn main() {
         });
     }
 
-    let reading = reader(&db_path).expect("읽기 연결");
-    // 끝점에서 묻는 것: 이 파일의 이 이름을 다른 파일 몇 곳이 쓰는가.
+    let reading = reader(&db_path).expect("read connection");
+    // Asked at the end point: how many other files use this name of this file.
     let users = |rel: &str, name: &str| -> i64 {
         reading
             .query_row(
@@ -201,22 +201,22 @@ fn main() {
                 [rel, name],
                 |row| row.get(0),
             )
-            .expect("질의")
+            .expect("query")
     };
     let fresh_path = db_path.with_extension("fresh.sqlite");
     let rebuilt = |root: &Path| -> Vec<String> {
         forget(&fresh_path);
-        let mut fresh = Index::open(root, &fresh_path).expect("색인 열기");
-        fresh.sync(Scan::Everything).expect("다시 색인");
-        fresh.settle_all().expect("호출 가리기");
-        let lines = fresh.dump().expect("늘어놓기");
+        let mut fresh = Index::open(root, &fresh_path).expect("open index");
+        fresh.sync(Scan::Everything).expect("re-index");
+        fresh.settle_all().expect("settle calls");
+        let lines = fresh.dump().expect("dump");
         drop(fresh);
         forget(&fresh_path);
         lines
     };
 
-    println!("\n### {name}: 수정 뒤 반영 (수정과 되돌리기를 {ROUNDS}번씩, 시간은 ms)\n");
-    println!("| 수정 | 파일 | 폴더를 다시 걸음 | 다시 맞춘 다른 파일의 연결 | 수정 반영 중앙값 | 최댓값 | 되돌리기 반영 중앙값 | 최댓값 | 질의 | 호출을 다시 가리기 중앙값 | 최댓값 | 다시 색인한 그래프와 같음 |");
+    println!("\n### {name}: reflecting edits ({ROUNDS} rounds each of edit and revert, times in ms)\n");
+    println!("| edit | file | folders walked again | other files' links re-linked | edit reflection median | max | revert reflection median | max | query | call re-settling median | max | same as re-indexed graph |");
     println!("| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |");
     for edit in &edits {
         let before = edit.probe.as_ref().map(|(rel, name)| users(rel, name));
@@ -226,31 +226,31 @@ fn main() {
             for (changes, edited) in [(&edit.apply, true), (&edit.revert, false)] {
                 let events = carry_out(changes);
                 let started = Instant::now();
-                let report = index.sync(Scan::Paths(&events)).expect("반영");
+                let report = index.sync(Scan::Paths(&events)).expect("apply");
                 (if edited { &mut there } else { &mut back }).push(started.elapsed());
                 structural |= report.structural;
                 relinked = relinked.max(report.relinked);
-                // 끝점: 고치지 않은 파일에서 나가는 연결을 물어 답이 맞는지 본다.
+                // End point: ask for links leaving an unedited file and check the answer.
                 if let Some((rel, name)) = &edit.probe {
                     let started = Instant::now();
-                    // 호출한 줄의 소스는 빼고 묻는다. 앞서 잰 값과 같은 일을 재려는 것이다.
+                    // Ask without the calling lines' source, to measure the same work as earlier values.
                     let request = Request { name: Some(name.clone()), file: Some(rel.clone()), limit: 60, cursor: None, source: true, snippets: false };
-                    find(&reading, &root, &request, &Pending::default(), || {}).expect("질의");
+                    find(&reading, &root, &request, &Pending::default(), || {}).expect("query");
                     asked.push(started.elapsed());
-                    let (found, expected) = (users(rel, name), if edited { 0 } else { before.expect("끝점이 있다") });
+                    let (found, expected) = (users(rel, name), if edited { 0 } else { before.expect("there is an end point") });
                     if found != expected {
-                        eprintln!("  어긋남({}): 쓰는 곳이 {expected} 이어야 하는데 {found}", edit.label);
+                        eprintln!("  mismatch ({}): expected {expected} uses but found {found}", edit.label);
                         correct = false;
                     }
                 }
-                // 반영 뒤에 뒤에서 하는 일이다. 이것이 끝나기 전의 메서드 질의는 그 자리에서 가려 답이 같고 느리다.
+                // This is background work after applying. Method queries before it ends settle on the spot: same answers, slower.
                 let started = Instant::now();
-                index.settle_all().expect("호출 가리기");
+                index.settle_all().expect("settle calls");
                 settling.push(started.elapsed());
                 if round == 0 {
                     let want = if edited { rebuilt(&root) } else { original.clone() };
-                    if index.dump().expect("늘어놓기") != want {
-                        eprintln!("  어긋남({}): {} 뒤의 그래프가 다시 색인한 그래프와 다름", edit.label, if edited { "수정" } else { "되돌리기" });
+                    if index.dump().expect("dump") != want {
+                        eprintln!("  mismatch ({}): the graph after {} differs from the re-indexed graph", edit.label, if edited { "the edit" } else { "reverting" });
                         correct = false;
                     }
                 }
@@ -261,7 +261,7 @@ fn main() {
             "| {} | `{}` | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} |",
             edit.label,
             edit.shown,
-            if structural { "예" } else { "아니오" },
+            if structural { "yes" } else { "no" },
             relinked,
             ms(there),
             ms(there_max),
@@ -270,7 +270,7 @@ fn main() {
             if asked.is_empty() { "-".to_string() } else { ms(median(&mut asked).0) },
             ms(settle),
             ms(settle_max),
-            if correct { "예" } else { "아니오" },
+            if correct { "yes" } else { "no" },
         );
     }
     drop(reading);

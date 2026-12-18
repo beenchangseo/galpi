@@ -1,6 +1,6 @@
-// 띄운 서버에 정의 몇 개를 다섯 번씩 물어 질의 한 번의 시간을 잰다. 저장소에는 쓰지 않는다.
-// 사용: node query-time.mjs <galpi 실행 파일> <저장소> <색인 파일> <이름[@파일]...>
-// 같은 이름이 여러 파일에 있으면 @ 뒤에 저장소 기준 경로를 붙여 하나를 고른다. 고르지 않으면 몇 파일까지는 파일마다 나눈 답이, 그보다 많으면 정의 목록만 온다.
+// Asks a running server about a few definitions five times each and measures single-query time. Writes nothing to the repository.
+// Usage: node query-time.mjs <galpi binary> <repository> <index file> <name[@file]...>
+// If the same name is in several files, append a repository-relative path after @ to pick one. Otherwise a few files give an answer split per file, and more give only a list of definitions.
 import { spawn } from 'node:child_process';
 import readline from 'node:readline';
 import { readAnswer } from './answer.mjs';
@@ -28,9 +28,9 @@ const ask = async (spec) => {
 
 await request('initialize', { protocolVersion: '2025-11-25', capabilities: {}, clientInfo: { name: 'measure', version: '0' } });
 send({ method: 'notifications/initialized' });
-// 처음 점검이 끝날 때까지 기다린다.
+// Wait until the first check finishes.
 while (readAnswer(await ask(specs[0])).busy) await new Promise((resolve) => setTimeout(resolve, 100));
-console.log('| 정의 | 중앙값 (ms) | 최댓값 (ms) | 응답 크기 (바이트) |\n| --- | --- | --- | --- |');
+console.log('| definition | median (ms) | max (ms) | response size (bytes) |\n| --- | --- | --- | --- |');
 for (const spec of specs) {
     const times = [];
     let answer;
@@ -41,7 +41,7 @@ for (const spec of specs) {
     }
     times.sort((a, b) => a - b);
     const { several, parts } = readAnswer(answer);
-    const shown = several ? `${spec} (정의 목록)` : parts ? `${spec} (파일 ${parts}개의 답)` : spec;
+    const shown = several ? `${spec} (definition list)` : parts ? `${spec} (answer over ${parts} files)` : spec;
     console.log(`| ${shown} | ${times[2].toFixed(1)} | ${times[4].toFixed(1)} | ${Buffer.byteLength(answer)} |`);
 }
 server.kill();

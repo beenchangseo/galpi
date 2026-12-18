@@ -1,7 +1,7 @@
-//! 설치기 시험. `docs/design.md` 8절의 네 가지와 7절의 자체 점검이다.
+//! Installer tests: the four installer cases and the self-check.
 //!
-//! 시험마다 빈 홈 폴더를 만들어 그 안에서만 쓴다. 실행 파일은 환경 변수를 비우고 띄운다.
-//! 시험을 돌리는 사람의 `CLAUDE_CONFIG_DIR` 같은 값이 새어 들어가면 진짜 설정 파일을 고치게 된다.
+//! Each test makes an empty home folder and writes only inside it. The binary is started with an emptied environment.
+//! If values such as the tester's `CLAUDE_CONFIG_DIR` leaked in, the tests would edit real config files.
 use std::{
     fs,
     path::{Path, PathBuf},
@@ -11,8 +11,8 @@ use std::{
 use galpi::install::{AGENTS, Agent, Format, check, rewrite};
 use serde_json::{Value, json};
 
-/// 남의 내용이 든 JSON 설정. 통째로 다시 쓰면 달라지는 것들을 넣었다: 큰 정수, `1.50`, `é`,
-/// 문자열 안의 `"mcpServers"` 와 중괄호, 다른 자리의 같은 키, 끝에 줄바꿈 없음.
+/// A JSON config holding other people's content, with things that change if the file is rewritten whole: a big integer, `1.50`, `é`,
+/// `"mcpServers"` and braces inside a string, the same key elsewhere, no trailing newline.
 const STATE: &str = r#"{
   "note": "says \"mcpServers\": { \"galpi\": 1 } and ends with a brace }",
   "big": 12345678901234567890123,
@@ -44,7 +44,7 @@ const COMPACT: &str = r#"{"note":"a \"mcpServers\" b }","projects":{"p":{"mcpSer
 const ONE_LINE: &str = r#"{ "mcpServers": { "first": { "command": "x" }, "other": { "command": "y" } }, "n": 1.50 }
 "#;
 
-/// 남의 내용이 든 TOML 설정. 주석, 고르지 않은 공백, 여러 줄 문자열, 하위 테이블, 테이블 배열이 있다.
+/// A TOML config holding other people's content: comments, uneven whitespace, multi-line strings, subtables, an array of tables.
 const CONFIG: &str = r#"# top comment
 model = "some-model"   # trailing comment
 approval_policy = 'on-request'
@@ -66,7 +66,7 @@ line"""
 kind = "sound"
 "#;
 
-/// 다른 서버가 이미 등록된 설정들. 둘째 값은 우리 등록이 시작할 것으로 기대하는 글이다. 그 파일의 들여쓰기를 따랐는지 본다.
+/// Configs where another server is already registered. The second value is the text our entry is expected to start with, to check that the file's indentation was followed.
 fn fixtures(format: &Format) -> Vec<(String, &'static str)> {
     match format {
         Format::Json { .. } => vec![
@@ -93,19 +93,19 @@ fn scratch(name: &str) -> PathBuf {
     fs::canonicalize(dir).unwrap()
 }
 
-/// 설치기가 등록하는 실행 명령. 지금 돌고 있는 실행 파일의 절대 경로다.
+/// The command the installer registers: the absolute path of the running binary.
 fn exe() -> String {
     fs::canonicalize(env!("CARGO_BIN_EXE_galpi")).unwrap().to_str().unwrap().to_string()
 }
 
 struct Run {
     ok: bool,
-    /// 표준 출력. 에이전트마다 한 줄이다.
+    /// Standard output. One line per agent.
     lines: Vec<String>,
     notes: String,
 }
 
-/// `dir/home` 을 홈으로 삼아 실행 파일을 띄운다.
+/// Runs the binary with `dir/home` as home.
 fn galpi(dir: &Path, cwd: &Path, args: &[&str]) -> Run {
     let done = Command::new(env!("CARGO_BIN_EXE_galpi"))
         .args(args)
@@ -113,7 +113,7 @@ fn galpi(dir: &Path, cwd: &Path, args: &[&str]) -> Run {
         .env_clear()
         .env("HOME", dir.join("home"))
         .env("PATH", std::env::var_os("PATH").unwrap_or_default())
-        // 시험 폴더 위쪽에 git 저장소가 있어도 그것을 프로젝트로 잡지 않는다.
+        // Even if a git repository sits above the test folder, it is not taken as the project.
         .env("GIT_CEILING_DIRECTORIES", dir)
         .output()
         .unwrap();
@@ -124,14 +124,14 @@ fn galpi(dir: &Path, cwd: &Path, args: &[&str]) -> Run {
     }
 }
 
-/// 홈 아래 그 에이전트의 설정 파일 자리. 폴더를 만들어 둔다.
+/// That agent's config file location under home. Creates the folder.
 fn config_of(agent: &Agent, dir: &Path) -> PathBuf {
     let config = agent.config(&dir.join("home"), &|_| None);
     fs::create_dir_all(config.parent().unwrap()).unwrap();
     config
 }
 
-/// `after` 가 `before` 에 한 덩어리를 끼워 넣은 것이면 그 덩어리를 준다. 원래 바이트가 하나라도 달라졌으면 None 이다.
+/// If `after` is `before` with one chunk inserted, returns that chunk. None if any original byte changed.
 fn inserted(before: &str, after: &str) -> Option<String> {
     let (before, after) = (before.as_bytes(), after.as_bytes());
     let head = before.iter().zip(after).take_while(|(a, b)| a == b).count();
@@ -139,15 +139,15 @@ fn inserted(before: &str, after: &str) -> Option<String> {
     (head + tail == before.len()).then(|| String::from_utf8_lossy(&after[head..after.len() - tail]).into_owned())
 }
 
-/// 설정에 등록된 서버들을 설치기의 코드를 거치지 않고 읽는다. 이름마다 `command` 와 `args`, 있으면 `type` 이다.
+/// Reads the servers registered in a config without going through the installer's code. Per name: `command`, `args` and, if present, `type`.
 fn servers(format: &Format, text: &str) -> Value {
     match format {
         Format::Json { servers, .. } => {
-            let root: Value = serde_json::from_str(text).unwrap_or_else(|error| panic!("JSON 이 아님: {error}\n{text}"));
+            let root: Value = serde_json::from_str(text).unwrap_or_else(|error| panic!("not JSON: {error}\n{text}"));
             servers.iter().fold(&root, |value, key| &value[*key]).clone()
         }
         Format::Toml { servers } => {
-            let doc: toml_edit::DocumentMut = text.parse().unwrap_or_else(|error| panic!("TOML 이 아님: {error}\n{text}"));
+            let doc: toml_edit::DocumentMut = text.parse().unwrap_or_else(|error| panic!("not TOML: {error}\n{text}"));
             let mut table: &dyn toml_edit::TableLike = doc.as_table();
             for key in *servers {
                 let Some(inner) = table.get(key).and_then(toml_edit::Item::as_table_like) else { return Value::Null };
@@ -164,7 +164,7 @@ fn servers(format: &Format, text: &str) -> Value {
     }
 }
 
-/// 우리 등록이 가져야 할 값.
+/// The values our entry must have.
 fn ours(format: &Format, command: &str) -> Value {
     match format {
         Format::Json { typed: true, .. } => json!({ "type": "stdio", "command": command, "args": ["serve"] }),
@@ -172,7 +172,7 @@ fn ours(format: &Format, command: &str) -> Value {
     }
 }
 
-/// 에이전트와 설정마다 새 홈을 만들어 시험한다. 넘기는 것은 (시험 폴더, 설정 파일, 처음 내용, 기대하는 시작 글)이다.
+/// Tests each agent and config in a fresh home. Passes (test folder, config file, initial content, expected starting text).
 fn each_fixture(name: &str, test: impl Fn(&Agent, &Path, &Path, &str, &str)) {
     for agent in AGENTS {
         for (nth, (text, lead)) in fixtures(&agent.format).into_iter().enumerate() {
@@ -196,32 +196,32 @@ fn names_in(dir: &Path) -> Vec<String> {
 }
 
 #[test]
-fn 한_번_실행하면_다른_등록은_바이트까지_그대로다() {
+fn one_run_leaves_other_entries_byte_for_byte() {
     each_fixture("once", |agent, dir, config, before, lead| {
         let run = galpi(dir, &dir.join("plain"), &["install", "--agent", agent.name]);
         assert!(run.ok && run.lines == [format!("{}: registered", agent.name)], "{:?}\n{}", run.lines, run.notes);
         let after = fs::read_to_string(config).unwrap();
-        let piece = inserted(before, &after).unwrap_or_else(|| panic!("{}: 원래 바이트가 달라졌다\n{after}", agent.name));
-        assert!(piece.contains(lead), "{}: 그 파일의 꼴을 따르지 않았다: {piece:?}", agent.name);
+        let piece = inserted(before, &after).unwrap_or_else(|| panic!("{}: original bytes changed\n{after}", agent.name));
+        assert!(piece.contains(lead), "{}: did not follow the file's format: {piece:?}", agent.name);
         assert_eq!(servers(&agent.format, &after)["galpi"], ours(&agent.format, &exe()), "{after}");
-        assert_eq!(fs::read_to_string(backup_of(config)).unwrap(), before, "원본을 옆에 보관한다");
+        assert_eq!(fs::read_to_string(backup_of(config)).unwrap(), before, "keeps the original alongside");
     });
 }
 
 #[test]
-fn 두_번_실행한_결과는_한_번_실행한_결과와_같다() {
+fn two_runs_equal_one_run() {
     each_fixture("twice", |agent, dir, config, before, _| {
         galpi(dir, &dir.join("plain"), &["install"]);
         let once = fs::read(config).unwrap();
         let run = galpi(dir, &dir.join("plain"), &["install"]);
         assert!(run.ok && run.lines.contains(&format!("{}: unchanged", agent.name)), "{:?}\n{}", run.lines, run.notes);
         assert_eq!(fs::read(config).unwrap(), once);
-        assert_eq!(fs::read_to_string(backup_of(config)).unwrap(), before, "보관한 원본은 처음 것 그대로다");
+        assert_eq!(fs::read_to_string(backup_of(config)).unwrap(), before, "the kept original stays the first one");
     });
 }
 
 #[test]
-fn 제거하면_설치_전의_바이트로_돌아간다() {
+fn uninstall_restores_the_bytes_from_before_install() {
     each_fixture("remove", |agent, dir, config, before, _| {
         galpi(dir, &dir.join("plain"), &["install"]);
         let run = galpi(dir, &dir.join("plain"), &["uninstall"]);
@@ -234,36 +234,36 @@ fn 제거하면_설치_전의_바이트로_돌아간다() {
 }
 
 #[test]
-fn 한_에이전트의_쓰기가_실패해도_다른_에이전트는_등록된다() {
+fn one_agent_failing_to_write_does_not_stop_the_others() {
     use std::os::unix::fs::PermissionsExt;
     for broken in AGENTS {
         let dir = scratch(&format!("isolated-{}", broken.name));
         for agent in AGENTS {
             fs::write(config_of(agent, &dir), &fixtures(&agent.format)[0].0).unwrap();
         }
-        // 임시 파일을 설정 파일 옆에 쓰므로 그 폴더에 쓸 수 없으면 쓰기가 실패한다.
+        // The temporary file is written next to the config file, so the write fails if that folder is not writable.
         let config = config_of(broken, &dir);
         let (folder, before) = (config.parent().unwrap(), fs::read(&config).unwrap());
         let entries = names_in(folder);
         fs::set_permissions(folder, fs::Permissions::from_mode(0o555)).unwrap();
-        assert!(fs::write(folder.join("probe"), "").is_err(), "읽기 전용 폴더에 쓸 수 있는 사용자(root)로는 이 시험을 돌릴 수 없다");
+        assert!(fs::write(folder.join("probe"), "").is_err(), "this test cannot run as a user who can write to read-only folders (root)");
 
         let run = galpi(&dir, &dir.join("plain"), &["install"]);
         fs::set_permissions(folder, fs::Permissions::from_mode(0o755)).unwrap();
-        assert!(!run.ok, "하나라도 실패하면 실패로 끝난다: {:?}", run.lines);
+        assert!(!run.ok, "any failure makes the run fail: {:?}", run.lines);
         for (agent, line) in AGENTS.iter().zip(&run.lines) {
             match agent.name == broken.name {
                 true => assert!(line.starts_with(&format!("{}: failed: ", agent.name)), "{line}"),
                 false => assert_eq!(*line, format!("{}: registered", agent.name)),
             }
         }
-        assert_eq!(fs::read(&config).unwrap(), before, "실패한 쪽의 설정은 그대로다");
-        assert_eq!(names_in(folder), entries, "임시 파일이나 보관본을 남기지 않는다");
+        assert_eq!(fs::read(&config).unwrap(), before, "the failed agent's config is unchanged");
+        assert_eq!(names_in(folder), entries, "leaves no temporary file or backup");
         let _ = fs::remove_dir_all(dir);
     }
 }
 
-/// 설정에 다른 서버 하나를 더 등록한 내용. 다른 프로그램이 그 사이에 쓴 것을 흉내 낸다.
+/// A config with one more server registered, imitating another program writing in between.
 fn with_late(format: &Format, text: &str) -> String {
     match format {
         Format::Json { .. } => text.replacen("\"other\":", "\"late\":{\"command\":\"/bin/true\"},\"other\":", 1),
@@ -272,7 +272,7 @@ fn with_late(format: &Format, text: &str) -> String {
 }
 
 #[test]
-fn 읽은_뒤에_끼어든_다른_등록은_최종_설정에_남는다() {
+fn an_entry_added_after_our_read_stays_in_the_final_config() {
     each_fixture("raced", |agent, _, config, before, _| {
         let raced = with_late(&agent.format, before);
         let mut calls = 0;
@@ -284,7 +284,7 @@ fn 읽은_뒤에_끼어든_다른_등록은_최종_설정에_남는다() {
         });
         assert_eq!(changed, Ok(true));
         let after = fs::read_to_string(config).unwrap();
-        assert!(inserted(&raced, &after).is_some(), "{}: 끼어든 내용의 바이트가 달라졌다\n{after}", agent.name);
+        assert!(inserted(&raced, &after).is_some(), "{}: bytes of the inserted content changed\n{after}", agent.name);
         let found = servers(&agent.format, &after);
         assert_eq!(found["galpi"], ours(&agent.format, "/opt/galpi"));
         assert_eq!(found["late"]["command"], "/bin/true", "{after}");
@@ -292,7 +292,7 @@ fn 읽은_뒤에_끼어든_다른_등록은_최종_설정에_남는다() {
 }
 
 #[test]
-fn 설정이_계속_바뀌면_포기하고_우리_것을_쓰지_않는다() {
+fn a_config_that_keeps_changing_makes_us_give_up_without_writing() {
     each_fixture("restless", |agent, _, config, before, _| {
         let mut latest = before.to_string();
         let changed = rewrite(config, &agent.format, Some("/opt/galpi"), || {
@@ -302,12 +302,12 @@ fn 설정이_계속_바뀌면_포기하고_우리_것을_쓰지_않는다() {
         assert!(changed.is_err(), "{changed:?}");
         assert_eq!(fs::read_to_string(config).unwrap(), latest);
         let left = names_in(config.parent().unwrap());
-        assert!(!left.iter().any(|name| name.ends_with(".tmp")), "임시 파일을 남기지 않는다: {left:?}");
+        assert!(!left.iter().any(|name| name.ends_with(".tmp")), "leaves no temporary file: {left:?}");
     });
 }
 
 #[test]
-fn 읽을_수_없는_설정은_건드리지_않는다() {
+fn an_unreadable_config_is_not_touched() {
     for agent in AGENTS {
         let broken: &[&str] = match agent.format {
             Format::Json { .. } => &["{\"mcpServers\": {", "{\"mcpServers\": []}", "[]", "// note\n{}"],
@@ -321,17 +321,17 @@ fn 읽을_수_없는_설정은_건드리지_않는다() {
             for command in ["install", "uninstall"] {
                 let run = galpi(&dir, &dir.join("plain"), &[command, "--agent", agent.name]);
                 assert!(!run.ok && run.lines[0].starts_with(&format!("{}: failed: ", agent.name)), "{text}: {:?}", run.lines);
-                assert!(!format!("{:?}{}", run.lines, run.notes).contains("s3cret-value"), "설정 파일의 내용을 출력에 싣지 않는다");
+                assert!(!format!("{:?}{}", run.lines, run.notes).contains("s3cret-value"), "the config file's content is not printed");
             }
             assert_eq!(fs::read_to_string(&config).unwrap(), *text);
-            assert_eq!(names_in(config.parent().unwrap()), entries, "임시 파일이나 보관본을 남기지 않는다");
+            assert_eq!(names_in(config.parent().unwrap()), entries, "leaves no temporary file or backup");
             let _ = fs::remove_dir_all(dir);
         }
     }
 }
 
 #[test]
-fn 같은_테이블을_다르게_적어도_이미_있는_등록으로_본다() {
+fn the_same_table_spelled_differently_counts_as_an_existing_entry() {
     let spellings = [
         "[mcp_servers.other]\ncommand = \"x\"\n\n[mcp_servers.\"galpi\"]\ncommand = \"@\"\nargs = [\"serve\"]\n",
         "['mcp_servers'.other]\ncommand = \"x\"\n\n['mcp_servers'.'galpi']\ncommand = '@'\nargs = ['serve']\n",
@@ -339,7 +339,7 @@ fn 같은_테이블을_다르게_적어도_이미_있는_등록으로_본다() {
         "[mcp_servers]\nother.command = \"x\"\ngalpi.command = \"@\"\ngalpi.args = [\"serve\"]\n",
         "mcp_servers = { other = { command = \"x\" }, galpi = { command = \"@\", args = [\"serve\"] } }\n",
         "mcp_servers.other.command = \"x\"\nmcp_servers.galpi.command = \"@\"\nmcp_servers.galpi.args = [\"serve\"]\n",
-        // 에이전트가 우리 등록 아래에 덧붙인 항목은 우리가 쓰는 항목이 같으면 그대로 둔다.
+        // Fields the agent appended under our entry are kept if the fields we write are the same.
         "[mcp_servers.galpi]\ncommand = \"@\"\nargs = [\"serve\"]\nenabled = true\n\n[mcp_servers.galpi.tools.find_symbol]\napproval_mode = \"approve\"\n\n[mcp_servers.other]\ncommand = \"x\"\n",
     ];
     for agent in AGENTS.iter().filter(|agent| matches!(agent.format, Format::Toml { .. })) {
@@ -347,14 +347,14 @@ fn 같은_테이블을_다르게_적어도_이미_있는_등록으로_본다() {
             let dir = scratch(&format!("spelled-{}-{nth}", agent.name));
             let config = config_of(agent, &dir);
 
-            // 실행 명령까지 같으면 한 글자도 바꾸지 않는다.
+            // If even the command is the same, not one character changes.
             let same = spelling.replace('@', &exe());
             fs::write(&config, &same).unwrap();
             let run = galpi(&dir, &dir.join("plain"), &["install", "--agent", agent.name]);
             assert!(run.ok && run.lines == [format!("{}: unchanged", agent.name)], "{same}: {:?}\n{}", run.lines, run.notes);
             assert_eq!(fs::read_to_string(&config).unwrap(), same);
 
-            // 실행 명령이 다르면 그 등록을 바꿔 쓴다. 등록이 둘이 되지 않는다.
+            // If the command differs, that entry is rewritten. There are never two entries.
             fs::write(&config, spelling.replace('@', "/old/galpi")).unwrap();
             let run = galpi(&dir, &dir.join("plain"), &["install", "--agent", agent.name]);
             assert!(run.ok && run.lines == [format!("{}: registered", agent.name)], "{spelling}: {:?}\n{}", run.lines, run.notes);
@@ -362,7 +362,7 @@ fn 같은_테이블을_다르게_적어도_이미_있는_등록으로_본다() {
             let found = servers(&agent.format, &after);
             assert_eq!(found["galpi"], ours(&agent.format, &exe()), "{after}");
             assert_eq!((found["other"]["command"].as_str(), found.as_object().unwrap().len()), (Some("x"), 2), "{after}");
-            assert_eq!(after.matches("/old/galpi").count() + after.matches("galpi.tools").count(), 0, "옛 등록이 남았다: {after}");
+            assert_eq!(after.matches("/old/galpi").count() + after.matches("galpi.tools").count(), 0, "the old entry remains: {after}");
 
             let run = galpi(&dir, &dir.join("plain"), &["uninstall", "--agent", agent.name]);
             assert!(run.ok && run.lines == [format!("{}: removed", agent.name)], "{:?}", run.lines);
@@ -374,8 +374,8 @@ fn 같은_테이블을_다르게_적어도_이미_있는_등록으로_본다() {
 }
 
 #[test]
-fn 다시_쓰면_남의_바이트가_바뀌는_설정은_고치지_않는다() {
-    // toml_edit 는 CRLF 를 LF 로 바꿔 쓰고, 같은 윗 테이블 이름을 머리마다 다르게 적은 것을 한 가지로 맞춰 쓴다.
+fn a_config_whose_bytes_would_change_on_rewrite_is_not_edited() {
+    // toml_edit rewrites CRLF as LF, and unifies a parent table name spelled differently in different headers.
     let texts = [
         "model = \"m\"\r\n\r\n[mcp_servers.other]\r\ncommand = \"x\"\r\n",
         "[mcp_servers.other]\ncommand = \"x\"\n\n['mcp_servers'.more]\ncommand = \"y\"\n",
@@ -394,7 +394,7 @@ fn 다시_쓰면_남의_바이트가_바뀌는_설정은_고치지_않는다() {
 }
 
 #[test]
-fn 서버_묶음이_비었거나_없어도_우리_등록만_더한다() {
+fn an_empty_or_missing_server_map_gets_only_our_entry() {
     for agent in AGENTS {
         let texts: &[&str] = match agent.format {
             Format::Json { .. } => &["{\n  \"n\": 1.50,\n  \"mcpServers\": {}\n}\n", "{\n\t\"n\": 1.50\n}", "{}", "", "{\"n\":1.50}"],
@@ -417,12 +417,12 @@ fn 서버_묶음이_비었거나_없어도_우리_등록만_더한다() {
 }
 
 #[test]
-fn 설정_파일이_없으면_우리_등록만_든_파일을_만든다() {
+fn a_missing_config_file_is_created_with_only_our_entry() {
     use std::os::unix::fs::PermissionsExt;
     for agent in AGENTS {
         let dir = scratch(&format!("fresh-{}", agent.name));
         let config = config_of(agent, &dir);
-        // 설정 파일은 없고 에이전트의 폴더만 있다. 깔았지만 아직 설정을 쓴 적이 없는 상태다.
+        // No config file, only the agent's folder: installed but has never written a config.
         fs::create_dir_all(dir.join("home").join(format!(".{}", agent.name))).unwrap();
         let run = galpi(&dir, &dir.join("plain"), &["install", "--agent", agent.name]);
         assert!(run.ok && run.lines == [format!("{}: registered", agent.name)], "{:?}\n{}", run.lines, run.notes);
@@ -431,14 +431,14 @@ fn 설정_파일이_없으면_우리_등록만_든_파일을_만든다() {
         if let Format::Json { .. } = agent.format {
             assert_eq!(serde_json::from_str::<Value>(&after).unwrap().as_object().unwrap().len(), 1, "{after}");
         }
-        assert_eq!(fs::metadata(&config).unwrap().permissions().mode() & 0o777, 0o600, "토큰이 들어갈 수 있는 파일이다");
-        assert!(!backup_of(&config).exists(), "보관할 원본이 없었다");
+        assert_eq!(fs::metadata(&config).unwrap().permissions().mode() & 0o777, 0o600, "the file may hold tokens");
+        assert!(!backup_of(&config).exists(), "there was no original to keep");
         let _ = fs::remove_dir_all(dir);
     }
 }
 
 #[test]
-fn 설정_파일의_권한과_링크를_그대로_둔다() {
+fn config_permissions_and_symlinks_are_kept() {
     use std::os::unix::fs::PermissionsExt;
     for agent in AGENTS {
         let dir = scratch(&format!("linked-{}", agent.name));
@@ -448,7 +448,7 @@ fn 설정_파일의_권한과_링크를_그대로_둔다() {
         std::os::unix::fs::symlink(&real, &config).unwrap();
         let run = galpi(&dir, &dir.join("plain"), &["install", "--agent", agent.name]);
         assert!(run.ok, "{:?}\n{}", run.lines, run.notes);
-        assert!(fs::symlink_metadata(&config).unwrap().file_type().is_symlink(), "링크를 보통 파일로 바꾸지 않는다");
+        assert!(fs::symlink_metadata(&config).unwrap().file_type().is_symlink(), "a symlink is not replaced by a regular file");
         assert_eq!(servers(&agent.format, &fs::read_to_string(&real).unwrap())["galpi"], ours(&agent.format, &exe()));
         assert_eq!(fs::metadata(&real).unwrap().permissions().mode() & 0o777, 0o640);
         let _ = fs::remove_dir_all(dir);
@@ -456,12 +456,12 @@ fn 설정_파일의_권한과_링크를_그대로_둔다() {
 }
 
 #[test]
-fn 없는_에이전트는_실패가_아니고_고른_에이전트만_다룬다() {
+fn a_missing_agent_is_not_a_failure_and_only_chosen_agents_are_handled() {
     let dir = scratch("absent");
     let run = galpi(&dir, &dir.join("plain"), &["install"]);
     let expected: Vec<String> = AGENTS.iter().map(|agent| format!("{}: not found", agent.name)).collect();
     assert!(run.ok && run.lines == expected, "{:?}\n{}", run.lines, run.notes);
-    assert!(names_in(&dir.join("home")).is_empty(), "없는 에이전트의 설정을 만들지 않는다");
+    assert!(names_in(&dir.join("home")).is_empty(), "no config is created for a missing agent");
 
     for agent in AGENTS {
         fs::write(config_of(agent, &dir), &fixtures(&agent.format)[0].0).unwrap();
@@ -472,12 +472,12 @@ fn 없는_에이전트는_실패가_아니고_고른_에이전트만_다룬다()
         assert_eq!(fs::read_to_string(config_of(agent, &dir)).unwrap(), fixtures(&agent.format)[0].0);
     }
     assert!(!galpi(&dir, &dir.join("plain"), &["install", "--agent", "nobody"]).ok);
-    assert!(!galpi(&dir, &dir.join("plain"), &["install", "--root", "."]).ok, "에이전트가 서버를 띄우는 조건과 달라지므로 폴더를 받지 않는다");
+    assert!(!galpi(&dir, &dir.join("plain"), &["install", "--root", "."]).ok, "takes no folder, because that would differ from how the agent starts the server");
     let _ = fs::remove_dir_all(dir);
 }
 
 #[test]
-fn 에이전트가_옮겨_둔_설정_자리를_따른다() {
+fn follows_a_config_location_the_agent_moved() {
     let dir = scratch("moved");
     let moved = [("claude", "CLAUDE_CONFIG_DIR", ".claude.json"), ("codex", "CODEX_HOME", "config.toml"), ("gemini", "GEMINI_CLI_HOME", ".gemini/settings.json")];
     let mut command = Command::new(env!("CARGO_BIN_EXE_galpi"));
@@ -486,7 +486,7 @@ fn 에이전트가_옮겨_둔_설정_자리를_따른다() {
         let config = dir.join(name).join(file);
         fs::create_dir_all(config.parent().unwrap()).unwrap();
         command.env(variable, dir.join(name));
-        // 홈의 기본 자리에도 설정이 있다. 옮겨 둔 자리를 쓰는 에이전트는 이것을 읽지 않는다.
+        // There is a config at the default home location too. An agent using the moved location does not read it.
         let agent = AGENTS.iter().find(|agent| agent.name == name).unwrap();
         fs::write(config_of(agent, &dir), &fixtures(&agent.format)[0].0).unwrap();
     }
@@ -496,7 +496,7 @@ fn 에이전트가_옮겨_둔_설정_자리를_따른다() {
         let agent = AGENTS.iter().find(|agent| agent.name == name).unwrap();
         let after = fs::read_to_string(dir.join(name).join(file)).unwrap();
         assert_eq!(servers(&agent.format, &after), json!({ "galpi": ours(&agent.format, &exe()) }), "{name}: {after}");
-        assert_eq!(fs::read_to_string(config_of(agent, &dir)).unwrap(), fixtures(&agent.format)[0].0, "{name}: 기본 자리는 건드리지 않는다");
+        assert_eq!(fs::read_to_string(config_of(agent, &dir)).unwrap(), fixtures(&agent.format)[0].0, "{name}: the default location is not touched");
     }
     let _ = fs::remove_dir_all(dir);
 }
@@ -513,7 +513,7 @@ fn git(dir: &Path, args: &[&str]) {
     assert!(done.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&done.stderr));
 }
 
-/// `target` 을 정의한 파일과 그것을 부르는 파일이 있는 저장소.
+/// A repository with a file that defines `target` and a file that calls it.
 fn repo(dir: &Path) -> PathBuf {
     fs::create_dir_all(dir.join("src")).unwrap();
     fs::write(dir.join("src/lib.ts"), "export function target() {\n  return 1;\n}\n").unwrap();
@@ -525,13 +525,13 @@ fn repo(dir: &Path) -> PathBuf {
 }
 
 #[test]
-fn 프로젝트_안에서는_색인을_만들고_등록한_명령으로_첫_질의까지_한다() {
+fn inside_a_project_builds_the_index_and_runs_the_first_query_with_the_registered_command() {
     let dir = scratch("project");
     let project = repo(&dir.join("repo"));
     for agent in AGENTS {
         fs::write(config_of(agent, &dir), &fixtures(&agent.format)[0].0).unwrap();
     }
-    // 하위 폴더에서 돌려도 그 폴더가 든 worktree 가 프로젝트다.
+    // Run from a subfolder, the worktree containing that folder is the project.
     let run = galpi(&dir, &project.join("src"), &["install"]);
     let expected: Vec<String> = AGENTS.iter().map(|agent| format!("{}: registered", agent.name)).collect();
     assert!(run.ok && run.lines == expected, "{:?}\n{}", run.lines, run.notes);
@@ -541,18 +541,18 @@ fn 프로젝트_안에서는_색인을_만들고_등록한_명령으로_첫_질�
 }
 
 #[test]
-fn 프로젝트_밖에서는_색인과_첫_질의를_건너뛰고_그렇게_알린다() {
+fn outside_a_project_skips_index_and_first_query_and_says_so() {
     let dir = scratch("outside");
     fs::write(config_of(&AGENTS[0], &dir), &fixtures(&AGENTS[0].format)[0].0).unwrap();
     let run = galpi(&dir, &dir.join("plain"), &["install"]);
     assert!(run.ok && run.lines[0] == format!("{}: registered", AGENTS[0].name), "{:?}\n{}", run.lines, run.notes);
     assert!(run.notes.contains("no project here") && run.notes.contains("skipped"), "{}", run.notes);
-    assert!(names_in(&dir.join("plain")).is_empty(), "프로젝트가 아니면 아무것도 쓰지 않는다");
+    assert!(names_in(&dir.join("plain")).is_empty(), "writes nothing outside a project");
     let _ = fs::remove_dir_all(dir);
 }
 
 #[test]
-fn 같은_이름의_정의가_한_파일에_몰려도_설치_자체_점검을_통과한다() {
+fn passes_the_self_check_even_when_same_named_definitions_crowd_one_file() {
     let dir = scratch("crowded-definition");
     let project = dir.join("repo");
     fs::create_dir_all(&project).unwrap();
@@ -570,10 +570,10 @@ fn 같은_이름의_정의가_한_파일에_몰려도_설치_자체_점검을_�
 }
 
 #[test]
-fn 색인을_만들지_못하면_설치는_실패다() {
+fn install_fails_if_the_index_cannot_be_built() {
     let dir = scratch("unindexed");
     let project = repo(&dir.join("repo"));
-    // 색인 폴더 자리에 파일이 있으면 색인을 만들 수 없다.
+    // A file where the index folder should be makes the index impossible to build.
     fs::write(project.join(".galpi"), "").unwrap();
     fs::write(config_of(&AGENTS[0], &dir), &fixtures(&AGENTS[0].format)[0].0).unwrap();
     let run = galpi(&dir, &project, &["install", "--agent", AGENTS[0].name]);
@@ -582,7 +582,7 @@ fn 색인을_만들지_못하면_설치는_실패다() {
 }
 
 #[test]
-fn 자체_점검은_설정_파일에_적힌_명령을_띄워_묻는다() {
+fn the_self_check_starts_and_queries_the_command_written_in_the_config() {
     let dir = scratch("checked");
     let (project, elsewhere) = (repo(&dir.join("repo")), repo(&dir.join("elsewhere")));
     for root in [&project, &elsewhere] {
@@ -596,18 +596,18 @@ fn 자체_점검은_설정_파일에_적힌_명령을_띄워_묻는다() {
         fs::write(&config, keys.iter().rev().fold(entry, |inner, key| json!({ *key: inner })).to_string()).unwrap();
     };
 
-    // 설정에 적힌 명령이 돈 흔적을 남기게 한다. 기억해 둔 명령을 띄웠다면 흔적이 없다.
+    // Make the command written in the config leave a trace. If a remembered command had been started, there is no trace.
     let trace = dir.join("trace");
     register(format!("touch '{}' && exec '{}' serve", trace.display(), exe()));
     assert_eq!(check(&config, &agent.format, &project, Some("target")), Ok(()));
     assert!(trace.exists());
 
     register("exit 0".to_string());
-    assert!(check(&config, &agent.format, &project, None).is_err(), "답하지 않는 서버는 실패다");
+    assert!(check(&config, &agent.format, &project, None).is_err(), "a server that does not answer is a failure");
 
     register(format!("cd '{}' && exec '{}' serve", elsewhere.display(), exe()));
     assert_eq!(check(&config, &agent.format, &project, None), Ok(()));
     let bound = check(&config, &agent.format, &project, Some("target"));
-    assert!(bound.is_err(), "다른 worktree 에 묶인 서버의 답은 첫 질의로 치지 않는다: {bound:?}");
+    assert!(bound.is_err(), "an answer from a server bound to another worktree does not count as the first query: {bound:?}");
     let _ = fs::remove_dir_all(dir);
 }

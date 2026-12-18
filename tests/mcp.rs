@@ -1,6 +1,6 @@
-//! 띄운 서버와 표준 입출력으로 MCP 를 주고받으며 보는 시험. `docs/design.md` 2절과 4절이다.
+//! Tests that start the server and exchange MCP over stdio.
 //!
-//! 서버 쪽 MCP 부품을 쓰지 않고 JSON 줄을 직접 주고받는다. 부품이 양쪽에서 같은 식으로 틀리면 모르기 때문이다.
+//! JSON lines are exchanged directly instead of using an MCP library, because a library that is wrong the same way on both sides would hide the error.
 use std::{
     fs,
     io::{BufRead, BufReader, Write},
@@ -35,7 +35,7 @@ fn git(dir: &Path, args: &[&str]) {
     assert!(done.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&done.stderr));
 }
 
-/// `target` 을 정의한 파일과, 그것을 가져와 `callers` 번 부르는 파일이 있는 저장소.
+/// A repository with a file that defines `target` and a file that imports it and calls it `callers` times.
 fn repo(dir: &Path, callers: usize) {
     fs::create_dir_all(dir.join("src")).unwrap();
     fs::write(dir.join("src/lib.ts"), "export function target() {\n  return 1;\n}\n").unwrap();
@@ -50,7 +50,7 @@ struct Client {
     child: Child,
     stdin: ChildStdin,
     lines: mpsc::Receiver<String>,
-    /// 서버가 표준 오류에 쓴 줄. 받은 줄은 시험의 출력으로도 옮긴다.
+    /// Lines the server wrote to stderr. Received lines are also copied to the test output.
     errors: mpsc::Receiver<String>,
     next: u64,
 }
@@ -80,7 +80,7 @@ impl Client {
         Client { stdin: child.stdin.take().unwrap(), child, lines, errors, next: 0 }
     }
 
-    /// 2025-11-25 판까지의 방식: initialize 를 주고받은 뒤에 쓴다.
+    /// The style up to the 2025-11-25 revision: used after the initialize exchange.
     fn handshake(cwd: &Path, args: &[&str]) -> Client {
         let mut client = Client::start(cwd, args);
         client.greet();
@@ -96,10 +96,10 @@ impl Client {
         self.send(json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }));
     }
 
-    /// 서버가 표준 오류에 `wanted` 가 든 줄을 쓸 때까지 기다린다.
+    /// Waits until the server writes a line containing `wanted` to stderr.
     fn told(&self, wanted: &str) -> String {
         loop {
-            let line = self.errors.recv_timeout(WAIT).unwrap_or_else(|_| panic!("서버가 \"{wanted}\" 를 쓰지 않음"));
+            let line = self.errors.recv_timeout(WAIT).unwrap_or_else(|_| panic!("server did not write \"{wanted}\""));
             if line.contains(wanted) {
                 return line;
             }
@@ -116,23 +116,23 @@ impl Client {
         let id = self.next;
         self.send(json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params }));
         loop {
-            let line = self.lines.recv_timeout(WAIT).unwrap_or_else(|_| panic!("{method}: 답이 오지 않음"));
-            let message: Value = serde_json::from_str(&line).unwrap_or_else(|_| panic!("JSON 이 아닌 줄: {line}"));
+            let line = self.lines.recv_timeout(WAIT).unwrap_or_else(|_| panic!("{method}: no answer"));
+            let message: Value = serde_json::from_str(&line).unwrap_or_else(|_| panic!("line is not JSON: {line}"));
             if message["id"] == id {
                 return message;
             }
         }
     }
 
-    /// 질의 도구를 부른다. 돌려주는 것은 (오류로 표시됐나, 응답의 글)이다.
+    /// Calls the query tool. Returns (marked as error, answer text).
     fn find(&mut self, arguments: Value) -> (bool, String) {
         let answer = self.request("tools/call", json!({ "name": "find_symbol", "arguments": arguments }));
         let result = &answer["result"];
-        let text = result["content"][0]["text"].as_str().unwrap_or_else(|| panic!("본문이 없음: {answer}"));
+        let text = result["content"][0]["text"].as_str().unwrap_or_else(|| panic!("no body: {answer}"));
         (result["isError"] == true, text.to_string())
     }
 
-    /// 처음 색인이 끝날 때까지 기다렸다가 답을 받는다. 그동안의 "아직 준비 중" 거절은 기다릴 일이다.
+    /// Waits for the first index to finish, then takes the answer. `not_ready` refusals until then are expected.
     fn find_settled(&mut self, arguments: Value) -> String {
         let began = Instant::now();
         loop {
@@ -142,7 +142,7 @@ impl Client {
                 return answer;
             }
             assert!(!failed || error(&answer) == Some("not_ready"), "{answer}");
-            assert!(began.elapsed() < WAIT, "갱신이 끝나지 않음: {answer}");
+            assert!(began.elapsed() < WAIT, "refresh did not finish: {answer}");
             std::thread::sleep(Duration::from_millis(20));
         }
     }
@@ -155,12 +155,12 @@ impl Drop for Client {
     }
 }
 
-// 아래는 답의 글을 에이전트가 읽듯이 읽는다.
+// The helpers below read the answer text the way an agent does.
 
-/// 첫 줄 "worktree <폴더> @ <커밋>.<색인 상태의 지문>" 의 (폴더, 커밋, 지문).
+/// (folder, commit, fingerprint) of the first line "worktree <folder> @ <commit>.<fingerprint of the index state>".
 fn head(answer: &str) -> (&str, &str, &str) {
     let first = answer.lines().next().and_then(|line| line.strip_prefix("worktree ")?.rsplit_once(" @ "));
-    let (root, revision) = first.unwrap_or_else(|| panic!("첫 줄이 시점이 아님: {answer}"));
+    let (root, revision) = first.unwrap_or_else(|| panic!("first line is not a snapshot: {answer}"));
     let (commit, index) = revision.split_once('.').unwrap();
     (root, commit, index)
 }
@@ -169,33 +169,33 @@ fn refreshing(answer: &str) -> bool {
     answer.lines().nth(1).is_some_and(|line| line.starts_with("refreshing: "))
 }
 
-/// 거절이면 "error <종류>: <설명>" 줄의 종류.
+/// For a refusal, the kind in the "error <kind>: <description>" line.
 fn error(answer: &str) -> Option<&str> {
     answer.lines().take(3).find_map(|line| Some(line.strip_prefix("error ")?.split_once(": ")?.0))
 }
 
-/// 시점 줄 뒤의 줄들. 답 전체가 정해진 글일 때 통째로 견준다.
+/// The lines after the snapshot line. Compared whole when the entire answer is fixed text.
 fn body(answer: &str) -> Vec<&str> {
     answer.lines().skip(1).collect()
 }
 
-/// 답에 실린 소스 줄: "<줄 번호>| <내용>".
+/// Source lines carried in the answer: "<line number>| <content>".
 fn source(answer: &str) -> Vec<&str> {
     let numbered = |line: &&str| line.split_once("| ").is_some_and(|(number, _)| !number.is_empty() && number.bytes().all(|byte| byte.is_ascii_digit()));
     answer.lines().take_while(|line| !line.starts_with("callers: ")).filter(numbered).collect()
 }
 
-/// "callers: <확정> confirmed, <미확정> unconfirmed" 줄의 두 수.
+/// The two numbers of the "callers: <resolved> confirmed, <unresolved> unconfirmed" line.
 fn totals(answer: &str) -> (usize, usize) {
     let read = || {
         let line = answer.lines().find_map(|line| line.strip_prefix("callers: "))?;
         let (confirmed, unconfirmed) = line.strip_suffix(" unconfirmed")?.split_once(" confirmed, ")?;
         Some((confirmed.parse().ok()?, unconfirmed.parse().ok()?))
     };
-    read().unwrap_or_else(|| panic!("호출하는 곳의 수가 없음: {answer}"))
+    read().unwrap_or_else(|| panic!("no call-site count: {answer}"))
 }
 
-/// 호출하는 곳마다 ("파일:줄", 그 줄의 소스). 줄이 빠듯한 갈래는 호출 줄에 파일 경로도 적는다.
+/// For each call site, ("file:line", that line's source). Sections short on lines also put the file path on the call line.
 fn sites(answer: &str) -> Vec<(String, Option<String>)> {
     let mut file = "";
     let mut found = Vec::new();
@@ -209,7 +209,7 @@ fn sites(answer: &str) -> Vec<(String, Option<String>)> {
                 let location = if inline.is_some() { place.to_string() } else { format!("{file}:{place}") };
                 found.push((location, snippet));
             }
-            // 미확정 연결의 후보 줄.
+            // A candidate line of an unconfirmed link.
             Some(_) => {}
             None if line.starts_with("unconfirmed: ") || line.starts_with("more: ") => {}
             None => file = line.strip_suffix(" (changed since indexed)").unwrap_or(line),
@@ -222,13 +222,13 @@ fn lines_of(answer: &str) -> Vec<String> {
     sites(answer).into_iter().map(|(place, _)| place).collect()
 }
 
-/// 마지막 줄 "more: <생략한 수> omitted; cursor <이어받기 표식>" 의 (생략한 수, 표식).
+/// (omitted count, cursor) of the last line "more: <omitted> omitted; cursor <cursor>".
 fn more(answer: &str) -> Option<(usize, &str)> {
     let (omitted, cursor) = answer.lines().last()?.strip_prefix("more: ")?.split_once(" omitted; cursor ")?;
     Some((omitted.parse().unwrap(), cursor))
 }
 
-/// 파일마다 나눠 답한 글의 갈래들. 갈래는 정의 줄("<파일>:<첫 줄>-<끝 줄> <종류> <이름>")들로 시작한다.
+/// The sections of an answer split per file. A section starts with definition lines ("<file>:<first>-<last> <kind> <name>").
 fn parts(answer: &str) -> Vec<String> {
     let defines = |line: &str| {
         let span = line.split(' ').next().and_then(|place| place.rsplit_once(':')).and_then(|(_, span)| span.split_once('-'));
@@ -246,7 +246,7 @@ fn parts(answer: &str) -> Vec<String> {
     parts
 }
 
-/// 갈래의 마지막 줄 "more: <생략한 수> omitted; file <파일> cursor <이어받기 표식>" 의 (생략한 수, 파일, 표식).
+/// (omitted count, file, cursor) of a section's last line "more: <omitted> omitted; file <file> cursor <cursor>".
 fn more_of(part: &str) -> Option<(usize, &str, &str)> {
     let (omitted, rest) = part.lines().last()?.strip_prefix("more: ")?.split_once(" omitted; file ")?;
     let (file, cursor) = rest.split_once(" cursor ")?;
@@ -254,7 +254,7 @@ fn more_of(part: &str) -> Option<(usize, &str, &str)> {
 }
 
 #[test]
-fn 이어받기는_같은_시점에서만_된다() {
+fn a_cursor_continues_only_at_the_same_snapshot() {
     let dir = scratch("cursor");
     repo(&dir, 7);
     git(&dir, &["checkout", "-q", "-b", "other"]);
@@ -267,7 +267,7 @@ fn 이어받기는_같은_시점에서만_된다() {
     assert!(more(&whole).is_none(), "{whole}");
     assert_eq!(head(&whole).0, dir.to_str().unwrap());
 
-    // 같은 시점이면 다음 페이지가 이어진다. 두 페이지를 이으면 한 번에 받은 것과 같다.
+    // At the same snapshot the next page continues. Joining the two pages equals the whole answer at once.
     let (_, first) = client.find(json!({ "name": "target", "limit": 5 }));
     assert_eq!(head(&first), head(&whole));
     let (omitted, cursor) = more(&first).unwrap_or_else(|| panic!("{first}"));
@@ -276,16 +276,16 @@ fn 이어받기는_같은_시점에서만_된다() {
     assert!(!failed && source(&second).is_empty(), "{second}");
     assert_eq!([lines_of(&first), lines_of(&second)].concat(), lines_of(&whole));
 
-    // 브랜치를 바꾸면 파일이 같아도 시점이 다르다. 표식을 보내면 다음 페이지 대신 거절이 온다.
+    // Switching branches changes the snapshot even if files are the same. Sending the cursor gets a refusal instead of the next page.
     git(&dir, &["checkout", "-q", "other"]);
     let (failed, refused) = client.find(json!({ "name": "target", "cursor": cursor }));
     assert!(failed, "{refused}");
     assert_eq!(error(&refused), Some("revision_changed"));
-    assert!(!refused.contains("\ncallers: ") && source(&refused).is_empty(), "거절에는 내용이 없다: {refused}");
+    assert!(!refused.contains("\ncallers: ") && source(&refused).is_empty(), "a refusal has no content: {refused}");
     assert_ne!(head(&refused).1, head(&first).1);
     assert_eq!(head(&refused).2, head(&first).2);
 
-    // 표식 없이 다시 물으면 새 시점으로 답한다.
+    // Asking again without a cursor answers at the new snapshot.
     let (failed, again) = client.find(json!({ "name": "target", "limit": 100 }));
     assert!(!failed);
     assert_eq!((lines_of(&again), head(&again)), (lines_of(&whole), head(&refused)));
@@ -296,7 +296,7 @@ fn 이어받기는_같은_시점에서만_된다() {
 }
 
 #[test]
-fn 파일을_고치면_띄워_둔_서버의_답이_바뀐다() {
+fn editing_a_file_changes_the_running_servers_answer() {
     let dir = scratch("refresh");
     repo(&dir, 2);
     let mut client = Client::handshake(&dir, &[]);
@@ -310,7 +310,7 @@ fn 파일을_고치면_띄워_둔_서버의_답이_바뀐다() {
         if totals(&answer).0 == 3 {
             break answer;
         }
-        assert!(began.elapsed() < WAIT, "새 파일이 반영되지 않음: {answer}");
+        assert!(began.elapsed() < WAIT, "the new file was not applied: {answer}");
         std::thread::sleep(Duration::from_millis(10));
     };
     assert_ne!(head(&after).2, head(&before).2);
@@ -320,7 +320,7 @@ fn 파일을_고치면_띄워_둔_서버의_답이_바뀐다() {
 }
 
 #[test]
-fn 서버는_자기가_띄워진_worktree_의_그래프만_읽는다() {
+fn a_server_reads_only_the_graph_of_the_worktree_it_started_in() {
     let dir = scratch("worktree");
     let (main, other) = (dir.join("main"), dir.join("other"));
     fs::create_dir_all(&main).unwrap();
@@ -328,7 +328,7 @@ fn 서버는_자기가_띄워진_worktree_의_그래프만_읽는다() {
     git(&main, &["worktree", "add", "-q", "-b", "feature", other.to_str().unwrap()]);
     fs::write(other.join("src/app.ts"), "import { target } from './lib';\nexport const only = () => target();\n").unwrap();
 
-    // 폴더를 따로 알려 주지 않는다. 띄워진 폴더가 든 worktree 에 묶인다.
+    // No folder is passed. The server binds to the worktree containing the folder it started in.
     let mut here = Client::handshake(&main.join("src"), &[]);
     let mut there = Client::handshake(&other, &[]);
     let (a, b) = (here.find_settled(json!({ "name": "target" })), there.find_settled(json!({ "name": "target" })));
@@ -337,7 +337,7 @@ fn 서버는_자기가_띄워진_worktree_의_그래프만_읽는다() {
     assert_ne!(head(&a).2, head(&b).2);
     assert!(main.join(".galpi/index.sqlite").is_file() && other.join(".galpi/index.sqlite").is_file());
 
-    // 한 worktree 에서 받은 표식은 다른 worktree 의 서버에서 통하지 않는다.
+    // A cursor from one worktree does not work on another worktree's server.
     let (_, page) = here.find(json!({ "name": "target", "limit": 1 }));
     let (failed, refused) = there.find(json!({ "name": "target", "cursor": more(&page).unwrap().1 }));
     assert!(failed && error(&refused) == Some("revision_changed"), "{refused}");
@@ -345,7 +345,7 @@ fn 서버는_자기가_띄워진_worktree_의_그래프만_읽는다() {
 }
 
 #[test]
-fn 옆_worktree_의_색인에서_시작한_서버도_자기_worktree_의_파일로만_답한다() {
+fn a_server_seeded_from_a_sibling_worktree_index_answers_only_from_its_own_files() {
     let dir = scratch("seeded");
     let (main, other) = (dir.join("main"), dir.join("other"));
     fs::create_dir_all(&main).unwrap();
@@ -353,7 +353,7 @@ fn 옆_worktree_의_색인에서_시작한_서버도_자기_worktree_의_파일�
     let mut here = Client::handshake(&main, &[]);
     assert_eq!(totals(&here.find_settled(json!({ "name": "target" }))).0, 2);
 
-    // 새 worktree 에서만 정의를 지운다. 부르는 파일은 main 과 바이트까지 같다. 옮겨 온 그래프에는 그 호출이 확정 연결로 남아 있다.
+    // Delete the definition only in the new worktree. The calling file is byte-identical to main's. In the copied graph that call is still a resolved link.
     git(&main, &["worktree", "add", "-q", "-b", "feature", other.to_str().unwrap()]);
     fs::write(other.join("src/lib.ts"), "export function kept() {\n  return 1;\n}\n").unwrap();
     let mut there = Client::handshake(&other, &[]);
@@ -372,12 +372,12 @@ fn 옆_worktree_의_색인에서_시작한_서버도_자기_worktree_의_파일�
     }
     for (failed, answer) in &b {
         assert!(!failed && head(answer).0 == other.to_str().unwrap(), "{answer}");
-        assert_eq!(body(answer), ["no definition named \"target\""], "옮겨 온 그래프의 연결이 남지 않는다: {answer}");
+        assert_eq!(body(answer), ["no definition named \"target\""], "links from the copied graph do not remain: {answer}");
     }
     let instance = |answer: &str| head(answer).2.split('.').next().unwrap().to_string();
-    assert_ne!(instance(&a[0].1), instance(&b[0].1), "옮겨 온 색인은 자기 그래프 시점을 따로 센다");
+    assert_ne!(instance(&a[0].1), instance(&b[0].1), "a copied index counts its own graph snapshots");
 
-    // 어느 쪽에서 받은 표식도 다른 쪽 서버에서 통하지 않는다.
+    // A cursor from either side does not work on the other side's server.
     let paged = json!({ "name": "use", "limit": 1 });
     let (_, here_page) = here.find(paged.clone());
     let (_, there_page) = there.find(paged);
@@ -389,7 +389,7 @@ fn 옆_worktree_의_색인에서_시작한_서버도_자기_worktree_의_파일�
 }
 
 #[test]
-fn 새_worktree_에_서버를_동시에_둘_띄워도_같은_그래프로_답한다() {
+fn two_servers_started_at_once_in_a_new_worktree_answer_from_the_same_graph() {
     let dir = scratch("seeded-race");
     let (main, other) = (dir.join("main"), dir.join("other"));
     fs::create_dir_all(&main).unwrap();
@@ -399,7 +399,7 @@ fn 새_worktree_에_서버를_동시에_둘_띄워도_같은_그래프로_답한
     git(&main, &["worktree", "add", "-q", "-b", "feature", other.to_str().unwrap()]);
     fs::write(other.join("src/more.ts"), "import { target } from './lib';\nexport const more = () => target();\n").unwrap();
 
-    // 둘 다 색인 파일이 없는 것을 보고 옮겨 온다. 먼저 놓은 쪽의 파일을 둘이 같이 쓴다.
+    // Both see no index file and copy one in. Both share the file of whichever placed it first.
     let (mut one, mut two) = (Client::start(&other, &[]), Client::start(&other, &[]));
     one.greet();
     two.greet();
@@ -407,18 +407,18 @@ fn 새_worktree_에_서버를_동시에_둘_띄워도_같은_그래프로_답한
     assert_eq!(totals(&a), (3, 0), "{a}");
     assert_eq!(a, b);
     let seeded = [&one, &two].iter().filter(|client| client.errors.try_iter().any(|line| line.contains("starting from the index of"))).count();
-    assert!(seeded > 0, "어느 서버도 옮겨 오지 않았다");
+    assert!(seeded > 0, "no server copied an index");
     let _ = fs::remove_dir_all(dir);
 }
 
 #[test]
-fn 처음_색인이나_옮겨_온_색인을_맞추기_전의_질의는_거절한다() {
+fn queries_before_the_first_or_copied_index_is_synced_are_refused() {
     let dir = scratch("not-ready");
     let (main, other) = (dir.join("main"), dir.join("other"));
     fs::create_dir_all(&main).unwrap();
     repo(&main, 2);
     let target = json!({ "name": "target" });
-    // 시험이 쓰기 잠금을 쥔 동안 서버는 색인을 맞추지 못한다. 그동안의 질의는 하나도 빠짐없이 거절이어야 한다.
+    // While the test holds the write lock the server cannot sync the index. Every query meanwhile must be refused, without exception.
     let refused_while_held = |root: &Path, db: &Path| {
         let mut holder = Connection::open(db).unwrap();
         let held = holder.transaction_with_behavior(TransactionBehavior::Immediate).unwrap();
@@ -426,46 +426,46 @@ fn 처음_색인이나_옮겨_온_색인을_맞추기_전의_질의는_거절한
         for _ in 0..5 {
             let (failed, answer) = client.find(target.clone());
             assert!(failed && error(&answer) == Some("not_ready"), "{answer}");
-            assert!(!answer.contains("src/"), "그래프의 줄이 실리지 않는다: {answer}");
+            assert!(!answer.contains("src/"), "no graph rows are included: {answer}");
         }
         drop(held);
         client
     };
 
-    // 처음 색인: 표만 있고 파일은 아직 없다.
+    // First index: tables exist, files not yet.
     let db = default_db(&main).unwrap();
     drop(Index::open(&main, &db).unwrap());
     let mut here = refused_while_held(&main, &db);
     assert_eq!(totals(&here.find_settled(target.clone())).0, 2);
 
-    // 옮겨 온 색인: main 의 그래프가 든 채로 놓여 있다. 새 worktree 에서는 정의를 지웠으므로 그 그래프로 답하면 틀린다.
+    // Copied index: placed with main's graph inside. The new worktree deleted the definition, so answering from that graph would be wrong.
     git(&main, &["worktree", "add", "-q", "-b", "feature", other.to_str().unwrap()]);
     fs::write(other.join("src/lib.ts"), "export function kept() {\n  return 1;\n}\n").unwrap();
     let db = default_db(&other).unwrap();
-    assert!(db.exists(), "옆 worktree 의 색인이 놓였다");
+    assert!(db.exists(), "the sibling worktree's index was placed");
     let mut there = refused_while_held(&other, &db);
     assert_eq!(body(&there.find_settled(target.clone())), ["no definition named \"target\""]);
     let _ = fs::remove_dir_all(dir);
 }
 
 #[test]
-fn 폴더를_모르면_추측하지_않고_프로젝트_미지정으로_답한다() {
+fn an_unknown_folder_is_not_guessed_and_answers_no_project() {
     let dir = scratch("unbound");
     let mut client = Client::handshake(&dir, &[]);
     let tools = client.request("tools/list", json!({}));
     assert_eq!(tools["result"]["tools"][0]["name"], "find_symbol", "{tools}");
     let (failed, answer) = client.find(json!({ "name": "target" }));
     assert!(failed && error(&answer) == Some("no_project"), "{answer}");
-    assert!(!dir.join(".galpi").exists(), "묶이지 않았으면 아무것도 쓰지 않는다");
+    assert!(!dir.join(".galpi").exists(), "writes nothing when not bound");
 
-    // 인자가 틀리면 프로토콜 오류다.
+    // Wrong arguments are a protocol error.
     let wrong = client.request("tools/call", json!({ "name": "find_symbol", "arguments": { "name": 1 } }));
     assert!(wrong.get("error").is_some() || wrong["result"]["isError"] == true, "{wrong}");
     let _ = fs::remove_dir_all(dir);
 }
 
 #[test]
-fn 악수_없이_요청마다_판을_적는_방식으로도_답한다() {
+fn answers_without_a_handshake_when_each_request_states_the_revision() {
     let dir = scratch("modern");
     repo(&dir, 1);
     let mut client = Client::start(&dir, &[]);
@@ -497,14 +497,14 @@ fn 악수_없이_요청마다_판을_적는_방식으로도_답한다() {
 }
 
 #[test]
-fn 같은_worktree_에_서버를_둘_띄워도_같은_그래프로_답한다() {
+fn two_servers_in_the_same_worktree_answer_from_the_same_graph() {
     let dir = scratch("shared");
     repo(&dir, 2);
     let (mut one, mut two) = (Client::handshake(&dir, &[]), Client::handshake(&dir, &[]));
     let (a, b) = (one.find_settled(json!({ "name": "target" })), two.find_settled(json!({ "name": "target" })));
     assert_eq!((head(&a), lines_of(&a)), (head(&b), lines_of(&b)));
 
-    // 한 번 고친 것을 두 서버가 각자 알아채도 그래프는 한 번만 바뀐다. 한쪽에서 받은 표식이 다른 쪽에서도 통한다.
+    // If both servers notice one edit, the graph still changes once. A cursor from one side works on the other.
     fs::write(dir.join("src/more.ts"), "import { target } from './lib';\nexport const more = [\n  target(),\n  target(),\n  target(),\n];\n").unwrap();
     let began = Instant::now();
     let settled = |client: &mut Client| loop {
@@ -524,7 +524,7 @@ fn 같은_worktree_에_서버를_둘_띄워도_같은_그래프로_답한다() {
     let _ = fs::remove_dir_all(dir);
 }
 
-/// 파일들을 쓰고 커밋한 저장소.
+/// A repository with the given files written and committed.
 fn committed(dir: &Path, files: &[(&str, &str)]) {
     for (rel, text) in files {
         fs::create_dir_all(dir.join(rel).parent().unwrap()).unwrap();
@@ -536,7 +536,7 @@ fn committed(dir: &Path, files: &[(&str, &str)]) {
 }
 
 #[test]
-fn 빈_색인에_서버를_동시에_띄워도_초기화된다() {
+fn servers_started_at_once_on_an_empty_index_still_initialize() {
     let dir = scratch("cold-race");
     for attempt in 0..24 {
         let root = dir.join(attempt.to_string());
@@ -551,14 +551,14 @@ fn 빈_색인에_서버를_동시에_띄워도_초기화된다() {
             (a.join().unwrap(), b.join().unwrap())
         });
         let (a, b) = (one.find_settled(json!({ "name": "main" })), two.find_settled(json!({ "name": "main" })));
-        assert_eq!(a, b, "{attempt}번째 처음 실행에서 서로 다른 시점의 색인을 읽음");
+        assert_eq!(a, b, "run {attempt}: the first runs read indexes at different snapshots");
         assert!(a.contains("main.go:2-2 function main"), "{a}");
     }
     let _ = fs::remove_dir_all(dir);
 }
 
 #[test]
-fn extends로_읽은_설정을_연달아_고쳐도_호출이_따라간다() {
+fn calls_follow_repeated_edits_to_a_config_read_through_extends() {
     let dir = scratch("extended-config");
     let to_a = r#"{ "compilerOptions": { "paths": { "@impl": ["./a.ts"] } } }"#;
     let to_b = r#"{ "compilerOptions": { "paths": { "@impl": ["./b.ts"] } } }"#;
@@ -593,7 +593,7 @@ fn extends로_읽은_설정을_연달아_고쳐도_호출이_따라간다() {
 }
 
 #[test]
-fn 긴_정의의_첫_페이지에도_호출한_곳을_싣는다() {
+fn the_first_page_of_a_long_definition_also_carries_call_sites() {
     let dir = scratch("caller-first");
     let definition = format!("export function target() {{\n{}}}\n", "  console.log(0);\n".repeat(66));
     committed(
@@ -610,7 +610,7 @@ fn 긴_정의의_첫_페이지에도_호출한_곳을_싣는다() {
         let (failed, next) = client.find(json!({ "name": "target", "cursor": cursor, "limit": 100 }));
         assert!(!failed && more(&next).map(|(_, at)| at) != Some(previous.as_str()), "{next}");
         joined.extend(source(&next).into_iter().map(str::to_string));
-        assert!(lines_of(&next).is_empty(), "첫 페이지에 실은 호출이 다시 나옴: {next}");
+        assert!(lines_of(&next).is_empty(), "calls carried on the first page appear again: {next}");
         page = next;
     }
     let expected = definition.lines().enumerate().map(|(at, line)| format!("{}| {line}", at + 1)).collect::<Vec<_>>();
@@ -619,7 +619,7 @@ fn 긴_정의의_첫_페이지에도_호출한_곳을_싣는다() {
 }
 
 #[test]
-fn 정의가_한_파일에_몰려도_답_전체가_한도_안에서_이어진다() {
+fn definitions_crowded_in_one_file_continue_within_the_whole_answer_limit() {
     let dir = scratch("definition-budget");
     let classes = (0..64).map(|at| format!("export class C{at} {{ run() {{}} }}\n")).collect::<String>();
     committed(&dir, &[("many.ts", &classes)]);
@@ -650,7 +650,7 @@ fn 정의가_한_파일에_몰려도_답_전체가_한도_안에서_이어진다
 }
 
 #[test]
-fn 미확정_호출은_후보를_함께_실을_수_있는_페이지에서_답한다() {
+fn unconfirmed_calls_are_answered_on_a_page_that_can_carry_their_candidates() {
     let dir = scratch("candidate-budget");
     let definition = format!("export function dup() {{\n{}}}\n", "  console.log(0);\n".repeat(9));
     committed(
@@ -685,7 +685,7 @@ fn 미확정_호출은_후보를_함께_실을_수_있는_페이지에서_답한
 }
 
 #[test]
-fn 표식은_같은_이름과_파일에서만_이어받는다() {
+fn a_cursor_continues_only_for_the_same_name_and_file() {
     let dir = scratch("cursor-target");
     repo(&dir, 5);
     let mut client = Client::handshake(&dir, &[]);
@@ -705,7 +705,7 @@ fn 표식은_같은_이름과_파일에서만_이어받는다() {
 }
 
 #[test]
-fn go_호출을_확정한_빌드_조건이_응답에_나온다() {
+fn the_build_profile_that_resolved_go_calls_appears_in_the_answer() {
     let dir = scratch("build-evidence");
     committed(
         &dir,
@@ -724,7 +724,7 @@ fn go_호출을_확정한_빌드_조건이_응답에_나온다() {
 }
 
 #[test]
-fn 빌드_조건은_그_조건으로_가른_파일의_답에만_적는다() {
+fn the_build_profile_is_written_only_for_answers_on_files_it_split() {
     let dir = scratch("build-scope");
     committed(
         &dir,
@@ -735,16 +735,16 @@ fn 빌드_조건은_그_조건으로_가른_파일의_답에만_적는다() {
         ],
     );
     let mut client = Client::handshake(&dir, &[]);
-    // 다른 언어의 갈래와 섞인 답에는 그 조건이 걸린 파일을 함께 적는다.
+    // An answer mixed with sections of other languages lists the files under that profile.
     let page = client.find_settled(json!({ "name": "hop" }));
     assert!(page.contains("\nanalysis: Go linux/amd64 (CGO_ENABLED=0) for svc/hop.go\n"), "{page}");
     assert!(page.contains("\"hop\" is defined in 2 files"), "{page}");
-    // 한 파일을 골랐으면 조건만 적는다. Go 가 아닌 파일의 답에는 적지 않는다.
+    // When one file was chosen, only the profile is written. Answers on non-Go files do not carry it.
     let page = client.find_settled(json!({ "name": "hop", "file": "svc/hop.go" }));
     assert!(page.contains("\nanalysis: Go linux/amd64 (CGO_ENABLED=0)\n"), "{page}");
     let page = client.find_settled(json!({ "name": "hop", "file": "web/hop.ts" }));
     assert!(!page.contains("analysis:"), "{page}");
-    // 색인에 없는 경로와, 그 파일에 없는 이름에는 적지 않는다.
+    // Not written for paths not in the index or names not in that file.
     let page = client.find_settled(json!({ "file": "svc/missing.go" }));
     assert!(page.contains("svc/missing.go is not in the index") && !page.contains("analysis:"), "{page}");
     let page = client.find_settled(json!({ "name": "nothing", "file": "svc/hop.go" }));
@@ -755,10 +755,10 @@ fn 빌드_조건은_그_조건으로_가른_파일의_답에만_적는다() {
 }
 
 #[test]
-fn 메모리_색인에는_이어받기_표식을_받지_않는다() {
+fn an_in_memory_index_takes_no_cursor() {
     let dir = scratch("memory-cursor");
     committed(&dir, &[("a.ts", "export function f() {}\n")]);
-    // 메모리 색인은 실행마다 새로 만들어, 앞 실행이 준 표식이 언제나 시점이 다르다는 거절만 받는다.
+    // The in-memory index is rebuilt every run, so a cursor from an earlier run only ever gets the different-snapshot refusal.
     let done = Command::new(env!("CARGO_BIN_EXE_galpi")).args(["find", "f", "--cursor", "1:3:0.none.0.0", "--db", ":memory:", "--root"]).arg(&dir).output().unwrap();
     assert!(!done.status.success());
     assert!(String::from_utf8_lossy(&done.stderr).contains("--cursor needs a file-backed index"), "{done:?}");
@@ -766,7 +766,7 @@ fn 메모리_색인에는_이어받기_표식을_받지_않는다() {
 }
 
 #[test]
-fn 호출하는_곳마다_그_줄의_소스를_싣고_인자로_뺄_수_있다() {
+fn every_call_site_carries_its_source_line_and_an_argument_can_drop_it() {
     let dir = scratch("snippets");
     repo(&dir, 4);
     let mut client = Client::handshake(&dir, &[]);
@@ -776,13 +776,13 @@ fn 호출하는_곳마다_그_줄의_소스를_싣고_인자로_뺄_수_있다()
         (0..4).map(|n| (format!("src/app.ts:{}", n + 2), Some(format!("export function use{n}() {{ return target(); }}")))).collect();
     assert_eq!(sites(&whole), expected);
 
-    // 그 줄의 소스를 빼도 호출하는 곳은 같다.
+    // Dropping the line source leaves the same call sites.
     let (_, bare) = client.find(json!({ "name": "target", "snippets": false }));
     assert_eq!(lines_of(&bare), lines_of(&whole));
     assert!(sites(&bare).iter().all(|(_, snippet)| snippet.is_none()), "{bare}");
     assert_eq!(source(&bare), source(&whole));
 
-    // 정의의 소스를 빼면 페이지가 호출하는 곳부터 찬다. 생략한 수도 호출하는 곳만 센다.
+    // Dropping the definition source fills the page from the call sites. The omitted count also counts only call sites.
     let (_, calls) = client.find(json!({ "name": "target", "source": false, "limit": 3 }));
     assert_eq!(body(&calls)[0], "src/lib.ts:1-3 function target");
     assert!(source(&calls).is_empty(), "{calls}");
@@ -792,14 +792,14 @@ fn 호출하는_곳마다_그_줄의_소스를_싣고_인자로_뺄_수_있다()
 }
 
 #[test]
-fn 다음_페이지는_첫_페이지가_정한_대로_이어진다() {
+fn the_next_page_follows_what_the_first_page_decided() {
     let dir = scratch("options");
     repo(&dir, 7);
     let mut client = Client::handshake(&dir, &[]);
     let whole = client.find_settled(json!({ "name": "target", "limit": 100 }));
     assert_eq!(lines_of(&whole), (2..9).map(|line| format!("src/app.ts:{line}")).collect::<Vec<_>>());
 
-    // 다음 페이지를 다른 인자로 물어도 첫 페이지의 것을 따른다. 인자를 따르면 자리가 소스 줄 수만큼 어긋나 호출하는 곳이 겹치거나 빠진다.
+    // Asking for the next page with different arguments still follows the first page's. Following the arguments would shift positions by the number of source lines, so call sites would overlap or go missing.
     for (first, next) in [(json!({ "source": false }), json!({ "source": true, "snippets": false })), (json!({}), json!({ "source": false, "snippets": false }))] {
         let ask = |mut arguments: Value, options: Value| {
             arguments.as_object_mut().unwrap().extend(options.as_object().unwrap().clone());
@@ -809,35 +809,35 @@ fn 다음_페이지는_첫_페이지가_정한_대로_이어진다() {
         let cursor = more(&one).unwrap_or_else(|| panic!("{one}")).1;
         let (failed, two) = client.find(ask(json!({ "name": "target", "limit": 100, "cursor": cursor }), next));
         assert!(!failed && source(&two).is_empty(), "{two}");
-        assert_eq!([sites(&one), sites(&two)].concat(), sites(&whole), "첫 페이지를 {first} 로 물었을 때");
+        assert_eq!([sites(&one), sites(&two)].concat(), sites(&whole), "when the first page was asked with {first}");
     }
     let _ = fs::remove_dir_all(dir);
 }
 
 #[test]
-fn 없는_이름을_물으면_비슷한_이름을_준다() {
+fn an_unknown_name_gets_similar_names() {
     let dir = scratch("similar");
     let names = ["render", "Render", "renderer", "renderAll", "prerender", "other"];
     let text: String = names.iter().map(|name| format!("export function {name}() {{}}\n")).collect();
     committed(&dir, &[("src/a.ts", &text)]);
     let mut client = Client::handshake(&dir, &[]);
 
-    // 대소문자만 다른 이름, 그 이름으로 시작하는 이름, 그 이름이 든 이름 순서다. 같은 묶음에서는 짧은 이름이 먼저다.
+    // Order: names differing only in case, names starting with it, names containing it. Within a group shorter names come first.
     let whole = client.find_settled(json!({ "name": "RENDER" }));
     let listed = ["Render function src/a.ts:2", "render function src/a.ts:1", "renderer function src/a.ts:3", "renderAll function src/a.ts:4", "prerender function src/a.ts:5"];
     assert_eq!(body(&whole), [&["no definition named \"RENDER\"", "similar names:"], &listed[..]].concat());
 
-    // 한도를 넘는 것은 이어받는다.
+    // What exceeds the limit continues with a cursor.
     let (_, first) = client.find(json!({ "name": "RENDER", "limit": 2 }));
     let (omitted, cursor) = more(&first).unwrap_or_else(|| panic!("{first}"));
     let (_, second) = client.find(json!({ "name": "RENDER", "cursor": cursor }));
     assert_eq!((omitted, &body(&first)[2..4], &body(&second)[2..]), (3, &listed[..2], &listed[2..]));
 
-    // 파일을 골라 물었는데 그 파일에 없으면 어느 파일에 없는지 적고, 다른 파일의 같은 이름을 준다.
+    // If a file was chosen and the name is not in it, say which file lacks it and give the same name from other files.
     let (_, elsewhere) = client.find(json!({ "name": "other", "file": "src/b.ts" }));
     assert_eq!(body(&elsewhere), ["no definition named \"other\" in src/b.ts", "similar names:", "other function src/a.ts:6"]);
 
-    // 찾는 이름의 글자는 글자 그대로 찾는다.
+    // The searched name's characters are matched literally.
     for name in ["rend_r", "%"] {
         let (failed, none) = client.find(json!({ "name": name }));
         assert!(!failed && body(&none) == [format!("no definition named \"{name}\"")], "{none}");
@@ -846,7 +846,7 @@ fn 없는_이름을_물으면_비슷한_이름을_준다() {
 }
 
 #[test]
-fn 이름_없이_파일만_주면_그_파일의_정의를_줄_순서로_준다() {
+fn a_file_without_a_name_gets_that_files_definitions_in_line_order() {
     let dir = scratch("outline");
     let text = "export function zoom() {\n  return 2;\n}\nexport class Shape {\n  area() {\n    return 0;\n  }\n}\nexport function make() {\n  return new Shape();\n}\n";
     committed(&dir, &[("src/shape.ts", text)]);
@@ -862,14 +862,14 @@ fn 이름_없이_파일만_주면_그_파일의_정의를_줄_순서로_준다()
     let (failed, unknown) = client.find(json!({ "file": "src/none.ts" }));
     assert!(!failed && body(&unknown) == ["src/none.ts is not in the index"], "{unknown}");
 
-    // 이름도 파일도 없으면 물은 것이 없다. 프로토콜 오류다.
+    // With neither name nor file nothing was asked. A protocol error.
     let empty = client.request("tools/call", json!({ "name": "find_symbol", "arguments": {} }));
     assert!(empty.get("error").is_some(), "{empty}");
     let _ = fs::remove_dir_all(dir);
 }
 
 #[test]
-fn 주인을_붙인_이름은_그_주인의_정의만_찾는다() {
+fn a_name_with_an_owner_finds_only_that_owners_definitions() {
     let dir = scratch("owner");
     committed(
         &dir,
@@ -880,7 +880,7 @@ fn 주인을_붙인_이름은_그_주인의_정의만_찾는다() {
         ],
     );
     let mut client = Client::handshake(&dir, &[]);
-    // 주인 없이 물으면 두 파일의 정의를 파일마다 답한다.
+    // Asked without the owner, definitions in both files are answered per file.
     let both = client.find_settled(json!({ "name": "run" }));
     let part = |path: &str, owner: &str, returned: usize, line: usize, call: &str| {
         let source = ["2|   run() {".to_string(), format!("3|     return {returned};"), "4|   }".to_string()];
@@ -892,7 +892,7 @@ fn 주인을_붙인_이름은_그_주인의_정의만_찾는다() {
     assert_eq!(body(&alpha)[0], "src/a.ts:2-4 method Alpha.run");
     assert_eq!((totals(&alpha), sites(&alpha)), ((1, 0), vec![("src/use.ts:4".to_string(), Some("a.run();".to_string()))]));
 
-    // 그 주인이 없으면 이름이 비슷한 정의를 준다.
+    // If that owner does not exist, similar-named definitions are given.
     let (failed, none) = client.find(json!({ "name": "Gamma.run" }));
     assert!(!failed, "{none}");
     assert_eq!(body(&none), ["no definition named \"Gamma.run\"", "similar names:", "run method src/a.ts:2 in Alpha", "run method src/b.ts:2 in Beta"]);
@@ -900,9 +900,9 @@ fn 주인을_붙인_이름은_그_주인의_정의만_찾는다() {
 }
 
 #[test]
-fn 몇_파일에_있는_이름은_갈래들이_한도를_나눠_쓰고_갈래마다_이어받는다() {
+fn a_name_in_several_files_splits_the_limit_across_sections_each_with_its_own_cursor() {
     let dir = scratch("several");
-    // pick 은 두 파일에 있다. a 의 것은 3줄에 부르는 곳이 하나, b 의 것은 6줄에 부르는 곳이 다섯이다. 어느 것인지 모르는 호출이 하나 더 있다.
+    // pick is in two files. a's is on line 3 with one call site; b's is on line 6 with five. One more call cannot be told apart.
     let calls = |from: &str, count: usize| {
         let uses: String = (0..count).map(|n| format!("export function use{n}() {{ return pick(); }}\n")).collect();
         format!("import {{ pick }} from './{from}';\n{uses}")
@@ -920,17 +920,17 @@ fn 몇_파일에_있는_이름은_갈래들이_한도를_나눠_쓰고_갈래마
     let mut client = Client::handshake(&dir, &[]);
     let lines = |part: &String| (source(part).len(), sites(part).len());
 
-    // a 가 남긴 내용과 응답 줄 수는 b 에서 쓴다. 머리말과 각 파일 경로, 표식에도 줄이 필요하다.
+    // The content and answer lines a leaves unused go to b. The header, each file path and the cursors also need lines.
     let whole = client.find_settled(json!({ "name": "pick", "limit": 12 }));
     let split = parts(&whole);
     assert_eq!(body(&whole)[0], "\"pick\" is defined in 2 files");
     assert_eq!(split.iter().map(lines).collect::<Vec<_>>(), [(3, 1), (5, 1)], "{whole}");
-    // 갈래는 제 정의로 확정된 곳만 싣는다. 미확정은 싣지 않고 수만 갈래마다 적으며, 싣지 않은 것은 생략한 수에 든다.
+    // A section carries only sites resolved to its own definition. Unconfirmed ones are not carried; only their count is written per section, and those left out count as omitted.
     assert_eq!(split.iter().map(|part| totals(part)).collect::<Vec<_>>(), [(1, 1), (5, 1)]);
     assert_eq!(split.iter().map(|part| lines_of(part)).collect::<Vec<_>>(), [vec!["src/use-a.ts:2"], vec!["src/use-b.ts:2"]]);
     assert_eq!(split.iter().map(|part| more_of(part).map(|(omitted, file, _)| (omitted, file))).collect::<Vec<_>>(), [Some((1, "src/a.ts")), Some((6, "src/b.ts"))]);
 
-    // 작은 한도도 내용과 응답 전체에 걸린다.
+    // A small limit also applies to the content and the whole answer.
     for limit in 1..=16 {
         let (_, answer) = client.find(json!({ "name": "pick", "limit": limit }));
         let used: usize = parts(&answer).iter().map(|part| source(part).len() + sites(part).len()).sum();
@@ -941,8 +941,8 @@ fn 몇_파일에_있는_이름은_갈래들이_한도를_나눠_쓰고_갈래마
     let complete: usize = parts(&uncut).iter().map(|part| source(part).len() + sites(part).len()).sum();
     assert_eq!(complete, 15, "{uncut}");
 
-    // 갈래의 표식을 그 파일과 함께 보내면 갈래가 멈춘 자리에서 이어진다. 갈래와 이어받은 페이지를 이으면 그 파일을 골라 한 번에 받은 답이다.
-    // 한도가 작으면 두 갈래가 중간에 멈춘다.
+    // Sending a section's cursor with that file continues where the section stopped. The section joined with the continued pages equals the answer for that file alone.
+    // With a small limit both sections stop midway.
     let content = |answer: &str| (source(answer).into_iter().map(str::to_string).collect::<Vec<_>>(), sites(answer));
     let with = |mut arguments: Value, options: &Value| {
         arguments.as_object_mut().unwrap().extend(options.as_object().unwrap().clone());
@@ -965,18 +965,18 @@ fn 몇_파일에_있는_이름은_갈래들이_한도를_나눠_쓰고_갈래마
             }
             let (_, alone) = client.find(with(with(json!({ "name": "pick", "file": file }), &options), &json!({ "limit": 100 })));
             assert!(more(&alone).is_none(), "{alone}");
-            assert_eq!(joined, content(&alone), "{file} 을 {options} 로 물었을 때");
+            assert_eq!(joined, content(&alone), "when {file} was asked with {options}");
         }
     }
 
-    // 소스를 빼면 갈래에는 호출하는 곳만 실린다.
+    // Without source, sections carry only call sites.
     let (_, bare) = client.find(json!({ "name": "pick", "source": false, "limit": 4 }));
     assert_eq!(parts(&bare).iter().map(lines).collect::<Vec<_>>(), [(0, 1), (0, 3)], "{bare}");
     let _ = fs::remove_dir_all(dir);
 }
 
 #[test]
-fn 페이지_크기를_고정해_띄운_서버는_요청의_한도를_읽지_않는다() {
+fn a_server_with_a_fixed_page_size_ignores_the_request_limit() {
     let dir = scratch("fixed");
     repo(&dir, 7);
     let mut client = Client::handshake(&dir, &["--limit", "2"]);
@@ -986,13 +986,13 @@ fn 페이지_크기를_고정해_띄운_서버는_요청의_한도를_읽지_않
     let (omitted, cursor) = more(&first).unwrap_or_else(|| panic!("{first}"));
     assert_eq!((lines(&first), omitted), (2, 8), "{first}");
 
-    // 이어받는 페이지도, 한도로 받을 수 없는 값을 보낸 요청도 고정한 크기로 답한다.
+    // Continued pages, and requests sending a value not valid as a limit, are answered at the fixed size too.
     for arguments in [json!({ "name": "target", "limit": 50, "cursor": cursor }), json!({ "name": "target", "limit": "many" })] {
         let (failed, page) = client.find(arguments);
         assert!(!failed && lines(&page) == 2 && more(&page).is_some(), "{page}");
     }
 
-    // 에이전트가 한도를 바꾸려 들지 않게 도구 설명이 고정된 크기를 알린다.
+    // The tool description announces the fixed size so agents do not try to change the limit.
     let tools = client.request("tools/list", json!({}));
     let described = tools["result"]["tools"][0]["inputSchema"]["properties"]["limit"]["description"].as_str().unwrap_or_else(|| panic!("{tools}"));
     assert!(described.contains("fixed limit of 2 lines"), "{described}");
@@ -1000,7 +1000,7 @@ fn 페이지_크기를_고정해_띄운_서버는_요청의_한도를_읽지_않
 }
 
 #[test]
-fn 네_갈래의_첫_페이지에_갈래마다_확정_호출을_싣는다() {
+fn the_first_page_of_four_sections_carries_resolved_calls_per_section() {
     let dir = scratch("four-caller-pages");
     for lang in ["ts", "go"] {
         let root = dir.join(lang);

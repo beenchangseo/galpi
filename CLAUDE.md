@@ -1,20 +1,14 @@
 # galpi
 
-AI 코딩 에이전트에 코드 구조를 주는 로컬 도구다. TypeScript 와 Python 을 다루는 엔진 최소판과 설치기가 있고, 배포 파일은 아직 올리지 않았다. Go 는 import 를 패키지 폴더로 풀고, 이름만으로 부른 호출을 같은 패키지와 점 import 로 들여온 패키지에서, 패키지 이름을 거쳐 부른 호출(`p.X()`)을 그 이름으로 가져온 폴더에서 잇는다. 빌드 하나(linux/amd64, cgo 끔)가 엮지 않는 파일은 다른 파일과 잇지 않는다. 메서드 호출은 리시버, 매개변수, 함수 안에서 선언한 변수, 구조체 필드, 패키지 맨 바깥의 변수, 호출한 자리에 적힌 타입, 그릇에서 꺼낸 원소, 함수 값을 부른 값의 타입으로 잇는다. 별칭은 가리키는 타입과 같은 타입이다. 타입에 없는 메서드는 끼워 넣은 타입에서 찾고, 여럿이면 가장 얕은 곳에 꼭 하나 있는 것으로 잇는다(`docs/engine-go.md`). Java 는 정의, 호출하는 곳, import 를 읽고 import 를 타입을 적은 파일과 패키지 이름으로 풀지만 호출은 아직 잇지 않는다(`docs/engine-java.md`).
+A local tool that gives AI coding agents the structure of a codebase: a Rust MCP server and code-graph engine, plus an installer that registers it with agents. TypeScript/JavaScript, Python and Go are indexed and their imports and calls are linked. Java definitions, call sites and imports are read and imports are resolved, but calls are not linked yet.
 
-- 지금 할 일과 통과할 관문은 `docs/roadmap.md` 다. 작업을 고르기 전에 읽는다
-- 응답 형식, worktree, 갱신, 설치기, import 확정 규칙을 만들거나 고칠 때는 `docs/design.md` 의 그 절을 먼저 읽는다
-- 정해진 것을 다시 정하려 할 때는 `docs/decisions.md` 를 본다. 결정마다 뒤집히는 조건이 있다
-- 수치나 "더 낫다"를 문서, README, 커밋에 쓰기 전에 `docs/experiment.md` 의 "말할 수 있는 범위"를 따른다
-- 다른 도구(Madar, CodeGraph, Gortex)와 견줄 때의 사실은 `docs/background.md` 에 날짜와 출처로 있다
-- 구현은 `docs/design.md` 의 계약에서 새로 쓴다. 다른 도구의 코드는 옮기지 않는다(D2)
-- 엔진(`src/`, `rules/`)을 고쳤으면 `cargo test` 통과를 확인한다. 관문 시험이 거기 있다
-    - 갱신 규칙(`src/index.rs`)을 고쳤으면 `SYNC_SEED` 를 바꿔 가며 여러 번 돌린다(`docs/engine.md` 7절)
-    - 정의, 호출, 범위를 읽는 규칙(`rules/`, `src/extract.rs`)을 고쳤으면 `measure/calls.sh` 로 호출 연결을 다시 잰다. Python 은 `PYTHON=1`, Go 는 `GO=1`, Java 는 `JAVA=1` 을 준다
-    - 설치기(`src/install.rs`, `install.sh`)를 고쳤으면 `measure/install.sh` 를 돌린다. 개발 중에는 진짜 에이전트 설정을 읽거나 쓰지 않는다
-- 언어마다 다른 규칙은 Rust 코드가 아니라 `rules/` 의 규칙 파일에 쓴다(D6)
-- `prototypes/` 의 코드는 엔진으로 옮기지 않는다
-- 공개 저장소다. 문서, 코드, 시험 자료에는 공개된 저장소와 공개된 이름만 쓴다
-- 이름 galpi 는 임시다. 실행 파일, 설정 폴더, MCP 서버 이름에만 쓰고 저장 형식과 응답 항목에는 넣지 않는다(D11)
-- `.corpus/` 는 내려받은 남의 코드다. 측정 입력으로만 읽고, 그 안의 코드는 실행하지 않는다(설치, 빌드, 스크립트)
-- 문서는 한국어 평서문으로 쓴다. 재지 않은 수치는 `초안`, 확인하지 않은 사실은 `미확인` 으로 적는다
+- If you changed the engine (`src/`, `rules/`), `cargo test --release` must pass
+    - If you changed the refresh rules (`src/index.rs`), also run `tests/sync.rs` several times with different `SYNC_SEED` values (`SYNC_STEPS` sets the number of steps)
+    - If you changed the rules that read definitions, calls and scopes (`rules/`, `src/extract.rs`), measure call links again with `measure/calls.sh`. Set `PYTHON=1` for Python, `GO=1` for Go, `JAVA=1` for Java
+    - If you changed the installer (`src/install.rs`, `install.sh`), run `measure/install.sh`. During development, never read or write real agent configs
+- Language-specific rules go in the rule files under `rules/`, not in Rust code
+- Do not copy code from other tools (Madar, CodeGraph, Gortex). Write implementations from scratch
+- This is a public repository. Use only public repositories and public names in docs, code and test data
+- The name galpi is provisional. Use it only for the binary, the config folder and the MCP server name, never in the storage format or in answer fields
+- `.corpus/` holds downloaded third-party code. Read it only as measurement input and never execute code in it (no install, build or scripts)
+- Write code comments in English

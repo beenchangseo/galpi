@@ -1,6 +1,6 @@
-//! MCP 서버. 표준 입출력으로 에이전트와 말하고, 뒤에서는 파일 변경을 지켜보며 그래프를 맞춘다.
+//! The MCP server. Talks to the agent over stdio and keeps the graph in step with file changes in the background.
 //!
-//! 서버 하나는 worktree 하나에 묶인다(`docs/design.md` 4절). 묶일 폴더를 모르면 모든 질의에 "프로젝트 미지정"으로 답한다.
+//! One server is bound to one worktree. If the folder to bind to is unknown, every query is answered with `no_project`.
 use std::{
     path::{Path, PathBuf},
     sync::{Arc, Mutex, mpsc},
@@ -24,16 +24,16 @@ use crate::{
     query::{self, DEFAULT_LIMIT, MIN_REPLY_LINES, Pending, Request, SEVERAL},
 };
 
-/// 변경 알림이 이만큼 조용하면 모아 둔 것을 반영한다. `초안` 이다.
+/// When change notifications stay quiet this long, apply what has been collected. `draft` value.
 const QUIET: Duration = Duration::from_millis(30);
-/// 알림이 끊이지 않아도 이만큼 지나면 반영한다. `초안` 이다.
+/// Even if notifications keep coming, apply after this long. `draft` value.
 const LONGEST_WAIT: Duration = Duration::from_millis(500);
-/// 수정을 반영한 뒤 알림이 이만큼 조용해야 미뤄 둔 호출 가리기를 시작한다. 가리기 한 묶음이 도는 동안 온 수정은 그 묶음이 끝나야 반영된다. `초안` 이다.
+/// After applying edits, notifications must stay quiet this long before deferred call settling starts. Edits that arrive while a settling batch runs are applied after that batch ends. `draft` value.
 const REST: Duration = Duration::from_millis(100);
 
 const TOOL: &str = "find_symbol";
 
-/// 질의 도구가 받는 인자. `fixed` 는 서버를 띄울 때 고정한 페이지 크기다.
+/// Arguments the query tool takes. `fixed` is the page size fixed when the server started.
 pub fn tool_schema(fixed: Option<usize>) -> Value {
     let limit = match fixed {
         Some(lines) => format!("Ignored. This server uses a fixed limit of {lines} lines. A limit below {MIN_REPLY_LINES} leaves extra room for headers and cursors."),
@@ -55,9 +55,9 @@ pub fn tool_schema(fixed: Option<usize>) -> Value {
     })
 }
 
-/// 인자를 읽어 질의로 바꾼다. 받은 값은 믿지 않고 형을 확인한다. `fixed` 가 있으면 요청의 `limit` 은 읽지 않고 그 값을 쓴다.
+/// Reads the arguments into a query. Received values are not trusted; their types are checked. If `fixed` is set, the request's `limit` is ignored and that value is used.
 pub fn request(arguments: &JsonObject, fixed: Option<usize>) -> Result<Request, String> {
-    // 빈 문자열은 주지 않은 것으로 읽는다. 쓰지 않는 인자를 빈 값으로 채워 보내는 에이전트가 있다.
+    // An empty string reads as not given. Some agents fill unused arguments with empty values.
     let text = |key: &str| match arguments.get(key) {
         None | Some(Value::Null) => Ok(None),
         Some(Value::String(text)) => Ok(Some(text.clone()).filter(|text| !text.is_empty())),
@@ -88,7 +88,7 @@ struct Bound {
 
 struct Server {
     bound: Option<Bound>,
-    /// 띄울 때 고정한 페이지 크기. 있으면 모든 답이 이 크기다.
+    /// Page size fixed at startup. If set, every answer uses this size.
     limit: Option<usize>,
 }
 
@@ -110,7 +110,7 @@ impl ServerHandler for Server {
     }
 
     async fn list_tools(&self, _: Option<PaginatedRequestParams>, _: RequestContext<RoleServer>) -> Result<ListToolsResult, ErrorData> {
-        let Value::Object(schema) = tool_schema(self.limit) else { unreachable!("도구 인자 설명은 객체다") };
+        let Value::Object(schema) = tool_schema(self.limit) else { unreachable!("the tool argument schema is an object") };
         let tool = Tool::new(
             TOOL,
             "Find a symbol by name in this worktree. See where it is called before changing it. Returns its source and call sites with the calling line, each confirmed or unconfirmed. \
@@ -130,16 +130,16 @@ impl ServerHandler for Server {
             return Ok(CallToolResult::error(vec![ContentBlock::text(query::render(&refusal))]).into());
         };
         let request = request(&call.arguments.unwrap_or_default(), self.limit).map_err(|message| ErrorData::invalid_params(message, None))?;
-        // 갱신 중인 범위를 먼저 읽는다. 읽은 뒤에 끝난 갱신은 "갱신 중"으로 남아도 틀리지 않지만, 반대 순서면 빠뜨릴 수 있다.
-        let pending = bound.pending.lock().expect("갱신 쪽이 죽지 않았다").clone();
-        let db = bound.db.lock().expect("질의는 한 번에 하나다");
+        // Read the in-progress set first. A refresh that ends after this read stays "refreshing", which is not wrong; the reverse order could miss one.
+        let pending = bound.pending.lock().expect("the refresh side has not died").clone();
+        let db = bound.db.lock().expect("one query at a time");
         let answer = query::find(&db, &bound.root, &request, &pending, || {}).map_err(|error| ErrorData::internal_error(error.to_string(), None))?;
         let content = vec![ContentBlock::text(query::render(&answer))];
         Ok(if answer.get("error").is_some() { CallToolResult::error(content) } else { CallToolResult::success(content) }.into())
     }
 }
 
-/// 알림이 가리킨 경로 가운데 그래프에 넣을 것. 알림을 놓쳤다고 운영체제가 알려 왔거나 알림이 실패했으면 None 이고, 그때는 전부 다시 본다.
+/// The notified paths that belong in the graph. None if the OS reported missed notifications or the notification failed; then everything is checked again.
 fn changed(event: &notify::Result<notify::Event>) -> Option<impl Iterator<Item = &PathBuf>> {
     let event = event.as_ref().ok().filter(|event| !event.need_rescan())?;
     Some(event.paths.iter().filter(|path| !path.components().any(|part| matches!(part.as_os_str().to_str(), Some(".git" | ".galpi")))))
@@ -149,18 +149,18 @@ fn relative<'a>(root: &Path, path: &'a Path) -> Option<&'a str> {
     path.strip_prefix(root).ok()?.to_str()
 }
 
-/// 알림이 온 때에 그 파일을 "갱신 중"으로 적는다. 갱신 쪽이 반영이나 호출 가리기를 하는 동안 온 알림도 그 사이의 응답에 나온다.
+/// Marks the file as "refreshing" when its notification arrives. Notifications that arrive while the refresh side applies or settles calls also appear in answers given meanwhile.
 fn note(pending: &Mutex<Pending>, root: &Path, event: &notify::Result<notify::Event>) {
     let Some(paths) = changed(event) else { return };
-    let mut pending = pending.lock().expect("질의 쪽이 죽지 않았다");
+    let mut pending = pending.lock().expect("the query side has not died");
     for rel in paths.filter_map(|path| relative(root, path)) {
         *pending.files.entry(rel.to_string()).or_default() += 1;
     }
 }
 
-/// 알림 하나씩을 반영했다고 적는다. 반영하는 동안 같은 파일의 알림이 또 왔으면 그 몫이 남는다.
+/// Records that one notification each has been applied. If another notification for the same file arrived while applying, its share remains.
 fn reflected(pending: &Mutex<Pending>, root: &Path, paths: &[PathBuf]) {
-    let mut pending = pending.lock().expect("질의 쪽이 죽지 않았다");
+    let mut pending = pending.lock().expect("the query side has not died");
     for rel in paths.iter().filter_map(|path| relative(root, path)) {
         if let Some(left) = pending.files.get_mut(rel) {
             *left -= 1;
@@ -171,12 +171,12 @@ fn reflected(pending: &Mutex<Pending>, root: &Path, paths: &[PathBuf]) {
     }
 }
 
-/// 처음에 전부 맞추고, 그 뒤로는 바뀌었다고 알림이 온 경로만 맞춘다. 끝나지 않는다.
+/// Syncs everything first, then only the paths notified as changed. Never returns.
 fn keep_fresh(mut index: Index, pending: Arc<Mutex<Pending>>) {
     let (send, events) = mpsc::channel();
-    // 감시를 먼저 건다. 처음 색인을 하는 동안 바뀐 파일도 알림으로 남는다.
+    // Start watching first, so files changed during the first index are still notified.
     let (root, noted) = (index.root().to_path_buf(), pending.clone());
-    // 파일을 열고 닫은 것은 알림으로 받지 않는다. Linux 는 서버가 색인하려고 파일을 연 것도 알려 오므로, 받으면 갱신이 끝나지 않는다.
+    // Opening and closing files are not taken as notifications. Linux also reports the server's own opens for indexing, so taking them would keep the refresh from ever ending.
     let kinds = notify::Config::default().with_event_kinds(notify::EventKindMask::CORE);
     let watcher = notify::RecommendedWatcher::new(
         move |event| {
@@ -187,26 +187,26 @@ fn keep_fresh(mut index: Index, pending: Arc<Mutex<Pending>>) {
     )
     .and_then(|mut watcher| watcher.watch(index.root(), RecursiveMode::Recursive).map(|()| watcher));
     if let Err(error) = &watcher {
-        // 감시를 못 걸면 그래프가 낡는다. "갱신 중"을 켠 채로 둬서 응답이 그 사실을 밝히게 한다.
+        // Without a watch the graph goes stale. Leave "refreshing" on so answers say so.
         eprintln!("{}: cannot watch {}: {error}", env!("CARGO_PKG_NAME"), index.root().display());
     }
     let mut everything = true;
     loop {
         if everything {
-            pending.lock().expect("질의 쪽이 죽지 않았다").all = true;
+            pending.lock().expect("the query side has not died").all = true;
             match index.sync(Scan::Everything) {
                 Ok(_) => everything = watcher.is_err(),
                 Err(error) => eprintln!("{}: refresh failed: {error}", env!("CARGO_PKG_NAME")),
             }
-            pending.lock().expect("질의 쪽이 죽지 않았다").all = everything;
-            // 띄운 서버는 곧 고친 파일을 읽는다. 알림을 기다리기 전에 규칙을 엮어 둔다. 이미 엮었으면 아무 일도 하지 않는다.
+            pending.lock().expect("the query side has not died").all = everything;
+            // A freshly started server soon reads edited files. Compile the rules before waiting for notifications. Does nothing if already compiled.
             index.warm();
         }
-        // 알림을 모은다. 잠깐 조용해지거나 너무 오래 모았으면 반영한다.
+        // Collect notifications. Apply when things go quiet briefly or after collecting too long.
         let mut paths: Vec<PathBuf> = Vec::new();
         let mut began: Option<Instant> = None;
-        // 알림이 없는 동안 미뤄 둔 호출 가리기를 한 묶음씩 한다. 묶음 사이에 온 알림이 먼저다.
-        // 시작하기 전에는 잠깐 기다린다. 연달아 오는 수정이 가리기 한 묶음이 끝나기를 기다리지 않게 하려는 것이다.
+        // While there are no notifications, run deferred call settling one batch at a time. Notifications between batches come first.
+        // Wait briefly before starting, so a quick run of edits does not wait for a settling batch to finish.
         let (mut settled, mut rested) = (false, false);
         loop {
             let event = match began {
@@ -234,7 +234,7 @@ fn keep_fresh(mut index: Index, pending: Arc<Mutex<Pending>>) {
             };
             let Some(event) = event else {
                 if began.is_none() {
-                    return; // 감시가 끝났다. 서버도 끝나는 중이다.
+                    return; // The watch has ended. The server is shutting down too.
                 }
                 break;
             };
@@ -256,7 +256,7 @@ fn keep_fresh(mut index: Index, pending: Arc<Mutex<Pending>>) {
     }
 }
 
-/// 표준 입출력으로 서버를 띄운다. 입력이 닫히면 끝난다. `limit` 을 주면 페이지 크기를 그 값으로 고정한다.
+/// Starts the server over stdio. Ends when input closes. If `limit` is given, the page size is fixed to that value.
 pub fn run(root: Option<&Path>, db_path: Option<&Path>, limit: Option<usize>) -> Result<(), Error> {
     let bound = match root {
         Some(root) => {
@@ -282,7 +282,7 @@ pub fn run(root: Option<&Path>, db_path: Option<&Path>, limit: Option<usize>) ->
     tokio::runtime::Builder::new_current_thread().enable_all().build()?.block_on(async {
         match (Server { bound, limit }).serve(rmcp::transport::stdio()).await {
             Ok(running) => drop(running.waiting().await?),
-            // 쓰기 전에 입력이 닫혔다. 어떤 서버인지만 물어보고 닫는 에이전트가 있다. 오류가 아니다.
+            // Input closed before writing. Some agents only ask what the server is and close. Not an error.
             Err(rmcp::service::ServerInitializeError::ConnectionClosed(_)) => {}
             Err(error) => return Err(error.into()),
         }
@@ -295,18 +295,18 @@ mod tests {
     use super::*;
 
     #[test]
-    fn 반영하는_동안_또_온_알림은_갱신_중으로_남는다() {
+    fn a_notification_arriving_while_applying_stays_refreshing() {
         let (pending, root) = (Mutex::new(Pending::default()), Path::new("/repo"));
         let saved = |path: &str| Ok(notify::Event::new(notify::EventKind::Any).add_path(root.join(path)));
         note(&pending, root, &saved("a.ts"));
         note(&pending, root, &saved("a.ts"));
         note(&pending, root, &saved(".git/index"));
         note(&pending, root, &saved("b.ts").map(|event| event.set_flag(notify::event::Flag::Rescan)));
-        note(&pending, root, &Err(notify::Error::generic("감시 실패")));
+        note(&pending, root, &Err(notify::Error::generic("watch failed")));
         let waiting = || pending.lock().unwrap().files.keys().cloned().collect::<Vec<_>>();
-        assert_eq!(waiting(), ["a.ts"], "저장소 밖의 경로와 다시 훑으라는 알림은 적지 않는다");
+        assert_eq!(waiting(), ["a.ts"], "paths outside the repository and rescan notifications are not recorded");
         reflected(&pending, root, &[root.join("a.ts")]);
-        assert_eq!(waiting(), ["a.ts"], "반영하는 동안 온 둘째 알림이 남는다");
+        assert_eq!(waiting(), ["a.ts"], "the second notification that arrived while applying remains");
         reflected(&pending, root, &[root.join("a.ts")]);
         assert!(waiting().is_empty());
     }

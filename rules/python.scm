@@ -1,16 +1,16 @@
-; Python 의 정의, 호출, 범위, 적힌 타입, import 를 읽는 규칙이다. 문법 라이브러리가 싣고 있는 규칙은 쓰지 않는다.
+; Rules that read Python definitions, calls, scopes, written types and imports. The rules shipped with the grammar library are not used.
 
-; 정의. 꾸민 함수(@d def f)는 꾸밈까지가 정의다. 클래스는 꾸며도 class 마디가 정의다. 멤버의 주인을 class 마디에서 찾는다.
+; Definitions. A decorated function (@d def f) includes its decorators. A decorated class is still defined by its class node, where members look up their owner.
 (module (function_definition name: (identifier) @name) @definition.function)
 (block (function_definition name: (identifier) @name) @definition.function)
 (decorated_definition definition: (function_definition name: (identifier) @name)) @definition.function
 (class_definition name: (identifier) @name) @definition.class
-; 클래스 몸통 바로 아래의 함수는 메서드다.
+; Functions directly under a class body are methods.
 (class_definition body: (block [
   (function_definition name: (identifier) @name) @definition.method
   (decorated_definition definition: (function_definition name: (identifier) @name)) @definition.method
 ]))
-; 클래스 몸통의 조건문 안에 적은 함수도 메서드다(if TYPE_CHECKING: 아래의 선언).
+; Functions written inside a conditional in a class body are methods too (declarations under if TYPE_CHECKING:).
 (class_definition body: (block (if_statement [
   (block [
     (function_definition name: (identifier) @name) @definition.method
@@ -21,22 +21,22 @@
     (decorated_definition definition: (function_definition name: (identifier) @name)) @definition.method
   ]))
 ])))
-; 파일 맨 바깥의 변수는 정의다. 조건문과 try 안에서 담은 것도 모듈의 변수다.
+; Top-level variables are definitions. Values assigned inside conditionals and try are module variables too.
 (module (expression_statement (assignment left: (identifier) @name) @definition.variable))
 (module (if_statement consequence: (block (expression_statement (assignment left: (identifier) @name) @definition.variable))))
 (module (if_statement alternative: (_ (block (expression_statement (assignment left: (identifier) @name) @definition.variable)))))
 (module (try_statement (block (expression_statement (assignment left: (identifier) @name) @definition.variable))))
 (module (try_statement (_ (block (expression_statement (assignment left: (identifier) @name) @definition.variable)))))
 
-; 범위. 함수, lambda, 컴프리헨션이 범위다. 조건문과 반복문은 범위가 아니다.
+; Scopes. Functions, lambdas and comprehensions are scopes. Conditionals and loops are not.
 [(function_definition) (lambda) (list_comprehension) (set_comprehension) (dictionary_comprehension) (generator_expression)] @local.scope
-; 클래스 몸통에서 묶은 이름은 그 안의 함수에서 보이지 않는다. 메서드 안의 open() 은 같은 클래스의 메서드 open 이 아니다.
+; Names bound in a class body are not visible in its functions. open() inside a method is not the same class's method open.
 (class_definition) @local.scope.own
 
-; 선언한 이름은 그 선언을 감싼 범위에 묶인다.
+; A declared name is bound to the scope around its declaration.
 (function_definition name: (identifier) @local.declaration)
 (class_definition name: (identifier) @local.declaration)
-; 값을 담아 묶는 이름. 놓치면 안쪽에서 다시 묶은 이름을 부른 호출을 바깥의 정의로 잘못 잇는다.
+; Names bound by holding values. Missing one would wrongly link calls of a name rebound inside to the outer definition.
 (parameters [
   (identifier) @local.definition
   (typed_parameter (identifier) @local.definition)
@@ -58,45 +58,45 @@
 (named_expression name: (identifier) @local.definition)
 (for_statement left: (identifier) @local.definition)
 (for_in_clause left: (identifier) @local.definition)
-; a, b = x 와 for a, (b, c) in xs 와 [a, *rest] = x
+; a, b = x and for a, (b, c) in xs and [a, *rest] = x
 [(pattern_list (identifier) @local.definition) (tuple_pattern (identifier) @local.definition) (list_pattern (identifier) @local.definition)]
 [(pattern_list (list_splat_pattern (identifier) @local.definition)) (tuple_pattern (list_splat_pattern (identifier) @local.definition)) (list_pattern (list_splat_pattern (identifier) @local.definition))]
-; with f() as x 와 except E as x
+; with f() as x and except E as x
 (as_pattern alias: (as_pattern_target (identifier) @local.definition))
-; match 의 case 가 묶는 이름. 점 없는 이름 하나는 값을 견주는 것이 아니라 받는 이름이다.
+; Names bound by match cases. A single name without a dot is a capture, not a value comparison.
 (case_pattern (dotted_name . (identifier) @local.definition .))
 (keyword_pattern (dotted_name . (identifier) @local.definition .))
 (splat_pattern (identifier) @local.definition)
 (as_pattern (case_pattern) (identifier) @local.definition)
 
-; 호출. 이름만으로 부른 것과 대상을 거쳐 부른 것이다. 괄호 없는 꾸밈(@f)은 호출이 아니다.
+; Calls: by bare name and through an operand. Decorators without parentheses (@f) are not calls.
 (call function: (identifier) @name) @reference.call
 (call function: (attribute object: (_) @receiver attribute: (identifier) @name)) @reference.call
 
-; 대상의 사슬. a.b.c.f() 의 대상은 a 에서 속성 b, c 를 차례로 거친 값이고, a[i] 는 a 의 원소다.
-; 사슬의 처음은 이름 하나, super(), 함수가 돌려준 값이다. 메서드의 첫 매개변수(self, cls)는 아래 "메서드" 규칙이 그 클래스로 읽는다.
+; Operand chain. The operand of a.b.c.f() is the value reached from a through attributes b and c in turn; a[i] is an element of a.
+; A chain starts with a single name, super(), or a function's result. A method's first parameter (self, cls) is read as its class by the "methods" rule below.
 (attribute object: (_) @hop.of attribute: (identifier) @hop.key) @hop
 (subscript value: (_) @hop.of) @hop
 (attribute object: (identifier) @base.name)
 (subscript value: (identifier) @base.name)
-; super(T, self) 는 T 다음의 조상에서 찾는다. 인자 없는 super() 만 읽는다.
+; super(T, self) looks in the ancestors after T. Only argument-less super() is read.
 ((call function: (identifier) @base.super arguments: (argument_list "(" . ")")) @base.at (#eq? @base.super "super"))
-; 사슬이 값을 담는 자리에서 바로 시작할 때(x = y, for x in xs, with y as x, (x).f(), await x).
+; When a chain starts right at a value-holding position (x = y, for x in xs, with y as x, (x).f(), await x).
 (assignment right: (identifier) @base.name)
 (with_item value: (as_pattern . (identifier) @base.name))
 (for_statement right: (identifier) @base.name)
 (parenthesized_expression (identifier) @base.name)
 (await (identifier) @base.name)
 
-; 값을 낸 호출. 호출 마디와 그 호출의 이름이다. await 와 괄호는 안의 값과 같다.
+; Value-producing calls: the call node and the call's name. await and parentheses equal the value inside.
 (call function: [(identifier) @chain.name (attribute attribute: (identifier) @chain.name)]) @chain.call
 (await (_) @chain.of) @chain.same
 (parenthesized_expression (_) @chain.of) @chain.same
 
-; 메서드. 클래스 몸통 바로 아래의 정의는 멤버다. 인스턴스에서도(self.f()), 클래스 이름에서도(C.f()) 부른다.
+; Methods. Definitions directly under a class body are members, called both on instances (self.f()) and on the class name (C.f()).
 (class_definition body: (block) @members.shared)
 (class_definition body: (block (if_statement [(block) @members.through (_ (block) @members.through)])))
-; 메서드의 첫 매개변수는 그 클래스의 인스턴스(self)거나 클래스(cls)다. 꾸민 메서드는 @staticmethod 일 수 있어 관례의 이름일 때만 그렇게 읽는다.
+; A method's first parameter is an instance of the class (self) or the class (cls). A decorated method may be a @staticmethod, so this holds only for the conventional names.
 (class_definition body: (block (function_definition parameters: (parameters . (identifier) @this.name)) @this.scope))
 ((class_definition body: (block (decorated_definition definition: (function_definition parameters: (parameters . (identifier) @this.name))) @this.scope))
   (#any-of? @this.name "self" "cls" "mcs" "mcls" "metacls" "klass"))
@@ -111,8 +111,8 @@
   ]))
 ]))) (#any-of? @this.name "self" "cls" "mcs" "mcls" "metacls" "klass"))
 
-; 적힌 타입. 이름 하나로 읽는 꼴은 T, m.T, "T", T | None, None | T, Optional[T], T[...] 다.
-; Optional 처럼 안의 타입을 그대로 감싼 것(@_wrap)은 안의 타입으로 읽는다. 점으로 이은 이름(m.T)은 엔진이 import 로 푼다.
+; Written types. Shapes read as a single name: T, m.T, "T", T | None, None | T, Optional[T], T[...].
+; Wrappers that keep the inner type as is, such as Optional (@_wrap), read as the inner type. Dotted names (m.T) are resolved by the engine through imports.
 (typed_parameter (identifier) @typed type: (type [
   (identifier) @type
   (attribute) @type
@@ -149,16 +149,16 @@
   (subscript value: (attribute) @type)
 ]) (#any-of? @_wrap "Optional" "ClassVar" "Final" "Annotated" "Required" "NotRequired" "ReadOnly" "InitVar")
   (#match? @type "^[A-Za-z_][A-Za-z0-9_]*([.][A-Za-z_][A-Za-z0-9_]*)*$") (#not-match? @type "(^|[.])(Optional|ClassVar|Final|Annotated|Required|NotRequired|ReadOnly|InitVar)$"))
-; 클래스를 불러 만든 값을 담은 이름(x = T())은 T 의 인스턴스다. 대문자로 시작하는 이름만 클래스로 읽는다.
-; 소문자 이름을 부른 값은 함수가 돌려준 값으로 읽는다(아래 "값을 담은 이름").
-; 타입을 적은 이름(x: T = U())은 적은 타입이 먼저다.
+; A name holding a value made by calling a class (x = T()) is an instance of T. Only names starting with an uppercase letter are read as classes.
+; Calling a lowercase name is read as a function's result ("names holding values" below).
+; For a name with a written type (x: T = U()) the written type comes first.
 ((assignment left: (identifier) @typed !type right: (call function: (identifier) @type)) (#match? @type "^_*[A-Z]"))
-; 값을 담은 이름. 타입은 그 값을 낸 호출이 이어진 정의가 돌려주는 타입이다.
+; Names holding values. The type is the return type of the definition linked to the call that produced the value.
 (assignment left: (identifier) @valued right: (_) @value)
-; with f() as x 의 x 는 f() 가 돌려준 값의 __enter__() 가 돌려준 값이다. async with 는 __aenter__() 다.
+; In with f() as x, x is what __enter__() returns on f()'s result. For async with it is __aenter__().
 (with_statement . "with" (with_clause (with_item value: (as_pattern (_) @value alias: (as_pattern_target (identifier) @valued.via.__enter__)))))
 (with_statement . "async" (with_clause (with_item value: (as_pattern (_) @value alias: (as_pattern_target (identifier) @valued.via.__aenter__)))))
-; __enter__ 가 돌려주는 타입. 적은 타입, Self, 적지 않고 self 를 돌려주는 것이다.
+; The type __enter__ returns: a written type, Self, or self returned without a written type.
 ((function_definition name: (identifier) @field.call return_type: (type [
   (identifier) @type
   (attribute) @type
@@ -176,8 +176,8 @@
   body: (block (return_statement (identifier) @_self) .))))
   (#any-of? @field.call "__enter__" "__aenter__") (#eq? @_self "self"))
 
-; 속성. 클래스 몸통에 적은 것(x: T)과 메서드 안에서 self 나 cls 에 담은 것(self.x = v)이다.
-; 타입을 읽지 못해도 이름을 적어 둔다. 그 이름의 멤버를 조상에서 찾지 않으려는 것이다.
+; Attributes: those written in the class body (x: T) and those assigned to self or cls inside methods (self.x = v).
+; The name is recorded even when the type cannot be read, so members of that name are not looked up in ancestors.
 (class_definition body: (block (expression_statement (assignment left: (identifier) @field))))
 (class_definition body: (block (expression_statement (assignment left: (identifier) @field type: (type [
   (identifier) @type
@@ -208,12 +208,12 @@
   (#any-of? @_self "self" "cls") (#match? @type "^_*[A-Z]"))
 ((assignment left: (attribute object: (identifier) @_self attribute: (identifier) @field.valued) !type right: (call function: (attribute) @type))
   (#any-of? @_self "self" "cls") (#match? @type "^[A-Za-z_][A-Za-z0-9_]*([.][A-Za-z_][A-Za-z0-9_]*)*[.]_*[A-Z][A-Za-z0-9_]*$"))
-; 클래스 몸통에서 클래스를 담은 속성(client_class = Client)은 부르면 그 클래스의 인스턴스가 나온다.
+; An attribute holding a class in the class body (client_class = Client) gives an instance of that class when called.
 ((class_definition body: (block (expression_statement (assignment left: (identifier) @field.call !type right: (identifier) @type))))
   (#match? @type "^_*[A-Z]"))
-; 함수가 돌려준 값을 담은 속성. 같은 클래스 안의 self.x.f() 는 그 값을 낸 호출을 거친다.
+; Attributes holding a function's result. self.x.f() in the same class goes through the call that produced it.
 ((assignment left: (attribute object: (identifier) @_self attribute: (identifier) @valued) right: (_) @value) (#any-of? @_self "self" "cls"))
-; @property 로 꾸민 메서드는 돌려주는 타입의 속성이다.
+; A method decorated with @property is an attribute of its return type.
 ((decorated_definition
   (decorator [(identifier) @_property (attribute attribute: (identifier) @_property)])
   definition: (function_definition name: (identifier) @field return_type: (type [
@@ -229,11 +229,11 @@
   ])))
   (#any-of? @_property "property" "cached_property") (#any-of? @_wrap "Optional" "ClassVar" "Final" "Annotated" "Required" "NotRequired" "ReadOnly" "InitVar")
   (#match? @type "^[A-Za-z_][A-Za-z0-9_]*([.][A-Za-z_][A-Za-z0-9_]*)*$") (#not-match? @type "(^|[.])(Optional|ClassVar|Final|Annotated|Required|NotRequired|ReadOnly|InitVar)$"))
-; 조상. 이름으로 적은 것(Base, m.Base)과 타입 인자를 붙인 것(Base[T])이다. 멤버는 적은 차례대로 찾는다.
+; Ancestors: written by name (Base, m.Base) or with type arguments (Base[T]). Members are looked up in the order written.
 ((class_definition superclasses: (argument_list [(identifier) @type (attribute) @type (subscript value: [(identifier) (attribute)] @type)])) @extends.ordered
   (#match? @type "^[A-Za-z_][A-Za-z0-9_]*([.][A-Za-z_][A-Za-z0-9_]*)*$"))
 
-; 돌려주는 값. 적힌 반환 타입이 먼저다. 적지 않았으면 몸통의 return 이 하나일 때 그 값의 타입이다.
+; Returned values. A written return type comes first. Otherwise, if the body has exactly one return, it is that value's type.
 (function_definition) @returns.scope
 (function_definition return_type: (_)) @returns.written
 (function_definition return_type: (type [
@@ -248,9 +248,9 @@
   (subscript value: (attribute) @type)
 ]) (#any-of? @_wrap "Optional" "ClassVar" "Final" "Annotated" "Required" "NotRequired" "ReadOnly" "InitVar")
   (#match? @type "^[A-Za-z_][A-Za-z0-9_]*([.][A-Za-z_][A-Za-z0-9_]*)*$") (#not-match? @type "(^|[.])(Optional|ClassVar|Final|Annotated|Required|NotRequired|ReadOnly|InitVar)$") (#not-match? @type "(^|[.])Self$")) @returns
-; 클래스를 부르면 그 클래스의 인스턴스가 나온다.
+; Calling a class gives an instance of that class.
 (class_definition name: (identifier) @type) @returns
-; Self 를 돌려준다고 적은 메서드는 그 클래스의 인스턴스를 돌려준다.
+; A method declared to return Self returns an instance of the class.
 ((class_definition name: (identifier) @type body: (block [
   (function_definition return_type: (type [(identifier) @_self (string (string_content) @_self) (attribute attribute: (identifier) @_self)])) @returns
   (decorated_definition definition: (function_definition return_type: (type [(identifier) @_self (string (string_content) @_self) (attribute attribute: (identifier) @_self)])) @returns)
@@ -261,7 +261,7 @@
 ((return_statement (call function: (attribute) @type)) @return (#match? @type "^[A-Za-z_][A-Za-z0-9_]*([.][A-Za-z_][A-Za-z0-9_]*)*[.]_*[A-Z][A-Za-z0-9_]*$"))
 (return_statement [(call) (await)] @returned.call) @return
 
-; import. 엔진은 이것으로 가져오는 이름과 내보내는 이름을 만든다. 파일 맨 바깥에서 가져온 이름은 그 모듈의 이름이기도 하다.
+; Imports. The engine builds imported and exported names from these. Names imported at top level are also names of that module.
 (import_statement name: (dotted_name) @import.module)
 (import_statement name: (aliased_import name: (dotted_name) @import.module alias: (identifier) @import.alias))
 (import_from_statement module_name: (_) @import.from name: (dotted_name) @import.name)

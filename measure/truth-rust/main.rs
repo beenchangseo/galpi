@@ -1,95 +1,95 @@
-// 정답 쪽(Rust): rust-analyzer 가 호출마다 부르는 이름을 어느 선언으로 풀었는지, mod 와 use 마다 어느 파일로 풀었는지 낸다
-// (docs/design.md 2절 "호출 연결의 측정", 3절 "측정").
-// 사용: truth-rust <저장소 폴더> <결과 앞머리> <sysroot 폴더> <설정들>     measure/truth-rust.sh 가 돌린다.
+// Truth side (Rust): emits which declaration rust-analyzer resolved each called name to, and which file each mod and use resolved to
+// (the call-link and import-link measurements).
+// Usage: truth-rust <repository folder> <output prefix> <sysroot folder> <configs>     measure/truth-rust.sh runs it.
 //
-//	<앞머리>.truth.jsonl    호출하는 곳마다 한 줄. Go 정답(measure/truth-go)과 같은 꼴이라 calls-compare.mjs 가 그대로 읽는다.
-//	    파일(f), 줄(l), 이름(n), 이름만으로 불렀는지(x), 언제나 0(j), 선언을 찾았는지(r), 저장소 밖 선언이 있는지(o), 선언들(d).
-//	    선언은 [파일, 이름, 줄, 종류, 정의인가, 선언의 첫 줄, 끝 줄, 모듈 맨 바깥의 값인가] 이고 저장소 안의 것만 적는다.
-//	    Rust 에서 더한 칸이 둘이다. 매크로 호출의 인자 안에 적힌 자리면 m=1 을, r=false 면 풀지 못한 까닭(u)을 적는다.
-//	<앞머리>.imports.jsonl  `mod 이름;` 마다, use 의 잎마다 한 줄. prototypes/import-resolve/compare.mjs 가 읽는 정답의 꼴이다.
-//	    패키지 폴더(project), 파일(file), 적힌 경로(spec), 그 항목을 선언한 저장소 안 파일(target), 분석기가 풀었는지(r).
-//	    target 은 저장소 밖이거나 풀지 못했으면 null 이다. 호출과 같이 m 과 u 를 적는다.
-//	<앞머리>.files.jsonl    디스크의 .rs 파일마다 한 줄: 패키지 폴더(project), 파일(file), 크레이트(crate), 타깃 종류(target),
-//	    어느 설정에서도 켜지지 않은 항목 수(off), 분석기가 읽지 않은 까닭(why, 읽었으면 "").
-//	표준 오류: 요약, 설정을 하나씩 더할 때마다 풀린 자리 수, 풀지 못한 자리의 까닭별 수와 가장 많이 끈 cfg 조건 다섯,
-//	    읽지 않은 파일의 까닭별 수, 올리지 못한 워크스페이스.
+//	<prefix>.truth.jsonl    one line per call site. Same shape as the Go truth (measure/truth-go), so calls-compare.mjs reads it as is.
+//	    file (f), line (l), name (n), called by bare name (x), always 0 (j), declaration found (r), has a declaration outside the repository (o), declarations (d).
+//	    A declaration is [file, name, line, kind, is a definition, first line of the declaration, last line, is a module-level value]; only in-repository ones are written.
+//	    Rust adds two fields: m=1 if the site is written inside a macro call's arguments, and, if r=false, the reason it was not resolved (u).
+//	<prefix>.imports.jsonl  one line per `mod name;` and per use leaf, in the truth format measure/imports-compare.mjs reads.
+//	    package folder (project), file (file), written path (spec), the in-repository file declaring that item (target), whether the analyzer resolved it (r).
+//	    target is null if outside the repository or unresolved. m and u are written as for calls.
+//	<prefix>.files.jsonl    one line per .rs file on disk: package folder (project), file (file), crate (crate), target kind (target),
+//	    number of items not enabled in any config (off), why the analyzer did not read it (why, "" if read).
+//	stderr: summary, resolved sites after adding each config, unresolved sites per reason and the five cfg conditions that disabled the most,
+//	    unread files per reason, workspaces that could not be loaded.
 //
-// 경로는 모두 저장소 폴더 기준이고 저장소 폴더 자체는 "." 이다. 줄은 줄바꿈 문자만 센다.
+// All paths are relative to the repository folder, and the repository folder itself is ".". Lines count only line feeds.
 //
-// 호출하는 곳을 세는 계약. Rust 규칙 파일은 이 계약과 같은 자리를 같은 열쇠로 적어야 한다.
+// The contract for counting call sites. The Rust rule file must record the same sites with the same keys as this contract.
 //
-//  1. 호출 식(CallExpr) 가운데 부르는 식에서 괄호를 벗긴 것이 경로인 것이 한 자리다.
-//     조각이 하나고 앞에 `::` 가 없으면(f(), f::<T>()) x=1 이고, 그보다 길면(m::f(), T::f(), Self::f(), <T as Tr>::f()) x=0 이다.
-//     메서드 호출 식(a.f())도 한 자리고 x=0 이다.
-//  2. 열쇠는 파일, 경로의 마지막 이름이 적힌 줄, 그 이름, x 다. 호출 식이 시작한 줄이 아니다. 이름 앞의 r# 는 뗀다.
-//     열쇠가 같은 호출이 한 줄에 여럿이면 한 줄로 합치고 선언을 모두 적는다. 하나라도 풀렸으면 r=true 다.
-//  3. 튜플 구조체와 열거형 갈래를 호출처럼 적은 것(Point(1, 2), Kind::Round(x), Self(x))은 자리이고 그 구조체나 갈래를 가리킨다.
-//     Self(x) 의 이름은 Self 다. 구조체 리터럴 S { .. } 은 자리가 아니다.
-//  4. 매크로 호출 m!(..) 은 자리가 아니다. 매크로 인자 안에 적힌 호출은 자리다(m=1).
-//     - 분석기가 매크로를 오류 없이 펼쳤으면 펼친 결과가 기준이다. 펼친 결과 안의 호출 식 가운데 이름 토큰이 파일에 적힌 것만 자리다.
-//       매크로 정의가 만든 호출, 내장 매크로가 만든 호출은 파일에 적힌 것이 아니라서 자리가 아니다.
-//       인자에 적혔어도 펼친 결과에서 호출 식이 아니게 된 것(무늬, stringify! 의 인자)도 자리가 아니다.
-//     - 분석기가 매크로를 찾지 못했거나 펼치다 오류가 났으면 인자의 토큰에서 자리를 찾고 r=false 로 적는다.
-//       이름 토큰 바로 뒤에 소괄호 묶음이 오면 한 자리다. 이름 앞이 `.` 하나거나 `::` 면 x=0 이고 아니면 x=1 이다.
-//       이름 앞이 fn, struct, macro, `#`, `$` 면 자리가 아니다. `#` 뒤의 대괄호 묶음(속성)에는 들어가지 않는다.
-//       무늬와 타입을 가려내지 못하므로 이 자리들은 어림이다. 오류가 났어도 펼친 결과에서 찾은 자리는 그대로 둔다.
-//     - macro_rules! 와 macro 의 정의 본문은 걷지 않는다.
-//     - include! 로 끌어온 파일의 호출은 그 파일의 자리다. 속성 매크로(#[test] 따위)가 붙은 항목의 호출은 여느 자리와 같다(m 없음).
-//  5. 연산자, `?`, 색인, 역참조, drop 처럼 적지 않은 호출은 자리가 아니다.
-//     부르는 식이 경로가 아니면 자리가 아니다: 그 자리에서 부른 클로저((|x| x)(1)), 필드에 담긴 함수((s.f)(1)), 호출이 돌려준 값을 부른 호출(f()() 의 바깥쪽).
-//  6. 클로저나 함수 포인터를 담은 지역 변수, 매개변수, const, static 을 부른 것은 자리이고 그 변수를 적는다(Go 계약의 5번과 같다).
-//     무엇이 담겼는지 따라가지 않는다.
-//  7. 선언은 분석기가 고른 것을 그대로 적는다.
-//     - 받는 쪽 타입을 알면 그 타입의 메서드나 연관 함수다. 트레이트 메서드를 구체 타입에 불렀으면 그 타입의 impl 안 함수를 적는다.
-//       impl 이 그 메서드를 다시 적지 않았으면(트레이트의 기본 구현) 트레이트에 적힌 메서드를 적는다.
-//     - 제네릭 경계(T: Tr)나 dyn Tr 을 거친 호출은 트레이트에 적힌 메서드를 적는다. 구현한 타입으로 따라가지 않는다.
-//     - 내장 derive(Clone, Default 따위)가 만든 메서드는 그 derive 속성의 자리를 종류 Derive 로 적는다. 정의가 아니다.
-//     - 매크로가 만든 선언은 이름이 파일에 적혔으면 그 줄을, 아니면 매크로 호출의 첫 줄을 적는다.
-//       이름이 매크로 호출의 인자 안에 적혔거나 파일에 적히지 않았으면 종류 뒤에 (macro) 를 붙인다.
-//  8. 저장소 밖 선언(표준 라이브러리, 내려받은 크레이트)은 적지 않는다(r=true, o=true). 워크스페이스의 크레이트와 저장소 안 경로 의존은 저장소 안이다.
-//  9. 분석기가 풀지 못했으면 r=false 고 까닭(u)을 적는다. 까닭이 여럿이면 아래 순서에서 cfg 를 뺀 앞의 것을 적는다.
-//     cfg           자리가 분석한 어느 설정에서도 켜지지 않은 항목이나 파일 안에 있다. 분석기는 꺼진 코드를 보지 않는다.
-//     proc-macro    절차 매크로를 돌리지 않아서다: 함수꼴 절차 매크로의 인자 안이거나, 절차 매크로 속성이 붙은 항목 안이거나,
-//                   받는 쪽(또는 경로 앞쪽) 타입에 펼치지 못한 derive 나 절차 매크로 속성이 붙었다.
-//     macro         분석기가 찾지 못했거나 펼치다 오류가 난 그 밖의 매크로의 인자 안이다.
-//     build-script  위에 들지 않고, 자리의 크레이트가 OUT_DIR 의 파일을 include! 한다. 빌드 스크립트를 돌리지 않아 그 파일이 없다.
-//                   크레이트 단위로 가르므로 위쪽 한계다.
-//     other         그 밖.
-//     풀지 못한 호출이 돌려준 값에 이어 부른 것(a.f().g() 의 g, let x = a.f(); x.g() 의 g)은 받는 쪽 타입을 몰라 따라서 풀리지 않는다.
-//     이런 자리는 값을 거슬러 올라가 처음 풀지 못한 호출의 까닭을 물려받는다. 거슬러 올라가는 것은 그 함수 안에서만이다.
+//  1. A call expression (CallExpr) whose callee, with parentheses stripped, is a path is one site.
+//     With a single segment and no leading `::` (f(), f::<T>()) x=1; longer (m::f(), T::f(), Self::f(), <T as Tr>::f()) x=0.
+//     A method call expression (a.f()) is also one site, with x=0.
+//  2. The key is the file, the line where the path's last name is written, that name, and x. Not the line where the call expression starts. A leading r# is dropped from the name.
+//     Several calls with the same key on one line merge into one line listing every declaration. If any resolved, r=true.
+//  3. Tuple structs and enum variants written like calls (Point(1, 2), Kind::Round(x), Self(x)) are sites and point at that struct or variant.
+//     The name of Self(x) is Self. A struct literal S { .. } is not a site.
+//  4. A macro call m!(..) is not a site. Calls written inside macro arguments are sites (m=1).
+//     - If the analyzer expanded the macro without errors, the expansion decides. Only call expressions in the expansion whose name token is written in the file are sites.
+//       Calls made by the macro definition or by built-in macros are not written in the file, so they are not sites.
+//       Things written in the arguments that are not call expressions in the expansion (patterns, stringify! arguments) are not sites either.
+//     - If the analyzer could not find the macro or failed to expand it, sites are found from the argument tokens and written with r=false.
+//       A name token directly followed by a parenthesized group is one site. If the name is preceded by a single `.` or `::`, x=0; otherwise x=1.
+//       If the name is preceded by fn, struct, macro, `#` or `$`, it is not a site. Bracket groups after `#` (attributes) are not entered.
+//       These sites are estimates, since patterns and types cannot be told apart. Sites found in the expansion stay even if there was an error.
+//     - The definition bodies of macro_rules! and macro are not walked.
+//     - Calls in a file pulled in with include! are sites of that file. Calls in items with attribute macros (#[test] and the like) are ordinary sites (no m).
+//  5. Calls not written as calls, such as operators, `?`, indexing, dereference and drop, are not sites.
+//     If the callee is not a path it is not a site: closures called in place ((|x| x)(1)), functions held in fields ((s.f)(1)), calls of a call's result (the outer one in f()()).
+//  6. Calls of local variables, parameters, consts and statics holding closures or function pointers are sites and record that variable (same as rule 5 of the Go contract).
+//     What they hold is not followed.
+//  7. The declaration is whatever the analyzer chose.
+//     - If the receiver type is known, it is that type's method or associated function. A trait method called on a concrete type records the function inside that type's impl.
+//       If the impl does not restate the method (the trait's default implementation), the method written in the trait is recorded.
+//     - Calls through generic bounds (T: Tr) or dyn Tr record the method written in the trait. Implementing types are not followed.
+//     - Methods generated by built-in derives (Clone, Default and the like) record the position of that derive attribute with kind Derive. They are not definitions.
+//     - Declarations generated by macros record the line where the name is written in the file, or else the first line of the macro call.
+//       If the name is written inside a macro call's arguments or not written in the file, (macro) is appended to the kind.
+//  8. Declarations outside the repository (standard library, downloaded crates) are not written (r=true, o=true). Workspace crates and in-repository path dependencies are inside.
+//  9. If the analyzer could not resolve it, r=false and the reason (u) is written. With several reasons, the first in the order below excluding cfg is written.
+//     cfg           the site is inside an item or file not enabled in any analyzed config. The analyzer does not look at disabled code.
+//     proc-macro    procedural macros are not run: the site is in a function-like procedural macro's arguments, in an item with a procedural macro attribute,
+//                   or the receiver (or path prefix) type carries an unexpanded derive or procedural macro attribute.
+//     macro         in the arguments of some other macro the analyzer could not find or failed to expand.
+//     build-script  none of the above, and the site's crate include!s a file from OUT_DIR. Build scripts are not run, so that file does not exist.
+//                   Decided per crate, so this is an upper bound.
+//     other         anything else.
+//     Calls chained on the value returned by an unresolved call (g in a.f().g(), g in let x = a.f(); x.g()) are unresolved because the receiver type is unknown.
+//     Such sites trace the value back and inherit the reason of the first unresolved call. Tracing back stays within the function.
 //
-// 종류: Func(자유 함수), Method(impl 안, self 있음), AssocFunc(impl 안, self 없음), TraitMethod(트레이트에 적힌 함수),
-// Struct, Variant, Local(지역 변수와 매개변수), Const, Static, Derive. 호출할 수 없는 것을 가리킨 use 를 위해 Enum, Union, Trait, TypeAlias, Macro 도 있다.
-// 정의인가(d[4])는 calls-truth.mjs 의 뜻을 따른다: 함수(본문 없는 트레이트 메서드도), 구조체, 갈래가 정의다.
-// 변수와 const, static 은 클로저를 바로 담았을 때만 정의다(let f = |x| x;). 매개변수와 Derive 는 정의가 아니다.
-// const 와 static 이 모듈 맨 바깥에 있으면 d[7]=1 이다.
-// 선언의 첫 줄은 속성과 문서 주석을 뺀 첫 토큰의 줄이고 끝 줄은 마지막 토큰의 줄이다.
-// 매크로가 만든 선언은 첫 토큰과 끝 토큰이 둘 다 파일에 적혔으면 그 줄들을, 아니면 매크로 호출이 차지한 줄들을 적는다.
+// Kinds: Func (free function), Method (in an impl, with self), AssocFunc (in an impl, without self), TraitMethod (function written in a trait),
+// Struct, Variant, Local (local variables and parameters), Const, Static, Derive. Enum, Union, Trait, TypeAlias and Macro also exist, for uses pointing at things that cannot be called.
+// "Is a definition" (d[4]) follows calls-truth.mjs: functions (including trait methods without bodies), structs and variants are definitions.
+// Variables, consts and statics are definitions only when they hold a closure directly (let f = |x| x;). Parameters and Derive are not.
+// A const or static at module level has d[7]=1.
+// The first line of a declaration is the line of the first token excluding attributes and doc comments; the last line is the line of the last token.
+// For declarations generated by macros, if both the first and last tokens are written in the file, those lines are recorded; otherwise the lines the macro call spans.
 //
-// 가져오기의 꼴. `mod 이름;` 의 spec 은 "mod 이름" 이고 target 은 그 모듈의 파일이다. 본문을 적은 mod 는 적지 않는다.
-// use 는 잎마다 한 줄이고 spec 은 잎까지의 경로다(use a::{b, c::*} 는 a::b 와 a::c::*). `as` 로 바꾼 이름은 spec 에 넣지 않고 {self} 는 앞 경로다.
-// target 은 그 이름을 선언한 파일이다. 다시 내보낸 것(pub use)은 따라가서 선언한 파일을 적고, 모듈과 `*` 는 그 모듈(이나 열거형)을 정의한 파일을 적는다.
-// 한 이름이 타입, 값, 매크로로 다른 파일을 가리키면 target 마다 한 줄이다.
+// Import shape. The spec of `mod name;` is "mod name" and target is that module's file. Inline mods with bodies are not recorded.
+// A use has one line per leaf, and spec is the path to the leaf (use a::{b, c::*} gives a::b and a::c::*). Names renamed with `as` are not in spec, and {self} is the preceding path.
+// target is the file declaring that name. Re-exports (pub use) are followed to the declaring file; modules and `*` record the file defining that module (or enum).
+// If one name points at different files as a type, value and macro, there is one line per target.
 //
-// 설정을 여럿 분석해 답을 합친다. 분석기는 cfg 로 꺼진 코드를 보지 않으므로 설정 하나로는 그 안의 자리를 풀지 못한다.
-// 설정들은 빈칸으로 나누고 설정 하나는 쉼표로 나눈다: 타깃 이름(없으면 이 장비의 것), test(cfg(test) 를 켠다),
-// all-features(cargo 의 기능을 모두 켠다. 없으면 기본 기능이다), cfg=이름(그 cfg 를 켠다). debug_assertions 는 언제나 켠다.
-// 기본 설정은 measure/truth-rust.sh 에 있다.
-//   - 자리는 어느 설정에서든 풀렸으면 r=true 고, 선언은 설정마다 찾은 것을 모두 적는다.
-//     calls-compare.mjs 는 엔진이 고른 선언이 모두 정답의 선언에 들면 맞다고 보므로, 설정에 따라 갈리는 선언은 어느 쪽을 골라도 맞다.
-//   - 파일은 어느 설정에서든 읽혔으면 읽은 것이고, off 는 그 파일을 읽은 모든 설정에서 꺼져 있던 항목의 수다.
-//   - 토큰에서 어림한 자리(계약 4)는 그 매크로를 다른 설정에서 오류 없이 펼쳤으면 버린다. 펼친 결과가 기준이다.
-// 워크스페이스(Cargo.toml)마다 따로 올린다. 앞서 올린 워크스페이스에 든 패키지의 Cargo.toml 은 다시 올리지 않는다.
-// tests/, benches/, examples/, build.rs 는 cargo 가 타깃으로 꼽으면 저마다 크레이트 하나로 읽는다. 빌드 스크립트도 읽기만 한다.
-// 한 파일이 크레이트 여럿에 들면 분석기가 먼저 꼽는 크레이트의 답을 쓰고, 워크스페이스 여럿에 들면 먼저 올린 쪽의 답을 쓴다.
-// cfg 로 꺼진 mod 가 가리키는 파일은 why="cfg" 로 적고 그 안의 호출은 u="cfg" 인 자리로 적는다. 파일 안에서 꺼진 항목은 off 에 센다.
-// 어느 mod 도 가리키지 않는 파일(시험 자료, 쓰이지 않는 생성물)은 why="not in module tree" 이고 자리를 적지 않는다.
-// 저장소 안을 가리키는 심볼릭 링크 폴더는 따라 들어가지 않고, 분석기가 링크를 거쳐 읽은 파일은 진짜 경로로 적는다.
-// 저장소에 든 생성 코드는 mod 나 include! 로 닿으면 여느 파일과 같이 읽는다.
+// Several configs are analyzed and the answers merged. The analyzer does not look at code disabled by cfg, so one config cannot resolve sites inside it.
+// Configs are separated by spaces, and one config by commas: target name (this machine's if absent), test (enables cfg(test)),
+// all-features (enables all cargo features; otherwise the default features), cfg=name (enables that cfg). debug_assertions is always on.
+// The default configs are in measure/truth-rust.sh.
+//   - A site is r=true if it resolved in any config, and every declaration found in any config is recorded.
+//     calls-compare.mjs counts the engine as right when all its chosen declarations are among the truth's, so a declaration that differs by config is right either way.
+//   - A file is read if it was read in any config, and off is the number of items disabled in every config that read the file.
+//   - Sites estimated from tokens (contract 4) are dropped if another config expanded that macro without errors. The expansion decides.
+// Each workspace (Cargo.toml) is loaded separately. Cargo.toml files of packages in an already loaded workspace are not loaded again.
+// tests/, benches/, examples/ and build.rs are each read as one crate when cargo lists them as targets. Build scripts are only read too.
+// If a file is in several crates, the answer of the crate the analyzer lists first is used; if in several workspaces, the one loaded first.
+// Files pointed at by a mod disabled by cfg are recorded with why="cfg", and calls in them as sites with u="cfg". Items disabled within a file count in off.
+// Files no mod points at (test data, unused generated files) have why="not in module tree" and no sites are recorded.
+// Symlinked folders pointing inside the repository are not entered, and files the analyzer read through a link are recorded by their real path.
+// Generated code in the repository is read like any file if reached by mod or include!.
 //
-// 저장소의 코드는 읽기만 한다. 빌드 스크립트를 돌리지 않고 절차 매크로 서버를 띄우지 않는다.
-// cargo 는 패키지와 타깃 목록을 받을 때만 부른다(measure/truth-rust.sh 가 어떤 명령이 불렸는지 적고 지킨다).
-// 저장소의 .cargo/config.toml 은 읽지 않는다. 그 파일이 주는 --cfg 와 환경 변수는 분석에 들지 않는다.
+// The repository's code is only read. Build scripts are not run and no procedural macro server is started.
+// cargo is called only to get the package and target lists (measure/truth-rust.sh records and enforces which commands were called).
+// The repository's .cargo/config.toml is not read. The --cfg flags and environment variables it gives are not part of the analysis.
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
@@ -115,10 +115,10 @@ use syntax::{
 };
 use vfs::{FileId, Vfs};
 
-// [파일, 줄, 이름, 종류, 정의인가, 선언의 첫 줄, 끝 줄, 모듈 맨 바깥의 값인가]. 이 순서로 견주면 파일, 줄, 이름 순이다.
+// [file, line, name, kind, is a definition, first line of the declaration, last line, is a module-level value]. Comparing in this order sorts by file, line, name.
 type Decl = (String, u32, String, String, bool, u32, u32, u8);
 
-// 풀지 못한 까닭. 한 열쇠에 여럿이 모이면 앞의 것을 적는다. cfg 는 어느 설정에서도 켜지지 않은 자리에만 남는다.
+// Reasons for not resolving. When several meet on one key, the earlier one is written. cfg remains only on sites not enabled in any config.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Cause {
     ProcMacro,
@@ -153,8 +153,8 @@ struct Site {
     decls: BTreeSet<Decl>,
     in_macro: bool,
     cause: Option<Cause>,
-    pred: Option<u32>,  // 이 자리를 끈 cfg 조건(Truth.preds 의 번호)
-    guess: Option<u32>, // 매크로 인자의 토큰에서 어림하기만 한 자리면 그 매크로 호출의 `!` 자리
+    pred: Option<u32>,  // cfg condition that disabled this site (index into Truth.preds)
+    guess: Option<u32>, // if the site was only estimated from macro argument tokens, the position of that macro call's `!`
 }
 
 #[derive(Default)]
@@ -165,7 +165,7 @@ struct Link {
     cause: Option<Cause>,
 }
 
-// 파일을 읽은 크레이트: 타깃 이름, 타깃 종류, 크레이트의 루트 파일. walked 는 이 파일을 켜진 채로 읽은 횟수다.
+// The crate that read a file: target name, target kind, the crate's root file. walked counts how often this file was read enabled.
 #[derive(Clone)]
 struct Owner {
     name: String,
@@ -175,7 +175,7 @@ struct Owner {
     walked: u32,
 }
 
-// 분석할 설정 하나: 타깃(없으면 이 장비의 것), test 를 켜는지, cargo 의 기능을 모두 켜는지, 더 켤 cfg 이름들.
+// One config to analyze: target (this machine's if absent), whether test is on, whether all cargo features are on, extra cfg names to enable.
 struct Config {
     name: String,
     target: Option<String>,
@@ -186,35 +186,35 @@ struct Config {
 
 struct Truth {
     root: AbsPathBuf,
-    symlinks: Vec<(String, Option<String>)>, // 저장소 안의 링크: 링크의 경로 → 가리키는 진짜 경로(저장소 밖이면 None)
-    round: usize,                       // 몇 번째 설정을 분석하고 있는가
-    seen: HashSet<String>,              // 이번 설정에서 이미 걸은 파일
-    preds: Vec<String>,                 // 항목을 끈 cfg 조건들
-    off: BTreeMap<(String, u32), u32>,  // cfg 로 꺼진 항목: (파일, 마지막 토큰의 자리) → 꺼져 있던 횟수
-    expanded: HashSet<(String, u32)>,   // 오류 없이 펼친 매크로 호출: (파일, `!` 의 자리)
-    manifests: BTreeSet<String>,        // Cargo.toml 이 있는 폴더
-    disk: Vec<String>,                  // 디스크의 .rs 파일
-    failed: BTreeMap<String, String>,   // 올리지 못한 Cargo.toml 의 폴더 → 오류
-    bare: BTreeMap<String, String>,     // 의존 크레이트 없이 올린 Cargo.toml 의 폴더 → 오류
-    covered: HashSet<String>,           // 올린 워크스페이스에 든 패키지의 폴더
+    symlinks: Vec<(String, Option<String>)>, // links in the repository: link path → real path it points at (None if outside the repository)
+    round: usize,                       // index of the config being analyzed
+    seen: HashSet<String>,              // files already walked in this config
+    preds: Vec<String>,                 // cfg conditions that disabled items
+    off: BTreeMap<(String, u32), u32>,  // items disabled by cfg: (file, position of the last token) → times disabled
+    expanded: HashSet<(String, u32)>,   // macro calls expanded without errors: (file, position of `!`)
+    manifests: BTreeSet<String>,        // folders with a Cargo.toml
+    disk: Vec<String>,                  // .rs files on disk
+    failed: BTreeMap<String, String>,   // folder of a Cargo.toml that could not be loaded → error
+    bare: BTreeMap<String, String>,     // folder of a Cargo.toml loaded without dependency crates → error
+    covered: HashSet<String>,           // folders of packages in loaded workspaces
     sites: BTreeMap<(String, u32, String, u8), Site>,
     links: BTreeMap<(String, String), Link>,
     owners: BTreeMap<String, Owner>,
-    out_dir: HashSet<String>, // OUT_DIR 의 파일을 include! 하지 못한 크레이트(루트 파일)
-    exprs: usize,             // 읽은 파일의 호출 식 수
+    out_dir: HashSet<String>, // crates (root files) that could not include! files from OUT_DIR
+    exprs: usize,             // call expressions in files read
     workspaces: usize,
     crates: usize,
-    std: String, // 표준 라이브러리를 올린 방식
+    std: String, // how the standard library was loaded
 }
 
-// 걷고 있는 나무가 어디서 왔는가. Disk 는 분석기가 읽지 않아 디스크에서 바로 읽은 파일이다.
+// Where the tree being walked came from. Disk is a file the analyzer did not read, read straight from disk.
 #[derive(Clone, Copy)]
 enum Src {
     Db(HirFileId),
     Disk,
 }
 
-// 디스크에서 바로 읽은 파일 하나: 경로, 줄이 시작하는 자리들, 딸린 mod 를 찾을 폴더를 제 폴더로 삼는가(mod.rs, 루트, #[path]).
+// One file read straight from disk: path, line start offsets, whether it uses its own folder to find child mods (mod.rs, root, #[path]).
 struct Here {
     rel: String,
     path: PathBuf,
@@ -227,12 +227,12 @@ struct Walk<'a, 'db> {
     db: &'db RootDatabase,
     vfs: &'a Vfs,
     sema: Semantics<'db, RootDatabase>,
-    live: &'a BTreeMap<String, FileId>, // 이 워크스페이스에서 모듈 나무에 든 파일
+    live: &'a BTreeMap<String, FileId>, // files in the module tree of this workspace
     cfg: &'db CfgOptions,
     owner: Owner,
     here: Here,
-    pred: u32,          // 지금 걷는 곳을 끈 cfg 조건
-    guess: Option<u32>, // 매크로 인자의 토큰에서 자리를 어림하는 중이면 그 매크로 호출의 `!` 자리
+    pred: u32,          // cfg condition that disabled where we are walking
+    guess: Option<u32>, // while estimating sites from macro argument tokens, the position of that macro call's `!`
     starts: HashMap<FileId, Vec<u32>>,
 }
 
@@ -244,7 +244,7 @@ fn line_at(starts: &[u32], at: TextSize) -> u32 {
     starts.partition_point(|&start| start <= u32::from(at)) as u32
 }
 
-// 토큰이 매크로 호출의 인자 안에 적혔는가.
+// Whether a token is written inside a macro call's arguments.
 fn in_macro_args(token: &SyntaxToken) -> bool {
     token.parent_ancestors().any(|it| {
         it.kind() == SyntaxKind::TOKEN_TREE && it.parent().is_some_and(|up| up.kind() == SyntaxKind::MACRO_CALL)
@@ -252,8 +252,8 @@ fn in_macro_args(token: &SyntaxToken) -> bool {
 }
 
 impl Truth {
-    // 분석기가 읽은 파일의 저장소 기준 경로. 저장소 밖이면 없다.
-    // 링크된 폴더를 거친 경로는 진짜 파일의 경로로 바꾼다. 디스크의 파일 목록이 진짜 파일만 세기 때문이다.
+    // Repository-relative path of a file the analyzer read. None if outside the repository.
+    // Paths through linked folders become the real file's path, because the on-disk file list counts only real files.
     fn rel(&self, vfs: &Vfs, file: FileId) -> Option<String> {
         let path = vfs.file_path(file).as_path()?.strip_prefix(&self.root)?.as_str();
         for (link, real) in &self.symlinks {
@@ -281,14 +281,14 @@ impl<'db> Walk<'_, 'db> {
         line_at(self.starts.entry(file).or_insert_with(|| line_starts(db.file_text(file).text(db))), at)
     }
 
-    // 토큰이 파일에 적힌 자리. 매크로가 펼친 결과의 토큰은 호출한 쪽이 파일에 적은 것일 때만 자리가 있다.
+    // Where a token is written in the file. Tokens of a macro expansion have a position only if the caller wrote them in the file.
     fn written(&self, file: HirFileId, token: &SyntaxToken) -> Option<(FileId, TextSize)> {
         match file {
             HirFileId::FileId(it) => Some((it.file_id(self.db), token.text_range().start())),
             HirFileId::MacroFile(_) => {
                 let range = InFile::new(file, token.clone()).original_file_range_opt(self.db)?;
                 let id = range.file_id.file_id(self.db);
-                // 내장 매크로가 만든 토큰은 매크로 호출 전체를 제 자리로 갖는다. 글자가 같아야 적힌 토큰이다.
+                // Tokens made by built-in macros take the whole macro call as their range. Only a token with the same text is a written one.
                 let text = self.db.file_text(id).text(self.db);
                 let (start, end) = (usize::from(range.range.start()), usize::from(range.range.end()));
                 (text.get(start..end) == Some(token.text())).then_some((id, range.range.start()))
@@ -296,7 +296,7 @@ impl<'db> Walk<'_, 'db> {
         }
     }
 
-    // 파일에 적힌 그 자리가 매크로 호출의 인자 안인가.
+    // Whether that written position is inside a macro call's arguments.
     fn in_macro(&self, file: HirFileId, token: &SyntaxToken, id: FileId, at: TextSize) -> bool {
         match file {
             HirFileId::FileId(_) => in_macro_args(token),
@@ -307,7 +307,7 @@ impl<'db> Walk<'_, 'db> {
         }
     }
 
-    // 토큰이 적힌 저장소 안 파일과 자리. 파일에 적힌 토큰이 아니거나 저장소 밖이면 없다.
+    // The in-repository file and position where a token is written. None if the token is not written in a file or is outside the repository.
     fn spot(&self, src: Src, token: &SyntaxToken) -> Option<(String, TextSize, Option<FileId>)> {
         match src {
             Src::Disk => Some((self.here.rel.clone(), token.text_range().start(), None)),
@@ -318,7 +318,7 @@ impl<'db> Walk<'_, 'db> {
         }
     }
 
-    // 열쇠가 되는 파일과 줄, 그리고 매크로 호출의 인자 안인지.
+    // The key's file and line, and whether it is inside a macro call's arguments.
     fn place(&mut self, src: Src, token: &SyntaxToken) -> Option<(String, u32, bool)> {
         let (rel, at, id) = self.spot(src, token)?;
         Some(match (src, id) {
@@ -334,7 +334,7 @@ impl<'db> Walk<'_, 'db> {
         let key = (file, line, plain(token.text()), x);
         let fresh = !self.t.sites.contains_key(&key);
         let site = self.t.sites.entry(key).or_default();
-        // 펼친 결과나 문법 나무에서 한 번이라도 본 자리는 어림이 아니다.
+        // A site seen even once in an expansion or syntax tree is not an estimate.
         if guess.is_none() || fresh {
             site.guess = guess;
         }
@@ -355,7 +355,7 @@ impl<'db> Walk<'_, 'db> {
         }
     }
 
-    // 가져오기 한 줄. target 의 바깥 None 은 풀지 못한 것, 안쪽이 비었으면 저장소 밖이다.
+    // One import line. Outer None for target means unresolved; inner empty means outside the repository.
     fn link(&mut self, src: Src, token: &SyntaxToken, spec: String, target: Option<BTreeSet<String>>, off: bool) {
         let Some((file, _, in_macro)) = self.place(src, token) else { return };
         let link = self.t.links.entry((file, spec)).or_default();
@@ -372,9 +372,9 @@ impl<'db> Walk<'_, 'db> {
         }
     }
 
-    // 노드에 붙은 cfg 가운데 지금 설정에서 거짓인 조건. 없으면 켜진 노드다.
+    // The cfg condition attached to a node that is false in the current config. None means the node is enabled.
     fn cfg_off(&self, node: &SyntaxNode) -> Option<String> {
-        // ponytail: cfg_attr 로 감싼 cfg 는 보지 않는다. 그런 항목이 측정에 걸리면 cfg_attr 를 먼저 푼다.
+        // ponytail: cfg wrapped in cfg_attr is not looked at. If such items show up in measurements, resolve cfg_attr first.
         node.children().filter_map(ast::Attr::cast).find_map(|attr| match attr.meta()? {
             ast::Meta::CfgMeta(meta) => {
                 let predicate = meta.cfg_predicate()?;
@@ -385,7 +385,7 @@ impl<'db> Walk<'_, 'db> {
         })
     }
 
-    // 지금부터 걷는 곳을 끈 조건을 기억한다.
+    // Remember the condition that disabled where we walk from here on.
     fn blame(&mut self, pred: String) {
         let known = self.t.preds.iter().position(|it| *it == pred);
         self.pred = known.unwrap_or_else(|| {
@@ -400,7 +400,7 @@ impl<'db> Walk<'_, 'db> {
             if !off && let Some(pred) = self.cfg_off(&child) {
                 off = true;
                 self.blame(pred);
-                // 꺼진 항목을 자리마다 센다. 설정을 여럿 분석하면 모든 설정에서 꺼진 항목만 파일 목록의 off 에 든다.
+                // Count disabled items per position. When several configs are analyzed, only items disabled in every config go into the file list's off.
                 if let Some((file, at, _)) = child.last_token().and_then(|it| self.spot(src, &it)) {
                     *self.t.off.entry((file, at.into())).or_default() += 1;
                 }
@@ -422,7 +422,7 @@ impl<'db> Walk<'_, 'db> {
                 SyntaxKind::MODULE => self.module(src, ast::Module::cast(child.clone()).unwrap(), off),
                 _ => {}
             }
-            // 속성 매크로가 붙은 항목은 분석기가 펼친 결과 쪽에서 읽는다. 내장 속성(#[test])이 그렇다.
+            // Items with attribute macros are read from the analyzer's expansion. Built-in attributes (#[test]) work that way.
             if !off
                 && let Some(item) = ast::Item::cast(child.clone())
                 && let Some(expanded) = self.sema.expand_attr_macro(&item)
@@ -452,7 +452,7 @@ impl<'db> Walk<'_, 'db> {
             let found = match walk.sema.resolve_path(&path) {
                 Some(PathResolution::Def(def)) => walk.decl(def),
                 Some(PathResolution::Local(local)) => walk.local(local),
-                // Self(..) 의 경로는 impl 을 가리킨다. 부르는 식의 타입이 어느 생성자인지 알려 준다.
+                // The path of Self(..) points at the impl. The callee's type tells which constructor it is.
                 Some(PathResolution::SelfType(_)) => match walk.sema.resolve_expr_as_callable(&callee).map(|it| it.kind()) {
                     Some(CallableKind::TupleStruct(it)) => walk.decl(ModuleDef::Adt(Adt::Struct(it))),
                     Some(CallableKind::TupleEnumVariant(it)) => walk.decl(ModuleDef::EnumVariant(it)),
@@ -482,13 +482,13 @@ impl<'db> Walk<'_, 'db> {
         });
     }
 
-    // 풀지 못한 까닭이 절차 매크로를 돌리지 않아서인가: 받는 쪽(또는 경로 앞쪽) 타입이나 둘러싼 항목에 절차 매크로가 붙었는지 본다.
+    // Whether the reason for not resolving is unrun procedural macros: checks whether the receiver (or path prefix) type or the enclosing item has a procedural macro.
     fn why(&self, node: &SyntaxNode, adt: Option<Adt>) -> Cause {
         let derived = adt.and_then(|it| self.sema.source(it)).is_some_and(|it| self.proc_attr(it.value.syntax()));
         if derived || node.ancestors().any(|it| self.proc_attr(&it)) { Cause::ProcMacro } else { Cause::Other }
     }
 
-    // 경로를 풀지 못한 까닭. 경로 앞쪽이 타입이면 그 타입을 본다.
+    // Reason a path was not resolved. If the path prefix is a type, look at that type.
     fn path_why(&self, path: &ast::Path) -> Cause {
         let adt = path.qualifier().and_then(|it| match self.sema.resolve_path(&it)? {
             PathResolution::Def(ModuleDef::Adt(it)) => Some(it),
@@ -498,7 +498,7 @@ impl<'db> Walk<'_, 'db> {
         self.why(path.syntax(), adt)
     }
 
-    // 메서드 호출을 풀지 못한 까닭. 받는 쪽 타입을 알면 그 타입을 보고, 모르면 받는 쪽 식을 거슬러 올라간다.
+    // Reason a method call was not resolved. If the receiver type is known, look at it; otherwise trace the receiver expression back.
     fn method_why(&self, call: &ast::MethodCallExpr, depth: u32) -> Cause {
         let receiver = call.receiver();
         let known = receiver.as_ref().and_then(|it| self.sema.type_of_expr(it));
@@ -508,8 +508,8 @@ impl<'db> Walk<'_, 'db> {
         }
     }
 
-    // 식의 타입을 모르게 만든 맨 앞의 호출이 풀리지 않은 까닭. 메서드 사슬, 필드, 지역 변수에 값을 댄 식을 거슬러 올라간다.
-    // 앞의 호출을 풀지 못해 뒤따라 풀리지 않은 자리를 앞의 호출과 같은 까닭으로 세려는 것이다.
+    // Reason the first call that made an expression's type unknown was not resolved. Traces back through method chains, fields, and expressions that gave a local variable its value.
+    // So that sites left unresolved because an earlier call was unresolved are counted with that earlier call's reason.
     fn trace(&self, expr: &ast::Expr, depth: u32) -> Option<Cause> {
         if depth == 0 {
             return None;
@@ -529,7 +529,7 @@ impl<'db> Walk<'_, 'db> {
                 let PathResolution::Local(local) = self.sema.resolve_path(&it.path()?)? else { return None };
                 let found = local.primary_source(self.db).source;
                 let Either::Left(pattern) = found.value else { return None };
-                // 이 Semantics 가 아는 나무에서 같은 무늬를 다시 찾는다. 다른 나무의 노드로는 물을 수 없다.
+                // Find the same pattern again in a tree this Semantics knows. Nodes of another tree cannot be queried.
                 let root = self.sema.parse_or_expand(found.file_id);
                 let pattern = root.covering_element(pattern.syntax().text_range());
                 up(pattern.ancestors().find_map(given).flatten())
@@ -551,7 +551,7 @@ impl<'db> Walk<'_, 'db> {
         }
     }
 
-    // 노드에 붙은 속성 가운데 절차 매크로(펼치지 못한 derive, 속성 매크로)가 있는가.
+    // Whether a node's attributes include a procedural macro (an unexpanded derive or an attribute macro).
     fn proc_attr(&self, node: &SyntaxNode) -> bool {
         let is_proc = |path: Option<ast::Path>| {
             matches!(
@@ -585,7 +585,7 @@ impl<'db> Walk<'_, 'db> {
         if let Some((id, expanded)) = &expanded {
             let file = HirFileId::from(*id);
             self.walk(Src::Db(file), &expanded.value, false);
-            // include! 로 끌어온 파일은 이 크레이트가 읽은 파일이다.
+            // A file pulled in with include! is a file this crate read.
             if name == "include"
                 && let Some(token) = expanded.value.first_token()
                 && let Some(rel) = self.written(file, &token).and_then(|(id, _)| self.rel(id))
@@ -607,9 +607,9 @@ impl<'db> Walk<'_, 'db> {
         }
     }
 
-    // 펼치지 못한 매크로의 인자: 이름 뒤에 소괄호 묶음이 오면 풀지 못한 자리로 적는다(계약 4).
+    // Arguments of an unexpanded macro: a name followed by a parenthesized group is recorded as an unresolved site (contract 4).
     fn tokens(&mut self, src: Src, tree: &SyntaxNode, cause: Cause) {
-        let mut before = [SyntaxKind::EOF; 2]; // 앞의 뜻있는 토큰 둘
+        let mut before = [SyntaxKind::EOF; 2]; // the two previous meaningful tokens
         let mut name: Option<(SyntaxToken, [SyntaxKind; 2])> = None;
         for element in tree.children_with_tokens() {
             match element {
@@ -650,7 +650,7 @@ impl<'db> Walk<'_, 'db> {
             }
             return;
         }
-        // 잎의 자리는 `*` 나 마지막 이름이다. 풀 경로는 제 경로고, {self} 와 경로 없는 `*` 는 감싼 쪽의 경로다.
+        // The leaf's position is the `*` or the last name. Its full path is its own path; {self} and a pathless `*` take the enclosing path.
         let star = tree.star_token();
         let last = || tree.path()?.segment()?.name_ref()?.syntax().first_token();
         let Some(token) = star.clone().or_else(last) else { return };
@@ -661,7 +661,7 @@ impl<'db> Walk<'_, 'db> {
         self.link(src, &token, spec, target, off);
     }
 
-    // use 의 경로가 가리킨 선언들의 파일. 어느 이름 공간에서도 풀리지 않았으면 None 이다.
+    // Files of the declarations a use path points at. None if unresolved in every namespace.
     fn targets(&mut self, found: hir::PathResolutionPerNs<'db>) -> Option<BTreeSet<String>> {
         let db = self.db;
         let mut files = BTreeSet::new();
@@ -692,9 +692,9 @@ impl<'db> Walk<'_, 'db> {
         let spec = format!("mod {}", plain(name.text()));
         if off {
             self.link(src, &token, spec, None, true);
-            // 꺼진 mod 가 가리키는 파일은 분석기가 읽지 않는다. 지금 걷는 파일에 적힌 mod 면 그 파일을 디스크에서 찾아 걷는다.
-            // ponytail: 매크로 인자 안에 적힌 mod 는 그 매크로 호출을 감싼 `mod a { .. }` 를 경로에 넣지 않는다.
-            // 그런 꼴이 측정에 걸리면 적힌 자리에서 감싼 mod 를 찾는다.
+            // The analyzer does not read files pointed at by disabled mods. If the mod is written in the file being walked, find that file on disk and walk it.
+            // ponytail: a mod written inside macro arguments does not add the `mod a { .. }` enclosing that macro call to its path.
+            // If that shape shows up in measurements, find the enclosing mod from the written position.
             if self.spot(src, &token).is_some_and(|it| it.0 == self.here.rel) {
                 self.off_module(&module, &plain(name.text()));
             }
@@ -706,7 +706,7 @@ impl<'db> Walk<'_, 'db> {
         self.link(src, &token, spec, target, false);
     }
 
-    // cfg 로 꺼진 `mod 이름;` 이 가리키는 파일을 찾아 문법만으로 걷는다. 그 안의 호출은 모두 u="cfg" 다.
+    // Find the file a cfg-disabled `mod name;` points at and walk it by syntax only. Every call in it has u="cfg".
     fn off_module(&mut self, module: &ast::Module, name: &str) {
         let dir = self.here.path.parent().unwrap().to_path_buf();
         let mut base = if self.here.mod_rs { dir.clone() } else { dir.join(self.here.path.file_stem().unwrap()) };
@@ -726,7 +726,7 @@ impl<'db> Walk<'_, 'db> {
             Some(moved) => vec![base.join(moved)],
             None => vec![base.join(format!("{name}.rs")), base.join(name).join("mod.rs")],
         };
-        // 링크된 폴더를 거쳐 찾았으면 진짜 파일의 경로로 바꾼다.
+        // If found through a linked folder, use the real file's path.
         let Some(path) = candidates.into_iter().find_map(|it| std::fs::canonicalize(it).ok().filter(|it| it.is_file())) else {
             return;
         };
@@ -745,7 +745,7 @@ impl<'db> Walk<'_, 'db> {
         self.here = back;
     }
 
-    // 선언 하나. 바깥 None 은 선언으로 적을 수 없는 것이고 안쪽 None 은 저장소 밖이다.
+    // One declaration. Outer None means it cannot be written as a declaration; inner None means outside the repository.
     fn decl(&mut self, def: ModuleDef) -> Option<Option<Decl>> {
         let db = self.db;
         match def {
@@ -760,7 +760,7 @@ impl<'db> Walk<'_, 'db> {
                 let (range, node) = found.value;
                 match node {
                     Some(node) => self.named(InFile::new(found.file_id, node), kind, true, 0),
-                    // 내장 derive 가 만든 메서드는 소스가 없다. 분석기는 그 derive 속성의 자리를 준다.
+                    // Methods generated by built-in derives have no source. The analyzer gives the position of the derive attribute.
                     None => {
                         let range = InFile::new(found.file_id, range).original_node_file_range_rooted(db);
                         let id = range.file_id.file_id(db);
@@ -795,7 +795,7 @@ impl<'db> Walk<'_, 'db> {
         self.item(found.file_id, found.value.syntax(), name, kind, defines, top)
     }
 
-    // const 와 static: 클로저를 바로 담았을 때만 정의고, 모듈 맨 바깥에 있으면 맨 바깥의 값이다.
+    // const and static: a definition only when holding a closure directly, and a module-level value when at module level.
     fn value<N: AstNode + HasName>(&mut self, found: InFile<N>, kind: &str) -> Option<Option<Decl>> {
         let node = found.value.syntax();
         let defines = matches!(node.children().find_map(ast::Expr::cast), Some(ast::Expr::ClosureExpr(_)));
@@ -825,11 +825,11 @@ impl<'db> Walk<'_, 'db> {
         top: u8,
     ) -> Option<Option<Decl>> {
         let db = self.db;
-        // 매크로 호출을 거슬러 올라간 끝이 저장소 밖 파일이면 저장소 밖 선언이다.
+        // If tracing a macro call back ends in a file outside the repository, the declaration is outside the repository.
         if self.rel(file.original_file(db).file_id(db)).is_none() {
             return Some(None);
         }
-        // 문서 주석은 이 분석기에서 주석 토큰이 아니라 속성과 나란한 노드(DOC_COMMENT)다.
+        // In this analyzer doc comments are not comment tokens but nodes alongside attributes (DOC_COMMENT).
         let skipped = |kind: SyntaxKind| {
             matches!(kind, SyntaxKind::ATTR | SyntaxKind::DOC_COMMENT | SyntaxKind::COMMENT | SyntaxKind::WHITESPACE)
         };
@@ -855,8 +855,8 @@ impl<'db> Walk<'_, 'db> {
     }
 }
 
-// 무늬를 감싼 노드가 그 무늬에 값을 대는 것이면 그 식: let 의 초기값, if let 과 match 가 보는 식, for 가 도는 식,
-// 클로저의 매개변수면 그 클로저를 받은 메서드 호출의 받는 쪽. 바깥 None 은 더 올라가 보라는 뜻이다.
+// If the node around a pattern gives that pattern its value, that expression: the initializer of let, the scrutinee of if let and match, the iterable of for,
+// and for closure parameters, the receiver of the method call that took the closure. Outer None means keep going up.
 fn given(node: SyntaxNode) -> Option<Option<ast::Expr>> {
     let fed = |it: ast::Param| {
         let closure = it.syntax().parent()?.parent().and_then(ast::ClosureExpr::cast)?;
@@ -887,7 +887,7 @@ fn target_kind(kind: TargetKind) -> &'static str {
     }
 }
 
-// Cargo.toml 하나의 워크스페이스를 올려 저장소 안 크레이트의 파일을 걷는다.
+// Loads the workspace of one Cargo.toml and walks the files of in-repository crates.
 fn workspace(t: &mut Truth, dir: &str, manifest: &Path, sysroot: &AbsPathBuf, config: &Config) -> Result<(), String> {
     let cargo_config = CargoConfig {
         target: config.target.clone(),
@@ -907,7 +907,7 @@ fn workspace(t: &mut Truth, dir: &str, manifest: &Path, sysroot: &AbsPathBuf, co
         set_test: config.test,
         ..CargoConfig::default()
     };
-    // 빌드 스크립트를 돌리지 않고(load_out_dirs_from_check) 절차 매크로 서버를 띄우지 않는다.
+    // Build scripts are not run (load_out_dirs_from_check) and no procedural macro server is started.
     let load_config = LoadCargoConfig {
         load_out_dirs_from_check: false,
         with_proc_macro_server: ProcMacroServerChoice::None,
@@ -919,19 +919,19 @@ fn workspace(t: &mut Truth, dir: &str, manifest: &Path, sysroot: &AbsPathBuf, co
     let loaded = manifest.and_then(|it| ProjectWorkspace::load(it, &cargo_config, &|_| ()));
     let loaded = loaded.map_err(|it| it.root_cause().to_string())?;
     let ProjectWorkspaceKind::Cargo { cargo, error, .. } = &loaded.kind else {
-        return Err("cargo 워크스페이스가 아니다".to_owned());
+        return Err("not a cargo workspace".to_owned());
     };
-    // 의존 크레이트를 받지 못했으면 분석기는 워크스페이스의 패키지만으로 올린다. 그 답은 풀지 못한 자리가 많으니 요약에 적는다.
+    // If dependency crates could not be fetched, the analyzer loads only the workspace's packages. That answer has many unresolved sites, so it goes in the summary.
     if let Some(error) = error {
         t.bare.insert(dir.to_owned(), format!("{error:#}").lines().next().unwrap_or_default().to_owned());
     }
     if loaded.sysroot.is_rust_lib_src_empty() {
-        return Err(format!("표준 라이브러리 소스를 올리지 못했다: {sysroot}"));
+        return Err(format!("could not load the standard library source: {sysroot}"));
     }
-    // cargo metadata 로 올리지 못하면 분석기는 폴더 구조만 보고 올린다. 그때는 표준 라이브러리의 의존 관계가 어림이다.
+    // If cargo metadata cannot load it, the analyzer loads by folder structure only. Then the standard library's dependencies are estimates.
     t.std = match loaded.sysroot.metadata_error() {
-        Some(error) => format!("폴더 구조로 올림({})", error.lines().next().unwrap_or_default()),
-        None => format!("패키지 {}개", loaded.sysroot.num_packages()),
+        Some(error) => format!("loaded by folder structure ({})", error.lines().next().unwrap_or_default()),
+        None => format!("{} packages", loaded.sysroot.num_packages()),
     };
     let mut targets = HashMap::new();
     for package in cargo.packages() {
@@ -963,11 +963,11 @@ fn analyse(t: &mut Truth, db: &RootDatabase, vfs: &Vfs, targets: &HashMap<AbsPat
         }
     }
     for (rel_path, &file) in &live {
-        // 한 설정 안에서는 파일을 한 번만 걷는다. 먼저 올린 워크스페이스가 걷는다.
+        // Within one config each file is walked once, by the workspace loaded first.
         if !t.seen.insert(rel_path.clone()) {
             continue;
         }
-        // 파일마다 새로 만든다. 펼친 나무들을 붙들고 있어서 오래 두면 메모리가 는다.
+        // Made fresh per file. It holds on to expanded trees, so keeping it long grows memory.
         let sema = Semantics::new(db);
         let Some(module) = sema.file_to_module_def(file) else { continue };
         let krate = module.krate(db);
@@ -988,13 +988,13 @@ fn analyse(t: &mut Truth, db: &RootDatabase, vfs: &Vfs, targets: &HashMap<AbsPat
         let seat = owner.clone();
         let starts = HashMap::new();
         let mut walk = Walk { t: &mut *t, db, vfs, sema, live: &live, cfg, owner: seat, here, pred: 0, guess: None, starts };
-        // 파일 맨 위의 #![cfg(..)] 가 거짓이면 파일 전체가 꺼진 것이다.
+        // If #![cfg(..)] at the top of the file is false, the whole file is disabled.
         let off = walk.cfg_off(tree.syntax());
         if let Some(pred) = &off {
             walk.blame(pred.clone());
         }
         walk.walk(Src::Db(edition_file.into()), tree.syntax(), off.is_some());
-        // 한 설정에서라도 켜진 채로 읽었으면 읽은 파일이다.
+        // A file read enabled in at least one config is a read file.
         match t.owners.get_mut(rel_path) {
             Some(old) if old.why.is_empty() => old.walked += off.is_none() as u32,
             _ if off.is_none() => {
@@ -1009,8 +1009,8 @@ fn analyse(t: &mut Truth, db: &RootDatabase, vfs: &Vfs, targets: &HashMap<AbsPat
     }
 }
 
-// 저장소의 .rs 파일과 Cargo.toml 을 찾는다. 점으로 시작하는 폴더에는 들어가지 않는다.
-// 링크는 따라가지 않고 어디를 가리키는지만 적어 둔다. 링크 너머의 파일은 진짜 자리에서 한 번만 센다.
+// Finds the repository's .rs files and Cargo.toml files. Folders starting with a dot are not entered.
+// Links are not followed; only where they point is noted. Files behind a link are counted once at their real place.
 fn list(dir: &Path, root: &Path, t: &mut Truth, manifests: &mut Vec<String>) -> std::io::Result<()> {
     let mut entries = std::fs::read_dir(dir)?.collect::<Result<Vec<_>, _>>()?;
     entries.sort_by_key(|it| it.file_name());
@@ -1081,10 +1081,10 @@ fn run(repo: &str, prefix: &str, sysroot: &str, configs: &str) -> Result<(), Str
     let mut manifests = Vec::new();
     list(&root, &root, &mut t, &mut manifests).map_err(io)?;
     t.disk.sort();
-    // 얕은 폴더의 Cargo.toml 부터 올린다. 워크스페이스의 루트가 구성원보다 먼저 온다.
+    // Load Cargo.toml files in shallow folders first, so a workspace root comes before its members.
     manifests.sort_by_key(|it| (it.matches('/').count(), it.clone()));
     t.manifests = manifests.iter().map(|it| folder(it).to_owned()).collect();
-    // 설정마다 같은 워크스페이스들을 다시 올려 답을 합친다. 올릴 Cargo.toml 은 첫 설정에서 정한다.
+    // Load the same workspaces again for each config and merge the answers. The Cargo.toml files to load are decided in the first config.
     let mut roots = Vec::new();
     let mut progress = Vec::new();
     for (round, config) in configs.iter().enumerate() {
@@ -1105,7 +1105,7 @@ fn run(repo: &str, prefix: &str, sysroot: &str, configs: &str) -> Result<(), Str
         progress.push(t.sites.values().filter(|it| it.resolved).count());
     }
 
-    // 까닭이 남지 않은 자리 가운데 OUT_DIR 의 파일을 include! 하지 못한 크레이트의 것은 빌드 스크립트 탓으로 적는다.
+    // Sites left without a reason in crates that could not include! files from OUT_DIR are attributed to build scripts.
     let built = |owners: &BTreeMap<String, Owner>, file: &str, cause: &mut Option<Cause>| {
         if *cause == Some(Cause::Other) && owners.get(file).is_some_and(|it| t.out_dir.contains(&it.root)) {
             *cause = Some(Cause::BuildScript);
@@ -1115,7 +1115,7 @@ fn run(repo: &str, prefix: &str, sysroot: &str, configs: &str) -> Result<(), Str
     let mut preds = vec![0usize; t.preds.len()];
     let mut rows = String::new();
     for ((file, line, name, x), site) in &mut t.sites {
-        // 토큰으로 어림한 자리는 그 매크로를 다른 설정에서 펼쳤으면 버린다. 펼친 결과에 없던 자리다(계약 4).
+        // Sites estimated from tokens are dropped if another config expanded that macro. They were not in the expansion (contract 4).
         if site.guess.is_some_and(|at| t.expanded.contains(&(file.clone(), at))) {
             continue;
         }
@@ -1146,7 +1146,7 @@ fn run(repo: &str, prefix: &str, sysroot: &str, configs: &str) -> Result<(), Str
     }
     std::fs::write(format!("{prefix}.truth.jsonl"), rows).map_err(io)?;
 
-    // 파일이 속한 패키지 폴더: 가장 가까운 Cargo.toml 의 폴더.
+    // The package folder a file belongs to: the folder of the nearest Cargo.toml.
     let project = |file: &str| {
         let mut dir = folder(file);
         loop {
@@ -1181,7 +1181,7 @@ fn run(repo: &str, prefix: &str, sysroot: &str, configs: &str) -> Result<(), Str
     }
     std::fs::write(format!("{prefix}.imports.jsonl"), rows).map_err(io)?;
 
-    // 파일마다, 그 파일을 켜진 채로 읽은 모든 설정에서 꺼져 있던 항목의 수.
+    // Per file, the number of items disabled in every config that read that file enabled.
     let mut dead = HashMap::<&str, u32>::new();
     for ((file, _), times) in &t.off {
         if t.owners.get(file).is_some_and(|it| it.walked > 0 && *times >= it.walked) {
@@ -1212,21 +1212,21 @@ fn run(repo: &str, prefix: &str, sysroot: &str, configs: &str) -> Result<(), Str
             .unwrap();
     }
     std::fs::write(format!("{prefix}.files.jsonl"), rows).map_err(io)?;
-    // 읽은 파일은 모두 디스크의 파일 목록에 있어야 한다. 없으면 파일을 찾는 규칙이 분석기와 어긋난 것이다.
+    // Every file read must be in the on-disk file list. Otherwise the file-finding rule disagrees with the analyzer.
     if let Some(file) = t.owners.keys().find(|it| t.disk.binary_search(it).is_err()) {
-        return Err(format!("읽은 파일이 디스크의 파일 목록에 없다: {file}"));
+        return Err(format!("a file read is not in the on-disk file list: {file}"));
     }
 
-    // 이 프로세스가 가장 많이 쓴 메모리. macOS 는 바이트로, 리눅스는 KB 로 준다. cargo 가 쓴 것은 들지 않는다.
+    // Peak memory of this process. macOS reports bytes, Linux KB. What cargo used is not included.
     let mut usage = unsafe { std::mem::zeroed::<libc::rusage>() };
     unsafe { libc::getrusage(libc::RUSAGE_SELF, &mut usage) };
     let peak = usage.ru_maxrss / if cfg!(target_os = "macos") { 1024 * 1024 } else { 1024 };
     let name = Path::new(prefix).file_name().map(|it| it.to_string_lossy().into_owned()).unwrap_or_default();
-    // 분석기의 판은 이 도구를 지은 Cargo.lock 에서 읽는다.
+    // The analyzer version is read from the Cargo.lock this tool was built with.
     let pinned = include_str!("Cargo.lock").split("name = \"ra_ap_hir\"\nversion = \"").nth(1);
     let analyzer = pinned.and_then(|it| it.split('"').next()).unwrap_or("?");
     eprintln!(
-        "{name}: 워크스페이스 {}개, 크레이트 {}개, 디스크의 파일 {}개, 읽은 파일 {read}개, 호출 식 {}개, 호출하는 곳 {}개(저장소 안 {inside}, 저장소 밖 {outside}, 풀지 못함 {}), 가져오기 {}건(저장소 안 {linked}, 풀지 못함 {unlinked}) (ra_ap {}, 설정 {}, debug_assertions 켬, 표준 라이브러리 {}, 메모리 최고 {peak}MB)",
+        "{name}: {} workspaces, {} crates, {} files on disk, {read} files read, {} call expressions, {} call sites ({inside} in repository, {outside} outside, {} unresolved), {} imports ({linked} in repository, {unlinked} unresolved) (ra_ap {}, configs {}, debug_assertions on, standard library {}, peak memory {peak}MB)",
         t.workspaces,
         t.crates,
         t.disk.len(),
@@ -1238,27 +1238,27 @@ fn run(repo: &str, prefix: &str, sysroot: &str, configs: &str) -> Result<(), Str
         configs.iter().map(|it| it.name.as_str()).collect::<Vec<_>>().join(" "),
         t.std,
     );
-    // 설정을 여럿 분석했으면 설정을 하나씩 더할 때마다 풀린 자리가 얼마나 늘었는지 적는다.
+    // When several configs were analyzed, show how many more sites resolved as each config was added.
     for (config, resolved) in configs.iter().zip(&progress).filter(|_| configs.len() > 1) {
-        eprintln!("  설정 {} 까지: 풀린 자리 {resolved}개", config.name);
+        eprintln!("  up to config {}: {resolved} sites resolved", config.name);
     }
     for (cause, count) in &unresolved {
-        eprintln!("  풀지 못한 자리 {cause}: {count}개");
+        eprintln!("  unresolved sites {cause}: {count}");
     }
-    // cfg 로 꺼진 자리를 가장 많이 끈 조건 다섯. 어느 설정을 더 분석하면 되는지 알려 준다.
+    // The five conditions that disabled the most sites via cfg. Shows which config to analyze next.
     let mut worst: Vec<_> = preds.iter().zip(&t.preds).filter(|(count, _)| **count > 0).collect();
     worst.sort_by(|a, b| b.0.cmp(a.0).then(a.1.cmp(b.1)));
     for (count, pred) in worst.iter().take(5) {
-        eprintln!("    cfg({pred}): {count}개");
+        eprintln!("    cfg({pred}): {count}");
     }
     for (why, count) in &skipped {
-        eprintln!("  읽지 않은 파일 {why}: {count}개");
+        eprintln!("  unread files {why}: {count}");
     }
     for (dir, error) in &t.failed {
-        eprintln!("  워크스페이스 {dir} 를 올리지 못함: {error}");
+        eprintln!("  could not load workspace {dir}: {error}");
     }
     for (dir, error) in &t.bare {
-        eprintln!("  워크스페이스 {dir} 를 의존 크레이트 없이 올림: {error}");
+        eprintln!("  loaded workspace {dir} without dependency crates: {error}");
     }
     Ok(())
 }
@@ -1266,10 +1266,10 @@ fn run(repo: &str, prefix: &str, sysroot: &str, configs: &str) -> Result<(), Str
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     if args.len() != 5 {
-        eprintln!("사용: truth-rust <저장소 폴더> <결과 앞머리> <sysroot 폴더> <설정들>");
+        eprintln!("usage: truth-rust <repository folder> <output prefix> <sysroot folder> <configs>");
         std::process::exit(2);
     }
-    // 분석기는 깊게 되부른다. 넉넉한 스택에서 돌린다.
+    // The analyzer recurses deeply. Run it on a large stack.
     let work = std::thread::Builder::new().stack_size(1 << 30).spawn(move || run(&args[1], &args[2], &args[3], &args[4]));
     if let Err(error) = work.unwrap().join().unwrap() {
         eprintln!("{error}");

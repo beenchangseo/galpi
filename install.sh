@@ -3,7 +3,7 @@
 # puts it in a directory under $HOME, then runs `galpi install` to register it with
 # the coding agents found on this machine.
 #
-#   curl -fsSL https://raw.githubusercontent.com/OWNER/galpi/main/install.sh | sh
+#   curl -fsSL https://raw.githubusercontent.com/beenchangseo/galpi/main/install.sh | sh
 #
 # Environment:
 #   GALPI_VERSION   release tag to install (default: the latest release)
@@ -13,8 +13,7 @@
 # Needs curl or wget, tar, and shasum or sha256sum. Never uses sudo. macOS and Linux only.
 set -eu
 
-# The maintainer sets this once before publishing.
-REPO="OWNER/galpi"
+REPO="beenchangseo/galpi"
 
 fail() {
     echo "galpi: $*" >&2

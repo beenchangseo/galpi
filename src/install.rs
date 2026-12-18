@@ -1,6 +1,6 @@
-//! 설치기. 에이전트 설정 파일에 서버 하나를 등록하고, 써 넣은 명령으로 서버를 띄워 첫 질의까지 해 본다.
+//! The installer. Registers one server in each agent's config file, then starts the server with the written command and runs a first query.
 //!
-//! `docs/design.md` 7절과 8절이다. 에이전트마다 따로 처리하고, 설정 파일에서는 우리 등록 하나만 바꾼다.
+//! Each agent is handled separately, so one agent's failure does not undo another's result. In a config file only our own entry is changed.
 use std::{
     ffi::OsString,
     fs,
@@ -18,32 +18,32 @@ use toml_edit::{Array, DocumentMut, Item, Table, TableLike};
 
 use crate::index::{Error, Index, Scan, default_db};
 
-/// 에이전트에 등록하는 서버 이름. 구역 표시를 따로 두지 않는다. 이 이름의 등록 하나가 우리 구역이다.
+/// The server name registered with agents. There is no separate region marker: the one entry under this name is our region.
 const NAME: &str = env!("CARGO_PKG_NAME");
 const ARGS: [&str; 1] = ["serve"];
-/// 자체 점검이 부르는 질의 도구. 서버가 내놓는 이름과 같아야 한다.
+/// The query tool the self-check calls. Must match the name the server exposes.
 const TOOL: &str = "find_symbol";
-/// 설정 파일이 쓰는 사이에 바뀌면 새 내용에서 다시 시작하는 횟수.
+/// How many times to start over from the new content if the config file changes while we write.
 const TRIES: usize = 5;
-/// 자체 점검이 답 하나를 기다리는 한도. `초안` 이다.
+/// How long the self-check waits for one answer. `draft` value.
 const WAIT: Duration = Duration::from_secs(30);
 
-/// 설정 파일의 꼴과, 그 안에서 서버 등록이 모인 자리.
+/// The config file's format and the place inside it where server entries are collected.
 pub enum Format {
-    /// `servers` 는 서버 묶음 객체까지의 키다. `typed` 면 등록에 `"type": "stdio"` 를 적는다.
+    /// `servers` is the key path to the server-map object. If `typed`, the entry gets `"type": "stdio"`.
     Json { servers: &'static [&'static str], typed: bool },
-    /// `servers` 는 서버 묶음 테이블까지의 키다.
+    /// `servers` is the key path to the server-map table.
     Toml { servers: &'static [&'static str] },
 }
 
-/// 지원하는 에이전트 하나. 에이전트를 늘리는 일은 `AGENTS` 에 줄을 더하는 것이다.
+/// One supported agent. Supporting another agent means adding a row to `AGENTS`.
 pub struct Agent {
     pub name: &'static str,
-    /// 홈 아래의 설정 파일.
+    /// The config file under the home folder.
     file: &'static str,
-    /// 홈 아래의 이 폴더가 있으면 이 에이전트를 쓰는 것으로 본다.
+    /// If this folder exists under home, the agent is considered in use.
     marker: &'static str,
-    /// 에이전트가 설정 자리를 옮길 때 읽는 환경 변수와, 그 폴더 아래의 설정 파일.
+    /// The environment variable the agent reads when its config location moves, and the config file under that folder.
     moved: Option<(&'static str, &'static str)>,
     pub format: Format,
 }
@@ -63,7 +63,7 @@ pub const AGENTS: &[Agent] = &[
         moved: Some(("CODEX_HOME", "config.toml")),
         format: Format::Toml { servers: &["mcp_servers"] },
     },
-    // 아래 둘은 공개 문서의 형식대로 설정 파일 시험만 했다. 실제 에이전트가 이 등록으로 서버를 띄우는지는 `미확인` 이다.
+    // The two below were only tested on config files in their documented format. Whether the real agent starts the server from this entry is `unverified`.
     Agent { name: "cursor", file: ".cursor/mcp.json", marker: ".cursor", moved: None, format: Format::Json { servers: &["mcpServers"], typed: true } },
     Agent {
         name: "gemini",
@@ -75,7 +75,7 @@ pub const AGENTS: &[Agent] = &[
 ];
 
 impl Agent {
-    /// 설정 파일의 자리와, 있으면 이 에이전트를 쓰는 것으로 볼 폴더.
+    /// The config file's location and, if present, the folder that marks the agent as in use.
     fn place(&self, home: &Path, var: &dyn Fn(&str) -> Option<OsString>) -> (PathBuf, PathBuf) {
         let moved = self.moved.and_then(|(name, file)| Some(PathBuf::from(var(name).filter(|dir| !dir.is_empty())?).join(file)));
         match moved {
@@ -84,14 +84,14 @@ impl Agent {
         }
     }
 
-    /// 설정 파일의 자리. `var` 는 환경 변수를 읽는다.
+    /// The config file's location. `var` reads an environment variable.
     pub fn config(&self, home: &Path, var: &dyn Fn(&str) -> Option<OsString>) -> PathBuf {
         self.place(home, var).0
     }
 }
 
 impl Format {
-    /// 우리 등록만 넣거나(`command` 가 있을 때) 뺀 새 내용. 바꿀 것이 없으면 None 이다.
+    /// New content with only our entry added (when `command` is set) or removed. None if nothing changes.
     fn edit(&self, text: &str, command: Option<&str>) -> Result<Option<String>, String> {
         match self {
             Format::Json { servers, typed } => {
@@ -105,7 +105,7 @@ impl Format {
         }
     }
 
-    /// 설정에 적힌 우리 등록의 실행 명령과 인자.
+    /// The command and arguments of our entry as written in the config.
     fn registered(&self, text: &str) -> Option<(String, Vec<String>)> {
         let strings = |args: Vec<Option<&str>>| args.into_iter().map(|arg| arg.map(str::to_string)).collect::<Option<Vec<String>>>();
         match self {
@@ -123,7 +123,7 @@ impl Format {
     }
 }
 
-/// JSON 객체의 멤버 하나. 자리는 글 안의 바이트 자리다.
+/// One member of a JSON object. Positions are byte offsets into the text.
 struct Member {
     name: String,
     key: usize,
@@ -137,7 +137,7 @@ fn blank(bytes: &[u8], mut at: usize) -> usize {
     at
 }
 
-/// `at` 에서 시작하는 값이 끝난 바로 뒤. serde_json 이 받아들인 글에만 쓴다. 꼴을 다시 확인하지 않는다.
+/// The position right after the value that starts at `at`. Only used on text serde_json accepted; the shape is not checked again.
 fn value_end(bytes: &[u8], mut at: usize) -> usize {
     let mut depth = 0usize;
     loop {
@@ -150,7 +150,7 @@ fn value_end(bytes: &[u8], mut at: usize) -> usize {
             }
             b'{' | b'[' => depth += 1,
             b'}' | b']' => depth -= 1,
-            // 숫자, true, false, null 은 구분 기호 앞에서 끝난다.
+            // Numbers, true, false and null end before a delimiter.
             _ if depth == 0 => {
                 let rest = &bytes[at..];
                 return at + rest.iter().position(|byte| matches!(byte, b',' | b'}' | b']') || byte.is_ascii_whitespace()).unwrap_or(rest.len());
@@ -164,7 +164,7 @@ fn value_end(bytes: &[u8], mut at: usize) -> usize {
     }
 }
 
-/// `text[open]` 이 `{` 인 객체의 멤버들.
+/// The members of the object at `text[open]`, which is `{`.
 fn members(text: &str, open: usize) -> Vec<Member> {
     let bytes = text.as_bytes();
     let mut found = Vec::new();
@@ -173,7 +173,7 @@ fn members(text: &str, open: usize) -> Vec<Member> {
         let name_end = value_end(bytes, at);
         let start = blank(bytes, blank(bytes, name_end) + 1);
         let end = value_end(bytes, start);
-        found.push(Member { name: serde_json::from_str(&text[at..name_end]).expect("검증한 JSON 의 키다"), key: at, value: start..end });
+        found.push(Member { name: serde_json::from_str(&text[at..name_end]).expect("a key of validated JSON"), key: at, value: start..end });
         at = blank(bytes, end);
         if bytes[at] == b',' {
             at = blank(bytes, at + 1);
@@ -182,19 +182,19 @@ fn members(text: &str, open: usize) -> Vec<Member> {
     found
 }
 
-/// `at` 이 있는 줄의 들여쓰기.
+/// The indentation of the line containing `at`.
 fn indent(text: &str, at: usize) -> &str {
     let line = &text[text[..at].rfind('\n').map_or(0, |end| end + 1)..at];
     &line[..line.len() - line.trim_start_matches([' ', '\t']).len()]
 }
 
-/// 값을 글로 쓴다. `unit` 은 한 단계의 들여쓰기이고 `base` 는 값이 놓이는 줄의 들여쓰기다. `unit` 이 없으면 한 줄로 쓴다.
+/// Writes a value as text. `unit` is one indentation step and `base` is the indentation of the line the value sits on. Without `unit` it is written on one line.
 fn render(value: &Value, unit: Option<&str>, base: &str) -> String {
     let Some(unit) = unit else { return value.to_string() };
-    let pretty = serde_json::to_string_pretty(value).expect("값을 글로 쓰는 일은 실패하지 않는다");
+    let pretty = serde_json::to_string_pretty(value).expect("writing a value as text does not fail");
     let mut lines = pretty.lines();
     let mut out = lines.next().unwrap_or_default().to_string();
-    // serde_json 은 한 단계를 공백 둘로 쓴다. 그 단계 수만큼 이 파일의 들여쓰기로 바꾼다.
+    // serde_json writes one step as two spaces. Replace that many steps with this file's indentation.
     for line in lines {
         let body = line.trim_start_matches(' ');
         out += &format!("\n{base}{}{body}", unit.repeat((line.len() - body.len()) / 2));
@@ -202,7 +202,7 @@ fn render(value: &Value, unit: Option<&str>, base: &str) -> String {
     out
 }
 
-/// `open` 에서 시작하는 객체의 끝에 멤버를 더하는 편집. 앞 멤버가 쓴 공백을 따라 쓴다.
+/// An edit that appends a member to the end of the object starting at `open`, following the whitespace the previous member used.
 fn insertion(text: &str, open: usize, all: &[Member], key: &str, value: &Value, unit: Option<&str>) -> (Range<usize>, String) {
     let label = Value::from(key).to_string();
     let Some(last) = all.last() else {
@@ -225,7 +225,7 @@ fn insertion(text: &str, open: usize, all: &[Member], key: &str, value: &Value, 
     (last.value.end..last.value.end, format!(",{lead}{member}"))
 }
 
-/// 우리 등록을 뺀 나머지. 비게 된 묶음도 뺀다. 그 묶음을 우리가 만들었을 수 있어서다.
+/// What remains after removing our entry. A map left empty is removed too, since we may have created it.
 fn strip(value: &mut Value, path: &[&str]) {
     let (Some((key, deeper)), Some(object)) = (path.split_first(), value.as_object_mut()) else { return };
     if deeper.is_empty() {
@@ -238,8 +238,8 @@ fn strip(value: &mut Value, path: &[&str]) {
     }
 }
 
-/// JSON 설정을 고친다. 파일 전체를 다시 쓰지 않고 우리 등록이 있는 자리만 바꿔 끼운다.
-/// 전체를 다시 쓰면 남의 내용의 들여쓰기와 숫자 표기가 달라진다.
+/// Edits a JSON config. Does not rewrite the whole file; only the spot holding our entry is replaced.
+/// Rewriting the whole file would change the indentation and number formatting of other people's content.
 fn edit_json(text: &str, servers: &[&str], entry: Option<&Value>) -> Result<Option<String>, String> {
     let text = if text.trim().is_empty() { "{}" } else { text };
     let before: Value = serde_json::from_str(text).map_err(|error| format!("not valid JSON: {error}"))?;
@@ -248,7 +248,7 @@ fn edit_json(text: &str, servers: &[&str], entry: Option<&Value>) -> Result<Opti
     }
     let bytes = text.as_bytes();
     let root = blank(bytes, 0);
-    // 맨 바깥 멤버의 들여쓰기가 한 단계다. 한 줄로 쓴 파일이면 None 이다.
+    // The indentation of the top-level members is one step. None if the file is written on one line.
     let unit = match members(text, root).first() {
         Some(first) => text[root..first.key].rfind('\n').map(|end| &text[root + end + 1..first.key]),
         None => Some("  "),
@@ -256,9 +256,9 @@ fn edit_json(text: &str, servers: &[&str], entry: Option<&Value>) -> Result<Opti
     let path: Vec<&str> = servers.iter().copied().chain([NAME]).collect();
     let (mut open, mut rest) = (root, &path[..]);
     let (range, piece) = loop {
-        let (key, deeper) = rest.split_first().expect("길의 끝은 서버 이름이다");
+        let (key, deeper) = rest.split_first().expect("the path ends with the server name");
         let all = members(text, open);
-        // 같은 키가 여럿이면 읽는 쪽은 마지막 것을 쓴다.
+        // If the same key appears more than once, readers use the last one.
         match (all.iter().rposition(|member| member.name == *key), entry) {
             (Some(at), _) if !deeper.is_empty() => {
                 open = all[at].value.start;
@@ -268,8 +268,8 @@ fn edit_json(text: &str, servers: &[&str], entry: Option<&Value>) -> Result<Opti
                 rest = deeper;
             }
             (Some(at), Some(entry)) => {
-                // 우리가 쓰는 항목이 모두 같으면 그대로 둔다. 에이전트나 사용자가 더한 항목은 건드리지 않는다.
-                let now: Value = serde_json::from_str(&text[all[at].value.clone()]).expect("검증한 JSON 의 값이다");
+                // If every field we write is the same, leave it as is. Fields added by the agent or the user are not touched.
+                let now: Value = serde_json::from_str(&text[all[at].value.clone()]).expect("a value of validated JSON");
                 if entry.as_object().is_some_and(|ours| ours.iter().all(|(key, value)| now.get(key) == Some(value))) {
                     return Ok(None);
                 }
@@ -284,7 +284,7 @@ fn edit_json(text: &str, servers: &[&str], entry: Option<&Value>) -> Result<Opti
                 break (gone, String::new());
             }
             (None, Some(entry)) => {
-                // 묶음이 없으면 남은 키만큼 감싸서 넣는다.
+                // If the map does not exist, wrap the entry in the remaining keys and insert it.
                 let value = deeper.iter().rev().fold(entry.clone(), |inner, key| json!({ *key: inner }));
                 break insertion(text, open, &all, key, &value, unit);
             }
@@ -292,7 +292,7 @@ fn edit_json(text: &str, servers: &[&str], entry: Option<&Value>) -> Result<Opti
         }
     };
     let after = format!("{}{piece}{}", &text[..range.start], &text[range.end..]);
-    // 고친 글을 다시 읽어 우리 등록 말고는 뜻이 그대로인지 본다. 자리를 잘못 짚은 편집을 파일에 쓰지 않으려는 것이다.
+    // Read the edited text again and check that nothing but our entry changed meaning, so an edit at the wrong spot is never written to the file.
     let refused = "refusing to write: the edit would change other settings";
     let (mut was, mut now) = (before, serde_json::from_str::<Value>(&after).map_err(|_| refused)?);
     if path.iter().try_fold(&now, |value, key| value.get(key)) != entry {
@@ -306,16 +306,16 @@ fn edit_json(text: &str, servers: &[&str], entry: Option<&Value>) -> Result<Opti
     Ok(Some(after))
 }
 
-/// TOML 설정을 고친다. 고정된 테이블 이름이 우리 구역이다. 에이전트가 이 파일을 스스로 다시 쓰므로 주석 표시에 기대지 않는다.
-/// 같은 테이블을 다르게 적은 꼴(`[mcp_servers."galpi"]`, 인라인 테이블, 점으로 이은 키)도 이미 있는 등록으로 본다.
+/// Edits a TOML config. A fixed table name is our region. The agent rewrites this file itself, so comment markers cannot be relied on.
+/// Other spellings of the same table (`[mcp_servers."galpi"]`, inline tables, dotted keys) also count as an existing entry.
 fn edit_toml(text: &str, servers: &[&str], command: Option<&str>) -> Result<Option<String>, String> {
-    // toml_edit 는 끝에 줄바꿈이 없는 글에 줄바꿈을 붙여서 쓴다. 붙여서 고치고, 쓴 글에서 다시 뗀다.
+    // toml_edit appends a newline to text that does not end with one. Append it, edit, then strip it from the written text.
     let open_ended = !text.is_empty() && !text.ends_with('\n');
     let source = if open_ended { format!("{text}\n") } else { text.to_string() };
-    // 오류의 전체 문구에는 설정 파일의 줄이 실린다. 토큰이 든 줄일 수 있어 요약만 쓴다.
+    // The full error text includes lines of the config file, which may hold tokens, so only a summary is used.
     let mut doc: DocumentMut = source.parse().map_err(|error: toml_edit::TomlError| format!("not valid TOML: {}", error.message()))?;
-    // 고치지 않고 다시 쓴 글이 원래와 다르면 우리 등록 밖의 바이트가 바뀐다. 줄바꿈이 CRLF 인 파일과,
-    // 같은 윗 테이블 이름을 머리마다 다르게 적은 파일(`[a.x]` 와 `['a'.y]`)이 그렇다.
+    // If re-serializing without edits differs from the original, bytes outside our entry would change. That happens with CRLF line
+    // endings and with files that spell the same parent table name differently in different headers (`[a.x]` and `['a'.y]`).
     let faithful = doc.to_string() == source;
     let mut table: &mut dyn TableLike = doc.as_table_mut();
     for key in servers {
@@ -331,7 +331,7 @@ fn edit_toml(text: &str, servers: &[&str], command: Option<&str>) -> Result<Opti
     }
     match command {
         Some(command) => {
-            // 우리가 쓰는 항목이 같으면 그대로 둔다. 에이전트가 이 등록 아래에 더한 항목(도구 승인 등)은 건드리지 않는다.
+            // If the fields we write are the same, leave it as is. Fields the agent added under this entry (tool approvals and so on) are not touched.
             let same = table.get(NAME).and_then(Item::as_table_like).is_some_and(|ours| {
                 ours.get("command").and_then(Item::as_str) == Some(command)
                     && ours.get("args").and_then(Item::as_array).is_some_and(|args| args.iter().map(|arg| arg.as_str()).eq(ARGS.map(Some)))
@@ -361,13 +361,13 @@ fn edit_toml(text: &str, servers: &[&str], command: Option<&str>) -> Result<Opti
     Ok(Some(after))
 }
 
-/// `target` 옆에 임시 파일을 쓴다. 권한은 `like` 를 따른다.
+/// Writes a temporary file next to `target`. Permissions follow `like`.
 fn stage(target: &Path, like: &Path, bytes: &[u8]) -> io::Result<PathBuf> {
     let name = target.file_name().unwrap_or_default().to_string_lossy();
     let staged = target.with_file_name(format!("{name}.{NAME}-{}.tmp", std::process::id()));
     let mut options = fs::OpenOptions::new();
     options.write(true).create(true).truncate(true);
-    // 설정 파일에는 토큰이 들어 있을 수 있다. 따를 원본이 없으면 주인만 읽게 만든다.
+    // Config files may contain tokens. Without an original to copy permissions from, make it readable by the owner only.
     #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
     let written = options.open(&staged).and_then(|mut file| {
@@ -386,13 +386,13 @@ fn stage(target: &Path, like: &Path, bytes: &[u8]) -> io::Result<PathBuf> {
     }
 }
 
-/// 설정 파일 하나에서 우리 등록만 넣거나(`command` 가 있을 때) 뺀다. 파일이 바뀌었으면 true 다.
+/// Adds (when `command` is set) or removes only our entry in one config file. Returns true if the file changed.
 ///
-/// 처음 바꾸기 전에 원본을 옆에 보관하고, 임시 파일에 쓴 뒤 바꿔치기한다. 바꿔치기 직전에 다시 읽어 그 사이에 바뀌었으면 새 내용에서 다시 시작한다.
-/// 다시 읽기와 바꿔치기 사이의 틈은 남는다(`docs/design.md` 8절).
-/// `between` 은 임시 파일을 쓴 뒤 다시 읽기 전에 불린다. 시험이 그 사이에 다른 등록을 끼워 넣는 데 쓴다.
+/// Before the first change the original is kept alongside; the new content goes to a temporary file that then replaces the original. Right before replacing, the file is read again; if it changed in between, start over from the new content.
+/// A short gap between the re-read and the replace remains; it cannot be removed and is an accepted risk.
+/// `between` is called after the temporary file is written and before the re-read. Tests use it to slip in another entry at that moment.
 pub fn rewrite(config: &Path, format: &Format, command: Option<&str>, mut between: impl FnMut()) -> Result<bool, String> {
-    // 링크로 둔 설정이면 링크가 가리키는 파일을 바꾼다. 링크를 보통 파일로 바꿔치기하지 않으려는 것이다.
+    // If the config is a symlink, change the file it points to, so the link is not replaced by a regular file.
     let config = &fs::canonicalize(config).unwrap_or_else(|_| config.to_path_buf());
     let failed = |what: &str, path: &Path, error: io::Error| format!("cannot {what} {}: {error}", path.display());
     let read = || match fs::read(config) {
@@ -426,7 +426,7 @@ pub fn rewrite(config: &Path, format: &Format, command: Option<&str>, mut betwee
     Err(format!("{} kept changing while it was being edited", config.display()))
 }
 
-/// 써 넣은 명령으로 띄운 서버. 표준 입출력으로 JSON 줄을 주고받는다.
+/// A server started with the written command. Exchanges JSON lines over stdio.
 struct Served {
     child: Child,
     stdin: ChildStdin,
@@ -459,10 +459,10 @@ impl Drop for Served {
     }
 }
 
-/// 자체 점검(`docs/design.md` 7절). 설정 파일에 적힌 명령으로 `cwd` 에서 서버를 띄워 MCP 로 묻는다.
-/// `symbol` 이 있으면 그 이름의 소스와 호출하는 곳 목록까지 받아야 통과다.
+/// The self-check. Starts the server from `cwd` with the command written in the config file and queries it over MCP.
+/// If `symbol` is given, passing requires receiving that name's source and its list of call sites.
 pub fn check(config: &Path, format: &Format, cwd: &Path, symbol: Option<&str>) -> Result<(), String> {
-    // 방금 쓴 값을 기억해 두었다가 쓰지 않고 파일에서 다시 읽는다. 에이전트가 읽는 것이 이 파일이다.
+    // Do not reuse the value just written; read it back from the file. That file is what the agent reads.
     let text = fs::read_to_string(config).map_err(|error| format!("cannot read {}: {error}", config.display()))?;
     let (command, args) = format.registered(&text).ok_or("the registration cannot be read back")?;
     let mut child = Command::new(&command)
@@ -473,9 +473,9 @@ pub fn check(config: &Path, format: &Format, cwd: &Path, symbol: Option<&str>) -
         .spawn()
         .map_err(|error| format!("cannot start `{command}`: {error}"))?;
     let (send, lines) = mpsc::channel();
-    let stdout = BufReader::new(child.stdout.take().expect("출력을 이어 두었다"));
+    let stdout = BufReader::new(child.stdout.take().expect("stdout is piped"));
     std::thread::spawn(move || stdout.lines().map_while(Result::ok).for_each(|line| drop(send.send(line))));
-    let mut served = Served { stdin: child.stdin.take().expect("입력을 이어 두었다"), child, lines, next: 0 };
+    let mut served = Served { stdin: child.stdin.take().expect("stdin is piped"), child, lines, next: 0 };
 
     let client = json!({ "name": format!("{NAME}-install"), "version": env!("CARGO_PKG_VERSION") });
     served.ask("initialize", json!({ "protocolVersion": "2025-11-25", "capabilities": {}, "clientInfo": client }))?;
@@ -487,9 +487,9 @@ pub fn check(config: &Path, format: &Format, cwd: &Path, symbol: Option<&str>) -
     let Some(symbol) = symbol else { return Ok(()) };
     let called = served.ask("tools/call", json!({ "name": TOOL, "arguments": { "name": symbol } }))?;
     let body: Vec<&str> = called["content"][0]["text"].as_str().unwrap_or_default().lines().collect();
-    // 답의 첫 줄은 "worktree <폴더> @ <시점>" 이다. 다른 worktree 에 묶인 서버의 답은 이 프로젝트의 것이 아니다.
+    // The answer's first line is "worktree <folder> @ <snapshot>". An answer from a server bound to another worktree does not belong to this project.
     let here = body.first().and_then(|line| line.strip_prefix("worktree ")?.rsplit_once(" @ ")).is_some_and(|(root, _)| Path::new(root) == cwd);
-    // 소스 줄은 "<줄 번호>| <내용>" 이다.
+    // A source line is "<line number>| <content>".
     let sourced = body.iter().any(|line| line.split_once("| ").is_some_and(|(number, _)| !number.is_empty() && number.bytes().all(|byte| byte.is_ascii_digit())));
     let answered = called["isError"] != true && here && sourced && body.iter().any(|line| line.starts_with("callers: "));
     if !answered {
@@ -498,7 +498,7 @@ pub fn check(config: &Path, format: &Format, cwd: &Path, symbol: Option<&str>) -
     Ok(())
 }
 
-/// 색인을 만들고 첫 질의에 쓸 이름을 고른다. 한 파일에만 정의된 이름이어야 질의가 소스를 준다. 함수가 있으면 함수를 고른다.
+/// Builds the index and picks a name for the first query. The name must be defined in only one file for the query to return source. Prefers a function if there is one.
 fn prepare(root: &Path) -> Result<Option<String>, Error> {
     let began = Instant::now();
     let mut index = Index::open(root, &default_db(root)?)?;
@@ -511,7 +511,7 @@ fn prepare(root: &Path) -> Result<Option<String>, Error> {
     Ok(name.optional()?)
 }
 
-/// 에이전트 하나의 결과.
+/// The result for one agent.
 enum Outcome {
     Changed,
     Same,
@@ -519,7 +519,7 @@ enum Outcome {
     Failed(String),
 }
 
-/// `galpi install` 과 `galpi uninstall`. `project` 는 지금 폴더가 든 git worktree 다. `only` 는 쉼표로 이은 에이전트 이름이다.
+/// `galpi install` and `galpi uninstall`. `project` is the git worktree containing the current folder. `only` is a comma-separated list of agent names.
 pub fn run(install: bool, project: Option<&Path>, only: Option<&str>) -> Result<(), Error> {
     let home = PathBuf::from(std::env::var_os("HOME").filter(|home| !home.is_empty()).ok_or("HOME is not set")?);
     let known = || AGENTS.iter().map(|agent| agent.name).collect::<Vec<_>>().join(", ");
@@ -553,7 +553,7 @@ pub fn run(install: bool, project: Option<&Path>, only: Option<&str>) -> Result<
     let present = |outcome: &Outcome| matches!(outcome, Outcome::Changed | Outcome::Same);
     if install && outcomes.iter().any(|(.., outcome)| present(outcome)) {
         let cwd = fs::canonicalize(project.map_or_else(std::env::current_dir, |root| Ok(root.to_path_buf()))?)?;
-        // 색인은 한 번만 만든다. 만들지 못하면 등록한 에이전트 모두의 첫 질의가 실패한 것이다.
+        // Build the index once. If it cannot be built, the first query failed for every registered agent.
         let symbol = match project {
             Some(_) => prepare(&cwd).map_err(|error| format!("cannot index {}: {error}", cwd.display())),
             None => Ok(None),
