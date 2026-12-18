@@ -1,27 +1,27 @@
-// 여러 도구의 호출 연결을 TypeScript 컴파일러의 답과 같은 잣대로 대조한다.
-// 사용: node others-compare.mjs <정답 jsonl> <어긋난 사례를 쓸 폴더> <이름>=<연결 jsonl>[@근거,근거]...
-//   @ 뒤에 근거를 적으면 도구가 그 근거를 붙인 연결만 센다. 도구가 확실하다고 표시한 연결만 따로 볼 때 쓴다.
-//   정답은 calls-truth.mjs, 연결은 others-dump.mjs 가 낸 것이다.
-// 도구마다 호출을 적는 줄과 단위가 달라, 호출하는 곳이 아니라 "파일 F 가 정의 D 를 부른다"를 한 건으로 센다.
-//   정답 연결: 컴파일러가 파일 F 안의 호출을 저장소 안의 함수나 클래스 정의로 푼 것. 같은 심볼의 선언 여럿은 한 건이다.
-//   도구의 연결: 도구가 파일 F 에서 정의 T 로 이은 것. 호출이 여러 번이어도 한 건이다.
-//   모수는 도구와 상관없이 같다. 도구가 읽지 않은 파일의 연결은 그 도구에서 빠진 연결이 된다.
-//   선언 파일(.d.ts)의 선언은 정의로 보지 않는다.
-// 도구의 정의 T 가 선언 D 와 같다는 것은 파일이 같고 아래 둘 가운데 하나라는 뜻이다.
-//   - 이름이 같고 줄 범위가 겹친다.
-//   - D 가 변수나 속성이고 T 가 그 선언 안에서 시작해 같은 줄에서 끝난다. const A = wrap(function B() {}) 에서 B 로 이은 도구가 있다.
-// 호출은 넷으로 나눠 센다. 한 연결에 섞였으면 앞의 것에 넣는다.
-//   이름만으로 부른 호출, JSX, 대상을 거쳐 부른 호출, 값을 담은 변수를 부른 호출.
-//   마지막은 컴파일러가 파일 맨 바깥의 변수로 풀었는데 그 변수가 함수를 바로 담지 않은 것이다(const A = memo(...)).
-//   Go 의 정답(measure/truth-go)에서는 대상을 거쳐 부른 호출을 둘로 가른다. 정답이 선언의 종류를 적어서 가를 수 있다.
-//     패키지 이름을 거쳐 부른 호출(p.X()): 선언이 패키지 맨 바깥의 함수, 타입, 변수다.
-//     대상을 거쳐 부른 호출(v.M()): 선언이 메서드, 인터페이스에 적힌 메서드, 필드다. 정답이 저장소 안의 선언을 내지 않은 자리도 여기에 넣는다.
-// 도구의 연결이 정답과 다를 때는 넷으로 가른다. 앞의 둘은 틀린 것이 확인된 것이고, 뒤의 둘은 컴파일러의 답으로 가릴 수 없는 것이다.
-//   다른 정의: 컴파일러는 저장소 안의 다른 함수나 클래스 정의로 풀었다.
-//   저장소 밖: 컴파일러는 저장소 밖의 선언으로 풀었다(내장 함수, 설치된 패키지).
-//   풀지 못함: 컴파일러가 그 이름을 풀지 못했다(설치하지 않은 패키지).
-//   값으로 풀림: 컴파일러는 함수를 바로 담지 않은 값(변수, 매개변수, 속성)으로 풀었다.
-//     도구가 그 값에 담긴 함수를 따라간 것일 수도, 이름만 같은 정의로 이은 것일 수도 있다.
+// Compares several tools' call links against the TypeScript compiler's answer with the same yardstick.
+// Usage: node others-compare.mjs <truth jsonl> <folder for mismatches> <name>=<links jsonl>[@reason,reason]...
+//   Reasons after @ restrict the count to links the tool tagged with those reasons. Used to look separately at links a tool marks as certain.
+//   The truth comes from calls-truth.mjs, the links from others-dump.mjs.
+// Tools record calls on different lines and in different units, so one count is "file F calls definition D", not one call site.
+//   Truth link: the compiler resolved a call in file F to a function or class definition in the repository. Several declarations of one symbol count once.
+//   Tool link: the tool linked file F to definition T. Several calls count once.
+//   The denominator is the same for every tool. Links in files a tool did not read count as missing for that tool.
+//   Declarations in declaration files (.d.ts) are not counted as definitions.
+// A tool's definition T equals declaration D when the file is the same and one of these holds:
+//   - same name and overlapping line ranges;
+//   - D is a variable or property and T starts inside that declaration and ends on the same line. Some tools link const A = wrap(function B() {}) to B.
+// Calls are counted in four groups. A link mixing groups goes to the earlier group:
+//   bare-name calls, JSX, calls through an operand, calls of variables holding values.
+//   The last is when the compiler resolved to a top-level variable that does not hold a function directly (const A = memo(...)).
+//   With the Go truth (measure/truth-go), calls through an operand are split in two, since the truth records the declaration kind:
+//     calls through a package name (p.X()): the declaration is a package-level function, type or variable.
+//     calls through an operand (v.M()): the declaration is a method, a method written in an interface, or a field. Sites where the truth gave no in-repository declaration go here too.
+// Tool links that differ from the truth are split in four. The first two are confirmed wrong; the last two cannot be decided by the compiler's answer.
+//   other definition: the compiler resolved to another function or class definition in the repository.
+//   outside: the compiler resolved to a declaration outside the repository (built-ins, installed packages).
+//   unresolved: the compiler could not resolve the name (packages not installed).
+//   resolved to a value: the compiler resolved to a value that does not hold a function directly (variable, parameter, property).
+//     The tool may have followed the function held in that value, or linked to a definition that only shares the name.
 import fs from 'node:fs';
 import path from 'node:path';
 import readline from 'node:readline';
@@ -32,26 +32,26 @@ const pct = (n, d) => (d ? ((100 * n) / d).toFixed(2) + '%' : '-');
 const LEXICAL = 1;
 const JSX = 2;
 const MEMBER = 4;
-const DEFINED = 8; // 컴파일러가 저장소 안의 함수나 클래스 정의로 풀었다
+const DEFINED = 8; // the compiler resolved to a function or class definition in the repository
 const OUTSIDE = 16;
-const HELD = 32; // 컴파일러가 저장소 안의 값(변수, 매개변수, 속성)으로 풀었다
+const HELD = 32; // the compiler resolved to a value in the repository (variable, parameter, property)
 const PACKAGE = 64;
 const VALUE = 'value';
 const sides = [
-    [LEXICAL, '이름만으로 부른 호출', 'name'],
+    [LEXICAL, 'bare-name calls', 'name'],
     [JSX, 'JSX', 'jsx'],
-    [PACKAGE, '패키지 이름을 거쳐 부른 호출', 'package'],
-    [MEMBER, '대상을 거쳐 부른 호출', 'member'],
+    [PACKAGE, 'calls through a package name', 'package'],
+    [MEMBER, 'calls through an operand', 'member'],
 ];
 const sideOf = (how) => sides.find(([bit]) => how & bit)[0];
 const sideName = (how) => sides.find(([bit]) => how & bit)?.[2] ?? '-';
-// 뒤의 Variable 은 Python 정답(calls-truth.py)이 파일 맨 바깥의 변수에 붙이는 종류다.
+// The trailing Variable is the kind the Python truth (calls-truth.py) gives top-level variables.
 const holders = new Set(['VariableDeclaration', 'PropertyDeclaration', 'PropertyAssignment', 'ExportAssignment', 'Variable']);
 const ambient = (file) => /\.d\.[cm]?ts$/.test(file);
-// truth-go 만 이 종류 이름을 쓴다.
+// Only truth-go uses these kind names.
 const viaPackage = (t) => t.d.length > 0 && t.d.every((d) => d[3] === 'Func' || d[3] === 'Type' || d[3] === 'Var');
 
-// 정답: 파일 → { 심볼들, 이름 → 표시 }
+// Truth: file → { symbols, name → flags }
 const truth = new Map();
 for await (const line of read(truthPath)) {
     const t = JSON.parse(line);
@@ -71,7 +71,7 @@ const same = (t, d) => {
     if (t[0] !== d[0]) return false;
     if (t[2] == null) return t[1] === d[1];
     if (t[1] === d[1] && t[2] <= d[6] && d[5] <= t[3]) return true;
-    // export default function () {} 처럼 이름 없는 선언은 도구마다 이름을 다르게 붙인다. 시작 줄이 같으면 같은 정의다.
+    // Unnamed declarations such as export default function () {} are named differently by each tool. Same start line means the same definition.
     if (d[1] == null && t[2] === d[5]) return true;
     return holders.has(d[3]) && d[5] <= t[2] && t[3] === d[6];
 };
@@ -82,7 +82,7 @@ for (const spec of specs) {
     const [edgesPath, only] = source.split('@');
     const kept = only && new Set(only.split(','));
     let files = null;
-    const byFile = new Map(); // 호출한 파일 → 정의의 열쇠 → { t, names, kinds }
+    const byFile = new Map(); // calling file → definition key → { t, names, kinds }
     for await (const line of read(edgesPath)) {
         const e = JSON.parse(line);
         if (e.files) {
@@ -106,18 +106,18 @@ for (const spec of specs) {
     for (const [f, here] of truth) {
         if (files.has(f)) s.both++;
         const all = [...(byFile.get(f)?.values() ?? [])];
-        const targets = new Map(); // 정의의 파일 → 도구의 정의들
+        const targets = new Map(); // definition file → the tool's definitions
         for (const target of all) {
             if (!targets.has(target.t[0])) targets.set(target.t[0], []);
             targets.get(target.t[0]).push(target);
         }
-        const declared = new Map(); // 선언의 파일 → [선언, 심볼]
+        const declared = new Map(); // declaration file → [declaration, symbol]
         for (const symbol of here.symbols.values()) {
             for (const d of symbol.decls) {
                 if (!declared.has(d[0])) declared.set(d[0], []);
                 declared.get(d[0]).push([d, symbol]);
             }
-            // 빠진 연결: 정답 연결인데 도구에 없다.
+            // Missing link: a truth link the tool does not have.
             let wanted = symbol.decls.filter((d) => d[4]);
             const side = wanted.length ? sideOf(symbol.how) : VALUE;
             if (!wanted.length) wanted = symbol.decls.filter((d) => d[7] && !ambient(d[0]));
@@ -126,7 +126,7 @@ for (const spec of specs) {
             if (wanted.some((d) => (targets.get(d[0]) ?? []).some((target) => same(target.t, d)))) s[side].found++;
             else diff.write(`missing\t${side === VALUE ? VALUE : sideName(symbol.how)}\t${f}\t${wanted.map((d) => `${d[0]}:${d[2]}:${d[1]}(${d[3]})`).join('|')}\n`);
         }
-        // 도구의 연결을 하나씩 정답과 견준다.
+        // Compare the tool's links with the truth one by one.
         for (const target of all) {
             const hits = (declared.get(target.t[0]) ?? []).filter(([d]) => same(target.t, d));
             let verdict;
@@ -139,7 +139,7 @@ for (const spec of specs) {
             } else if (hits.some(([d]) => d[7] && !ambient(d[0]))) {
                 verdict = 'agree';
                 side = VALUE;
-            } else if (hits.length) verdict = 'local'; // 함수 안의 변수나 매개변수, 선언 파일의 선언에 일치
+            } else if (hits.length) verdict = 'local'; // matches a variable or parameter inside a function, or a declaration in a declaration file
             else {
                 for (const name of target.names) how |= here.names.get(name) ?? 0;
                 verdict = !how ? 'uncounted' : how & DEFINED ? 'wrong' : how & OUTSIDE ? 'outside' : how & HELD ? 'held' : 'unresolved';
@@ -163,7 +163,7 @@ const table = (title, head, body) => console.log(`\n### ${title}\n\n${row(head)}
 const side = (title, which) =>
     table(
         title,
-        ['도구', '정답 연결', '찾음', '빠진 연결', '도구의 연결 가운데 정답과 같음', '다른 정의', '저장소 밖', '풀지 못함', '값으로 풀림', '잘못된 연결', '가릴 수 없는 것까지 넣으면'],
+        ['tool', 'truth links', 'found', 'missing links', 'tool links matching truth', 'other definition', 'outside', 'unresolved', 'resolved to a value', 'wrong links', 'including undecidable'],
         rows.map(({ label, s }) => {
             const t = s[which];
             const bad = t.wrong + t.outside;
@@ -171,12 +171,12 @@ const side = (title, which) =>
             return [label, t.truth, t.found, pct(t.truth - t.found, t.truth), t.agree, t.wrong, t.outside, t.unresolved, t.held, pct(bad, t.agree + bad), pct(bad + open, t.agree + bad + open)];
         }),
     );
-// 패키지 이름을 거친 갈래는 정답에 그 연결이 있는 언어(Go)에서만 낸다.
+// The package-name group is printed only for languages whose truth has such links (Go).
 for (const [bit, title] of sides) if (bit !== PACKAGE || rows.some(({ s }) => s[bit].truth)) side(title, bit);
-side('값을 담은 변수를 부른 호출', VALUE);
+side('calls of variables holding values', VALUE);
 table(
-    '넷을 합친 것',
-    ['도구', '정답 연결', '찾음', '빠진 연결', '도구의 연결 가운데 정답과 같음', '다른 정의와 저장소 밖', '풀지 못함과 값으로 풀림', '잘못된 연결', '가릴 수 없는 것까지 넣으면'],
+    'all four combined',
+    ['tool', 'truth links', 'found', 'missing links', 'tool links matching truth', 'other definition and outside', 'unresolved and resolved to a value', 'wrong links', 'including undecidable'],
     rows.map(({ label, s }) => {
         const all = [LEXICAL, JSX, PACKAGE, MEMBER, VALUE].map((which) => s[which]);
         const sum = (field) => all.reduce((n, t) => n + t[field], 0);
@@ -186,13 +186,13 @@ table(
     }),
 );
 table(
-    '세지 않은 연결',
-    ['도구', '도구가 읽은 파일', '컴파일러가 읽은 파일', '그 가운데 도구도 읽은 파일', '함수 안의 변수나 매개변수에 일치', '정답 쪽에 그 이름의 호출이 없음'],
+    'links not counted',
+    ['tool', 'files the tool read', 'files the compiler read', 'of those, read by the tool too', 'matches a variable or parameter inside a function', 'no call of that name on the truth side'],
     rows.map(({ label, s, files }) => [label, files, truth.size, s.both, s.local, s.uncounted]),
 );
 table(
-    '도구가 붙인 근거별',
-    ['도구', '근거', '같음', '다른 정의', '저장소 밖', '풀지 못함', '값으로 풀림', '잘못된 연결', '가릴 수 없는 것까지 넣으면'],
+    'by reason the tool attached',
+    ['tool', 'reason', 'same', 'other definition', 'outside', 'unresolved', 'resolved to a value', 'wrong links', 'including undecidable'],
     rows.flatMap(({ label, byKind }) =>
         [...byKind]
             .sort(([a], [b]) => (a < b ? -1 : 1))

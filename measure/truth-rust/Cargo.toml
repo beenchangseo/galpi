@@ -4,14 +4,14 @@ version = "0.0.0"
 edition = "2024"
 publish = false
 
-# 엔진의 패키지에 들지 않는다.
+# Not part of the engine's package.
 [workspace]
 
 [[bin]]
 name = "truth-rust"
 path = "main.rs"
 
-# 분석기는 rust-analyzer 가 내는 라이브러리다. 판을 하나로 못 박는다. 나머지는 그 크레이트들이 이미 끌어온 것이다.
+# The analyzer is the library rust-analyzer publishes, pinned to one version. Everything else is already pulled in by those crates.
 [dependencies]
 cfg = { package = "ra_ap_cfg", version = "=0.0.370" }
 hir = { package = "ra_ap_hir", version = "=0.0.370" }

@@ -1,43 +1,43 @@
-// 정답 쪽(Go): go/types 가 호출마다 부르는 이름을 어느 선언으로 풀었는지, import 마다 어느 폴더로 풀었는지 낸다
-// (docs/design.md 2절 "호출 연결의 측정", 3절 "측정").
-// 사용: truth-go <저장소 폴더> <결과 앞머리>     measure/truth-go.sh 가 컨테이너 안에서 돌린다.
+// Truth side (Go): emits which declaration go/types resolved each called name to, and which folder each import resolved to
+// (the call-link and import-link measurements).
+// Usage: truth-go <repository folder> <output prefix>     measure/truth-go.sh runs it inside a container.
 //
-//	<앞머리>.truth.jsonl    호출하는 곳마다 한 줄. calls-truth.py 와 같은 꼴이라 calls-compare.mjs 가 그대로 읽는다.
-//	    파일(f), 줄(l), 이름(n), 이름만으로 불렀는지(x), 언제나 0(j), 선언을 찾았는지(r), 저장소 밖 선언이 있는지(o), 선언들(d).
-//	    선언은 [파일, 이름, 줄, 종류, 정의인가, 선언의 첫 줄, 끝 줄, 패키지 맨 바깥의 변수인가] 이고 저장소 안의 것만 적는다.
-//	<앞머리>.imports.jsonl  import 마다 한 줄. prototypes/import-resolve/compare.mjs 가 읽는 정답의 꼴이다.
-//	    모듈 폴더(project), 파일(file), import 경로(spec), 그 패키지의 저장소 안 폴더(target, 저장소 밖이면 null), go list 가 패키지를 찾았는지(r).
-//	<앞머리>.files.jsonl    디스크의 .go 파일마다 한 줄: 모듈 폴더(project), 파일(file), 타입 검사기가 읽지 않은 까닭(why, 읽었으면 "").
-//	표준 오류: 요약, 읽지 않은 파일의 까닭별 수, 패키지별 오류 수.
+//	<prefix>.truth.jsonl    one line per call site. Same shape as calls-truth.py, so calls-compare.mjs reads it as is.
+//	    file (f), line (l), name (n), called by bare name (x), always 0 (j), declaration found (r), has a declaration outside the repository (o), declarations (d).
+//	    A declaration is [file, name, line, kind, is a definition, first line of the declaration, last line, is a package-level variable]; only in-repository ones are written.
+//	<prefix>.imports.jsonl  one line per import, in the truth format measure/imports-compare.mjs reads.
+//	    module folder (project), file (file), import path (spec), the package's folder in the repository (target, null if outside), whether go list found the package (r).
+//	<prefix>.files.jsonl    one line per .go file on disk: module folder (project), file (file), why the type checker did not read it (why, "" if read).
+//	stderr: summary, count of unread files per reason, error count per package.
 //
-// 경로는 모두 저장소 폴더 기준이고 저장소 폴더 자체는 "." 이다. 줄은 줄바꿈 문자만 세고 //line 지시문은 따르지 않는다.
+// All paths are relative to the repository folder, and the repository folder itself is ".". Lines count only line feeds; //line directives are not followed.
 //
-// 호출하는 곳을 세는 계약. Go 규칙 파일은 이 계약과 같은 자리를 같은 열쇠로 적어야 한다.
+// The contract for counting call sites. The Go rule file must record the same sites with the same keys as this contract.
 //
-//  1. ast.CallExpr 하나가 한 자리다. 부르는 식(Fun)에서 괄호와 타입 인자(IndexExpr, IndexListExpr)를 벗긴 것이
-//     이름 하나(f(), x=1)거나 선택 식(a.f(), pkg.F(), x=0)일 때만 센다.
-//  2. 열쇠는 파일, 그 마지막 이름이 적힌 줄, 그 이름, x 다. 호출 식이 시작한 줄이 아니다.
-//     열쇠가 같은 호출이 한 줄에 여럿이면 한 줄로 합치고 선언을 모두 적는다(calls-truth.mjs 와 같다).
-//  3. 변환 T(x), pkg.T(x) 는 자리이고 그 타입을 가리킨다.
-//  4. 내장 함수(len, append, new)와 미리 선언된 타입으로의 변환(string(x))은 자리이고 저장소 안 선언이 없다(r=true, o=true).
-//     표준 라이브러리와 다른 모듈의 선언도 같다.
-//  5. 함수 값(변수, 매개변수), 메서드 값을 담은 변수, 함수 타입 필드, 인터페이스를 거친 호출도 자리다.
-//     go/types 가 그 이름에 준 것을 적는다: 변수, 필드, 인터페이스에 적힌 메서드. 구현한 메서드로 따라가지 않는다.
-//  6. 끼워 넣은 필드에서 올라온 메서드는 그 메서드를 적은 자리를 적는다.
-//  7. 부르는 식이 그 밖의 꼴이면 자리가 아니다: 그 자리에서 부른 함수 리터럴(func(){}()), 원소를 부른 호출(fs[i]()),
-//     호출이 돌려준 값을 부른 호출(f()() 의 바깥쪽), 이름 없는 타입으로의 변환([]byte(s), (*T)(p)).
-//     X[i] 가 타입 인자인지 원소인지는 타입 검사기가 i 를 타입으로 봤는지로 가린다.
-//  8. 타입 검사기가 이름을 풀지 못했으면 r=false 다(타입 오류, 빌드 조건으로 빠진 파일의 선언).
+//  1. One ast.CallExpr is one site. Counted only when the callee (Fun), with parentheses and type arguments (IndexExpr, IndexListExpr) stripped,
+//     is a single name (f(), x=1) or a selector expression (a.f(), pkg.F(), x=0).
+//  2. The key is the file, the line where that last name is written, the name, and x. Not the line where the call expression starts.
+//     Several calls with the same key on one line merge into one line listing every declaration (same as calls-truth.mjs).
+//  3. Conversions T(x) and pkg.T(x) are sites and point at that type.
+//  4. Built-in functions (len, append, new) and conversions to predeclared types (string(x)) are sites without in-repository declarations (r=true, o=true).
+//     Declarations in the standard library and other modules work the same way.
+//  5. Calls through function values (variables, parameters), variables holding method values, function-typed fields and interfaces are sites too.
+//     What go/types gave that name is written: the variable, field, or method written in the interface. Implementing methods are not followed.
+//  6. A method promoted from an embedded field is written at the place that method is declared.
+//  7. Any other callee shape is not a site: function literals called in place (func(){}()), element calls (fs[i]()),
+//     calls of a call's result (the outer one in f()()), conversions to unnamed types ([]byte(s), (*T)(p)).
+//     Whether X[i] is a type argument or an element is decided by whether the type checker took i as a type.
+//  8. If the type checker could not resolve the name, r=false (type errors, declarations in files excluded by build constraints).
 //
-// 정의인가(d[4])는 calls-truth.mjs 의 뜻을 따른다: 함수, 메서드, 인터페이스에 적힌 메서드, 타입이 정의다.
-// 변수는 함수 리터럴을 바로 담았을 때만 정의다(var f = func(){}, f := func(){}). 필드와 매개변수는 정의가 아니다.
+// "Is a definition" (d[4]) follows calls-truth.mjs: functions, methods, methods written in interfaces and types are definitions.
+// A variable is a definition only when it holds a function literal directly (var f = func(){}, f := func(){}). Fields and parameters are not.
 //
-// 타입 검사기가 읽는 파일은 빌드 설정 하나(measure/truth-go.sh 가 정한 GOOS, GOARCH, CGO_ENABLED=0)의 것이다.
-// 모듈(go.mod)마다 따로 올리고 파일은 가장 가까운 go.mod 의 모듈에 속한다. go.work 와 replace 는 go 명령이 푸는 대로 따른다.
-// 시험 파일도 올린다(Tests). 한 파일이 패키지와 그 시험용 변형에 함께 들면 ID 순으로 먼저 온 것의 답을 쓴다.
-// 패키지는 묶음으로 나눠 올린다. 묶음의 패키지만 함수 본문까지 검사하고 그 밖의 파일은 본문을 떼고 선언만 검사한다.
-// 답은 묶음 크기와 무관하다(check.sh 가 묶음 크기 1 로도 같은 답인지 본다).
-// 저장소의 코드는 읽기만 한다. go/packages 는 go list 로 파일 목록을 받고 타입 검사는 이 프로세스 안에서 한다.
+// The files the type checker reads are those of one build configuration (GOOS, GOARCH and CGO_ENABLED=0 as set by measure/truth-go.sh).
+// Each module (go.mod) is loaded separately, and a file belongs to the module of the nearest go.mod. go.work and replace are followed as the go command resolves them.
+// Test files are loaded too (Tests). If a file is in both a package and its test variant, the answer of the first in ID order is used.
+// Packages are loaded in batches. Only the batch's packages are checked down to function bodies; other files are checked with bodies stripped, declarations only.
+// The answer does not depend on batch size (check.sh checks that batch size 1 gives the same answer).
+// The repository's code is only read. go/packages gets the file list from go list, and type checking happens inside this process.
 package main
 
 import (
@@ -64,11 +64,11 @@ import (
 	"golang.org/x/tools/go/packages"
 )
 
-// 한 번에 올리는 패키지 수. 묶음 밖 패키지의 선언을 묶음마다 다시 검사하므로 작을수록 느리고 메모리를 덜 쓴다.
-// TRUTH_GO_BATCH 로 바꾼다. 메모리가 작은 장비에서 줄인다.
+// Packages loaded at once. Declarations of packages outside the batch are re-checked per batch, so smaller is slower and uses less memory.
+// Set with TRUTH_GO_BATCH. Lower it on machines with little memory.
 var batch = 40
 
-// [파일, 이름, 줄, 종류, 정의인가, 선언의 첫 줄, 끝 줄, 패키지 맨 바깥의 변수인가]
+// [file, name, line, kind, is a definition, first line of the declaration, last line, is a package-level variable]
 type decl [8]any
 
 type siteKey struct {
@@ -103,7 +103,7 @@ type seen struct {
 	Why     string  `json:"why"`
 }
 
-// 선언 하나가 차지한 줄과, 함수 리터럴을 바로 담았는지.
+// The lines one declaration spans, and whether it holds a function literal directly.
 type span struct {
 	first, last int
 	lit         bool
@@ -111,19 +111,19 @@ type span struct {
 
 type truth struct {
 	root    string
-	modules map[string]bool   // go.mod 가 있는 폴더
-	files   []string          // 디스크의 .go 파일
-	failed  map[string]string // 모듈 폴더 → go list 가 낸 오류
-	queued  map[string]string // 올리기로 한 패키지의 import 경로 → 폴더
-	pending []string          // ./... 에 걸리지 않았지만 가져다 쓰인 패키지. 묶음을 다 올린 뒤 올린다
-	loaded  map[string]bool   // 타입 검사기가 읽은 파일
+	modules map[string]bool   // folders with a go.mod
+	files   []string          // .go files on disk
+	failed  map[string]string // module folder → error go list gave
+	queued  map[string]string // import path of packages queued for loading → folder
+	pending []string          // packages not matched by ./... but imported. Loaded after all batches
+	loaded  map[string]bool   // files the type checker read
 	sites   map[siteKey]*site
 	links   map[[2]string]link
-	errors  map[string]string // 패키지 ID → 오류 수와 첫 오류
-	exprs   int               // 읽은 파일의 호출 식 수
+	errors  map[string]string // package ID → error count and first error
+	exprs   int               // call expressions in files read
 }
 
-// 저장소 폴더 기준 경로. 저장소 밖이면 false 다.
+// Path relative to the repository folder. false if outside the repository.
 func (t *truth) rel(path string) (string, bool) {
 	if path == t.root {
 		return ".", true
@@ -134,7 +134,7 @@ func (t *truth) rel(path string) (string, bool) {
 	return filepath.ToSlash(path[len(t.root)+1:]), true
 }
 
-// 폴더가 속한 모듈의 폴더. 가장 가까운 go.mod 다.
+// The folder of the module a folder belongs to: the nearest go.mod.
 func (t *truth) moduleOf(dir string) string {
 	for ; ; dir = filepath.Dir(dir) {
 		if t.modules[dir] {
@@ -158,7 +158,7 @@ func (t *truth) walk() error {
 			}
 			return nil
 		}
-		// 링크된 파일은 가리킨 것을 본다. go 명령도 링크된 .go 파일을 읽는다. 링크된 폴더는 go 명령처럼 들어가지 않는다.
+		// For symlinked files, look at the target; the go command reads symlinked .go files too. Symlinked folders are not entered, like the go command.
 		if info, err := os.Stat(path); err != nil || !info.Mode().IsRegular() {
 			return nil
 		}
@@ -172,14 +172,14 @@ func (t *truth) walk() error {
 	})
 }
 
-// 모듈 하나의 패키지를 묶음으로 나눠 올린다.
+// Loads one module's packages in batches.
 func (t *truth) load(dir string) int {
 	listed, err := packages.Load(&packages.Config{Mode: packages.NeedName | packages.NeedFiles, Dir: dir}, "./...")
 	if err != nil {
 		t.failed[dir] = strings.TrimSpace(err.Error())
 		return 0
 	}
-	// go.work 가 있으면 ./... 에 안쪽 모듈의 패키지도 걸린다. 그 패키지는 제 모듈을 올릴 때 본다.
+	// With go.work, ./... also matches packages of inner modules. Those are handled when their own module is loaded.
 	t.queued = map[string]string{}
 	for _, p := range listed {
 		if p.PkgPath != "" && t.moduleOf(p.Dir) == dir {
@@ -187,9 +187,9 @@ func (t *truth) load(dir string) int {
 		}
 	}
 	if len(t.queued) == 0 {
-		t.failed[dir] = "go list 가 이 모듈의 패키지를 하나도 내지 않았다"
+		t.failed[dir] = "go list returned no packages for this module"
 	}
-	// testdata 아래처럼 ./... 에 걸리지 않는 패키지도 시험이 가져다 쓰면 check 가 pending 에 넣는다.
+	// Packages not matched by ./..., such as those under testdata, are put in pending by check if tests import them.
 	for paths := sorted(t.queued); len(paths) > 0; paths = t.pending {
 		t.pending = nil
 		for at := 0; at < len(paths); at += batch {
@@ -199,28 +199,28 @@ func (t *truth) load(dir string) int {
 	return len(t.queued)
 }
 
-// 패키지 묶음 하나를 타입 검사해 그 모듈의 파일에서 호출하는 곳과 import 를 적는다.
+// Type-checks one batch of packages and records call sites and imports in that module's files.
 func (t *truth) check(dir string, paths []string) {
 	fset := token.NewFileSet()
 	line := func(pos token.Pos) int { return fset.PositionFor(pos, false).Line }
-	whole := map[string]bool{} // 함수 본문까지 검사할 폴더
+	whole := map[string]bool{} // folders checked down to function bodies
 	for _, path := range paths {
 		whole[t.queued[path]] = true
 	}
-	// 저장소 안 파일의 선언이 차지한 줄. 본문을 떼기 전에 모은다. 다른 모듈의 파일이어도 저장소 안이면 선언으로 적는다.
+	// Lines spanned by declarations in in-repository files, collected before bodies are stripped. Files of other modules count as declarations too if inside the repository.
 	spans := map[token.Pos]span{}
 	var parsing sync.Mutex
 	pkgs, err := packages.Load(&packages.Config{
-		// NeedDeps 가 있어야 go list 가 의존 패키지를 컴파일하지 않고(-export=false) 소스로 타입 검사한다.
+		// With NeedDeps, go list type-checks dependencies from source without compiling them (-export=false).
 		Mode: packages.NeedName | packages.NeedFiles | packages.NeedCompiledGoFiles | packages.NeedImports | packages.NeedDeps |
 			packages.NeedTypes | packages.NeedSyntax | packages.NeedTypesInfo | packages.NeedModule,
 		Dir:   dir,
 		Tests: true,
 		Fset:  fset,
-		// 묶음 밖 파일(표준 라이브러리, 다른 모듈, 저장소의 다른 패키지)은 함수 본문을 떼고 올린다.
-		// 선언의 타입은 그대로고 메모리와 시간이 준다. 본문 없는 제네릭 함수와 init, 본문에서만 쓴 import 에는
-		// 타입 검사기가 오류를 남긴다. 그 패키지의 오류는 세지 않는다.
-		// go/packages 는 파일을 여러 개 함께 읽으므로 spans 는 잠그고 쓴다.
+		// Files outside the batch (standard library, other modules, other packages of the repository) are loaded with function bodies stripped.
+		// Declaration types stay the same while memory and time drop. The type checker leaves errors for generic functions without bodies, init,
+		// and imports used only in bodies. Errors of those packages are not counted.
+		// go/packages reads several files at once, so spans is written under a lock.
 		ParseFile: func(fset *token.FileSet, name string, src []byte) (*ast.File, error) {
 			file, err := parser.ParseFile(fset, name, src, parser.AllErrors|parser.SkipObjectResolution)
 			if file == nil {
@@ -246,8 +246,8 @@ func (t *truth) check(dir string, paths []string) {
 		t.failed[dir] = strings.TrimSpace(err.Error())
 		return
 	}
-	// 묶음이 가져다 쓴 이 모듈의 패키지 가운데 올리기로 한 적 없는 것을 나중에 올린다.
-	// 묶음의 패키지에 딸린 시험용 변형(p_test, p.test)은 경로가 달라도 이미 올린 것이다.
+	// Packages of this module the batch imported that were never queued are loaded later.
+	// Test variants of the batch's packages (p_test, p.test) are already loaded even though their paths differ.
 	roots := map[*packages.Package]bool{}
 	for _, p := range pkgs {
 		roots[p] = true
@@ -263,7 +263,7 @@ func (t *truth) check(dir string, paths []string) {
 	})
 	sort.Strings(t.pending)
 
-	// 이름이 가리킨 것을 선언 한 줄로 옮긴다. 저장소 안에 적힌 자리가 없으면 false 다.
+	// Maps what a name points at to one declaration line. false if it has no written place in the repository.
 	declared := func(obj types.Object) (decl, bool) {
 		pos := obj.Pos()
 		if !pos.IsValid() {
@@ -315,7 +315,7 @@ func (t *truth) check(dir string, paths []string) {
 		for _, file := range p.Syntax {
 			path := fset.File(file.FileStart).Name()
 			here, inside := t.rel(path)
-			// 본문을 뗀 파일에서는 호출을 세지 않는다. 묶음의 패키지는 제 폴더의 파일뿐이라 여기 걸리는 것은 시험용 main 같은 생성 파일이다.
+			// Calls are not counted in files with bodies stripped. Batch packages only have their own folder's files, so what lands here are generated files such as test mains.
 			if !inside || !whole[filepath.Dir(path)] || t.moduleOf(filepath.Dir(path)) != dir {
 				continue
 			}
@@ -389,17 +389,17 @@ func (t *truth) check(dir string, paths []string) {
 			})
 		}
 		if mine && len(p.Errors) > 0 {
-			t.errors[p.ID] = fmt.Sprintf("오류 %d건, 첫 오류: %s", len(p.Errors), p.Errors[0])
+			t.errors[p.ID] = fmt.Sprintf("%d errors, first: %s", len(p.Errors), p.Errors[0])
 		}
 	}
 }
 
-// 파일 하나의 선언이 차지한 줄을 선언한 이름의 자리로 찾을 수 있게 모은다.
+// Collects the lines each declaration in one file spans, so they can be found from a declared name's position.
 func collect(file *ast.File, spans map[token.Pos]span, line func(token.Pos) int) {
 	put := func(name *ast.Ident, from, to token.Pos, lit bool) {
 		spans[name.Pos()] = span{line(from), line(to), lit}
 	}
-	// 이름마다 값을 하나씩 적은 선언에서 그 이름의 값이 함수 리터럴인가.
+	// In declarations giving one value per name, is that name's value a function literal?
 	holds := func(values []ast.Expr, names, at int) bool {
 		if len(values) != names {
 			return false
@@ -413,7 +413,7 @@ func collect(file *ast.File, spans map[token.Pos]span, line func(token.Pos) int)
 			put(n.Name, n.Pos(), n.End(), false)
 		case *ast.GenDecl:
 			for _, spec := range n.Specs {
-				// 괄호로 묶지 않은 선언은 키워드(type, var)가 선 줄부터다.
+				// An ungrouped declaration starts on the line with its keyword (type, var).
 				from := spec.Pos()
 				if !n.Lparen.IsValid() {
 					from = n.Pos()
@@ -436,7 +436,7 @@ func collect(file *ast.File, spans map[token.Pos]span, line func(token.Pos) int)
 				}
 			}
 		case *ast.Field:
-			// 구조체 필드, 인터페이스에 적힌 메서드, 매개변수.
+			// Struct fields, methods written in interfaces, parameters.
 			for _, name := range n.Names {
 				put(name, n.Pos(), n.End(), false)
 			}
@@ -445,7 +445,7 @@ func collect(file *ast.File, spans map[token.Pos]span, line func(token.Pos) int)
 	})
 }
 
-// 타입 검사기가 읽지 않은 파일의 까닭.
+// Why the type checker did not read a file.
 func (t *truth) why(path string) string {
 	dir := t.moduleOf(filepath.Dir(path))
 	if dir == "" {
@@ -481,7 +481,7 @@ func (t *truth) why(path string) string {
 			}
 		}
 	}
-	// build.Default 는 GOOS, GOARCH, CGO_ENABLED 를 환경에서 읽는다. go list 가 쓴 것과 같은 값이다.
+	// build.Default reads GOOS, GOARCH and CGO_ENABLED from the environment: the same values go list used.
 	if match, err := build.Default.MatchFile(filepath.Dir(path), name); err == nil && !match {
 		return "build constraint"
 	}
@@ -542,7 +542,7 @@ func run(repo, prefix string) error {
 	if err := t.walk(); err != nil {
 		return err
 	}
-	// .go 파일이 없는 모듈은 올리지 않는다. 폴더를 바깥 모듈에서 떼어 놓으려고 둔 빈 go.mod 가 있다.
+	// Modules without .go files are not loaded. Some repositories have empty go.mod files to cut a folder off from the outer module.
 	owns := map[string]bool{}
 	for _, path := range t.files {
 		owns[t.moduleOf(filepath.Dir(path))] = true
@@ -633,10 +633,10 @@ func run(repo, prefix string) error {
 	if err := write(prefix+".files.jsonl", files); err != nil {
 		return err
 	}
-	// 읽은 파일은 모두 디스크의 파일 목록에 있어야 한다. 없으면 파일을 찾는 규칙이 go 명령과 어긋난 것이다.
+	// Every file read must be in the on-disk file list. Otherwise the file-finding rule disagrees with the go command.
 	for _, here := range sorted(t.loaded) {
 		if !listedOnDisk[here] {
-			return fmt.Errorf("읽은 파일이 디스크의 파일 목록에 없다: %s", here)
+			return fmt.Errorf("a file read is not in the on-disk file list: %s", here)
 		}
 	}
 
@@ -648,28 +648,28 @@ func run(repo, prefix string) error {
 			}
 		}
 	}
-	// 이 프로세스가 가장 많이 쓴 메모리. 리눅스는 KB 로 준다. go list 가 쓴 것은 들지 않는다.
+	// Peak memory of this process. Linux reports KB. What go list used is not included.
 	var self syscall.Rusage
 	syscall.Getrusage(syscall.RUSAGE_SELF, &self)
-	fmt.Fprintf(os.Stderr, "%s: 모듈 %d개, 패키지 %d개, 디스크의 파일 %d개, 읽은 파일 %d개, 호출 식 %d개, 호출하는 곳 %d개(저장소 안 %d, 저장소 밖 %d, 풀지 못함 %d), import %d건(저장소 안 %d) (%s, x/tools %s, %s/%s, 묶음 %d, 메모리 최고 %dMB)\n",
+	fmt.Fprintf(os.Stderr, "%s: %d modules, %d packages, %d files on disk, %d files read, %d call expressions, %d call sites (%d in repository, %d outside, %d unresolved), %d imports (%d in repository) (%s, x/tools %s, %s/%s, batch %d, peak memory %dMB)\n",
 		filepath.Base(prefix), len(t.modules), listed, len(t.files), len(t.loaded), t.exprs, len(sites), inside, outside, unresolved,
 		len(links), linked, runtime.Version(), tools, build.Default.GOOS, build.Default.GOARCH, batch, self.Maxrss/1024)
 	for _, why := range sorted(skipped) {
-		fmt.Fprintf(os.Stderr, "  읽지 않은 파일 %s: %d개\n", why, skipped[why])
+		fmt.Fprintf(os.Stderr, "  unread files %s: %d\n", why, skipped[why])
 	}
 	for _, dir := range sorted(t.failed) {
 		project, _ := t.rel(dir)
-		fmt.Fprintf(os.Stderr, "  모듈 %s 를 올리지 못함: %s\n", project, t.failed[dir])
+		fmt.Fprintf(os.Stderr, "  could not load module %s: %s\n", project, t.failed[dir])
 	}
 	for _, id := range sorted(t.errors) {
-		fmt.Fprintf(os.Stderr, "  패키지 %s: %s\n", id, t.errors[id])
+		fmt.Fprintf(os.Stderr, "  package %s: %s\n", id, t.errors[id])
 	}
 	return nil
 }
 
 func main() {
 	if len(os.Args) != 3 {
-		fmt.Fprintln(os.Stderr, "사용: truth-go <저장소 폴더> <결과 앞머리>")
+		fmt.Fprintln(os.Stderr, "usage: truth-go <repository folder> <output prefix>")
 		os.Exit(2)
 	}
 	if err := run(os.Args[1], os.Args[2]); err != nil {

@@ -1,10 +1,10 @@
-; TypeScript 에만 있는 선언이다.
+; Declarations that exist only in TypeScript.
 
 (function_signature name: (identifier) @local.declaration)
 (abstract_class_declaration name: (type_identifier) @local.declaration)
 
 (type_alias_declaration name: (type_identifier) @name) @definition.type
-; 값 없이 선언만 한 변수(declare const x: T)도 파일 맨 바깥의 변수다(javascript.scm 의 "파일 맨 바깥의 변수").
+; A variable declared without a value (declare const x: T) is a top-level variable too ("top-level variables" in javascript.scm).
 (program [
   (ambient_declaration [
     (lexical_declaration (variable_declarator name: (identifier) @name) @definition.variable)
@@ -17,17 +17,17 @@
 ])
 (enum_declaration name: (identifier) @name) @definition.enum
 
-; 클래스 속성에 담은 함수는 메서드로 읽는다. JavaScript 문법은 같은 마디를 다른 이름으로 부른다(javascript-only.scm).
+; Functions held in class properties are read as methods. The JavaScript grammar names the same node differently (javascript-only.scm).
 (public_field_definition
   name: (property_identifier) @name
   value: [(arrow_function) (function_expression)]) @definition.method
 
 (public_field_definition) @this.scope
 (public_field_definition "static") @static
-; 오버로드를 적은 선언(몸통 없는 메서드)도 static 이면 클래스 이름에서 부른다.
+; Overload declarations (methods without a body) are called on the class name too if static.
 (method_signature "static") @static
 
-; this 의 타입을 매개변수로 적은 함수 안에서는 this 가 그 타입이다. 클래스의 멤버로 잇지 않는다. 이름 하나로 적었으면 그 타입의 멤버로 잇는다.
+; Inside a function that declares this's type as a parameter, this is that type and is not linked to the class's members. If written as a single name, it links to that type's members.
 [
   (method_definition parameters: (formal_parameters (required_parameter pattern: (this))))
   (function_declaration parameters: (formal_parameters (required_parameter pattern: (this))))
@@ -39,11 +39,11 @@
   (function_expression parameters: (formal_parameters (required_parameter pattern: (this) type: (type_annotation [(type_identifier) @type (generic_type name: (type_identifier) @type) (union_type [(type_identifier) @type (generic_type name: (type_identifier) @type)] (literal_type [(null) (undefined)])) (union_type (union_type [(type_identifier) @type (generic_type name: (type_identifier) @type)] (literal_type [(null) (undefined)])) (literal_type [(null) (undefined)]))]))))
 ] @this.typed
 
-; 변수에 바로 담은 객체의 함수는 그 변수의 멤버다. 변수 이름에서 바로 부른다.
-; 변수에 타입을 적었으면 멤버는 그 타입이 정한다. 객체의 함수로 잇지 않는다.
+; Functions of an object held directly in a variable are that variable's members, called directly on the variable name.
+; If the variable has a written type, that type defines the members; they are not linked to the object's functions.
 (variable_declarator !type value: (object) @members.static)
 
-; 타입에 적은 매개변수 이름은 그 타입 안에만 묶인다. 범위로 두지 않으면 바깥에 묶여 같은 이름의 호출을 가린다.
+; Parameter names written in a type are bound only inside that type. Without a scope they would bind outside and shadow same-named calls.
 [
   (function_type)
   (constructor_type)
@@ -54,36 +54,36 @@
   (construct_signature)
 ] @local.scope
 
-; 인터페이스에 적은 메서드는 그 인터페이스의 멤버다.
+; Methods written in an interface are that interface's members.
 (interface_body) @members
 
-; 적힌 타입. 이름 하나로 적은 타입(T, T<..>)만 읽는다. 타입을 적지 않았으면 new T() 로 담은 값의 T 다.
-; T | null, T | undefined, T | null | undefined 도 T 로 읽는다. 그 값에서 부를 수 있는 멤버는 T 의 것뿐이다. 이 규칙 파일의 타입 자리는 모두 같다.
-; 그 밖의 묶음, 배열, 함수 타입, 이름 공간을 거친 이름(ns.T)은 읽지 않는다.
-; @typed 는 변수와 매개변수, @field 는 클래스의 속성(필드, 생성자 매개변수 속성), @extends 는 조상을 적은 클래스나 인터페이스다.
-; 속성은 타입을 읽지 못해도 이름을 적어 둔다. 그 이름의 멤버를 조상에서 찾지 않으려는 것이다.
-; 인터페이스의 속성은 인터페이스 몸통에 바로 든 것만 읽는다. 매개변수나 속성의 타입에 적은 객체 타입({ a: T })의 속성은 그 클래스나 인터페이스의 것이 아니다.
+; Written types ("written types"). Only types written as a single name (T, T<..>) are read. Without a written type, it is the T of a value held from new T().
+; T | null, T | undefined and T | null | undefined are read as T too: the only members callable on that value are T's. Every type position in this file works the same way.
+; Other unions, arrays, function types and names through a namespace (ns.T) are not read.
+; @typed is for variables and parameters, @field for class properties (fields, constructor parameter properties), @extends for a class or interface naming an ancestor.
+; Properties record their name even when the type cannot be read, so members of that name are not looked up in ancestors.
+; Interface properties are read only when directly in the interface body. Properties of object types written as a parameter or property type ({ a: T }) do not belong to that class or interface.
 (public_field_definition name: (property_identifier) @field)
 (interface_body (property_signature name: (property_identifier) @field))
 (required_parameter [(accessibility_modifier) "readonly"] pattern: (identifier) @field)
 (variable_declarator name: (identifier) @typed
   type: (type_annotation [(type_identifier) @type (generic_type name: (type_identifier) @type) (union_type [(type_identifier) @type (generic_type name: (type_identifier) @type)] (literal_type [(null) (undefined)])) (union_type (union_type [(type_identifier) @type (generic_type name: (type_identifier) @type)] (literal_type [(null) (undefined)])) (literal_type [(null) (undefined)]))]))
 (variable_declarator name: (identifier) @typed !type value: (new_expression constructor: (identifier) @type))
-; 배열(T[], readonly T[])로 적은 속성과 이름. 원소의 타입 T 를 적는다. 속성이면 이름 뒤에 [] 를 붙인 속성으로 적어
-; 배열 자체의 멤버(push, map)를 부른 호출과 섞지 않는다. this.x[i].f() 와 xs[i].f() 가 원소의 멤버를 부른다(javascript.scm).
+; Properties and names written as arrays (T[], readonly T[]). The element type T is recorded. For a property it is recorded as the property name followed by []
+; so it is not mixed with calls of the array's own members (push, map). this.x[i].f() and xs[i].f() call the element's members (javascript.scm).
 (public_field_definition name: (property_identifier) @element type: (type_annotation [(array_type [(type_identifier) @type (generic_type name: (type_identifier) @type)]) (readonly_type (array_type [(type_identifier) @type (generic_type name: (type_identifier) @type)])) (union_type [(array_type [(type_identifier) @type (generic_type name: (type_identifier) @type)]) (readonly_type (array_type [(type_identifier) @type (generic_type name: (type_identifier) @type)]))] (literal_type [(null) (undefined)]))]))
 (interface_body (property_signature name: (property_identifier) @element type: (type_annotation [(array_type [(type_identifier) @type (generic_type name: (type_identifier) @type)]) (readonly_type (array_type [(type_identifier) @type (generic_type name: (type_identifier) @type)])) (union_type [(array_type [(type_identifier) @type (generic_type name: (type_identifier) @type)]) (readonly_type (array_type [(type_identifier) @type (generic_type name: (type_identifier) @type)]))] (literal_type [(null) (undefined)]))])))
 (variable_declarator name: (identifier) @element.typed type: (type_annotation [(array_type [(type_identifier) @type (generic_type name: (type_identifier) @type)]) (readonly_type (array_type [(type_identifier) @type (generic_type name: (type_identifier) @type)])) (union_type [(array_type [(type_identifier) @type (generic_type name: (type_identifier) @type)]) (readonly_type (array_type [(type_identifier) @type (generic_type name: (type_identifier) @type)]))] (literal_type [(null) (undefined)]))]))
 (required_parameter pattern: (identifier) @element.typed type: (type_annotation [(array_type [(type_identifier) @type (generic_type name: (type_identifier) @type)]) (readonly_type (array_type [(type_identifier) @type (generic_type name: (type_identifier) @type)])) (union_type [(array_type [(type_identifier) @type (generic_type name: (type_identifier) @type)]) (readonly_type (array_type [(type_identifier) @type (generic_type name: (type_identifier) @type)]))] (literal_type [(null) (undefined)]))]))
 (optional_parameter pattern: (identifier) @element.typed type: (type_annotation [(array_type [(type_identifier) @type (generic_type name: (type_identifier) @type)]) (readonly_type (array_type [(type_identifier) @type (generic_type name: (type_identifier) @type)])) (union_type [(array_type [(type_identifier) @type (generic_type name: (type_identifier) @type)]) (readonly_type (array_type [(type_identifier) @type (generic_type name: (type_identifier) @type)]))] (literal_type [(null) (undefined)]))]))
-; 함수 타입으로 적은 속성(page: () => T)을 부른 값은 T 다. 속성 이름 뒤에 () 를 붙인 속성으로 적는다(src/query.rs).
+; Calling a property written with a function type (page: () => T) gives T. It is recorded as the property name followed by () (src/query.rs).
 (interface_body (property_signature name: (property_identifier) @field.call type: (type_annotation (function_type return_type: [(type_identifier) @type (generic_type name: (type_identifier) @type) (union_type [(type_identifier) @type (generic_type name: (type_identifier) @type)] (literal_type [(null) (undefined)])) (union_type (union_type [(type_identifier) @type (generic_type name: (type_identifier) @type)] (literal_type [(null) (undefined)])) (literal_type [(null) (undefined)]))]))))
 (public_field_definition name: (property_identifier) @field.call type: (type_annotation (function_type return_type: [(type_identifier) @type (generic_type name: (type_identifier) @type) (union_type [(type_identifier) @type (generic_type name: (type_identifier) @type)] (literal_type [(null) (undefined)])) (union_type (union_type [(type_identifier) @type (generic_type name: (type_identifier) @type)] (literal_type [(null) (undefined)])) (literal_type [(null) (undefined)]))])))
-; `x as T` 로 담은 변수의 타입은 T 다.
+; A variable holding `x as T` has type T.
 (variable_declarator name: (identifier) @typed !type
   value: (as_expression [(type_identifier) @type (generic_type name: (type_identifier) @type) (union_type [(type_identifier) @type (generic_type name: (type_identifier) @type)] (literal_type [(null) (undefined)])) (union_type (union_type [(type_identifier) @type (generic_type name: (type_identifier) @type)] (literal_type [(null) (undefined)])) (literal_type [(null) (undefined)]))] .))
-; 함수 타입을 적은 변수에 담은 함수(const t: F = (a, b) => ..)의 매개변수는 타입을 적지 않았으면 F 의 같은 자리 매개변수의 타입이다.
-; 함수 타입 별칭의 매개변수 타입은 별칭의 속성처럼 적고, 이름은 자리 번호(0, 1, ..)다.
+; Parameters of a function held in a variable with a function type (const t: F = (a, b) => ..) have, when not written, the type of F's parameter at the same position.
+; Parameter types of a function type alias are recorded like the alias's properties, named by position (0, 1, ..).
 (variable_declarator
   type: (type_annotation [(type_identifier) @context (generic_type name: (type_identifier) @context)])
   value: [(arrow_function parameters: (formal_parameters [(required_parameter pattern: (identifier) @context.param !type) (optional_parameter pattern: (identifier) @context.param !type)]))
@@ -92,19 +92,19 @@
 (type_alias_declaration
   value: (function_type parameters: (formal_parameters
     [(required_parameter type: (type_annotation [(type_identifier) @type (generic_type name: (type_identifier) @type) (union_type [(type_identifier) @type (generic_type name: (type_identifier) @type)] (literal_type [(null) (undefined)])) (union_type (union_type [(type_identifier) @type (generic_type name: (type_identifier) @type)] (literal_type [(null) (undefined)])) (literal_type [(null) (undefined)]))])) (optional_parameter type: (type_annotation [(type_identifier) @type (generic_type name: (type_identifier) @type) (union_type [(type_identifier) @type (generic_type name: (type_identifier) @type)] (literal_type [(null) (undefined)])) (union_type (union_type [(type_identifier) @type (generic_type name: (type_identifier) @type)] (literal_type [(null) (undefined)])) (literal_type [(null) (undefined)]))]))] @parameter))) @parameters
-; 함수 타입 별칭(type F = (..) => R)은 그 함수가 돌려주는 타입 R 을 조상처럼 적는다. F 로 적은 값의 멤버를 부르는 코드는 없고,
-; F 를 거쳐 멤버를 찾는 것은 그 함수를 부른 값(createApp(App).mount())뿐이다. 이름을 그대로 다시 적은 별칭(type F = T)도 T 다.
+; A function type alias (type F = (..) => R) records the function's return type R like an ancestor. No code calls members on values typed F;
+; the only lookup through F is on the value of calling the function (createApp(App).mount()). An alias that merely renames (type F = T) is T as well.
 (type_alias_declaration
   value: [(type_identifier) @type (generic_type name: (type_identifier) @type)
           (function_type return_type: [(type_identifier) @type (generic_type name: (type_identifier) @type) (union_type [(type_identifier) @type (generic_type name: (type_identifier) @type)] (literal_type [(null) (undefined)])) (union_type (union_type [(type_identifier) @type (generic_type name: (type_identifier) @type)] (literal_type [(null) (undefined)])) (literal_type [(null) (undefined)]))])]) @extends
-; 타입을 적지 않고 값을 담은 변수. 그 이름은 담은 값과 같다(javascript.scm 의 "대상의 사슬").
-; 값이 함수가 돌려준 값이면 타입은 부른 함수가 돌려주는 타입이다(javascript.scm 의 "돌려주는 값").
+; Variables holding a value without a written type. The name equals the value it holds ("operand chain" in javascript.scm).
+; If the value is a function's result, the type is the called function's return type ("returned values" in javascript.scm).
 (variable_declarator name: (identifier) @valued !type value: (_) @value)
-; 타입을 적지 않고 값을 담은 속성. 같은 클래스 안의 this.x.f() 는 그 값을 거친다.
+; Properties holding a value without a written type. this.x.f() in the same class goes through that value.
 (public_field_definition name: (property_identifier) @valued !type value: (_) @value)
 (public_field_definition value: (identifier) @base.name)
-; 배열의 원소를 하나씩 받는 내장 메서드에 넘긴 함수의 첫 매개변수는 타입을 적지 않았으면 그 배열의 원소다.
-; 배열로 적은 것(T[])에서만 원소의 타입을 찾으므로, 같은 이름의 메서드를 가진 다른 타입(Map, Set)에서는 이어지지 않는다.
+; The first parameter of a function passed to a built-in method that receives array elements one by one is, if untyped, that array's element.
+; The element type is looked up only for things written as arrays (T[]), so other types with same-named methods (Map, Set) do not link.
 (call_expression
   function: (member_expression object: (_) @value property: (property_identifier) @_each)
   arguments: (arguments . [
@@ -112,9 +112,9 @@
     (arrow_function parameter: (identifier) @valued.element)
     (function_expression parameters: (formal_parameters . (required_parameter pattern: (identifier) @valued.element !type)))])
   (#any-of? @_each "forEach" "map" "filter" "find" "findLast" "some" "every" "flatMap" "findIndex" "findLastIndex"))
-; 함수와 메서드에 적힌 반환 타입. Promise<T> 는 T 로 읽는다. 멤버를 첫 타입 인자에서 그대로 가져오는 내장 타입(Pick<T, K>, Readonly<T> 등)도 T 로 읽는다.
-; 반환 타입을 적었으면 이름 하나가 아니어도 몸통의 return 은 보지 않는다.
-; 마디 종류를 적어 둔다. 종류를 정하지 않은 꼴((_ ..))로 쓰면 처음 색인이 약 9% 느렸다(outline, nest).
+; Return types written on functions and methods. Promise<T> reads as T. Built-in types that take their members straight from the first type argument (Pick<T, K>, Readonly<T> and so on) also read as T.
+; If a return type is written, return statements in the body are not looked at, even if the type is not a single name.
+; Node kinds are written out. An unconstrained pattern ((_ ..)) made the first index about 9% slower (outline, nest).
 [
   (function_declaration return_type: (_))
   (function_expression return_type: (_))
@@ -150,7 +150,7 @@
   (abstract_method_signature return_type: (type_annotation (generic_type name: (type_identifier) @wrap type_arguments: (type_arguments . [(type_identifier) @type (generic_type name: (type_identifier) @type) (union_type [(type_identifier) @type (generic_type name: (type_identifier) @type)] (literal_type [(null) (undefined)])) (union_type (union_type [(type_identifier) @type (generic_type name: (type_identifier) @type)] (literal_type [(null) (undefined)])) (literal_type [(null) (undefined)]))]))))
 ] @returns
   (#any-of? @wrap "Promise" "Pick" "Omit" "Partial" "Required" "Readonly" "NonNullable" "Awaited"))
-; 반환 타입을 this 로 적으면 그 클래스의 인스턴스다(javascript.scm 의 return this 와 같다).
+; A return type written as this is an instance of the class (same as return this in javascript.scm).
 [
   (function_declaration return_type: (type_annotation (this_type) @type))
   (function_expression return_type: (type_annotation (this_type) @type))
@@ -162,7 +162,7 @@
   (method_signature return_type: (type_annotation (this_type) @type))
   (abstract_method_signature return_type: (type_annotation (this_type) @type))
 ] @returns
-; 첫 인자와 같은 타입을 돌려주는 함수(add<T>(o: T): T). 돌려주는 타입은 부른 곳의 첫 인자가 정한다(javascript.scm 의 "첫 인자의 타입").
+; Functions returning the type of their first argument (add<T>(o: T): T). The returned type is set by the first argument at the call site ("first-argument type" in javascript.scm).
 ([
   (function_declaration type_parameters: (type_parameters (type_parameter name: (type_identifier) @passes.of))
     parameters: (formal_parameters . (required_parameter type: (type_annotation (type_identifier) @passes.first)))
@@ -187,7 +187,7 @@
     return_type: (type_annotation (type_identifier) @passes.gives))
 ] @passes
   (#eq? @passes.of @passes.first) (#eq? @passes.first @passes.gives))
-; await f<T>(x) 와 !f<T>(x) 를 문법 분석기는 (await f)<T>(x) 로 읽는다. 타입 인자가 붙었으면 f 를 부른 것이다.
+; The parser reads await f<T>(x) and !f<T>(x) as (await f)<T>(x). With type arguments attached, it is a call of f.
 (call_expression
   function: [(await_expression (identifier) @name) (unary_expression argument: (identifier) @name)] @reference.call
   type_arguments: (_))
@@ -198,16 +198,16 @@
   ]
   type_arguments: (_)
   arguments: (_) @reference.call)
-; x as T 의 값은 T 의 인스턴스고, x as typeof C 의 값은 C 자체다(javascript.scm 의 "대상의 사슬"의 처음).
+; The value of x as T is an instance of T, and the value of x as typeof C is C itself (the start of the "operand chain" in javascript.scm).
 (as_expression [(type_identifier) @base.type (generic_type name: (type_identifier) @base.type)] .) @base.at
 (as_expression (type_query (identifier) @base.name) .) @base.at
-; x!, f()! 의 ! 는 값을 바꾸지 않는다(javascript.scm 의 "값을 낸 호출"과 "대상의 사슬").
+; The ! in x! and f()! does not change the value ("value-producing calls" and "operand chain" in javascript.scm).
 (non_null_expression (_) @chain.of) @chain.same
 (non_null_expression (this) @base.this)
 (non_null_expression (identifier) @base.name)
-; 문법 라이브러리는 a && b!.f() 를 (a && b)!.f() 로 읽는다. TypeScript 에서는 b!.f() 다. 괄호로 묶은 식은 parenthesized_expression 이라 걸리지 않는다.
+; The grammar library reads a && b!.f() as (a && b)!.f(). In TypeScript it is b!.f(). Parenthesized expressions are parenthesized_expression nodes and do not match.
 (non_null_expression (binary_expression right: (identifier) @base.name) @base.at)
-; 타입 매개변수. 그 이름을 돌려주는 함수는 부른 곳마다 타입이 다르므로 따라가지 않는다.
+; Type parameters. A function returning that name has a different type at each call site, so it is not followed.
 [
   (class_declaration type_parameters: (type_parameters (type_parameter name: (type_identifier) @generic)))
   (abstract_class_declaration type_parameters: (type_parameters (type_parameter name: (type_identifier) @generic)))
@@ -224,7 +224,7 @@
   (method_signature type_parameters: (type_parameters (type_parameter name: (type_identifier) @generic)))
   (abstract_method_signature type_parameters: (type_parameters (type_parameter name: (type_identifier) @generic)))
 ] @generic.scope
-; 타입을 적은 매개변수를 나눠 담은 이름(function f({ a }: Props)). 그 이름은 그 타입의 같은 이름 속성이다(javascript.scm 의 "값을 나눠 담은 이름").
+; Names destructured from a typed parameter (function f({ a }: Props)). The name is that type's same-named property ("destructured names" in javascript.scm).
 (required_parameter pattern: (object_pattern (shorthand_property_identifier_pattern) @split) type: (type_annotation [(type_identifier) @type (generic_type name: (type_identifier) @type) (union_type [(type_identifier) @type (generic_type name: (type_identifier) @type)] (literal_type [(null) (undefined)])) (union_type (union_type [(type_identifier) @type (generic_type name: (type_identifier) @type)] (literal_type [(null) (undefined)])) (literal_type [(null) (undefined)]))]))
 (required_parameter pattern: (object_pattern (pair_pattern key: (property_identifier) @split.key value: (identifier) @split)) type: (type_annotation [(type_identifier) @type (generic_type name: (type_identifier) @type) (union_type [(type_identifier) @type (generic_type name: (type_identifier) @type)] (literal_type [(null) (undefined)])) (union_type (union_type [(type_identifier) @type (generic_type name: (type_identifier) @type)] (literal_type [(null) (undefined)])) (literal_type [(null) (undefined)]))]))
 (required_parameter pattern: (identifier) @typed

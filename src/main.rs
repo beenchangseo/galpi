@@ -26,7 +26,7 @@ serve --limit fixes the response line limit at <n> and ignores the limit a reque
 --root defaults to the git worktree that contains the current directory.
 --db defaults to <root>/.galpi/index.sqlite.";
 
-/// `--이름 값` 을 꺼낸다. 남은 것은 자리 인자다.
+/// Takes `--name value` pairs out. What remains is positional arguments.
 fn option(args: &mut Vec<String>, name: &str) -> Result<Option<String>, Error> {
     let Some(at) = args.iter().position(|arg| arg == name) else { return Ok(None) };
     if at + 1 >= args.len() {
@@ -36,7 +36,7 @@ fn option(args: &mut Vec<String>, name: &str) -> Result<Option<String>, Error> {
     Ok(Some(args.remove(at)))
 }
 
-/// 지금 폴더가 든 git worktree 의 가장 위 폴더.
+/// The top folder of the git worktree that contains the current folder.
 fn worktree() -> Option<PathBuf> {
     let output = Command::new("git").args(["rev-parse", "--show-toplevel"]).output().ok().filter(|output| output.status.success())?;
     Some(PathBuf::from(String::from_utf8(output.stdout).ok()?.trim_end_matches('\n')))
@@ -58,7 +58,7 @@ fn run() -> Result<(), Error> {
         return serve::run(root.as_deref(), db.as_deref(), limit);
     }
     if matches!(command.as_str(), "install" | "uninstall") {
-        // 에이전트는 서버를 폴더 인자 없이 띄운다. 자체 점검도 같은 조건으로 해야 하므로 폴더를 따로 받지 않는다.
+        // Agents start the server without a folder argument. The self-check must run under the same condition, so it takes no folder.
         let only = option(&mut args, "--agent")?;
         if !args.is_empty() || std::env::args().any(|arg| matches!(arg.as_str(), "--root" | "--db")) {
             return Err(USAGE.into());
@@ -68,14 +68,14 @@ fn run() -> Result<(), Error> {
     if !matches!(command.as_str(), "index" | "find" | "edges" | "calls") {
         return Err(USAGE.into());
     }
-    // 묶일 폴더를 모르면 추측하지 않는다.
+    // If the folder to bind to is unknown, do not guess.
     let root = root.ok_or("no project: run inside a git worktree or pass --root <dir>")?;
     let db = match db {
         Some(db) => db,
         None => default_db(&root)?,
     };
     let mut index = Index::open(&root, &db)?;
-    // 메모리 색인은 실행마다 새로 만든다. 앞 실행이 준 표식은 이 색인의 것이 아니라서 언제나 시점이 다르다.
+    // The in-memory index is built fresh on every run. A marker from an earlier run never belongs to this index, so its snapshot always differs.
     if command == "find" && args.iter().any(|arg| arg == "--cursor") && index.db().path() == Some("") {
         return Err("--cursor needs a file-backed index: an in-memory index is rebuilt on every run, so no earlier cursor matches it".into());
     }
@@ -83,7 +83,7 @@ fn run() -> Result<(), Error> {
     let report = index.sync(Scan::Everything)?;
     match command.as_str() {
         "index" if args.is_empty() => {
-            // 대상을 거친 호출을 끝까지 가려 둔다. 다른 명령은 가려 두지 않은 채로도 같은 답을 낸다.
+            // Settle every call that goes through a target. Other commands give the same answer without settling.
             index.settle_all()?;
             let count = |table: &str| index.db().query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| row.get::<_, i64>(0));
             eprintln!(
@@ -113,7 +113,7 @@ fn run() -> Result<(), Error> {
                     arguments.insert(key.into(), false.into());
                 }
             }
-            // 남은 것은 이름 하나다. 모르는 옵션을 이름으로 읽지 않는다.
+            // What remains is a single name. Unknown options are not read as a name.
             if args.len() > 1 || args.iter().any(|arg| arg.starts_with("--")) {
                 return Err(USAGE.into());
             }
@@ -128,8 +128,8 @@ fn run() -> Result<(), Error> {
     Ok(())
 }
 
-/// 색인한 파일마다 저장한 import 연결을 한 줄씩 찍는다. 컴파일러가 푼 결과와 대조하는 측정에 쓴다.
-/// 패키지 줄이 있는 파일(Go)의 경로가 빈 줄은 찍지 않는다. 소스에 적힌 import 가 아니라 이름만으로 부르거나 패키지 이름을 거쳐 부른 이름을 패키지에서 찾으라는 줄이다.
+/// Prints the stored import links of every indexed file, one line each. Used by the measurement that compares against a compiler's resolution.
+/// Rows with an empty path in files that have a package row (Go) are not printed. They are not imports written in source; they tell the engine to look up bare-name calls and calls through a package name in a package.
 fn print_edges(index: &Index) -> Result<(), Error> {
     let db = index.db();
     let mut edges = db.prepare(
@@ -151,8 +151,8 @@ fn print_edges(index: &Index) -> Result<(), Error> {
     Ok(())
 }
 
-/// 색인한 파일마다 정의와 호출을 찍는다. 호출에는 확정으로 이어진 정의를 붙인다. 컴파일러가 푼 결과와 대조하는 측정에 쓴다.
-/// 정의는 [이름, 첫 줄, 끝 줄], 호출은 [줄, 이름, 이름만으로 불렀나, 확정으로 이어진 정의들] 이다.
+/// Prints definitions and calls for every indexed file. Each call carries the definitions it is linked to as resolved. Used by the measurement that compares against a compiler's resolution.
+/// A definition is [name, first line, last line]; a call is [line, name, called by bare name, resolved definitions].
 fn print_calls(index: &Index) -> Result<(), Error> {
     let db = index.db();
     let mut reached: HashMap<(String, usize, String, bool), Vec<serde_json::Value>> = HashMap::new();

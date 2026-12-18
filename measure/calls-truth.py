@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
-# 정답 쪽(Python): pyright 가 호출마다 부르는 이름을 어느 선언으로 풀었는지 낸다(docs/design.md 2절 "호출 연결"의 측정).
-# 사용: python3 calls-truth.py <저장소 폴더> <결과 jsonl> [언어 서버 수]
-#   결과의 한 줄은 calls-truth.mjs 와 같은 꼴이다: 파일(f), 줄(l), 이름(n), 이름만으로 불렀는지(x), 선언을 찾았는지(r), 저장소 밖 선언이 있는지(o), 선언들(d).
-#   선언은 [파일, 이름, 줄, 종류, 함수나 클래스의 정의인가, 선언의 첫 줄, 끝 줄, 파일 맨 바깥의 변수인가] 이고 저장소 안의 것만 적는다.
-# 호출하는 곳은 Python 의 ast 로 센다: 부르는 식이 이름 하나(f())거나 속성(a.f())인 호출 식이다. 괄호 없는 데코레이터는 호출 식이 아니라 세지 않는다.
-# 선언은 pyright 언어 서버에 "정의로 가기"를 물어 받는다. 줄은 부른 이름이 적힌 줄이다.
-# 뿌리(import 를 찾기 시작하는 폴더)는 docs/design.md 3절의 규칙으로 이 스크립트가 따로 찾아 pyright 에 알려 준다. 엔진이 찾은 뿌리를 받지 않는다.
-# pyright 설정 파일은 결과 폴더 옆의 작업 폴더에 쓴다. 저장소에는 아무것도 쓰지 않고, 저장소의 코드는 읽기만 한다.
+# Truth side (Python): emits which declaration pyright resolved each called name to (the call-link measurement).
+# Usage: python3 calls-truth.py <repository folder> <output jsonl> [number of language servers]
+#   Each output line has the same shape as calls-truth.mjs: file (f), line (l), name (n), called by bare name (x), declaration found (r), has a declaration outside the repository (o), declarations (d).
+#   A declaration is [file, name, line, kind, is a function or class definition, first line of the declaration, last line, is a top-level variable]; only in-repository ones are written.
+# Call sites are counted with Python's ast: call expressions whose callee is a single name (f()) or an attribute (a.f()). Decorators without parentheses are not call expressions and are not counted.
+# Declarations come from asking the pyright language server "go to definition". The line is the line where the called name is written.
+# Roots (folders where import lookup starts) are found by this script itself, with the same rule the engine uses, and given to pyright. The engine's roots are not used.
+# The pyright config file is written to a work folder next to the output folder. Nothing is written to the repository, and its code is only read.
 import ast
 import json
 import os
@@ -18,10 +18,10 @@ from concurrent.futures import ThreadPoolExecutor
 from urllib.parse import unquote, urlparse
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-SERVER = os.path.join(HERE, "..", "prototypes", "python-import", "baseline", "node_modules", "pyright", "langserver.index.js")
+SERVER = os.path.join(HERE, "truth-py", "node_modules", "pyright", "langserver.index.js")
 SKIP = {"node_modules", "__pycache__"}
 MARKERS = ("pyproject.toml", "setup.py", "setup.cfg")
-WINDOW = 256  # 한 번에 물어 둘 수 있는 질문 수
+WINDOW = 256  # how many requests may be outstanding at once
 
 
 def walk(root):
@@ -33,7 +33,7 @@ def walk(root):
 
 
 def declared(project):
-    """pyproject.toml 이 선언한 소스 폴더. 읽는 자리는 다섯이다(docs/prototype-python.md 2절)."""
+    """Source folders declared by pyproject.toml. Five places are read: setuptools packages.find.where, setuptools package-dir, pytest pythonpath, mypy mypy_path, pyright extraPaths."""
     try:
         with open(os.path.join(project, "pyproject.toml"), "rb") as f:
             tool = tomllib.load(f).get("tool", {})
@@ -56,7 +56,7 @@ def declared(project):
 
 
 def projects(root):
-    """프로젝트마다 [폴더, 자기 뿌리들]. 프로젝트는 설정 파일이 있고 __init__.py 가 없는 폴더다. 저장소 폴더는 언제나 프로젝트다."""
+    """Per project, [folder, its own roots]. A project is a folder with a config file and no __init__.py. The repository folder is always a project."""
     found = []
     for folder, dirs, files in os.walk(root):
         dirs[:] = [d for d in dirs if not d.startswith(".") and d not in SKIP]
@@ -74,12 +74,12 @@ def utf16(text):
 
 
 class Source:
-    """파일 하나에서 읽은 호출하는 곳과 선언."""
+    """Call sites and declarations read from one file."""
 
     def __init__(self, path):
-        self.sites = {}  # (줄, 이름, 이름만으로 불렀나) → (줄, UTF-16 칸)
-        self.defs = {}  # 줄 → [(이름, 종류, 첫 줄, 끝 줄)]
-        self.tops = {}  # 줄 → 파일 맨 바깥에서 묶은 이름들
+        self.sites = {}  # (line, name, called by bare name) → (line, UTF-16 column)
+        self.defs = {}  # line → [(name, kind, first line, last line)]
+        self.tops = {}  # line → names bound at file top level
         try:
             with open(path, "rb") as f:
                 raw = f.read()
@@ -104,7 +104,7 @@ class Source:
         self._bind(tree.body)
 
     def _bind(self, body):
-        """파일 맨 바깥에서 값을 묶은 이름. 조건문과 try 안도 모듈의 범위다. 함수와 클래스 안은 아니다."""
+        """Names bound to values at file top level. Inside conditionals and try is still module scope; inside functions and classes is not."""
         for stmt in body:
             if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
                 continue
@@ -119,12 +119,12 @@ class Source:
                 self._bind(handler.body)
 
     def word(self, line, col):
-        """그 자리에서 시작하는 이름."""
+        """The name starting at that position."""
         rows = self.text.split("\n")
         if line > len(rows):
             return ""
         row = rows[line - 1]
-        # 칸은 UTF-16 단위다. 그 앞까지의 글자 수로 바꾼다.
+        # Columns are UTF-16 units. Convert to the character count before that point.
         at = 0
         while at < len(row) and utf16(row[:at]) < col:
             at += 1
@@ -135,7 +135,7 @@ class Source:
 
 
 class Server:
-    """pyright 언어 서버 하나."""
+    """One pyright language server."""
 
     def __init__(self, work):
         self.proc = subprocess.Popen(
@@ -172,7 +172,7 @@ class Server:
                 return
             message = json.loads(out.read(length))
             if "method" in message:
-                # 서버가 묻는 것(설정, 기능 등록)에는 빈 답을 준다. 설정은 설정 파일에만 있다.
+                # Requests from the server (configuration, capability registration) get empty answers. Settings live only in the config file.
                 if "id" in message:
                     result = [None] * len(message["params"].get("items", [])) if message["method"] == "workspace/configuration" else None
                     self._send({"jsonrpc": "2.0", "id": message["id"], "result": result})
@@ -210,7 +210,7 @@ def main():
         "include": [here],
         "exclude": [f"{here}/**/node_modules", f"{here}/**/__pycache__", f"{here}/**/.*"],
         "typeCheckingMode": "off",
-        # 파일은 자기를 감싼 가장 안쪽 프로젝트의 환경을 쓴다. pyright 는 먼저 맞는 환경을 고르므로 깊은 폴더를 앞에 둔다.
+        # A file uses the environment of the innermost project containing it. pyright picks the first matching environment, so deeper folders come first.
         "executionEnvironments": [
             {"root": folder, "extraPaths": roots[1:] + [r for r in every if r not in roots]} for folder, roots in sorted(found, key=lambda p: -len(p[0]))
         ],
@@ -275,7 +275,7 @@ def main():
             rows[path] = here_rows
         server.close()
 
-    # 큰 파일이 한 서버에 몰리지 않게 크기순으로 돌려 가며 나눈다.
+    # Deal files round-robin in size order so large files do not pile up on one server.
     ordered = sorted(files, key=lambda p: -os.path.getsize(p))
     shares = [ordered[i::servers] for i in range(servers)]
     with ThreadPoolExecutor(servers) as pool:
@@ -288,7 +288,7 @@ def main():
             for row in sorted(rows.get(path, []), key=lambda r: (r["l"], r["n"], r["x"])):
                 out.write(json.dumps(row, ensure_ascii=False, separators=(",", ":")) + "\n")
                 count += 1
-    print(f"{os.path.basename(root)}: 프로젝트 {len(found)}개, 파일 {len(files)}개, 호출하는 곳 {count}개 (pyright 1.1.414, 언어 서버 {servers}개)", file=sys.stderr)
+    print(f"{os.path.basename(root)}: {len(found)} projects, {len(files)} files, {count} call sites (pyright 1.1.414, {servers} language servers)", file=sys.stderr)
 
 
 if __name__ == "__main__":

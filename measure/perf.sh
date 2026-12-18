@@ -1,21 +1,21 @@
 #!/bin/sh
-# galpi 와 다른 도구(CodeGraph, Gortex, Madar)의 성능을 같은 저장소에서 나란히 잰다: 처음 색인 시간, 최대 메모리, 색인 크기, 질의 시간, 수정 반영 시간.
-# 사용: GALPI=<실행 파일> CODEGRAPH=<실행 파일> GORTEX=<실행 파일> MADAR=<실행 파일> [TSGO=<tsgo 가 든 폴더>] [RUNS=5] [CAP=900] sh measure/perf.sh <결과 폴더> [저장소 이름...]
-#   RUNS 는 처음 색인을 재는 횟수, CAP 은 도구 실행 하나의 한도(초)다. 한도를 넘긴 실행은 죽이고 DNF 로 적는다.
-#   TSGO 를 주면 Gortex 를 TypeScript 언어 서버(tsgo)를 붙인 구성(gortex-lsp)으로도 잰다.
-#   GALPI_BASE=<앞 판의 실행 파일> 을 주면 그것도 같은 차례에 재서(galpi-base) 판 사이의 차이를 같은 부하에서 본다.
-#   TOOLS="galpi madar" 처럼 주면 그 도구만 잰다(galpi, galpi-base, codegraph, gortex, gortex-lsp, madar).
-#   SYMBOLS="이름@파일 이름@파일" 을 주면 정해 둔 기호 대신 그것을 묻는다(저장소 하나만 잴 때). QUERY_ONLY=1 이면 질의까지만 재고 수정 반영은 건너뛴다.
-#   POLL_MS=2 처럼 주면 띄운 서버의 수정 반영을 그 간격으로 묻는다(기본 20). 도구의 질의가 짧으면 20ms 간격의 어느 칸에 걸리느냐로 값이 갈린다.
-#   저장소 이름을 주지 않으면 여섯을 작은 것부터 잰다. vscode 는 도구 하나가 메모리와 디스크를 수십 GB 쓸 수 있다.
-# 필요: node 24(node:sqlite), macOS(/usr/bin/time -l), 내려받은 저장소(.corpus/ 또는 CORPUS=<폴더>). 도구는 미리 받아 둔다. 설치도 빌드도 하지 않는다.
-# 내려받은 저장소에는 쓰지 않는다. 결과 폴더 안에 도구마다 복사본(work/)과 빈 홈 폴더(h/)를 만들고, 사용 통계 전송은 끈다.
-# 결과는 <결과 폴더>/perf.md 와 perf.json 이다. 도구가 낸 출력은 logs/ 에 둔다. 복사본과 색인은 도구 하나를 다 재면 지운다.
-# 다른 일이 돌고 있는 기계에서 잰 시간은 결과로 쓰지 않는다. 시작과 끝의 부하(uptime)가 결과에 적힌다.
+# Measures galpi and other tools (CodeGraph, Gortex, Madar) side by side on the same repositories: first-index time, peak memory, index size, query time, time to reflect an edit.
+# Usage: GALPI=<binary> CODEGRAPH=<binary> GORTEX=<binary> MADAR=<binary> [TSGO=<folder containing tsgo>] [RUNS=5] [CAP=900] sh measure/perf.sh <output folder> [repository name...]
+#   RUNS is how many times the first index is measured; CAP is the limit (seconds) for one tool run. Runs over the limit are killed and recorded as DNF.
+#   With TSGO, Gortex is also measured with the TypeScript language server (tsgo) attached (gortex-lsp).
+#   With GALPI_BASE=<binary of an earlier version>, that one is measured in the same rounds too (galpi-base), to compare versions under the same load.
+#   TOOLS="galpi madar" measures only those tools (galpi, galpi-base, codegraph, gortex, gortex-lsp, madar).
+#   SYMBOLS="name@file name@file" asks those instead of the preset symbols (when measuring one repository). QUERY_ONLY=1 stops after queries and skips edit reflection.
+#   POLL_MS=2 polls a running server for edit reflection at that interval (default 20). If a tool's queries are short, the value depends on which 20ms slot they land in.
+#   Without repository names, six are measured from smallest up. On vscode one tool can use tens of GB of memory and disk.
+# Needs: node 24 (node:sqlite), macOS (/usr/bin/time -l), downloaded repositories (.corpus/ or CORPUS=<folder>). Fetch the tools beforehand; nothing is installed or built.
+# Nothing is written to the downloaded repositories. Inside the output folder each tool gets a copy (work/) and an empty home folder (h/), and usage telemetry is turned off.
+# Results are <output folder>/perf.md and perf.json. Tool output goes to logs/. Copies and indexes are deleted once a tool is fully measured.
+# Times measured on a machine running other work are not used as results. The load (uptime) at start and end is written into the results.
 set -eu
 here=$(cd "$(dirname "$0")" && pwd)
 : "${GALPI:?}" "${CODEGRAPH:?}" "${GORTEX:?}" "${MADAR:?}"
-out=${1:?결과 폴더를 준다}
+out=${1:?pass an output folder}
 shift
 [ $# -gt 0 ] || set -- shadcn-admin vue-core nest-linked outline immich vscode
 export CORPUS="${CORPUS:-$here/../.corpus}"

@@ -1,25 +1,25 @@
-// 정답 쪽: TypeScript 컴파일러가 호출마다 부르는 이름을 어느 선언으로 풀었는지 낸다(docs/design.md 2절 "호출 연결"의 측정).
-// 사용: node calls-truth.mjs <저장소 폴더> <결과 jsonl>
-//   한 줄이 호출하는 곳 하나다: 파일, 줄, 이름, 이름만으로 불렀는지(x), JSX 로만 쓴 자리인지(j), 컴파일러가 푼 선언들(d).
-//   선언은 [파일, 이름, 줄, 종류, 함수나 클래스의 정의인가, 선언의 첫 줄, 끝 줄, 파일 맨 바깥의 변수인가] 이고 저장소 안의 것만 적는다.
-//   경로는 저장소 폴더 기준이다. 뒤의 셋은 others-compare.mjs 가 다른 도구의 정의와 맞춰 볼 때 쓴다.
-// 호출로 세는 것은 엔진의 규칙 파일과 같다: f(), a.f(), new F(), new a.F(), f`..`, a.f`..`, <F />.
-// 부른 이름이 나눠 담은 이름(const { f } = x)이면 그 이름이 꺼낸 속성의 선언도 적는다. 나눠 담은 자리만으로는 어느 함수를 불렀는지 가릴 수 없다.
-// 속성을 이름만 적어 채운 객체({ f })의 속성이면 그 이름의 선언도 적는다. 둘 다 선언이 가리키는 값이 문법으로 정해지는 자리다.
-// 한 파일이 설정 파일(프로젝트) 여럿에 들면
-//   - 이름만으로 부른 호출은 모든 프로젝트의 답을 모은다. import 가 프로젝트에 따라 풀리기도 하고 안 풀리기도 해서다.
-//   - 대상을 거쳐 부른 호출은 경로 순으로 첫 프로젝트의 답을 쓴다. 타입 검사가 필요해 프로젝트마다 하면 오래 걸린다.
-//     첫 프로젝트가 선언을 찾지 못한 자리만 다음 프로젝트에서 다시 본다. import 를 풀지 못하는 설정이 먼저 걸린 파일이 통째로 빠지지 않게 하려는 것이다.
-// LOOSE=1 이면 모듈 해석 방식을 bundler 로 바꿔 컴파일한다. 보조 측정에만 쓴다.
-//   node16 방식은 확장자 없는 상대 import 를 오류로 보고 풀지 않는다. 엔진은 파일이 있으면 잇는다(docs/decisions.md D13).
-//   그렇게 이은 import 를 거친 호출이 맞는지는 이 설정의 답으로만 가릴 수 있다.
-// 저장소의 코드는 읽기만 하고 실행하지 않는다.
+// Truth side: emits which declaration the TypeScript compiler resolved each called name to (the call-link measurement).
+// Usage: node calls-truth.mjs <repository folder> <output jsonl>
+//   One line per call site: file, line, name, called by bare name (x), used only as JSX (j), declarations the compiler resolved (d).
+//   A declaration is [file, name, line, kind, is a function or class definition, first line of the declaration, last line, is a top-level variable]; only in-repository ones are written.
+//   Paths are relative to the repository folder. The last three are used by others-compare.mjs to match other tools' definitions.
+// What counts as a call is the same as in the engine's rule files: f(), a.f(), new F(), new a.F(), f`..`, a.f`..`, <F />.
+// If the called name is a destructured name (const { f } = x), the declaration of the property it took is written too: the destructuring site alone cannot tell which function was called.
+// If it is a property of an object filled with shorthand properties ({ f }), that name's declaration is written too. In both places the syntax decides what value the declaration points at.
+// When a file belongs to several config files (projects):
+//   - bare-name calls collect the answers of all projects, because an import may resolve in one project and not another.
+//   - calls through an operand use the first project's answer in path order, because they need type checking and doing it per project takes long.
+//     Only sites where the first project found no declaration are checked again in the next project, so a file whose first config cannot resolve imports is not lost entirely.
+// LOOSE=1 compiles with the bundler module resolution. Used only for auxiliary measurements.
+//   node16 resolution treats extensionless relative imports as errors and does not resolve them. The engine links them if the file exists, since the file the import points at is really there.
+//   Whether calls through such imports are right can only be decided with this setting's answer.
+// The repository's code is only read, never run.
 import fs from 'node:fs';
 import path from 'node:path';
 import { createRequire } from 'node:module';
 
-// 컴파일러는 시제품 1 이 import 정답을 만들 때 쓴 판을 그대로 쓴다.
-const ts = createRequire(new URL('../prototypes/import-resolve/baseline/package.json', import.meta.url))('typescript');
+// The compiler is the same version used to build the import truth (measure/truth-ts/package.json).
+const ts = createRequire(new URL('./truth-ts/package.json', import.meta.url))('typescript');
 
 const root = fs.realpathSync(path.resolve(process.argv[2]));
 const outPath = path.resolve(process.argv[3]);
@@ -35,7 +35,7 @@ function findConfigs(dir, acc = []) {
     return acc;
 }
 
-// 줄은 엔진처럼 줄바꿈 문자(\n)만 센다. 컴파일러는 홀로 있는 \r 과 U+2028 도 줄로 세어, 그런 글자가 든 파일에서 번호가 밀린다.
+// Lines count only line feeds (\n), as the engine does. The compiler also counts lone \r and U+2028 as line breaks, shifting numbers in files that contain them.
 const breaks = new WeakMap();
 function lineAt(sf, pos) {
     let at = breaks.get(sf);
@@ -55,26 +55,26 @@ function lineAt(sf, pos) {
 }
 
 const isFunction = (n) => !!n && (ts.isArrowFunction(n) || ts.isFunctionExpression(n) || ts.isClassExpression(n));
-// 함수나 클래스의 정의인가. 변수나 속성은 함수나 클래스를 바로 담았을 때만 정의로 본다.
+// Is it a function or class definition? Variables and properties count as definitions only when they hold a function or class directly.
 function defines(d) {
     if (ts.isFunctionDeclaration(d) || ts.isMethodDeclaration(d) || ts.isMethodSignature(d) || ts.isClassDeclaration(d)) return true;
     if (ts.isFunctionExpression(d) || ts.isClassExpression(d)) return true;
     if (ts.isVariableDeclaration(d) || ts.isPropertyAssignment(d) || ts.isPropertyDeclaration(d)) return isFunction(d.initializer);
-    // a.b = function () {} 꼴(JavaScript)
+    // a.b = function () {} form (JavaScript)
     if (ts.isBinaryExpression(d)) return isFunction(d.right);
     return false;
 }
 
-// 파일 → "줄\t이름\t이름만으로 불렀나" → [표시, 선언 번호...]. 표시는 RESOLVED 와 OUTSIDE 를 더한 값이다.
-// 큰 저장소에서는 호출하는 곳이 수백만이라 객체를 쌓지 않고 번호만 쌓는다.
+// file → "line\tname\tcalled by bare name" → [flags, declaration ids...]. flags is RESOLVED plus OUTSIDE.
+// Large repositories have millions of call sites, so only ids are stored, not objects.
 const sites = new Map();
-const RESOLVED = 1; // 컴파일러가 선언을 찾았다
-const OUTSIDE = 2; // 저장소 밖의 선언이 있다
-const JSX = 4; // <F /> 로 썼다
-const CALLED = 8; // f(), new F(), f`..` 로 불렀다
+const RESOLVED = 1; // the compiler found a declaration
+const OUTSIDE = 2; // there is a declaration outside the repository
+const JSX = 4; // used as <F />
+const CALLED = 8; // called as f(), new F(), f`..`
 const declIds = new Map();
 const decls = [];
-const typed = new Set(); // 대상을 거친 호출을 이미 본 파일
+const typed = new Set(); // files whose calls through an operand were already seen
 const note = (site, fields) => {
     const decl = fields.join('\t');
     if (!declIds.has(decl)) {
@@ -84,9 +84,9 @@ const note = (site, fields) => {
     const id = declIds.get(decl);
     if (!site.includes(id, 1)) site.push(id);
 };
-// 파일 맨 바깥의 변수거나 export default 식인가. 함수를 바로 담지 않았으면 "값을 담은 변수"다.
+// Is it a top-level variable or an export default expression? If it does not hold a function directly, it is a "variable holding a value".
 const holds = (d) => (ts.isVariableDeclaration(d) && ts.isSourceFile(d.parent?.parent?.parent ?? d)) || ts.isExportAssignment(d);
-// wrap(F), a(b)(F) 꼴에서 인자로 넘긴 이름들.
+// The names passed as arguments in wrap(F) and a(b)(F) forms.
 const wrapped = (e) => (ts.isCallExpression(e) ? [...wrapped(e.expression), ...e.arguments.flatMap((a) => (ts.isIdentifier(a) ? [a] : wrapped(a)))] : []);
 let projects = 0;
 const host = { ...ts.sys, onUnRecoverableConfigFileDiagnostic: () => {} };
@@ -107,8 +107,8 @@ for (const cfg of findConfigs(root).sort()) {
         const here = sites.get(file);
         const lineOf = (node) => lineAt(sf, node.getStart(sf));
 
-        // export default wrap(F), const A = wrap(F), const A = F 는 감싸거나 다시 이름 붙인 값이라 정의가 아니다.
-        // 다른 도구는 이런 호출을 F 로 잇기도 해서, F 의 선언도 같이 적어 둔다. F 가 또 그런 값이면 따라간다.
+        // export default wrap(F), const A = wrap(F) and const A = F are wrapped or renamed values, not definitions.
+        // Other tools sometimes link such calls to F, so F's declaration is written too. If F is such a value again, follow it.
         const behind = (site, d, depth) => {
             const through = ts.isExportAssignment(d) ? d.expression : holds(d) && !defines(d) ? d.initializer : undefined;
             if (!through || depth > 4) return;
@@ -124,14 +124,14 @@ for (const cfg of findConfigs(root).sort()) {
                 }
             }
         };
-        // 속성을 이름만 적어 채웠으면({ f }) 그 속성의 선언은 정의가 아니다. 그 이름의 선언도 같이 적는다.
+        // If the property was filled in shorthand ({ f }), its declaration is not a definition. That name's declaration is written too.
         const filled = (d) => {
             if (!ts.isShorthandPropertyAssignment(d)) return [];
             let value = checker.getShorthandAssignmentValueSymbol(d);
             if (value && value.flags & ts.SymbolFlags.Alias) value = checker.getAliasedSymbol(value);
             return value?.declarations ?? [];
         };
-        // 나눠 담은 이름(const { f } = x)의 선언은 나눠 담은 자리고 정의가 아니다. 그 이름이 꺼낸 속성의 선언도 같이 적는다.
+        // The declaration of a destructured name (const { f } = x) is the destructuring site, not a definition. The declaration of the property it took is written too.
         const taken = (d) => {
             if (!ts.isBindingElement(d) || !ts.isObjectBindingPattern(d.parent) || d.dotDotDotToken) return [];
             const key = d.propertyName ?? d.name;
@@ -140,7 +140,7 @@ for (const cfg of findConfigs(root).sort()) {
         };
         const add = (name, at, lexical, jsx = false) => {
             const key = `${lineOf(at)}\t${name.text}\t${lexical ? 1 : 0}`;
-            // 대상을 거친 호출은 앞 프로젝트가 선언을 찾지 못한 자리만 다시 본다.
+            // For calls through an operand, only sites where an earlier project found no declaration are checked again.
             if (!lexical && !members && (here.get(key)?.[0] ?? RESOLVED) & RESOLVED) return;
             if (!here.has(key)) here.set(key, [0]);
             const site = here.get(key);
@@ -161,7 +161,7 @@ for (const cfg of findConfigs(root).sort()) {
                 behind(site, d, 0);
             }
         };
-        // 부르는 식이 이름 하나거나 a.b 꼴일 때만 센다. 줄은 엔진이 적는 줄과 맞춘다: new a.B() 는 a 의 줄, 나머지는 이름의 줄.
+        // Counted only when the callee is a single name or a.b form. The line matches the engine's: the line of a for new a.B(), otherwise the name's line.
         const callee = (e, isNew) => {
             if (ts.isIdentifier(e)) {
                 if (isNew || e.text !== 'require') add(e, e, true);
@@ -196,4 +196,4 @@ for (const [file, here] of [...sites].sort(([a], [b]) => (a < b ? -1 : 1))) {
     }
 }
 await new Promise((done) => out.end(done));
-console.error(`${path.basename(root)}: 프로젝트 ${projects}개, 파일 ${sites.size}개, 호출하는 곳 ${rows}개 (typescript ${ts.version})`);
+console.error(`${path.basename(root)}: ${projects} projects, ${sites.size} files, ${rows} call sites (typescript ${ts.version})`);

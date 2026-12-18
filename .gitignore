@@ -1,5 +1,6 @@
 target/
 node_modules/
-.corpus/
+.corpus
 out/
 .DS_Store
+CLAUDE.local.md

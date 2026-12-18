@@ -1,16 +1,16 @@
-// 다른 도구가 저장한 호출 연결을 한 꼴로 뽑는다. measure/others-compare.mjs 가 읽는다.
-// 사용: node others-dump.mjs <codegraph|gortex|madar|galpi|galpi-all|galpi-one> <입력> <결과 jsonl> [저장소 폴더]
-//   입력은 도구마다 다르다.
-//     codegraph: 색인한 폴더의 .codegraph/codegraph.db
-//     gortex:    gortex export --format graphml 이 낸 파일
-//     madar:     madar generate 가 낸 out/graph.json (네 번째 인자로 색인한 폴더)
-//     galpi:     galpi calls 가 낸 jsonl. 확정한 연결만 낸다
-//     galpi-all: 같은 입력. 미확정으로 답하는 후보(대상을 거쳐 부른 이름과 이름이 같은 정의 전부)까지 낸다
-//     galpi-one: 같은 입력. 미확정 가운데 후보가 하나뿐인 것까지 낸다
-//   결과의 첫 줄은 {"files": [도구가 읽은 파일]} 이고, 그 뒤는 한 줄이 연결 하나다.
-//     {"f": 호출한 파일, "l": 줄, "n": 호출한 자리의 이름(모르면 없음), "t": [정의의 파일, 이름, 첫 줄, 끝 줄], "k": 도구가 붙인 근거}
-//   호출로 세는 것은 함수 호출, new, JSX, @F() 다. 도구가 다른 종류의 연결로 적었어도 이 넷이면 넣는다.
-//   도구가 저장소 밖이나 못 푼 이름으로 이은 것은 넣지 않는다. 정의를 가리키지 않아서다.
+// Extracts the call links other tools stored into one format. Read by measure/others-compare.mjs.
+// Usage: node others-dump.mjs <codegraph|gortex|madar|galpi|galpi-all|galpi-one> <input> <output jsonl> [repository folder]
+//   The input differs per tool:
+//     codegraph: .codegraph/codegraph.db in the indexed folder
+//     gortex:    the file gortex export --format graphml wrote
+//     madar:     the out/graph.json madar generate wrote (the indexed folder as the fourth argument)
+//     galpi:     the jsonl galpi calls wrote. Only resolved links
+//     galpi-all: same input. Also the candidates answered as unresolved (every definition named like the name called through an operand)
+//     galpi-one: same input. Also the unresolved ones with exactly one candidate
+//   The first output line is {"files": [files the tool read]}; each following line is one link.
+//     {"f": calling file, "l": line, "n": name at the call site (absent if unknown), "t": [definition file, name, first line, last line], "k": reason the tool attached}
+//   Counted as calls: function calls, new, JSX, @F(). Included even if the tool recorded them as another link kind.
+//   Links a tool made to names outside the repository or unresolved names are left out, since they do not point at a definition.
 import fs from 'node:fs';
 import path from 'node:path';
 import readline from 'node:readline';
@@ -20,8 +20,8 @@ const out = fs.createWriteStream(outPath);
 const emit = async (row) => {
     if (!out.write(JSON.stringify(row) + '\n')) await new Promise((drained) => out.once('drain', drained));
 };
-// 생성자로 이은 연결은 그 클래스로 옮긴다. 정답은 new F() 와 Python 의 F() 를 클래스 F 로 푼다.
-// 정의는 [파일, 이름, 첫 줄, 끝 줄] 이고 classes 는 파일 → 그 파일의 클래스 정의들이다.
+// Links to a constructor are moved to its class. The truth resolves new F() and Python's F() to class F.
+// A definition is [file, name, first line, last line]; classes maps a file to its class definitions.
 const owner = (classes, t) => {
     if (t[1] !== 'constructor' && t[1] !== '__init__' && t[1] !== '__new__') return t;
     let best = null;
@@ -40,8 +40,8 @@ if (tool === 'codegraph') {
         if (!classes.has(r.f)) classes.set(r.f, []);
         classes.get(r.f).push([r.f, r.n, r.s, r.e]);
     }
-    // 호출을 뜻하는 연결은 calls, instantiates, decorates 다. @F() 는 decorates 로 적는다. JSX 는 calls 에 synthesizedBy=jsx-render 로 들어 있다.
-    // 그 밖의 synthesizedBy 는 콜백 등록처럼 호출한 자리가 없는 연결이라 뺀다.
+    // Links meaning a call are calls, instantiates and decorates. @F() is recorded as decorates. JSX is in calls with synthesizedBy=jsx-render.
+    // Other synthesizedBy values are links without a call site, such as callback registration, and are left out.
     const rows = db.prepare(`SELECT s.file_path f, e.line l, e.kind k, e.metadata m, t.file_path tf, t.name tn, t.kind tk, t.start_line ts, t.end_line te
         FROM edges e JOIN nodes s ON s.id = e.source JOIN nodes t ON t.id = e.target
         WHERE e.kind IN ('calls', 'instantiates', 'decorates') AND t.kind NOT IN ('import', 'file')`);
@@ -51,14 +51,14 @@ if (tool === 'codegraph') {
         await emit({ f: r.f, l: r.l, n: m.refName ?? m.via, t: owner(classes, [r.tf, r.tn, r.ts, r.te]), k: m.synthesizedBy ?? m.resolvedBy ?? r.k });
     }
 } else if (tool === 'gortex') {
-    // GraphML 은 한 줄에 항목 하나씩 적혀 있다. 통째로 읽지 않고 줄마다 읽는다.
+    // GraphML has one item per line. Read line by line instead of all at once.
     const text = (s) => s.replace(/&#(\d+);/g, (_, c) => String.fromCharCode(c)).replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"').replace(/&apos;/g, "'").replace(/&amp;/g, '&');
     const nodes = new Map();
     const edges = [];
     let cur = null;
     for await (const line of readline.createInterface({ input: fs.createReadStream(input) })) {
         let m;
-        // 문서 제목에서 온 마디는 이름에 따옴표와 꺾쇠가 그대로 들어 있어, 줄 끝까지를 이름으로 읽는다.
+    // Nodes from document titles carry quotes and angle brackets in their names, so the name is read to the end of the line.
         if ((m = /^\s*<node id="(.*)">\s*$/.exec(line))) cur = { node: text(m[1]) };
         else if ((m = /^\s*<edge id="[^"]*" source="(.*?)" target="(.*)">\s*$/.exec(line))) cur = { from: text(m[1]), to: text(m[2]) };
         else if ((m = /^\s*<data key="([^"]+)">(.*)<\/data>/.exec(line)) && cur) cur[m[1]] = text(m[2]);
@@ -66,13 +66,13 @@ if (tool === 'codegraph') {
             nodes.set(cur.node, [cur.file_path, cur.name, Number(cur.start_line), Number(cur.end_line), cur.kind]);
             cur = null;
         } else if (/^\s*<\/edge>/.test(line)) {
-            // await f() 는 spawns, JSX 는 renders_child 로 적는다. @F() 는 calls 에도 들어 있다.
-            // annotated 는 넣지 않는다. 데코레이터의 정의가 아니라 이름마다 하나씩 만든 마디를 가리킨다.
+            // await f() is recorded as spawns, JSX as renders_child. @F() is in calls too.
+            // annotated is left out: it points to a node made per name, not to the decorator's definition.
             if (['calls', 'instantiates', 'renders_child', 'spawns'].includes(cur.edge_kind)) edges.push([cur.edge_file_path, Number(cur.edge_line), cur.to, cur.origin ?? '', cur.edge_kind]);
             cur = null;
         }
     }
-    // 경로 앞에 저장소 이름이 붙어 있다.
+    // Paths are prefixed with the repository name.
     const strip = (p) => p.slice(p.indexOf('/') + 1);
     const files = [];
     const classes = new Map();
@@ -85,12 +85,12 @@ if (tool === 'codegraph') {
         }
     }
     await emit({ files });
-    // 정의가 아닌 대상: 못 푼 이름, 저장소 밖, 내장 함수, 모듈과 파일.
+    // Targets that are not definitions: unresolved names, outside the repository, built-ins, modules and files.
     const unreal = new Set(['unresolved', 'external', 'builtin', 'module', 'import', 'file', 'doc', 'image', 'generic_param']);
     const skipped = new Map();
     for (const [f, l, to, origin, kind] of edges) {
         const t = nodes.get(to);
-        // 다른 저장소의 정의로 이은 것도 뺀다. 한 서버가 저장소 여럿을 색인하고 있을 때 생긴다.
+        // Links to definitions in another repository are left out too. That happens when one server indexes several repositories.
         const outside = t && f && t[0] && t[0].split('/')[0] !== f.split('/')[0];
         if (!t || unreal.has(t[4]) || !t[0] || !t[2] || !f || outside) {
             const why = !t ? 'no node' : outside ? 'other repo' : t[4];
@@ -99,7 +99,7 @@ if (tool === 'codegraph') {
         }
         await emit({ f: strip(f), l, t: owner(classes, [strip(t[0]), t[1], t[2], t[3]]), k: origin || kind });
     }
-    console.error('gortex: 정의가 아닌 대상으로 이은 연결(뺌)', Object.fromEntries(skipped));
+    console.error('gortex: links to targets that are not definitions (left out)', Object.fromEntries(skipped));
 } else if (tool === 'madar') {
     const root = fs.realpathSync(rootArg);
     const rel = (p) => path.relative(root, p);
@@ -109,7 +109,7 @@ if (tool === 'codegraph') {
     const nodes = new Map();
     for (const n of g.nodes) {
         const [s, e] = span(n.source_location);
-        // 저장소 밖의 함수를 부른 자리에 도구가 만들어 둔 마디는 정의가 아니다.
+        // Nodes the tool made at calls to functions outside the repository are not definitions.
         if (n.id.endsWith('_external_call')) continue;
         if (n.source_file && s) nodes.set(n.id, [rel(n.source_file), n.label.replace(/\(\)$/, '').replace(/^\./, ''), s, e || s]);
     }
@@ -126,7 +126,7 @@ if (tool === 'codegraph') {
     }
 } else if (tool === 'galpi' || tool === 'galpi-all' || tool === 'galpi-one') {
     const read = [];
-    const byName = new Map(); // 이름 → 그 이름의 정의 전부
+    const byName = new Map(); // name → every definition with that name
     for await (const line of readline.createInterface({ input: fs.createReadStream(input) })) {
         const row = JSON.parse(line);
         read.push(row);
@@ -136,8 +136,8 @@ if (tool === 'codegraph') {
         }
     }
     await emit({ files: read.map((row) => row.file) });
-    // 다른 파일로 이은 확정에는 줄이 없다. 그 파일의 가장 바깥에 묶인 같은 이름의 정의가 대상이다(src/query.rs 의 confirmed).
-    // 다른 도구와 같은 규칙으로 견주려고 그 정의의 줄 범위를 채운다. 다른 정의 안에 든 같은 이름(메서드)은 대상이 아니다.
+    // Resolved links to another file carry no line. The target is the same-named definition bound at that file's top level (confirmed in src/query.rs).
+    // Fill in that definition's line range to compare by the same rule as other tools. Same-named things inside other definitions (methods) are not targets.
     const symbolsOf = new Map(read.map((row) => [row.file, row.symbols]));
     const outer = ([file, name, first, last]) => {
         if (first != null) return [file, name, first, last];
@@ -156,5 +156,5 @@ if (tool === 'codegraph') {
             for (const t of named) await emit({ f: row.file, l, n, t, k: 'candidate' });
         }
     }
-} else throw new Error(`모르는 도구: ${tool}`);
+} else throw new Error(`unknown tool: ${tool}`);
 await new Promise((done) => out.end(done));

@@ -1,9 +1,0 @@
-# 이름 저장소 커밋  (커밋은 2026-12-14 의 기본 브랜치 끝)
-# 받기: sh ../import-resolve/fetch-corpus.sh <.corpus 폴더> "$PWD/corpus.txt"
-# go-etcd 는 go.mod 가 여럿이고 저장소 안 경로로 바꿔 끼운 모듈(replace)이 있다. go-prometheus 도 go.mod 가 여럿이다.
-go-cobra spf13/cobra 27be41434d8149d6d08273b751ec070ad9bf6479
-go-gin gin-gonic/gin be25bc22a6b1ac7a4567a049627923f00004909d
-go-caddy caddyserver/caddy 23ef0d17ecbf79da414e48e2918886d4d1356d34
-go-hugo gohugoio/hugo f236948f925152e947bc4c64d1a8b92ab140da11
-go-etcd etcd-io/etcd f889d44fa78234bce067f6df2521b84718bd373a
-go-prometheus prometheus/prometheus d1b193ef81573662daefb7d03f52f08eb9f25d11

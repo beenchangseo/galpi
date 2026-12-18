@@ -1,0 +1,10 @@
+# name repository commit [link]  (commits are the default-branch tips on 2026-12-11)
+# With link, the repository's own workspace packages are linked into node_modules after fetching (link-workspaces.mjs)
+# Fetch: sh measure/fetch-corpus.sh (this list is the default)
+nest nestjs/nest 41d2d064e13c48999ef71f60cbefd6e549b88012
+nest-linked nestjs/nest 41d2d064e13c48999ef71f60cbefd6e549b88012 link
+immich immich-app/immich 40c93c25ade0e4d1b5c92200ab66cad5d203e859
+outline outline/outline 2ef4c1b238456e0b3d7ff2280f7cf71316b7e64c
+vue-core vuejs/core c38f697f17840716c2ce6cdaba26ed7853b1c1e3
+vscode microsoft/vscode 4360490b26803668e6455f059bc8980f4ed88e1c
+shadcn-admin satnaing/shadcn-admin de00d9aecf83d50a2aba9770fdf25c4811b39281

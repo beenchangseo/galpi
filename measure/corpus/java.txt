@@ -1,0 +1,10 @@
+# name repository commit  (commits are the default-branch tips on 2026-12-14; only java-rxjava is the tip of the 3.x branch)
+# Fetch: sh measure/fetch-corpus.sh <.corpus folder> measure/corpus/java.txt
+# java-gson and java-netty are multi-module Maven builds. java-junit and java-rxjava are Gradle builds with several source sets (main, test, testFixtures, jmh).
+# java-rxjava's default branch (4.x) needs Java 26 to read. The truth tool's JDK is 21, so 3.x, written for Java 8, is used.
+java-petclinic spring-projects/spring-petclinic 1a87d2987d2cb7bd4247859db286b068cad1c40c
+java-gson google/gson b222bd63834fe33649c621ecf25b8b1d1f9b0640
+java-commons-lang apache/commons-lang db55c3ebc71468243514c2c6a54cd36029e328b9
+java-junit junit-team/junit-framework fd3ffd0740826d04a5c406629d5428109a92873c
+java-rxjava ReactiveX/RxJava 17a04aad824a1bd76c57b69883b7b82e46b39fdf
+java-netty netty/netty 21826d6172131871ee1660d3cc4f35e391417b5b

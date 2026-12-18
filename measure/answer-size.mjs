@@ -1,10 +1,10 @@
-// 저장소 복사본 하나에서 이름마다 답의 크기를 잰다: 답의 바이트, 줄 번호까지 나온 호출 자리 수, 자리마다 바이트, 응답 시간.
-// galpi 는 기본 인자와 snippets: false 로, CodeGraph 는 codegraph_explore 와 codegraph_callers(limit 60)로 묻는다.
-// 사용: GALPI=<실행 파일> [CODEGRAPH=<실행 파일>] node answer-size.mjs <저장소 복사본> <이름[@파일]>...
-//   CODEGRAPH 를 주지 않으면 galpi 만 잰다. CodeGraph 의 색인(.codegraph/)은 복사본에 미리 만들어 둔다. 여기서는 만들지 않는다.
-// 복사본에는 galpi 의 색인(.galpi/)이 생기거나 갱신된다. 내려받은 원본(.corpus/)에는 돌리지 않는다.
-// 도구의 홈 폴더는 임시 폴더에 따로 두고 사용 통계 전송은 끈다(measure/perf.mjs 와 같다).
-// galpi 를 다 잰 뒤에 CodeGraph 를 띄운다. CodeGraph 가 복사본 안에 쓰는 파일(.codegraph/)을 galpi 서버가 수정으로 알아채 답에 "갱신 중" 줄을 붙이기 때문이다.
+// Measures, on one repository copy, the size of the answer for each name: answer bytes, call sites given with line numbers, bytes per site, response time.
+// galpi is asked with default arguments and with snippets: false; CodeGraph with codegraph_explore and codegraph_callers (limit 60).
+// Usage: GALPI=<binary> [CODEGRAPH=<binary>] node answer-size.mjs <repository copy> <name[@file]>...
+//   Without CODEGRAPH only galpi is measured. CodeGraph's index (.codegraph/) must already exist in the copy; it is not built here.
+// galpi's index (.galpi/) is created or updated in the copy. Never run this on the downloaded originals (.corpus/).
+// Tool home folders live in a separate temporary folder and usage telemetry is off (same as measure/perf.mjs).
+// CodeGraph starts after galpi is fully measured, because the galpi server notices the files CodeGraph writes in the copy (.codegraph/) as edits and adds a "refreshing" line to its answers.
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -16,11 +16,11 @@ const ASKS = 5;
 const CAP_MS = 120_000;
 const [given, ...specs] = process.argv.slice(2);
 if (!given || !specs.length || !process.env.GALPI) {
-    console.error('사용: GALPI=<실행 파일> [CODEGRAPH=<실행 파일>] node answer-size.mjs <저장소 복사본> <이름[@파일]>...');
+    console.error('usage: GALPI=<binary> [CODEGRAPH=<binary>] node answer-size.mjs <repository copy> <name[@file]>...');
     process.exit(2);
 }
 const repo = fs.realpathSync(given);
-if ([given, repo].some((dir) => path.resolve(dir).split(path.sep).includes('.corpus'))) throw new Error('내려받은 원본에는 돌리지 않는다. 복사본을 준다');
+if ([given, repo].some((dir) => path.resolve(dir).split(path.sep).includes('.corpus'))) throw new Error('never run on the downloaded originals; pass a copy');
 const home = fs.mkdtempSync(path.join(os.tmpdir(), 'answer-size-'));
 const env = { ...process.env, HOME: home, DO_NOT_TRACK: '1', CODEGRAPH_TELEMETRY: '0', CODEGRAPH_NO_UPDATE_CHECK: '1' };
 
@@ -43,7 +43,7 @@ const connect = async (cmd, args) => {
     const send = (message) => server.stdin.write(JSON.stringify({ jsonrpc: '2.0', ...message }) + '\n');
     const request = (method, params) => new Promise((resolve, reject) => {
         const id = ++next;
-        const timer = setTimeout(() => (waiting.delete(id), reject(new Error(`${cmd}: ${method} 에 ${CAP_MS / 1000}초 안에 답이 없음`))), CAP_MS);
+        const timer = setTimeout(() => (waiting.delete(id), reject(new Error(`${cmd}: no answer to ${method} within ${CAP_MS / 1000}s`))), CAP_MS);
         waiting.set(id, (message) => (clearTimeout(timer), resolve(message)));
         send({ id, method, params });
     });
@@ -56,7 +56,7 @@ const connect = async (cmd, args) => {
     };
 };
 
-// CodeGraph 가 띄운 데몬. serve 는 클라이언트가 끊겨도 데몬을 5분 동안 남긴다
+// The daemon CodeGraph started. serve keeps the daemon for 5 minutes after the client disconnects
 const daemon = () => {
     try {
         const pid = JSON.parse(fs.readFileSync(path.join(repo, '.codegraph/daemon.pid'), 'utf8')).pid;
@@ -65,17 +65,17 @@ const daemon = () => {
         return null;
     }
 };
-// CodeGraph 의 답에서 줄 번호까지 나온 자리를 센다. 한 줄에 줄 번호를 여럿 적기도 하고(`a.ts:147, 248`), import 한 줄과 시험 파일의 줄도 자리로 센다
+// Counts the sites in CodeGraph's answer given with line numbers. One line may list several line numbers (`a.ts:147, 248`), and import lines and lines in test files count as sites too
 const codegraphSites = (text) => text.split('\n').filter((line) => line.startsWith('- ')).reduce((sum, line) => sum + (/:\s?`?(\d+(?:, \d+)*)/.exec(line)?.[1].split(', ').length ?? 0), 0);
 const galpiSites = (text) => readAnswer(text).returned;
 
-// 이름마다 질문들을 하고 표의 줄을 모은다. usable 은 크기를 잴 만한 답인지다
+// Asks the questions for each name and collects the table rows. usable says whether the answer is worth measuring for size
 const rows = new Map(specs.map((spec) => [spec, []]));
 const measure = async (ask, questions, sites, usable = () => true) => {
     for (const spec of specs) {
         const [name, file] = spec.split('@');
         for (const [label, tool, input] of questions(name, file ? { file } : {})) {
-            // 첫 답은 데우는 요청이다. 크기는 그 답으로 재고 시간은 그 뒤의 ASKS 번으로 잰다
+            // The first answer is a warm-up request. Size is measured on that answer, time on the ASKS answers after it
             let text = await ask(tool, input);
             while (!usable(text)) {
                 await new Promise((resolve) => setTimeout(resolve, 100));
@@ -111,11 +111,11 @@ try {
         ];
         await measure(codegraph, asked, codegraphSites);
     }
-    console.log('| 이름 | 질문 | 답 (바이트) | 호출 자리 | 자리마다 (바이트) | 중앙값 (ms) |\n| --- | --- | --- | --- | --- | --- |');
+    console.log('| name | question | answer (bytes) | call sites | per site (bytes) | median (ms) |\n| --- | --- | --- | --- | --- | --- |');
     for (const lines of rows.values()) console.log(lines.join('\n'));
 } finally {
     for (const server of servers) server.kill();
-    // 이 스크립트가 띄우기 전부터 있던 데몬은 건드리지 않는다
+    // Daemons that existed before this script started are not touched
     const pid = daemon();
     if (pid && pid !== before) process.kill(pid, 'SIGTERM');
     fs.rmSync(home, { recursive: true, force: true });

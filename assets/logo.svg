@@ -1,0 +1,17 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128" role="img" aria-labelledby="galpi-logo-title">
+  <title id="galpi-logo-title">galpi</title>
+  <!-- Bookmark. The same colors work on light and dark backgrounds -->
+  <path d="M33 23a10 10 0 0 1 10-10h42a10 10 0 0 1 10 10v92L64 93 33 115z" fill="#D8452E" stroke="#D8452E" stroke-width="6" stroke-linejoin="round"/>
+  <!-- Three nodes joined in an L shape: one definition and the places that call it -->
+  <path d="M47 39h34v34" fill="none" stroke="#fff" stroke-width="6" stroke-linecap="round" stroke-linejoin="round"/>
+  <g fill="#fff">
+    <circle cx="47" cy="39" r="9"/>
+    <circle cx="81" cy="39" r="9"/>
+    <circle cx="81" cy="73" r="9"/>
+  </g>
+  <g fill="#D8452E">
+    <circle cx="47" cy="39" r="3.5"/>
+    <circle cx="81" cy="39" r="3.5"/>
+    <circle cx="81" cy="73" r="3.5"/>
+  </g>
+</svg>
