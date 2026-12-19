@@ -44,6 +44,17 @@ pub struct Symbol {
     pub returns: Option<String>,
     /// 첫 인자와 같은 타입을 돌려준다(`add<T>(o: T): T`). 부른 값의 타입은 그 호출의 `Call::arg` 다.
     pub passes: bool,
+    /// Argument count a method takes, in languages that tell overloads apart by count (Java). With varargs it is the parameter count negated (accepts one fewer and up).
+    /// None for a method whose parameter list could not be read, and for other definitions.
+    pub arity: Option<i64>,
+    /// Parameter types written on a method, for languages that tell overloads apart by parameter types (Java). Joined with commas as written, without whitespace; a varargs parameter gets a trailing `...`.
+    /// When an ancestor and a descendant have a method of the same name, they override each other only if this text is equal (`inherited` in query.rs). None when the parameter list could not be read, and for every other definition.
+    pub params: Option<String>,
+    /// Parameter types as overload resolution by argument type compares them (Java, `overload.rs`), joined with `;`. Written as in `params`, except that a type variable is its first bound
+    /// (or java.lang.Object), and type arguments that are all wildcards or type variables are dropped. A varargs parameter is T[] followed by `...`, a type not read `?`.
+    /// A private method starts with `-`, a protected one with `#`, one of package access with `~`.
+    /// None when the parameter list could not be read, and for every other definition.
+    pub accepts: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -83,6 +94,18 @@ pub struct Call {
     pub value: Option<usize>,
     /// 첫 인자의 타입 이름. `new T()` 이거나 타입을 적은 이름일 때다. 적힌 그대로이고 질의할 때 이 파일의 import 를 따라 간다.
     pub arg: Option<String>,
+    /// Argument count written in a method call, in languages that tell overloads apart by count (Java). None when the argument list could not be read, and for other calls.
+    pub arity: Option<usize>,
+    /// Argument types of a Java method call, joined with `;`, as `overload.rs` reads them: a literal's type (java.lang.String), the written T of new T() and (T) x, or the type a name's declaration wrote,
+    /// type variables erased as in `Symbol::accepts`. `?` for an argument whose type is not read (a method call's value among them, until return types are read). None when the argument list could not be read, and for other calls.
+    pub args: Option<String>,
+    /// In a language that looks up a bare method name in the enclosing types (Java): no enclosing or outer type declares a method of that name.
+    /// False when the walk over the enclosing types (`Seek::Outward`) stopped at a body that can hold members the engine does not read: a type that names an ancestor, a record,
+    /// an annotation type, an anonymous class body or an enum constant body. Only these calls link to statically imported methods (STATIC_IMPORTED in query.rs).
+    pub free: bool,
+    /// A Java bare call whose `via` is the T of the anonymous class (new T() { }) around it: the name of the class whose body holds that anonymous class.
+    /// When T and its ancestors lack the name, Java looks there next (`outward` in query.rs).
+    pub outer: Option<String>,
 }
 
 /// 소스에 적힌 타입 하나. 클래스 `holder` 의 속성 `name` 에 적힌 타입 이름이다(필드, 생성자 매개변수 속성).
@@ -104,6 +127,9 @@ pub const NESTED: u32 = u32::MAX;
 /// 주인과 같은 타입을 적은 줄의 rank. 주인은 그 타입에 붙인 다른 이름이다(Go 의 별칭 `type A = T`). 깊이는 주인과 같고, 걸음은 다른 조상처럼 그 줄로 올라간다.
 /// 그 타입이 같은 패키지의 이름이면 주인 이름으로 적은 멤버(`func (A) M()`)는 그 타입의 멤버다. 그 타입에서 주인 이름으로 돌아오는 줄을 `package_facts` 가 적는다.
 pub const SAME: u32 = u32::MAX - 1;
+/// Rank of the superclass a class names with extends. Interfaces (implements, an interface's extends) have rank 0.
+/// Used by languages that look up members in the class chain (class, superclass, ...) before interfaces (Java; `inherited` in query.rs).
+pub const SUPERCLASS: u32 = u32::MAX - 2;
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Import {
@@ -152,6 +178,12 @@ enum Role {
     BaseNew,
     BaseType,
     BaseAt,
+    /// A name that is a field of an enclosing class when it is not bound in this file (the x of Java's x.f()). Captured together with the chain start (`BaseName`).
+    BaseField,
+    /// A chain start that is not a receiver (the T of Java's T.super.f()). Nothing is written for it.
+    BaseNotField,
+    /// A bare call whose name is never looked up among scoped variables (Java keeps methods and variables in separate namespaces).
+    LexicalApart,
     /// 배열을 그대로 돌려주는 호출과 그 배열(`xs.slice()` 의 xs).
     Keep,
     KeepOf,
@@ -206,6 +238,9 @@ enum Role {
     /// 타입 매개변수의 이름과, 그것을 적은 마디.
     Generic,
     GenericScope,
+    /// A type parameter's name and its one bound (T extends B).
+    Bounded,
+    Bound,
     /// 적힌 타입의 이름.
     Type,
     /// 그릇으로 적힌 타입(슬라이스, 배열, 맵, 채널)을 통째로 적은 마디. 적힌 글자 그대로 타입의 이름 자리에 선다.
@@ -233,13 +268,25 @@ enum Role {
     ElementTyped,
     /// 함수 타입으로 적은 속성. 그 함수가 돌려주는 타입은 `Type` 이다.
     FieldCall,
+    /// Name of a call that did not link inside this file and is recorded as a member of the enclosing type that names ancestors (Java f(), this.f()), or of the superclass (super.f()).
+    Inherits,
+    InheritsSuper,
+    /// The f of X.super.f(). X names an enclosing class or an interface the enclosing type implements.
+    InheritsQualified,
+    /// Name of the type T an anonymous class (new T() { }) extends or implements.
+    Anonymous,
+    /// A method's parameter list, the type of one parameter in it (`Param`), and a parameter whose type is varargs (`ParamRest`).
+    Params,
+    Param,
+    ParamRest,
     /// 조상을 적은 클래스나 인터페이스. `ExtendsOrdered` 는 적은 차례대로 멤버를 찾는 언어의 것이다.
     /// `ExtendsNested` 는 주인보다 한 겹 깊은 조상이다(`NESTED`). 조상의 이름(`Type`)이 없으면 읽지 못한 조상이다.
-    /// `ExtendsSame` 은 조상이 아니라 주인과 같은 타입이다(`SAME`).
+    /// `ExtendsSame` is not an ancestor but the same type as the holder (`SAME`). `ExtendsClass` is the superclass (`SUPERCLASS`).
     Extends,
     ExtendsOrdered,
     ExtendsNested,
     ExtendsSame,
+    ExtendsClass,
     /// this 가 새로 정해지는 자리.
     ThisScope,
     /// this 의 타입을 따로 적은 자리. 그 안의 this 는 주인이 아니다.
@@ -261,6 +308,38 @@ enum Role {
     MemberOf,
     /// 파일이 속한 패키지의 이름(Go 의 package 문).
     Package,
+    /// A list whose length tells overloads apart: a definition's parameter list or a call's argument list. Named nodes other than comments are counted.
+    Arity,
+    /// In that list, a parameter taking any number of arguments (varargs), and a parameter that is not an argument and is not counted.
+    ArityRest,
+    AritySkip,
+    /// How a call is linked to an enclosing type's definition (`Seek`).
+    Seek(Seek),
+    /// A member body whose type also gets members from ancestors the engine does not read.
+    MembersOpen,
+    /// A member body whose type has compiler-made members and constructors (Java records). Treated like an open body, and calls are not linked to the type itself either.
+    MembersHidden,
+    /// A place where a type name is written (Java): a type declaration name, T in `new T()`, or an object name that may be a variable (T in `T.f()`). Resolved in Java's order for type names.
+    NamesType,
+    /// A variable name (field, local, parameter; Java). An object with that name in the same file (a in `a.f()`) is not read as a type.
+    Variable,
+    /// An argument of a method call (Java), and what gives its type: a literal's type, a written type (new T(), a cast) of the argument, a name.
+    Argument,
+    ArgumentIs(String),
+    ArgumentTyped,
+    ArgumentType,
+    ArgumentName,
+    /// A name declared with a written type (the type is `DeclaredType`): in scope, a varargs parameter (its type is an array), a field.
+    Declared,
+    DeclaredRest,
+    DeclaredField,
+    DeclaredType,
+    /// A type variable's name and its first bound.
+    BoundOf,
+    FirstBound,
+    /// A method only its top-level class sees.
+    /// A method's access: `-` private, `#` protected, `~` package (`Symbol::accepts`).
+    Access(char),
     /// import 문 하나(rules/python.scm): 통째로 가져오는 모듈, 이름을 가져오는 모듈, 가져오는 이름, 붙인 이름, 전부 가져오는 표시.
     ImportModule,
     ImportFrom,
@@ -268,6 +347,18 @@ enum Role {
     ImportAlias,
     ImportStar,
     Ignore,
+}
+
+/// How a call is linked through its enclosing types, in languages where methods are members of types rather than names in scope (Java).
+/// An enclosing type is the holder of a member body around the call. Nothing is linked in a body whose holder is not a definition (anonymous class) or whose type gets members the engine does not read.
+#[derive(Clone, Copy, PartialEq)]
+enum Seek {
+    /// A bare method call. The first type with a method of that name, from the innermost out, decides. Stops at a type that may have members it does not know.
+    Outward,
+    /// A method called through this. Looked up in the innermost type only.
+    This,
+    /// The innermost enclosing type itself (this(...)).
+    Type,
 }
 
 /// 그릇에서 원소를 꺼내는 걸음. 속성 이름이 될 수 없는 글자라 속성과 겹치지 않는다. 길에서는 속성처럼 한 마디고(`f.[]`), 적힌 타입의 줄에서는 그릇의 속성 이름이다.
@@ -337,6 +428,9 @@ impl Rules {
                 "base.new" => Role::BaseNew,
                 "base.type" => Role::BaseType,
                 "base.at" => Role::BaseAt,
+                "base.field" => Role::BaseField,
+                "base.field.not" => Role::BaseNotField,
+                "lexical.apart" => Role::LexicalApart,
                 "keep" => Role::Keep,
                 "keep.of" => Role::KeepOf,
                 "valued" => Role::Valued,
@@ -381,6 +475,8 @@ impl Rules {
                 "parameter" => Role::Parameter,
                 "generic" => Role::Generic,
                 "generic.scope" => Role::GenericScope,
+                "bounded" => Role::Bounded,
+                "bound" => Role::Bound,
                 "type" => Role::Type,
                 "typed" => Role::Typed,
                 "narrowed" => Role::Narrowed,
@@ -395,6 +491,14 @@ impl Rules {
                 "extends.ordered" => Role::ExtendsOrdered,
                 "extends.nested" => Role::ExtendsNested,
                 "extends.same" => Role::ExtendsSame,
+                "extends.class" => Role::ExtendsClass,
+                "inherits" => Role::Inherits,
+                "inherits.super" => Role::InheritsSuper,
+                "inherits.qualified" => Role::InheritsQualified,
+                "anonymous" => Role::Anonymous,
+                "params" => Role::Params,
+                "param" => Role::Param,
+                "param.rest" => Role::ParamRest,
                 "members.through" => Role::MembersThrough,
                 "this.scope" => Role::ThisScope,
                 "this.typed" => Role::ThisTyped,
@@ -410,7 +514,31 @@ impl Rules {
                 "static" => Role::Static,
                 "member.of" => Role::MemberOf,
                 "package" => Role::Package,
+                "arity" => Role::Arity,
+                "arity.rest" => Role::ArityRest,
+                "arity.skip" => Role::AritySkip,
+                "seek.outward" => Role::Seek(Seek::Outward),
+                "seek.this" => Role::Seek(Seek::This),
+                "seek.type" => Role::Seek(Seek::Type),
+                "members.open" => Role::MembersOpen,
+                "members.hidden" => Role::MembersHidden,
+                "name.type" => Role::NamesType,
+                "name.variable" => Role::Variable,
+                "argument" => Role::Argument,
+                "argument.typed" => Role::ArgumentTyped,
+                "argument.type" => Role::ArgumentType,
+                "argument.name" => Role::ArgumentName,
+                "declared" => Role::Declared,
+                "declared.rest" => Role::DeclaredRest,
+                "declared.field" => Role::DeclaredField,
+                "declared.type" => Role::DeclaredType,
+                "bound.of" => Role::BoundOf,
+                "bound.first" => Role::FirstBound,
+                "access.private" => Role::Access('-'),
+                "access.protected" => Role::Access('#'),
+                "access.package" => Role::Access('~'),
                 "reference.call" | "reference.class" => Role::Call,
+                other if other.starts_with("argument.is.") => Role::ArgumentIs(other["argument.is.".len()..].to_string()),
                 other => other.strip_prefix("definition.").map_or(Role::Ignore, |kind| Role::Definition(kind.to_string())),
             })
             .collect();
@@ -476,7 +604,7 @@ impl Extractor {
             self.rules.push((grammar, compile(grammar)));
             self.rules.len() - 1
         });
-        let read = structure(&mut self.rules[at].1, source, lang.receiver_type);
+        let read = structure(&mut self.rules[at].1, source, lang.receiver_type, lang.implicit);
         let Structure { symbols, calls, typed, .. } = match lang.imports {
             Imports::Captures => return python_facts(read),
             Imports::Packages => {
@@ -563,6 +691,8 @@ struct Structure {
     imports: Vec<Imported>,
     /// 규칙 파일이 읽은 패키지 이름(Go).
     package: Option<String>,
+    /// Type names this file uses but does not declare (Java). They are imported, or come from the same package or a star-imported package (`type_facts`).
+    unbound: BTreeSet<String>,
     /// 문법 오류가 있었다.
     broken: bool,
 }
@@ -578,7 +708,7 @@ struct Imported {
     top: bool,
 }
 
-fn structure<'a>(rules: &'a mut Rules, source: &'a str, receiver_type: &str) -> Structure {
+fn structure<'a>(rules: &'a mut Rules, source: &'a str, receiver_type: &str, implicit: &[(&str, &str, i64)]) -> Structure {
     struct Definition<'a> {
         name: &'a str,
         kind: &'a str,
@@ -588,6 +718,8 @@ fn structure<'a>(rules: &'a mut Rules, source: &'a str, receiver_type: &str) -> 
         above: Option<(Span, Span)>,
         /// 규칙 파일이 적은 주인의 이름.
         held: Option<&'a str>,
+        /// Parameter list (`lists`).
+        arity: Option<Span>,
     }
     /// 대상의 사슬이 시작하는 곳. 뒤의 수는 그 낱말의 위치다.
     #[derive(Clone, Copy)]
@@ -607,6 +739,9 @@ fn structure<'a>(rules: &'a mut Rules, source: &'a str, receiver_type: &str) -> 
         lexical: bool,
         /// 대상을 적은 마디. 무엇인지는 다 읽은 뒤에 사슬을 따라가 정한다.
         receiver: Option<Span>,
+        /// Argument list (`lists`) and how to link through the enclosing types.
+        arity: Option<Span>,
+        seek: Option<Seek>,
     }
     // (부모 마디, 조부모 마디). 부모가 멤버를 담는 마디면 조부모 자리의 정의가 주인이다.
     let above = |node: Node| {
@@ -644,6 +779,8 @@ fn structure<'a>(rules: &'a mut Rules, source: &'a str, receiver_type: &str) -> 
     let mut typed_at: HashMap<usize, &str> = HashMap::new();
     // 타입을 묶는 이름의 위치.
     let mut type_names: HashSet<usize> = HashSet::new();
+    // A type parameter's name position → its one bound.
+    let mut bounds: HashMap<usize, &str> = HashMap::new();
     // 이름 없이 적은 타입의 값인 이름: 이름의 위치 → 그 타입의 마디
     let mut inline_at: HashMap<usize, Span> = HashMap::new();
     // 클래스 속성: 이름의 위치 → (이름의 마디, 타입 이름). 타입을 읽지 못했으면 "" 이다.
@@ -665,6 +802,14 @@ fn structure<'a>(rules: &'a mut Rules, source: &'a str, receiver_type: &str) -> 
     let mut vessels: HashSet<&str> = HashSet::new();
     // 조상을 적은 클래스나 인터페이스: (그 마디의 구간, 조상의 이름)
     let mut bases: Vec<(Span, &str, bool, u32)> = Vec::new();
+    // Calls looked up in the ancestors of the enclosing type: name position -> whether to look in the superclass (super.f())
+    let mut inherits: HashMap<usize, bool> = HashMap::new();
+    let mut qualified: HashMap<usize, &str> = HashMap::new();
+    let mut anonymous: HashMap<Span, &str> = HashMap::new();
+    // Method -> whether its parameter list has a syntax error. Method -> (parameter position, type piece position, node) list. Positions of varargs parameters.
+    let mut param_lists: HashMap<Span, bool> = HashMap::new();
+    let mut params_of: HashMap<Span, Vec<(usize, usize, Node)>> = HashMap::new();
+    let mut rest_params: HashSet<usize> = HashSet::new();
     // 멤버를 담는 마디 안에서 한 겹 더 감싼 마디.
     let mut through: Vec<Node> = Vec::new();
     // 값을 담은 변수와 속성: 이름의 위치 → (담은 값의 구간, 그 값의 원소를 담았나)
@@ -709,6 +854,27 @@ fn structure<'a>(rules: &'a mut Rules, source: &'a str, receiver_type: &str) -> 
     };
     // 타입 매개변수의 이름 → 그것을 적은 마디들
     let mut generics: HashMap<&str, Vec<Span>> = HashMap::new();
+    // Counted list → (count, has a syntax error). Lists with varargs, and per list the number of parameters not counted.
+    let mut lists: HashMap<Span, (usize, bool)> = HashMap::new();
+    // Argument types (Java, `Call::args`): argument list → its arguments; argument → a literal's type, a written type (new T(), a cast), a name.
+    // A declared name's position → (written type, varargs); fields as (name, written type). (Type variable name, declaring node) → first bound. Private methods.
+    let mut arguments: HashMap<Span, Vec<Node>> = HashMap::new();
+    let (mut argument_is, mut argument_type, mut argument_name): (HashMap<Span, &str>, HashMap<Span, Node>, HashMap<Span, &str>) = Default::default();
+    let mut declared_at: HashMap<usize, (Node, bool)> = HashMap::new();
+    let mut declared_fields: Vec<(Node, Node)> = Vec::new();
+    let mut first_bounds: HashMap<(&str, Span), Node> = HashMap::new();
+    let mut access: HashMap<Span, char> = HashMap::new();
+    let mut rest_in: HashSet<Span> = HashSet::new();
+    let mut skip_in: HashMap<Span, usize> = HashMap::new();
+    // Member body → the node above it (the holder's place). Bodies of types that get members the engine does not read.
+    let mut body_of: HashMap<Span, Span> = HashMap::new();
+    let mut open: HashSet<Span> = HashSet::new();
+    let mut hidden: HashSet<Span> = HashSet::new();
+    // Places where a type name is written (`Role::NamesType`) and variable names (`Role::Variable`).
+    let mut type_sites: HashSet<usize> = HashSet::new();
+    let mut variables: HashSet<&str> = HashSet::new();
+    // Positions of names that are enclosing-class fields when unbound, and of bare calls not looked up in scope.
+    let (mut fielded, mut unfielded, mut apart): (HashSet<usize>, HashSet<usize>, HashSet<usize>) = (HashSet::new(), HashSet::new(), HashSet::new());
 
     let mut cursor = QueryCursor::new();
     let mut matches = cursor.matches(&rules.query, tree.root_node(), text);
@@ -736,7 +902,10 @@ fn structure<'a>(rules: &'a mut Rules, source: &'a str, receiver_type: &str) -> 
         let mut member_of: Option<&str> = None;
         let (mut narrowed, mut narrowed_at, mut inline) = (None, None, None);
         let mut module_name: Option<Node> = None;
+        let (mut arity, mut seek) = (None, None);
+        let (mut bounded, mut bound): (Option<Node>, Option<&str>) = (None, None);
         let (bound_before, mut after) = (bindings.len(), None);
+        let (mut argument_typed, mut argument_written, mut declared, mut declared_type, mut bound_of, mut first_bound) = (None, None, None, None, None, None);
         for capture in found.captures() {
             let node = capture.node;
             match &roles[capture.index as usize] {
@@ -761,6 +930,9 @@ fn structure<'a>(rules: &'a mut Rules, source: &'a str, receiver_type: &str) -> 
                 Role::BaseNew => base = Some((span(node), Base::New(node.utf8_text(text).unwrap_or(""), node.start_byte()))),
                 Role::BaseType => base = Some((span(node), Base::Type(node.utf8_text(text).unwrap_or("")))),
                 Role::BaseAt => base_at = Some(span(node)),
+                Role::BaseField => drop(fielded.insert(node.start_byte())),
+                Role::BaseNotField => drop(unfielded.insert(node.start_byte())),
+                Role::LexicalApart => drop(apart.insert(node.start_byte())),
                 Role::Keep => keep = Some(span(node)),
                 Role::KeepOf => keep_of = Some(span(node)),
                 Role::Valued => valued = Some((node, false)),
@@ -798,6 +970,8 @@ fn structure<'a>(rules: &'a mut Rules, source: &'a str, receiver_type: &str) -> 
                 Role::Parameter => parameter = Some(node),
                 Role::Generic => generic = node.utf8_text(text).ok(),
                 Role::GenericScope => generic_scope = Some(node),
+                Role::Bounded => bounded = Some(node),
+                Role::Bound => bound = node.utf8_text(text).ok(),
                 Role::Type => written = node.utf8_text(text).ok(),
                 Role::TypeHeld => {
                     written = node.utf8_text(text).ok();
@@ -823,6 +997,14 @@ fn structure<'a>(rules: &'a mut Rules, source: &'a str, receiver_type: &str) -> 
                 Role::ExtendsOrdered => (extends, ordered) = (Some(node), true),
                 Role::ExtendsNested => (extends, fixed) = (Some(node), NESTED),
                 Role::ExtendsSame => (extends, fixed) = (Some(node), SAME),
+                Role::ExtendsClass => (extends, fixed) = (Some(node), SUPERCLASS),
+                Role::Inherits => drop(inherits.insert(node.start_byte(), false)),
+                Role::InheritsSuper => drop(inherits.insert(node.start_byte(), true)),
+                Role::InheritsQualified => drop(node.parent().and_then(|call| call.child_by_field_name("object")?.utf8_text(text).ok()).map(|of| qualified.insert(node.start_byte(), of))),
+                Role::Anonymous => drop(node.parent().map(|up| if up.kind() == "generic_type" { up.parent() } else { Some(up) }).flatten().zip(node.utf8_text(text).ok()).map(|(made, of)| anonymous.insert(span(made), of))),
+                Role::Params => drop(node.parent().map(|method| param_lists.insert(span(method), node.has_error()))),
+                Role::Param => drop(node.parent().map(|param| params_of.entry(param.parent().and_then(|list| list.parent()).map_or((0, 0), span)).or_default().push((param.start_byte(), node.start_byte(), node)))),
+                Role::ParamRest => drop(rest_params.insert(node.start_byte())),
                 Role::MembersThrough => through.push(node),
                 Role::ThisScope => drop(this_scopes.insert(span(node), above(node))),
                 Role::ThisTyped => this_typed_at = Some(node),
@@ -832,12 +1014,50 @@ fn structure<'a>(rules: &'a mut Rules, source: &'a str, receiver_type: &str) -> 
                 Role::ImportName => import_name = Some((node.utf8_text(text).unwrap_or(""), node.start_byte())),
                 Role::ImportStar => import_name = Some(("*", node.start_byte())),
                 Role::ImportAlias => import_alias = Some((node.utf8_text(text).unwrap_or(""), node.start_byte())),
-                Role::Members => drop(members.insert(span(node))),
+                Role::Members => drop((members.insert(span(node)), node.parent().map(|holder| body_of.insert(span(node), span(holder))))),
                 Role::MembersStatic => drop((members.insert(span(node)), statics.insert(span(node)))),
                 Role::Static => drop(statics.insert(span(node))),
                 Role::MemberOf => member_of = node.utf8_text(text).ok(),
                 Role::Package => package = node.utf8_text(text).ok(),
+                Role::Arity => {
+                    let mut walker = node.walk();
+                    lists.insert(span(node), (node.named_children(&mut walker).filter(|n| !n.is_extra()).count(), node.has_error()));
+                    arity = Some(span(node));
+                }
+                Role::ArityRest => drop(node.parent().map(|list| rest_in.insert(span(list)))),
+                Role::AritySkip => drop(node.parent().map(|list| *skip_in.entry(span(list)).or_default() += 1)),
+                Role::Seek(how) => seek = Some(*how),
+                Role::MembersOpen => drop(open.insert(span(node))),
+                Role::MembersHidden => drop(hidden.insert(span(node))),
+                Role::NamesType => drop(type_sites.insert(node.start_byte())),
+                Role::Variable => drop(variables.insert(node.utf8_text(text).unwrap_or(""))),
+                Role::Argument => drop(node.parent().filter(|_| !node.is_extra()).map(|list| arguments.entry(span(list)).or_default().push(node))),
+                Role::ArgumentIs(of) => drop(argument_is.insert(span(node), of.as_str())),
+                Role::ArgumentTyped => argument_typed = Some(node),
+                Role::ArgumentType => argument_written = Some(node),
+                Role::ArgumentName => drop(argument_name.insert(span(node), node.utf8_text(text).unwrap_or(""))),
+                Role::Declared => declared = Some((node, false, false)),
+                Role::DeclaredRest => declared = Some((node, true, false)),
+                Role::DeclaredField => declared = Some((node, false, true)),
+                Role::DeclaredType => declared_type = Some(node),
+                Role::BoundOf => bound_of = Some(node),
+                Role::FirstBound => first_bound = Some(node),
+                Role::Access(mark) => drop(access.insert(span(node), *mark)),
                 Role::Ignore => {}
+            }
+        }
+        if let (Some(argument), Some(of)) = (argument_typed, argument_written) {
+            argument_type.insert(span(argument), of);
+        }
+        match (declared, declared_type) {
+            (Some((name, _, true)), Some(of)) => declared_fields.push((name, of)),
+            (Some((name, rest, false)), Some(of)) => drop(declared_at.insert(name.start_byte(), (of, rest))),
+            _ => {}
+        }
+        // type_identifier → type_parameter → type_parameters → the declaration (the type variable's scope, as `generic.scope`).
+        if let (Some(name), Some(of)) = (bound_of, first_bound) {
+            if let (Some(scope), Ok(name)) = (name.parent().and_then(|node| node.parent()?.parent()), name.utf8_text(text)) {
+                first_bounds.insert((name, span(scope)), of);
             }
         }
         if let Some(after) = after {
@@ -921,6 +1141,9 @@ fn structure<'a>(rules: &'a mut Rules, source: &'a str, receiver_type: &str) -> 
         if let (Some(name), Some(scope)) = (generic, generic_scope) {
             generics.entry(name).or_default().push(span(scope));
         }
+        if let (Some(name), Some(of)) = (bounded, bound) {
+            bounds.insert(name.start_byte(), of);
+        }
         returns_imported.extend(returns.map(span).zip(module_name));
         if let (Some(node), Some(of)) = (returns, written) {
             written_returns.insert(span(node), of);
@@ -952,6 +1175,7 @@ fn structure<'a>(rules: &'a mut Rules, source: &'a str, receiver_type: &str) -> 
                 lines: (node.start_position().row + 1, node.end_position().row + 1),
                 above: above(node),
                 held: member_of,
+                arity,
             });
         } else if let Some(node) = call {
             // 이름이 호출 바로 아래의 낱말 하나면 이름만으로 부른 호출이다.
@@ -959,7 +1183,7 @@ fn structure<'a>(rules: &'a mut Rules, source: &'a str, receiver_type: &str) -> 
             // `new a.B()` 는 끝 이름만 남긴다. 그 밖의 식은 이름이 아니다.
             let last = written.rsplit('.').next().unwrap_or("");
             if !last.is_empty() && last.chars().all(|c| c.is_alphanumeric() || c == '_' || c == '$') {
-                references.push(Reference { name: last, at: name.start_byte(), line: name.start_position().row + 1, lexical, receiver });
+                references.push(Reference { name: last, at: name.start_byte(), line: name.start_position().row + 1, lexical, receiver, arity, seek });
             }
         }
     }
@@ -1066,9 +1290,20 @@ fn structure<'a>(rules: &'a mut Rules, source: &'a str, receiver_type: &str) -> 
         }
     }
 
+    // Argument count each method takes (`Symbol::arity`). Unknown when the parameter list has a syntax error.
+    let arities: Vec<Option<i64>> = definitions
+        .iter()
+        .map(|d| {
+            let list = d.arity?;
+            let (count, broken) = lists[&list];
+            let count = count.saturating_sub(skip_in.get(&list).copied().unwrap_or(0)) as i64;
+            (!broken).then(|| if rest_in.contains(&list) { -count } else { count })
+        })
+        .collect();
     let mut symbols: Vec<Symbol> = definitions
         .iter()
-        .map(|d| Symbol {
+        .zip(&arities)
+        .map(|(d, &arity)| Symbol {
             name: d.name.to_string(),
             kind: d.kind.to_string(),
             container: d.held.or_else(|| owner(d.whole).map(|index| definitions[index].name)).map(str::to_string),
@@ -1083,6 +1318,24 @@ fn structure<'a>(rules: &'a mut Rules, source: &'a str, receiver_type: &str) -> 
             end_line: d.lines.1,
             returns: None,
             passes: false,
+            arity,
+            accepts: None,
+            // Join each parameter's type pieces in written order (array dimensions written after the name make two pieces). Unknown when the list has a syntax error.
+            params: param_lists.get(&d.whole).filter(|broken| !**broken).map(|_| {
+                let mut pieces = params_of.get(&d.whole).cloned().unwrap_or_default();
+                pieces.sort_by_key(|&(param, at, _)| (param, at));
+                let mut joined = String::new();
+                for (index, &(param, _, node)) in pieces.iter().enumerate() {
+                    if index > 0 && pieces[index - 1].0 != param {
+                        joined.push(',');
+                    }
+                    joined.extend(node.utf8_text(text).unwrap_or("").chars().filter(|c| !c.is_whitespace()));
+                    if rest_params.contains(&param) && pieces.get(index + 1).is_none_or(|next| next.0 != param) {
+                        joined.push_str("...");
+                    }
+                }
+                joined
+            }),
         })
         .collect();
 
@@ -1117,7 +1370,21 @@ fn structure<'a>(rules: &'a mut Rules, source: &'a str, receiver_type: &str) -> 
         }
         false
     };
+    // A field typed by a type parameter T with one bound B: its name's position → (T, B, where T is declared). Read only where that T is in scope (`bound_field`).
+    let mut field_bounds: HashMap<usize, (&str, &str, usize)> = HashMap::new();
     if !type_names.is_empty() || !vessels.is_empty() {
+        // A variable typed by a type parameter T with one bound B has B's members (JLS 4.4, 4.9), so a parameter or local typed T is read as B.
+        // Not a field's row: code outside the generic class reads it through a parameterized type (Base<Sub>), and Sub may override B's method.
+        for (&at, &(_, of)) in &fields {
+            if let Some((param, &to)) = bound_at(of, (at, at)).and_then(|param| Some((param, bounds.get(&param)?))).filter(|(_, to)| !shadowed(to, at)) {
+                field_bounds.insert(at, (of, to, param));
+            }
+        }
+        for (&at, of) in typed_at.iter_mut() {
+            if let Some(&to) = bound_at(of, (at, at)).and_then(|name_at| bounds.get(&name_at)).filter(|to| !shadowed(to, at)) {
+                *of = to;
+            }
+        }
         typed_at.retain(|&at, &mut of| !shadowed(of, at));
         // 속성에 적은 타입도 같다. 줄은 남기고 타입만 지운다. 줄이 있어야 걸음이 그 이름에서 멈춘다.
         fields.values_mut().filter(|(node, of)| shadowed(of, node.start_byte())).for_each(|field| field.1 = "");
@@ -1201,8 +1468,9 @@ fn structure<'a>(rules: &'a mut Rules, source: &'a str, receiver_type: &str) -> 
             (of.len() == 1, *count > 1)
         })
         .collect();
+    // A method with written parameter types (Java) keeps its own: the query picks one overload by argument count and follows only that one's type (`through_type` in query.rs).
     for ((symbol, of), &(single, _)) in symbols.iter_mut().zip(returns).zip(&shape) {
-        symbol.returns = of.filter(|_| single);
+        symbol.returns = of.filter(|_| single || symbol.params.is_some());
     }
     // 첫 인자의 타입을 돌려주는 함수. 오버로드면 어느 것을 부르는지 모르므로 뺀다.
     let passing_parent: HashSet<Span> = passing.iter().filter_map(|function| function_parent.get(function).copied()).collect();
@@ -1231,9 +1499,16 @@ fn structure<'a>(rules: &'a mut Rules, source: &'a str, receiver_type: &str) -> 
         }
     }
     let mut ranks: HashMap<usize, u32> = HashMap::new();
+    // In languages that name the superclass separately (Java), super is the superclass. It never goes to an interface.
+    let classed = roles.contains(&Role::ExtendsClass);
+    // Types that name ancestors.
+    let mut based: HashSet<usize> = HashSet::new();
     for (class, of, ordered, fixed) in bases {
         if let Some(&holder) = first_at.get(&class) {
-            base_of.entry(holder).or_insert(of);
+            based.insert(holder);
+            if !classed || fixed == SUPERCLASS {
+                base_of.entry(holder).or_insert(of);
+            }
             let rank = ranks.entry(holder).or_default();
             *rank += u32::from(ordered);
             write(definitions[holder].name, "", of, if fixed != 0 { fixed } else { *rank });
@@ -1291,6 +1566,13 @@ fn structure<'a>(rules: &'a mut Rules, source: &'a str, receiver_type: &str) -> 
     }
     typed.sort();
     typed.dedup();
+    // Written types of fields: (holder, name) → the type node. The first declaration of a name wins, as in `field_at`.
+    let mut field_types: HashMap<(usize, &str), Node> = HashMap::new();
+    for &(name, of) in &declared_fields {
+        if let (Some(&holder), Ok(name)) = (held(name), name.utf8_text(text)) {
+            field_types.entry((holder, name)).or_insert(of);
+        }
+    }
 
     // this 가 인스턴스일 때 그 클래스의 이름.
     let instance = |at: usize| this_holder(at).filter(|&(_, direct)| !direct).map(|(holder, _)| holder);
@@ -1429,18 +1711,278 @@ fn structure<'a>(rules: &'a mut Rules, source: &'a str, receiver_type: &str) -> 
             Some((*call_name.get(call)?, of?))
         })
         .collect();
+    // Calls linked through enclosing types (`Seek`) and through type names (`static_of`). (body, name) → methods written directly in that body; a definition with a parameter list is a method.
+    let seeking = references.iter().any(|r| r.seek.is_some());
+    let mut methods: HashMap<(Span, &str), Vec<usize>> = HashMap::new();
+    for (index, d) in definitions.iter().enumerate().filter(|_| seeking || !type_sites.is_empty()) {
+        if let (Some(_), Some((body, _))) = (d.arity, d.above) {
+            methods.entry((body, d.name)).or_default().push(index);
+        }
+    }
+    let bodies = Nest::new(if seeking || !inherits.is_empty() || !qualified.is_empty() || !fielded.is_empty() { body_of.keys().copied().collect() } else { Vec::new() });
+    // Where an unbound name that starts a receiver (x.f(), x.y) is a field (Java, `Role::BaseField`). Some(Some(class)): the innermost enclosing class that declares it,
+    // or that names ancestors (an inherited field). Some(None): the search stopped at a body whose fields are not read (anonymous class, enum constant body, record).
+    // None: no enclosing class has it, so it is a type name or a static import.
+    // ponytail: a name starting uppercase is a type by Java naming convention when the search would stop without a declared field (`T.f()` in a subclass or anonymous body).
+    //   An inherited field named like a type is then read as a type and not linked through.
+    // The bound B of field `name` of class `holder` when its written type T is, at position `here`, the same type parameter as at the field (code inside the generic class): there it has B's members.
+    let bound_field = |holder: usize, name: &str, here: usize| -> Option<&str> {
+        let (of, to, param) = field_bounds.get(&(*field_at.get(&(holder, name))?)?)?;
+        (bound_at(of, (here, here)) == Some(*param)).then_some(*to)
+    };
+    let field_of = |at: usize, name: &str| -> Option<Option<usize>> {
+        let typelike = name.starts_with(|c: char| c.is_ascii_uppercase());
+        let mut body = bodies.around((at, at + name.len()));
+        while let Some(index) = body {
+            let span = bodies.spans[index];
+            let Some(&holder) = body_of.get(&span).and_then(|holder| first_at.get(holder)).filter(|_| !hidden.contains(&span)) else {
+                return if typelike { None } else { Some(None) };
+            };
+            if field_at.contains_key(&(holder, name)) {
+                return Some(Some(holder));
+            }
+            if open.contains(&span) {
+                return if typelike { None } else { Some(Some(holder)) };
+            }
+            body = bodies.parent[index];
+        }
+        None
+    };
+    // With a syntax error outside definitions' parameter lists, no call in this file is linked through enclosing types: the error may hide a method of that name.
+    // An error inside a parameter list (tree-sitter-java cannot read `T @A... x`) makes that method accept any count.
+    let clean = !tree.root_node().has_error() || !broken_outside(tree.root_node(), &definitions.iter().filter_map(|d| d.arity).collect::<HashSet<Span>>());
+    // The overload gate (user decision: overloads are told apart by argument count). Looks up a name among the methods written in body and those type `holder` has without writing them.
+    // None when there is no method of that name; otherwise Some of the one written method that fits the count, if exactly one does.
+    // Methods a type has without writing them (Object's and Enum's, `Lang::implicit`) also count as methods of that name, and if one fits nothing is linked. A written 0-parameter method overrides an implicit 0-parameter one.
+    let choose = |body: Span, holder: usize, name: &str, given: Option<usize>| -> Option<Option<usize>> {
+        let written = methods.get(&(body, name)).map_or(&[][..], Vec::as_slice);
+        let kind = definitions[holder].kind;
+        let made: Vec<i64> = implicit
+            .iter()
+            .filter(|&&(of, called, arity)| (of.is_empty() || of == kind) && called == name && (arity != 0 || !written.iter().any(|&at| arities[at] == Some(0))))
+            .map(|&(_, _, arity)| arity)
+            .collect();
+        if written.is_empty() && made.is_empty() {
+            return None;
+        }
+        let mut fit = written.iter().copied().filter(|&at| fits(arities[at], given));
+        let one = fit.next().filter(|_| fit.next().is_none());
+        Some(one.filter(|_| !made.iter().any(|&arity| fits(Some(arity), given))))
+    };
+    // Looks up a name in one enclosing body (`choose`). A holder that is not a definition (anonymous class, enum constant body) or a type with members the engine does not read gives Some(None):
+    // the name may be there, so the walk stops.
+    let seek_in = |body: Span, name: &str, given: Option<usize>| -> Option<Option<usize>> {
+        let holder = body_of.get(&body).and_then(|holder| first_at.get(holder)).copied().filter(|_| !open.contains(&body) && !hidden.contains(&body));
+        let Some(holder) = holder else { return Some(None) };
+        choose(body, holder, name, given)
+    };
+    // The type that a call looked up in the enclosing type's ancestors (`Inherits`) is recorded as a member of. Walks bodies from the innermost out. Stops at anonymous class and enum constant bodies, whose owner is not a definition.
+    // - super.f() is the superclass of the directly enclosing class.
+    // - A type that names ancestors is the answer; the query looks in that type and its ancestors (`inherited` in query.rs). A record stops the walk because it has a compiler-made method per component.
+    // - A bare call stops at a type without ancestors that declares or has (Object and Enum methods) a method of that name, which is the answer, else goes to the outer type. this.f() looks only at the directly enclosing type.
+    // Not recorded in a file with a syntax error outside parameter lists (`clean`): an error that hides a method would read as absent and link to a same-named ancestor method.
+    let methods_in: HashSet<(Span, &str)> = definitions.iter().filter(|d| d.kind == "method").filter_map(|d| Some((d.above?.0, d.name))).collect();
+    // The second item is `Call::outer`: the levels Java looks in after the anonymous class body that gave T.
+    let holder_of = |here: Span, name: &str, lexical: bool, to_super: bool| -> Option<(&str, Option<String>)> {
+        let mut at = bodies.around(here);
+        while let Some(index) = at {
+            let body = bodies.spans[index];
+            let owner = body_of.get(&body)?;
+            // An anonymous class (new T() { }) has T as its superclass or interface. Stop when its body declares a method of that name; that method may override T's.
+            // A name not found in T does not go to the outer type. Whether T and all its ancestors were read is known only at query time.
+            let Some(&holder) = first_at.get(owner) else {
+                let of = anonymous.get(owner).copied()?;
+                // Anonymous class bodies further out that do not declare the name give their T, then the class around them ends the list. Any other body on the way: no list.
+                let (mut outer, mut up) = (Vec::new(), bodies.parent[index].filter(|_| lexical && !to_super));
+                let outer = loop {
+                    let Some(owner) = up.and_then(|up| body_of.get(&bodies.spans[up])) else { break None };
+                    match (first_at.get(owner), anonymous.get(owner)) {
+                        (Some(&holder), _) if definitions[holder].kind != "annotation" => {
+                            outer.push(definitions[holder].name);
+                            break Some(outer.join(" "));
+                        }
+                        (None, Some(&of)) if up.is_some_and(|up| !methods_in.contains(&(bodies.spans[up], name))) => outer.push(of),
+                        _ => break None,
+                    }
+                    up = up.and_then(|up| bodies.parent[up]);
+                };
+                return (to_super || !methods_in.contains(&(body, name))).then_some((of, outer));
+            };
+            let d = &definitions[holder];
+            if to_super {
+                return base_of.get(&holder).map(|&of| (of, None));
+            }
+            if d.kind == "record" {
+                return None;
+            }
+            if based.contains(&holder) {
+                return Some((d.name, None));
+            }
+            // An annotation type has java.lang.annotation.Annotation's methods, which are not read.
+            if open.contains(&body) {
+                return None;
+            }
+            // A type without ancestors that has a method of that name answers too: the walk found no one method that fits the count there (`choose`),
+            // and the query may choose one by argument type (`overload.rs`).
+            let made = implicit.iter().any(|&(of, called, _)| called == name && (of.is_empty() || of == d.kind));
+            if made || methods_in.contains(&(body, name)) {
+                return Some((d.name, None));
+            }
+            if !lexical {
+                return None;
+            }
+            at = bodies.parent[index];
+        }
+        None
+    };
+    // Types visible by simple name (Java): per name, (region where it is in scope, definition); a type parameter has no definition.
+    // Top-level type: the whole file. Member type: the holder's body. Type in an anonymous class body: that body. Local class: its declaration to the end of the block (JLS 6.3).
+    // Inherited member types live in other files and are not seen here.
+    let mut types_named: HashMap<&str, Vec<(Span, Option<usize>)>> = HashMap::new();
+    if !type_sites.is_empty() {
+        for (index, d) in definitions.iter().enumerate().filter(|(_, d)| type_sites.contains(&d.name_at)) {
+            let seen = match (d.above, held_by(d.whole, d.above), owner(d.whole)) {
+                (_, None, None) => (0, text.len()),
+                (Some((body, _)), Some(_), _) => body,
+                (Some((body, _)), None, Some(_)) if members.contains(&body) => body,
+                (Some((block, _)), None, Some(_)) => (d.whole.0, block.1),
+                (None, ..) => continue,
+            };
+            types_named.entry(d.name).or_default().push((seen, Some(index)));
+        }
+        for (&name, scopes) in &generics {
+            types_named.entry(name).or_default().extend(scopes.iter().map(|&scope| (scope, None)));
+        }
+    }
+    // The type of this file that name means at position at. The innermost enclosing region shadows outer ones (JLS 6.4.1).
+    // None: no type of this file is visible by that name. Some(None): a type parameter.
+    let type_at = |name: &str, at: usize| -> Option<Option<usize>> {
+        let seen = types_named.get(name)?.iter().filter(|((start, end), _)| *start <= at && at < *end);
+        seen.min_by_key(|((start, end), _)| end - start).map(|&(_, found)| found)
+    };
+    // T.f() with T a type of this file: the one method of T named f that fits the argument count (`choose`), if it is static.
+    // Only T's own methods are read; a same-named static method T inherits from an ancestor is not (the same as THROUGH_HOLDER_ONLY in query.rs).
+    let body_for: HashMap<usize, Span> = body_of.iter().filter_map(|(body, holder)| Some((*first_at.get(holder)?, *body))).collect();
+    let static_of = |t: usize, name: &str, given: Option<usize>| {
+        let at = choose(*body_for.get(&t)?, t, name, given)??;
+        held_by(definitions[at].whole, definitions[at].above).filter(|&(_, fixed)| fixed).map(|_| at)
+    };
+    // The type named name written directly in type t's body, only if there is exactly one.
+    let member_type = |t: usize, name: &str| {
+        let mut found = (0..definitions.len()).filter(|&index| {
+            let d = &definitions[index];
+            d.name == name && type_sites.contains(&d.name_at) && held_by(d.whole, d.above).is_some_and(|(holder, _)| holder == t)
+        });
+        match (found.next(), found.next()) {
+            (Some(index), None) => Some(index),
+            _ => None,
+        }
+    };
+    // Type names not found in this file. A name declared as a type anywhere in this file is not kept.
+    // Kept names become empty-spec import rows. Since no member of this file has such a name as its holder, SIBLING in query.rs (Go methods in other files) never reads them.
+    let mut unbound: BTreeSet<String> = BTreeSet::new();
+    let mut wanted = |name: &str| {
+        if !types_named.get(name).is_some_and(|found| found.iter().any(|(_, d)| d.is_some())) {
+            unbound.insert(name.to_string());
+        }
+    };
+    // Whether a name written at `at` is a type variable (Java): None if not; else its first bound as written, if it has one, and whether a method or constructor declares it (`erased`).
+    let callables: HashSet<Span> = definitions.iter().filter(|d| matches!(d.kind, "method" | "constructor")).map(|d| d.whole).collect();
+    let variable = |at: usize| {
+        let (generics, first_bounds, type_at, callables) = (&generics, &first_bounds, &type_at, &callables);
+        move |name: &str| -> Option<(Option<String>, bool)> {
+            if !matches!(type_at(name, at), Some(None)) {
+                return None;
+            }
+            let scope = generics.get(name)?.iter().filter(|(start, end)| *start <= at && at < *end).min_by_key(|(start, end)| end - start)?;
+            Some((first_bounds.get(&(name, *scope)).and_then(|node| node.utf8_text(text).ok()).map(str::to_string), callables.contains(scope)))
+        }
+    };
+    // Parameter types for overload resolution by argument type (`Symbol::accepts`). Their type names are kept for the same package (`unbound`), like other written types.
+    let mut wanted_types: Vec<String> = Vec::new();
+    for (index, d) in definitions.iter().enumerate() {
+        if symbols[index].params.is_none() {
+            continue;
+        }
+        let mut pieces = params_of.get(&d.whole).cloned().unwrap_or_default();
+        pieces.sort_by_key(|&(param, at, _)| (param, at));
+        let mut accepts: Vec<String> = Vec::new();
+        for (index, &(param, _, node)) in pieces.iter().enumerate() {
+            if index > 0 && pieces[index - 1].0 == param {
+                continue;
+            }
+            let written: String = pieces.iter().filter(|piece| piece.0 == param).map(|piece| piece.2.utf8_text(text).unwrap_or("")).collect();
+            let mut one = erased(&written, &variable(node.start_byte()), 0, true).unwrap_or_else(|| "?".to_string());
+            if rest_params.contains(&param) {
+                one.push_str("[]...");
+            }
+            wanted_types.push(one.clone());
+            accepts.push(one);
+        }
+        symbols[index].accepts = Some(format!("{}{}", access.get(&d.whole).map_or(String::new(), char::to_string), accepts.join(";")));
+    }
+    // The type of one argument (`Call::args`), or "" when it is not read.
+    let argument = |node: Node| -> String {
+        if let Some(of) = argument_is.get(&span(node)) {
+            return of.to_string();
+        }
+        let written: Option<(Node, bool)> = if let Some(&of) = argument_type.get(&span(node)) {
+            Some((of, false))
+        } else if let Some(&name) = argument_name.get(&span(node)) {
+            match bound_at(name, span(node)) {
+                Some(name_at) => declared_at.get(&name_at).copied(),
+                None => match field_of(node.start_byte(), name) {
+                    Some(Some(holder)) => field_types.get(&(holder, name)).map(|&of| (of, false)),
+                    _ => None,
+                },
+            }
+        } else {
+            None
+        };
+        written
+            .and_then(|(of, rest)| Some(erased(of.utf8_text(text).ok()?, &variable(of.start_byte()), 0, false)? + if rest { "[]" } else { "" }))
+            .unwrap_or_default()
+    };
     let mut calls = Vec::new();
+    // A method call's arguments that are method calls: (the call's name position, argument position, the argument call's name position). Their types are filled below.
+    let mut valued_args: Vec<(usize, usize, usize)> = Vec::new();
     for reference in references {
         let here = (reference.at, reference.at + reference.name.len());
-        let mut target = None;
+        let given = reference.arity.and_then(|list| Some(lists[&list]).filter(|&(_, broken)| !broken).map(|(count, _)| count));
+        // A Java method call's argument types, in written order. Unread when the arguments found are not as many as counted.
+        let args = given.zip(reference.arity).map(|(count, list)| {
+            let mut nodes = arguments.get(&list).cloned().unwrap_or_default();
+            nodes.sort_by_key(|node| node.start_byte());
+            nodes.dedup_by_key(|node| node.start_byte());
+            if nodes.len() == count {
+                valued_args.extend(nodes.iter().enumerate().filter(|(_, node)| node.kind() == "method_invocation").filter_map(|(position, node)| Some((reference.at, position, node.child_by_field_name("name")?.start_byte()))));
+            }
+            let types: Vec<String> = if nodes.len() == count { nodes.into_iter().map(argument).collect() } else { vec![String::new(); count] };
+            wanted_types.extend(types.iter().cloned());
+            types.iter().map(|one| if one.is_empty() { "?" } else { one.as_str() }).collect::<Vec<_>>().join(";")
+        });
+        let inner = bodies.around(here);
+        // A bare call that no enclosing type answers, with no stop on the way, is free: only a static import can supply the name (`Call::free`).
+        let mut free = false;
+        let mut target = match reference.seek.filter(|_| clean) {
+            None => None,
+            Some(Seek::Outward) => {
+                let found = std::iter::successors(inner, |&index| bodies.parent[index]).find_map(|index| seek_in(bodies.spans[index], reference.name, given));
+                free = found.is_none();
+                found.flatten()
+            }
+            Some(Seek::This) => inner.and_then(|index| seek_in(bodies.spans[index], reference.name, given)).flatten(),
+            Some(Seek::Type) => inner.map(|index| bodies.spans[index]).filter(|body| !hidden.contains(body)).and_then(|body| first_at.get(body_of.get(&body)?).copied()),
+        };
         let mut receiver = None;
         let mut via: Option<&str> = None;
+        let mut outer = None;
         let mut field = None;
         let mut value = None;
         // 대상을 적은 마디. 나눠 담은 이름을 그 속성 이름 그대로 부르면(const { f } = x; f()) x 의 멤버 f 를 부른 것이고, 대상은 x 다.
         let mut through = reference.receiver;
         let mut split = false;
-        if reference.lexical {
+        if reference.lexical && !apart.contains(&reference.at) {
             match bound_at(reference.name, here).map(|name_at| (symbol_at.get(&name_at), split_at.get(&name_at).copied().filter(|&(property, _)| property == reference.name))) {
                 Some((Some(&symbol), _)) => target = Some(symbol),
                 Some((None, Some((_, From::Value(from))))) => (through, split) = (Some(from), true),
@@ -1470,7 +2012,14 @@ fn structure<'a>(rules: &'a mut Rules, source: &'a str, receiver_type: &str) -> 
                     // 이 클래스에 없는 멤버는 조상의 것일 수 있다.
                     via = instance(at).filter(|_| target.is_none()).map(|holder| definitions[holder].name).or_else(|| this_written(at));
                 }
-                Some(Base::This(at)) => via = class_of(at),
+                Some(Base::This(at)) => {
+                    via = class_of(at);
+                    // this is the innermost enclosing class (a Java class body when `class_of` read a written type).
+                    let holder = bodies.around((at, at + 1)).and_then(|body| body_of.get(&bodies.spans[body])).and_then(|holder| first_at.get(holder)).copied().filter(|_| via.is_some());
+                    if let Some(to) = holder.zip(rest.first().copied().flatten()).and_then(|(holder, name)| bound_field(holder, name, at)) {
+                        (via, rest) = (Some(to), &rest[1..]);
+                    }
+                }
                 Some(Base::Super(at)) => via = instance(at).filter(|_| rest.is_empty()).and_then(|holder| base_of.get(&holder).copied()),
                 // 안쪽에서 다시 묶은 이름(매개변수, 변수)으로 만든 것은 무엇의 인스턴스인지 알 수 없다.
                 Some(Base::New(name, at)) => via = Some(name).filter(|_| bound_at(name, (at, at + name.len())).is_none_or(|name_at| symbol_at.contains_key(&name_at))),
@@ -1509,9 +2058,23 @@ fn structure<'a>(rules: &'a mut Rules, source: &'a str, receiver_type: &str) -> 
                             first = Some(property.to_string());
                         }
                     }
+                    // A name that may be an enclosing-class field (Java) is looked up from the innermost class outwards (`field_of`). Found: a field of that class, or of its ancestors.
+                    // Stopped unread: nothing is written. Not found: a type name or a static import, read like any unbound name below.
+                    None if fielded.contains(&at) && field_of(at, name).is_some() => {
+                        if let Some(Some(holder)) = field_of(at, name) {
+                            via = Some(definitions[holder].name);
+                            first = Some(name.to_string());
+                            if let Some(to) = bound_field(holder, name, at) {
+                                (via, first) = (Some(to), None);
+                            }
+                        }
+                    }
                     // 이 파일에서 묶이지 않은 이름은 가져온 이름이거나 전역 이름이다. 속성을 거쳤으면 가져온 변수의 속성이다.
                     // 그때는 파일 맨 바깥을 뜻하는 주인 "" 에서 그 변수 이름부터 따라가게 적는다(src/query.rs).
                     None if rest.is_empty() => receiver = Some(name.to_string()),
+                    // In Java no enclosing class has the name (`field_of`), so a name starting uppercase before a field is a type by the naming convention `field_of` uses (T.FIELD.f()).
+                    // The walk starts at that type with the field, as for a variable typed T.
+                    None if fielded.contains(&at) && name.starts_with(|c: char| c.is_ascii_uppercase()) && rest.first().is_some_and(Option::is_some) => via = Some(name),
                     None if rest.first() != Some(&None) => {
                         via = Some("");
                         first = Some(name.to_string());
@@ -1539,6 +2102,57 @@ fn structure<'a>(rules: &'a mut Rules, source: &'a str, receiver_type: &str) -> 
                 (via, value) = (None, None);
             }
         }
+        if let Some(&to_super) = inherits.get(&reference.at).filter(|_| clean && target.is_none() && via.is_none() && receiver.is_none() && value.is_none()) {
+            (via, outer) = holder_of(here, reference.name, reference.lexical, to_super).map_or((None, None), |(of, outer)| (Some(of), outer));
+            // super(...) is a superclass constructor. Constructors are overloads, so it links to the class. A class declared in this file links here.
+            // It is the one type of that name visible here; with two or more, no link. If this file declares no type of that name, it is in another file (`type_facts`).
+            if reference.name == "super" && reference.lexical {
+                let seen = |d: &&Definition| d.above.is_none_or(|(body, _)| body.0 <= here.0 && here.1 <= body.1);
+                let named: Vec<usize> = via.into_iter().flat_map(|of| definitions.iter().enumerate().filter(move |(_, d)| d.name == of && !matches!(d.kind, "method" | "constructor"))).filter(|(_, d)| seen(d)).map(|(index, _)| index).collect();
+                let elsewhere = via.is_some_and(|of| !definitions.iter().any(|d| d.name == of && !matches!(d.kind, "method" | "constructor")));
+                (target, via) = match named[..] {
+                    [only] => (Some(only), None),
+                    _ => (None, via.filter(|_| elsewhere)),
+                };
+            }
+        }
+        // X.super.f() is f of the superclass of X when X is an enclosing class, else f of the interface X the enclosing type implements (JLS 15.12.1). The receiver X is not a value.
+        if let Some(&of) = qualified.get(&reference.at).filter(|_| clean && target.is_none() && via.is_none() && value.is_none()) {
+            let mut at = bodies.around(here);
+            let mut class = None;
+            while let Some(index) = at {
+                class = body_of.get(&bodies.spans[index]).and_then(|owner| first_at.get(owner)).copied().filter(|&holder| definitions[holder].name == of && definitions[holder].kind == "class");
+                if class.is_some() {
+                    break;
+                }
+                at = bodies.parent[index];
+            }
+            via = match class {
+                Some(holder) => base_of.get(&holder).copied(),
+                None => Some(of),
+            };
+            receiver = None;
+        }
+        // Type-name places (Java). new T() links to the type visible in this file; T.f() to that type's static method.
+        // A name not visible in this file is left for imports and the same package. An object named like a variable is not a type.
+        if reference.lexical && target.is_none() && type_sites.contains(&reference.at) {
+            match type_at(reference.name, reference.at) {
+                Some(found) => target = found,
+                None => wanted(reference.name),
+            }
+        }
+        // In new Outer.Inner() the name (Inner) is a type-name place too. The qualifier cannot be a variable, and Inner is a type written directly in Outer's body.
+        if let Some(at) = reference.receiver.map(|(at, _)| at).filter(|at| type_sites.contains(at)) {
+            let created = type_sites.contains(&reference.at);
+            if let Some(base) = receiver.clone() {
+                match (!created && variables.contains(base.as_str()), type_at(&base, at)) {
+                    (true, _) => receiver = None,
+                    (false, Some(found)) if created => (receiver, target) = (None, found.and_then(|t| member_type(t, reference.name))),
+                    (false, Some(found)) => (receiver, target) = (None, found.and_then(|t| static_of(t, reference.name, given))),
+                    (false, None) => wanted(&base),
+                }
+            }
+        }
         // 나눠 담은 이름인데 그 값이 무엇인지 읽지 못했으면 남기지 않는다. 남기면 같은 이름을 가져온 호출과 꼴이 같아 그 정의로 이어진다.
         if split && target.is_none() && receiver.is_none() && via.is_none() && value.is_none() {
             continue;
@@ -1556,10 +2170,30 @@ fn structure<'a>(rules: &'a mut Rules, source: &'a str, receiver_type: &str) -> 
             field,
             value: None,
             arg: arg_at.get(&reference.at).map(|of| of.to_string()),
+            arity: given,
+            args,
+            free,
+            outer: outer.filter(|_| via.is_some() && target.is_none()),
         });
     }
     for (call, value) in calls.iter_mut().zip(values) {
         call.value = value.and_then(|name| call_index.get(&name).copied());
+    }
+    // An argument that is a call linked to a method of this file has the type that method returns (`Symbol::returns`), named as this file names it.
+    // Not when the written return type has type arguments: `returns` erases them, and an argument type keeps them (`erased`), so List<Foo> would read as a raw List.
+    for (at, position, inner) in valued_args {
+        let (Some(&call), Some(target)) = (call_index.get(&at), call_index.get(&inner).and_then(|&inner| calls[inner].target)) else { continue };
+        let Some(of) = symbols[target].returns.as_deref() else { continue };
+        let whole = definitions[target].whole;
+        if tree.root_node().descendant_for_byte_range(whole.0, whole.1).and_then(|node| node.child_by_field_name("type")).is_none_or(|node| node.kind() == "generic_type") {
+            continue;
+        }
+        let Some(args) = &calls[call].args else { continue };
+        let mut types: Vec<&str> = args.split(';').collect();
+        if types.get(position) == Some(&"?") {
+            types[position] = of;
+            calls[call].args = Some(types.join(";"));
+        }
     }
     // 함수가 돌려준 객체의 속성이 정의면, 그 값을 거쳐 그 속성을 부른 같은 파일의 호출을 그 정의로 바로 잇는다.
     // 값을 낸 호출이 이렇게 이어지기도 해서 더 바뀌지 않을 때까지 되풀이한다.
@@ -1636,7 +2270,97 @@ fn structure<'a>(rules: &'a mut Rules, source: &'a str, receiver_type: &str) -> 
     }
     typed.sort();
     typed.dedup();
-    Structure { symbols, calls, typed, imports, package: package.map(str::to_string), broken: tree.root_node().has_error() }
+    // Type names written in parameter and argument types are resolved through the same package like other type names (`unbound`).
+    for written in &wanted_types {
+        let base = written.trim_start_matches('-').split(['<', '[', '.']).next().unwrap_or("");
+        if base.starts_with(|c: char| c.is_ascii_uppercase()) && !types_named.get(base).is_some_and(|found| found.iter().any(|(_, d)| d.is_some())) {
+            unbound.insert(base.to_string());
+        }
+    }
+    Structure { symbols, calls, typed, imports, package: package.map(str::to_string), unbound, broken: tree.root_node().has_error() }
+}
+
+/// A written Java type as overload resolution by argument type compares it (`Symbol::accepts` with `param`, `Call::args` without). Whitespace and type annotations are dropped.
+/// A type variable (`variable` gives Some, with its first bound if it has one) is that bound, erased once more, or java.lang.Object (JLS 4.6).
+/// In a parameter type:
+/// - Type arguments that are all `?`, or type variables the method declares without a bound (bare, or after `? extends`/`? super`), are dropped: inference fits any parameterization to them.
+/// - A type variable of an enclosing type, or a bounded one in the type arguments, makes the type start with `^` and its arguments dropped:
+///   what it accepts depends on the receiver's type arguments or the bound, which are not read, so `overload.rs` reads only what its erasure rules out.
+/// Other type arguments are kept as written; `overload.rs` then requires the same text. None for what is not read: an annotation with arguments, an intersection, a broken text.
+pub(crate) fn erased(written: &str, variable: &dyn Fn(&str) -> Option<(Option<String>, bool)>, depth: usize, param: bool) -> Option<String> {
+    let mut plain = String::new();
+    let mut chars = written.chars().filter(|c| !c.is_whitespace()).peekable();
+    while let Some(c) = chars.next() {
+        if c == '@' {
+            while chars.next_if(|c| c.is_alphanumeric() || "_$.".contains(*c)).is_some() {}
+            if chars.peek() == Some(&'(') {
+                return None;
+            }
+            continue;
+        }
+        plain.push(c);
+    }
+    let core = plain.trim_end_matches("[]");
+    let dims = &plain[core.len()..];
+    if core.is_empty() || core.contains('&') {
+        return None;
+    }
+    let (base, args) = match core.find('<') {
+        Some(at) if core.ends_with('>') => (&core[..at], &core[at + 1..core.len() - 1]),
+        Some(_) => return None,
+        None => (core, ""),
+    };
+    if let Some((bound, own)) = variable(base) {
+        let bound = match bound {
+            Some(bound) if depth == 0 => erased(&bound, variable, 1, param)?,
+            _ => "java.lang.Object".to_string(),
+        };
+        let mark = if param && !own && !bound.starts_with('^') { "^" } else { "" };
+        return Some(format!("{mark}{bound}{dims}"));
+    }
+    if !param {
+        return Some(plain);
+    }
+    let (mut depth, mut start, mut free) = (0, 0, true);
+    for (at, c) in args.char_indices().chain([(args.len(), ',')]) {
+        match c {
+            '<' => depth += 1,
+            '>' => depth -= 1,
+            ',' if depth == 0 => {
+                let arg = &args[start..at];
+                let of = arg.strip_prefix("?extends").or_else(|| arg.strip_prefix("?super")).unwrap_or(arg);
+                free &= arg == "?" || variable(of) == Some((None, true));
+                start = at + 1;
+            }
+            _ => {}
+        }
+    }
+    // Whitespace is gone, so `? extends T` reads `?extendsT`.
+    let words = args.replace("?extends", "?,").replace("?super", "?,");
+    let open = words.split(|c: char| !(c.is_alphanumeric() || c == '_' || c == '$')).any(|word| variable(word).is_some());
+    Some(if args.is_empty() || free { format!("{base}{dims}") } else if open { format!("^{base}{dims}") } else { format!("{base}<{args}>{dims}") })
+}
+
+/// Whether a method taking `arity` (`Symbol::arity`) accepts a call with `given` arguments. Unknown on either side accepts.
+pub(crate) fn fits(arity: Option<i64>, given: Option<usize>) -> bool {
+    match (arity, given.map(|given| given as i64)) {
+        (Some(arity), Some(given)) if arity >= 0 => arity == given,
+        (Some(arity), Some(given)) => given >= -arity - 1,
+        _ => true,
+    }
+}
+
+/// Whether a syntax error lies outside the spans in `allowed`. Descends only into nodes that contain an error.
+fn broken_outside(node: Node, allowed: &HashSet<Span>) -> bool {
+    if allowed.contains(&span(node)) {
+        return false;
+    }
+    if node.is_error() || node.is_missing() {
+        return true;
+    }
+    let mut walker = node.walk();
+    let children: Vec<Node> = node.children(&mut walker).filter(|child| child.has_error()).collect();
+    children.into_iter().any(|child| broken_outside(child, allowed))
 }
 
 /// Python 파일 하나에서 읽은 것을 그래프에 넣을 꼴로 바꾼다.
@@ -1733,7 +2457,7 @@ fn outermost(symbols: &[Symbol]) -> impl Iterator<Item = Export> + '_ {
 ///   경로가 빈 import 도 적지 않는다. 그 파일을 엮는 빌드(windows)에서는 그 이름이 다른 파일(`x_windows`)의 것일 수 있는데, 적으면 색인이 읽는 빌드에 남는 파일(`x_linux`)로 잇는다.
 ///   정의와 호출, 통째로 가져온 줄, 같은 파일의 정의로 이은 것은 그대로 적는다.
 fn package_facts(read: Structure, aside: bool) -> Facts {
-    let Structure { mut symbols, mut calls, typed, imports: read, package, broken } = read;
+    let Structure { mut symbols, mut calls, typed, imports: read, package, broken, .. } = read;
     // 변수에 적힌 타입은 그 변수를 부른 값의 타입이 아니다. 함수 타입에 이름을 붙인 타입(type F func() *T)의 변수를 부른 값은 F 가 아니라 T 다.
     // 타입이 적히지 않은 변수에 남은 것은 규칙이 부른 값의 타입으로 따로 읽은 것이라 둔다(rules 의 @returns.imported).
     let annotated: HashSet<&str> = typed.iter().filter(|row| row.holder.is_empty()).map(|row| row.name.as_str()).collect();
@@ -1802,10 +2526,15 @@ fn package_facts(read: Structure, aside: bool) -> Facts {
 /// - import 줄의 경로(spec)는 적힌 이름 그대로다. static 이면 앞에 `static ` 을, 끝에 `*` 를 적었으면 뒤에 `.*` 를 붙인다(`static a.b.C.m`, `a.b.*`).
 /// - 끝에 `*` 가 없으면 가져오는 이름과 이 파일 안에서 부르는 이름이 마지막 마디다(`import a.b.C` 의 C, `import static a.b.C.m` 의 m). 있으면 가져오는 이름이 "*" 고 부르는 이름이 빈 글자다.
 /// - 파일이 속한 패키지는 내보내는 이름 한 줄로 적는다. 이름이 빈 글자고 파일 안에서의 이름이 패키지 이름이다. package 문이 없는 파일(이름 없는 패키지)은 그 줄이 없다.
-/// - 맨 바깥 타입(감싼 정의가 없는 정의 가운데 메서드와 생성자가 아닌 것)은 내보내는 이름이다. 다른 파일의 import 가 그 이름으로 그 파일을 찾는다.
-///   묶인 곳으로 고르지 않는다. 파일 맨 바깥에 묶으면 같은 파일의 `new T()` 와 다른 파일이 가져온 T 의 `new T()` 가 그 타입으로 이어진다. Java 의 호출은 아직 잇지 않는다.
+/// - 맨 바깥 타입(감싼 정의가 없는 정의 가운데 메서드와 생성자가 아닌 것)은 내보내는 이름이고 파일 맨 바깥에 묶인다. 다른 파일의 import 가 그 이름으로 그 파일을 찾는다.
+///   In importing files, `new T()` and `T.f()` link like calls of an imported name and of an imported class's static member (IMPORTED, THROUGH_HOLDER in query.rs).
+///   `new T()` in the same file is linked while reading the file (`structure`). There is no file-scope binding rule, so a method call `T()` does not link to the type.
+/// - Type names this file uses but does not declare (return types included) become import rows with an empty spec, name and local being the name. They are looked up in the same package and star-imported packages (`java_scope` in index.rs).
+///   Not written when a single import (static included) names it, since that import comes first (JLS 6.4.1), nor for files without a package line.
+///   The lookup reads this file's star import rows, so these rows come after them.
+/// - A call whose object is a name from a single static import (`X.f()`) loses its object: the name may be a field, and a field obscures a type of the same name (JLS 6.5.2).
 fn type_facts(read: Structure) -> Facts {
-    let Structure { symbols, calls, typed, imports: read, package, broken } = read;
+    let Structure { mut symbols, mut calls, typed, imports: read, package, unbound, broken } = read;
     let mut imports: Vec<Import> = read
         .into_iter()
         .map(|import| {
@@ -1821,10 +2550,74 @@ fn type_facts(read: Structure) -> Facts {
         .collect();
     imports.sort();
     imports.dedup();
+    let fields: HashSet<&str> = imports.iter().filter(|import| import.spec.starts_with("static ") && import.name != "*").map(|import| import.local.as_str()).collect();
+    for call in calls.iter_mut().filter(|call| call.receiver.as_deref().is_some_and(|receiver| fields.contains(receiver))) {
+        call.receiver = None;
+    }
+    // Type names this file uses but does not declare (`unbound`), ancestor and field types, and types to look members up in (via, T of an anonymous class) that this file neither declares nor imports by a single-type import
+    // get an import row with an empty spec, resolved in the same package and in packages imported with * (`java_scope` in index.rs).
+    // For ancestors and via a dotted name (Outer.Inner) gets a row for its first segment; a first segment starting lowercase is a package and gets no row (`inherited` in query.rs looks it up by package name).
+    // Unresolved names are outside the repository (java.lang, libraries; `inherited` in query.rs). Resolution reads this file's * import rows, so these rows go after them.
+    if package.is_some() {
+        let types: HashSet<&str> = symbols.iter().filter(|symbol| !matches!(symbol.kind.as_str(), "method" | "constructor")).map(|symbol| symbol.name.as_str()).collect();
+        let named: HashSet<&str> = imports.iter().map(|import| import.local.as_str()).collect();
+        let mut unbound = unbound;
+        unbound.extend(
+            typed
+                .iter()
+                .map(|row| &row.of)
+                .chain(calls.iter().filter_map(|call| call.via.as_ref()))
+                .chain(symbols.iter().filter_map(|symbol| symbol.returns.as_ref()))
+                .map(|of| of.split('.').next().unwrap_or_default())
+                .filter(|of| of.starts_with(|c: char| !c.is_ascii_lowercase()) && !types.contains(of))
+                .map(str::to_string),
+        );
+        let unnamed: Vec<Import> = unbound.into_iter().filter(|name| !named.contains(name.as_str())).map(|name| Import { spec: String::new(), name: name.clone(), local: name }).collect();
+        imports.extend(unnamed);
+    }
+    // super(...) building a superclass from another file links through a row importing that superclass under the name `super` (IMPORTED in query.rs). Its spec is the single-type import of that name if there is one, else empty.
+    // A file may build several superclasses, so there is a row per superclass and the call keeps the superclass's name in `via`; IMPORTED_ONLY matches the two. Dotted names (a.b.C, Outer.Inner) are not linked.
+    let mut supers: Vec<Import> = Vec::new();
+    for call in calls.iter_mut().filter(|call| call.name == "super" && call.lexical && call.target.is_none()) {
+        let Some(of) = call.via.take().filter(|of| !of.contains('.')) else { continue };
+        let imported = imports.iter().find(|import| import.local == of && import.name != "*" && !import.spec.starts_with("static ")).map(|import| import.spec.clone());
+        if imported.is_some() || package.is_some() {
+            supers.push(Import { spec: imported.unwrap_or_default(), name: of.clone(), local: "super".to_string() });
+            call.via = Some(of);
+        }
+    }
+    supers.sort_by(|a, b| a.name.cmp(&b.name));
+    supers.dedup_by(|a, b| a.name == b.name);
+    imports.extend(supers);
     let package = package.map(|package| package.split_whitespace().collect::<String>());
-    let outer = symbols.iter().filter(|symbol| symbol.container.is_none() && !matches!(symbol.kind.as_str(), "method" | "constructor"));
+    let outermost = |symbol: &Symbol| symbol.container.is_none() && !matches!(symbol.kind.as_str(), "method" | "constructor");
+    symbols.iter_mut().filter(|symbol| outermost(symbol)).for_each(|symbol| symbol.binding = Some(Binding::Module));
+    let outer = symbols.iter().filter(|symbol| outermost(symbol));
     let outer = outer.map(|symbol| Export { name: symbol.name.clone(), local: Some(symbol.name.clone()), from: None });
-    let mut exports: Vec<Export> = package.map(|package| Export { name: String::new(), local: Some(package), from: None }).into_iter().chain(outer).collect();
+    // A member type is exported under its path from the top-level type (`Outer.Inner`) with its simple name as local. A nested single-type import names that row (`member` in index.rs),
+    // and the walk stands on it as on a top-level type. Only a type whose simple name no other type in this file has gets a row, so (file, local) is that type alone.
+    // A type inside a method or an anonymous class has no path: each holder up to the top-level type must be a member type.
+    let is_type = |symbol: &&Symbol| !matches!(symbol.kind.as_str(), "method" | "constructor");
+    let holder = |symbol: &Symbol| -> Option<&Symbol> {
+        let container = symbol.container.as_deref()?;
+        let around = symbols.iter().filter(is_type).filter(|h| h.name == container && !std::ptr::eq(*h, symbol) && h.line <= symbol.line && symbol.end_line <= h.end_line);
+        around.min_by_key(|h| h.end_line - h.line)
+    };
+    let path = |symbol: &Symbol| -> Option<String> {
+        let (mut at, mut path) = (symbol, symbol.name.clone());
+        while !outermost(at) {
+            if !matches!(at.binding, Some(Binding::Member | Binding::Static)) {
+                return None;
+            }
+            at = holder(at)?;
+            path = format!("{}.{path}", at.name);
+        }
+        Some(path)
+    };
+    let alone = |symbol: &Symbol| symbols.iter().filter(is_type).filter(|other| other.name == symbol.name).count() == 1;
+    let members = symbols.iter().filter(is_type).filter(|symbol| !outermost(symbol) && alone(symbol));
+    let members = members.filter_map(|symbol| Some(Export { name: path(symbol)?, local: Some(symbol.name.clone()), from: None }));
+    let mut exports: Vec<Export> = package.map(|package| Export { name: String::new(), local: Some(package), from: None }).into_iter().chain(outer).chain(members).collect();
     exports.sort();
     exports.dedup();
     Facts { unreadable: broken, symbols, calls, typed, imports, exports }
@@ -4140,7 +4933,7 @@ public class Outer<T> extends Base {
 }
 ";
 
-    /// Java 의 정의와 호출하는 곳. 열쇠와 정의의 줄은 정답 도구(measure/truth-java/Truth.java)의 계약을 따른다. 아직 잇지 않는다.
+    /// Java 의 정의와 호출하는 곳. 열쇠와 정의의 줄은 정답 도구(measure/truth-java/Truth.java)의 계약을 따른다.
     /// 이 소스를 저장소 하나로 두고 정답 도구를 돌리면 호출하는 곳 22줄의 열쇠와, 가리킨 정의의 첫 줄과 끝 줄이 여기 적은 것과 같다(2026-12-18).
     #[test]
     fn java_파일을_읽는다() {
@@ -4149,13 +4942,13 @@ public class Outer<T> extends Base {
         // 정의는 타입, 메서드, 생성자, 어노테이션 타입의 요소다. 첫 줄은 어노테이션과 꾸밈말의 줄이고 문서 주석은 들지 않는다.
         // 주인은 감싼 정의다. 타입 몸통 바로 아래의 것은 멤버고, static 을 적었거나 안에 적은 interface, enum, record, 어노테이션 타입, 인터페이스 안의 클래스, 생성자는 타입 이름에서 부르는 멤버다.
         // 이름 없는 클래스와 enum 상수의 몸통에 적은 메서드는 주인이 감싼 정의(메서드, enum)이고 멤버가 아니다. record 의 구성 요소와 enum 상수, 필드는 정의가 아니다.
-        // 파일 맨 바깥의 타입은 묶인 곳이 없다. 내보내는 이름은 package 줄과 맨 바깥 타입이다(`type_facts`).
+        // 파일 맨 바깥의 타입은 파일 맨 바깥에 묶인다. 내보내는 이름은 package 줄과 맨 바깥 타입이다. Member types are exported too, under their path (`type_facts`).
         let (member, of_type) = (Some(Binding::Member), Some(Binding::Static));
         let got: Vec<_> = facts.symbols.iter().map(|s| (s.name.as_str(), s.kind.as_str(), s.container.as_deref(), s.binding, s.line, s.end_line)).collect();
         assert_eq!(
             got,
             vec![
-                ("Outer", "class", None, None, 6, 58),
+                ("Outer", "class", None, Some(Binding::Module), 6, 58),
                 ("Outer", "constructor", Some("Outer"), of_type, 9, 9),
                 ("Outer", "constructor", Some("Outer"), of_type, 10, 10),
                 ("make", "method", Some("Outer"), of_type, 11, 31),
@@ -4181,10 +4974,15 @@ public class Outer<T> extends Base {
             ]
         );
         let imports: Vec<_> = facts.imports.iter().map(|import| (import.spec.as_str(), import.name.as_str(), import.local.as_str())).collect();
-        assert_eq!(imports, [("java.util.List", "List", "List")]);
+        // Ancestors and types to look members up in that this file does not declare (Base, Runnable) get empty-spec rows; super(...) building a superclass from another file gets a row named super.
+        assert_eq!(imports, [("java.util.List", "List", "List"), ("", "Base", "Base"), ("", "Runnable", "Runnable"), ("", "p", "p"), ("", "Base", "super")]);
         let exports: Vec<_> = facts.exports.iter().map(|export| (export.name.as_str(), export.local.as_deref())).collect();
-        assert_eq!(exports, [("", Some("p")), ("Outer", Some("Outer"))], "패키지 줄과 맨 바깥 타입 하나다. 안쪽 타입은 내보내지 않는다");
-        assert!(facts.typed.is_empty());
+        // The package row, the top-level type, and each member type under its path from the top-level type.
+        let members = [("Outer.Api", Some("Api")), ("Outer.Api.Kept", Some("Kept")), ("Outer.Color", Some("Color")), ("Outer.Inner", Some("Inner")), ("Outer.Nested", Some("Nested"))];
+        let members = members.into_iter().chain([("Outer.Point", Some("Point")), ("Outer.Tag", Some("Tag"))]);
+        assert_eq!(exports, [("", Some("p")), ("Outer", Some("Outer"))].into_iter().chain(members).collect::<Vec<_>>());
+        let typed: Vec<_> = facts.typed.iter().map(|t| (t.holder.as_str(), t.name.as_str(), t.of.as_str(), t.rank)).collect();
+        assert_eq!(typed, [("Outer", "", "Base", SUPERCLASS), ("Outer", "later", "Runnable", 0)]);
         // 호출하는 곳의 열쇠는 (이름이 적힌 줄, 이름, 이름만으로 불렀나)다. this(...), super(...) 와 이름 하나로 적은 타입의 new 는 이름만으로 부른 호출이다.
         // 대상을 거친 호출, 점을 적은 타입의 new, 바깥 객체를 거친 new 와 super(...) 는 아니다. 여러 줄에 걸친 호출은 이름의 줄이다.
         // 메서드 참조, 배열을 만드는 식, 인자를 적은 enum 상수, 어노테이션은 자리가 아니다. 람다 몸통과 이름 없는 클래스 안의 호출은 자리다.
@@ -4216,8 +5014,432 @@ public class Outer<T> extends Base {
                 (53, "x", true, Some("sum")),
             ]
         );
-        // 아직 잇지 않는다. 대상과 적힌 타입도 읽지 않는다.
-        assert!(facts.calls.iter().all(|c| c.target.is_none() && c.receiver.is_none() && c.via.is_none() && c.field.is_none() && c.value.is_none() && c.arg.is_none()));
+        // (line, name, line of the same-file target, receiver kept, via, field) of every call that reads something.
+        let read: Vec<_> = facts
+            .calls
+            .iter()
+            .filter(|c| c.target.is_some() || c.receiver.is_some() || c.via.is_some() || c.field.is_some())
+            .map(|c| (c.line, c.name.as_str(), c.target.map(|at| facts.symbols[at].line), c.receiver.as_deref(), c.via.as_deref(), c.field.as_deref()))
+            .collect();
+        assert_eq!(
+            read,
+            [
+                (8, "go", None, None, Some("Outer"), None),
+                (9, "this", Some(6), None, None, None),
+                (10, "super", None, None, Some("Base"), None),
+                (14, "Outer", Some(6), None, None, None),
+                (15, "Outer", Some(6), None, None, None),
+                (16, "Outer", None, Some("p"), None, None),
+                (18, "pick", None, None, Some("Outer"), None),
+                (19, "hashCode", None, None, Some("Base"), None),
+                (21, "Outer", Some(6), None, None, None),
+                (27, "name", None, None, Some("Outer"), None),
+                (29, "go", None, None, Some("Runnable"), None),
+                (39, "call", Some(37), None, None, None),
+                // valueOf is an enum's own method (`Lang::implicit`): the enum answers, and the query looks there.
+                (49, "valueOf", None, None, Some("Color"), None),
+            ]
+        );
+        assert!(facts.calls.iter().all(|c| c.value.is_none() && c.arg.is_none()));
+    }
+
+    /// Java bare method calls (f()), this.f() and this(...) link to the enclosing types in the same file (`Seek`). The trailing comment on each line is the expectation.
+    /// A call links only when, in the innermost type with a method of that name, exactly one method fits the count and no Object or Enum method does.
+    /// Types naming an ancestor, anonymous classes, enum constant bodies and records may have methods the engine does not read, so the walk stops there.
+    #[test]
+    fn java_의_메서드는_감싼_타입에서_인자의_수로_고른다() {
+        let source = "\
+package p;
+class Top {
+    void one(int a) {}
+    void one(int a, int b) {}
+    void rest(String... xs) {}
+    void mixed(int a, String... xs) {}
+    void mixed(int a) {}
+    public int hashCode() { return 0; }
+    boolean equals(Top other) { return false; }
+    void self(Top this, int a) {}
+    void run() {
+        one(1); // one 3
+        one(1, 2); // one 4
+        one(); // -
+        rest(); // rest 5
+        rest(\"a\", \"b\"); // rest 5
+        mixed(1); // -
+        mixed(1, \"a\"); // mixed 6
+        hashCode(); // hashCode 8
+        toString(); // -
+        equals(this); // -
+        self(1); // self 10
+        this.one(1, 2); // one 4
+        this.helper(); // helper 35
+        this.missing(); // -
+        Runnable r = () -> one(1); // one 3
+        new Runnable() { public void run() { one(1); } }; // - -
+        class Local {
+            void two() {}
+            void go() { two(); one(1); } // two 29 one 3
+        }
+    }
+    Top() { this(1); } // this 2
+    Top(int n) {}
+    void helper() {}
+    class Inner {
+        void one() {}
+        void go() { one(); one(1); } // one 37 -
+    }
+    class Child extends Top {
+        void go() { one(1); helper(); } // - -
+    }
+    interface Api {
+        void call();
+        default void twice() { call(); } // call 44
+    }
+    enum Kind {
+        A, B { void f() { pick(); } }; // -
+        Kind() { this(0); } // this 47
+        Kind(int n) {}
+        static Kind pick() { return null; }
+        void use() { pick(); name(); values(); } // pick 51 - -
+    }
+    record Point(int x) {
+        Point() { this(0); } // -
+        int sum() { return x() + other(); } // - -
+        int other() { return 0; }
+    }
+}
+";
+        let facts = read("p/Top.java", source);
+        assert!(!facts.unreadable);
+        let lines: Vec<&str> = source.lines().collect();
+        for (line, text) in lines.iter().enumerate().map(|(at, text)| (at + 1, text)) {
+            let Some((_, want)) = text.split_once(" // ") else { continue };
+            let got: Vec<String> = facts
+                .calls
+                .iter()
+                .filter(|c| c.line == line)
+                .map(|c| c.target.map_or("-".to_string(), |at| format!("{} {}", c.name, facts.symbols[at].line)))
+                .collect();
+            assert_eq!(got.join(" "), want, "{line}: {text}");
+        }
+        let arity: Vec<_> = facts.symbols.iter().filter(|s| s.kind == "method").map(|s| (s.name.as_str(), s.arity)).take(8).collect();
+        assert_eq!(arity, [("one", Some(1)), ("one", Some(2)), ("rest", Some(-1)), ("mixed", Some(-2)), ("mixed", Some(1)), ("hashCode", Some(0)), ("equals", Some(1)), ("self", Some(1))]);
+        let given: Vec<_> = facts.calls.iter().filter(|c| c.line == 12 || c.line == 14 || c.line == 33).map(|c| (c.name.as_str(), c.arity)).collect();
+        assert_eq!(given, [("one", Some(1)), ("one", Some(0)), ("this", None)], "인자의 수는 메서드 호출에만 적는다");
+
+        // A method whose parameter list could not be read (`T @A... x`) accepts any count. With errors only inside parameter lists, the file's calls are still linked.
+        let odd = read("p/Odd.java", "class Odd {\n    void odd(String @Tag ... xs) {}\n    void odd(int a, int b) {}\n    void go() { odd(\"a\"); odd(1, 2); }\n}\n");
+        assert!(odd.unreadable);
+        assert_eq!(odd.symbols.iter().filter(|s| s.name == "odd").map(|s| s.arity).collect::<Vec<_>>(), [None, Some(2)]);
+        assert_eq!(odd.calls.iter().map(|c| c.target.map(|at| odd.symbols[at].line)).collect::<Vec<_>>(), [Some(2), None]);
+        // An error elsewhere may have dropped a method, so nothing in that file is linked.
+        let broken = read("p/Broken.java", "class Broken {\n    void f() {}\n    void g() { f(); int x = ; }\n}\n");
+        assert!(broken.unreadable);
+        assert_eq!(broken.calls.iter().map(|c| (c.name.as_str(), c.target)).collect::<Vec<_>>(), [("f", None)]);
+
+    }
+
+    /// Java shapes recorded as calls looked up in ancestors, and look-alikes that are not.
+    #[test]
+    fn java_의_조상과_조상에서_찾을_호출을_읽는다() {
+        let facts = read(
+            "src/q/Child.java",
+            "\
+package q;
+
+import a.b.Base;
+
+class Child extends Base<String> implements Api, a.b.Outer.Hook, java.io.Serializable {
+    Child() { super(1); }
+    void run(String s, int[] xs, java.util.Map<String, Integer> m, String... rest) {
+        go();
+        this.go();
+        super.go();
+        Child.super.go();
+        Api.super.go();
+        Child.this.go();
+        own();
+        this.own();
+        equals(s);
+        new Base() { void own() {} void in() { own(); go(); super.go(); } };
+        new Api() { };
+        Runnable r = super::go;
+    }
+    void own() {}
+    void own(String name, int ys[]) {}
+    class Inner {
+        void in() { go(); }
+    }
+    static class Plain {
+        void in() { go(); }
+        void go() {}
+    }
+}
+interface Api extends Root { default void go() {} }
+enum E implements Api { A { void x() { go(); } }; void y() { go(); } }
+record R(int v) implements Api { void z() { go(); } }
+",
+        );
+        assert!(!facts.unreadable);
+        // Ancestor rows. The superclass has rank SUPERCLASS, interfaces 0. Type arguments are stripped; dotted names stay as written.
+        let typed: Vec<_> = facts.typed.iter().map(|t| (t.holder.as_str(), t.name.as_str(), t.of.as_str(), t.rank)).collect();
+        assert_eq!(
+            typed,
+            [
+                ("Api", "", "Root", 0),
+                ("Child", "", "Api", 0),
+                ("Child", "", "Base", SUPERCLASS),
+                ("Child", "", "a.b.Outer.Hook", 0),
+                ("Child", "", "java.io.Serializable", 0),
+                ("E", "", "Api", 0),
+                ("R", "", "Api", 0),
+            ]
+        );
+        // Parameter types are joined as written without whitespace. Array dimensions after the name are part of the type; varargs get .... Constructors and types have none.
+        let params: Vec<_> = facts.symbols.iter().filter(|s| s.params.is_some()).map(|s| (s.name.as_str(), s.line, s.params.as_deref().unwrap())).collect();
+        assert_eq!(
+            params,
+            [
+                ("run", 7, "String,int[],java.util.Map<String,Integer>,String..."),
+                ("own", 17, ""),
+                ("in", 17, ""),
+                ("own", 21, ""),
+                ("own", 22, "String,int[]"),
+                ("in", 24, ""),
+                ("in", 27, ""),
+                ("go", 28, ""),
+                ("go", 31, ""),
+                ("x", 32, ""),
+                ("y", 32, ""),
+                ("z", 33, ""),
+            ]
+        );
+        let got: Vec<_> = facts.calls.iter().map(|c| (c.line, c.name.as_str(), c.via.as_deref(), c.target.map(|at| facts.symbols[at].line), c.receiver.as_deref())).collect();
+        // f() and this.f() become members of the enclosing type that names ancestors (Child), even when that type declares the name (own): an ancestor's same-named method may be an overload.
+        // super.f() and X.super.f() naming an enclosing class go to the superclass (Base); X.super.f() naming an interface goes to that interface (Api). The receiver names (Child, Api) are not kept.
+        // Calls in an anonymous class body become members of T (Base), unless the body declares the name (own). An inner class without ancestors (Inner) goes on to the outer type.
+        // Look-alikes not recorded: Child.this.go(), a class without ancestors that declares the name (Plain, whose go() links in this file instead), enum constant bodies, records,
+        // method references (super::go is not a call site). new Api() { } links to the interface declared in this file.
+        let (child, base, api) = (Some("Child"), Some("Base"), Some("Api"));
+        assert_eq!(
+            got,
+            [
+                (6, "super", base, None, None),
+                (8, "go", child, None, None),
+                (9, "go", child, None, None),
+                (10, "go", base, None, None),
+                (11, "go", base, None, None),
+                (12, "go", api, None, None),
+                (13, "go", None, None, None),
+                (14, "own", child, None, None),
+                (15, "own", child, None, None),
+                (16, "equals", child, None, None),
+                (17, "Base", None, None, None),
+                (17, "own", None, None, None),
+                (17, "go", base, None, None),
+                (17, "go", base, None, None),
+                (18, "Api", None, Some(31), None),
+                (24, "go", child, None, None),
+                (27, "go", None, Some(28), None),
+                (32, "go", None, None, None),
+                (32, "go", Some("E"), None, None),
+                (33, "go", None, None, None),
+            ]
+        );
+        // super(...) building a superclass from another file links through a row importing that class as super. An ancestor this file neither declares nor imports (Root) gets an empty-spec row.
+        // Names written with their package (a.b.Outer.Hook, java.io.Serializable) get no row. A parameter type (String) gets one too, for choosing overloads by argument type (`overload.rs`).
+        let imports: Vec<_> = facts.imports.iter().map(|import| (import.spec.as_str(), import.name.as_str(), import.local.as_str())).collect();
+        assert_eq!(imports, [("a.b.Base", "Base", "Base"), ("", "Root", "Root"), ("", "String", "String"), ("a.b.Base", "Base", "super")]);
+        // A file building two superclasses gets a row for each, and each super(...) keeps the name of the one it builds.
+        let facts = read("src/q/Two.java", "package q;\nclass B extends A {\n    B() { super(); }\n    static class D extends C {\n        D() { super(1); }\n    }\n}\n");
+        let imports: Vec<_> = facts.imports.iter().filter(|import| import.local == "super").map(|import| (import.spec.as_str(), import.name.as_str())).collect();
+        assert_eq!(imports, [("", "A"), ("", "C")]);
+        let got: Vec<_> = facts.calls.iter().map(|c| (c.line, c.name.as_str(), c.via.as_deref())).collect();
+        assert_eq!(got, [(3, "super", Some("A")), (5, "super", Some("C"))]);
+
+        // super(...) building a superclass in the same file links to that class. A file with a syntax error records no calls looked up in ancestors.
+        let facts = read("src/q/Two.java", "package q;\nclass A {}\nclass B extends A {\n    B() { super(); }\n    void f() { g(); }\n}\n");
+        let got: Vec<_> = facts.calls.iter().map(|c| (c.line, c.name.as_str(), c.via.as_deref(), c.target.map(|at| facts.symbols[at].name.as_str()))).collect();
+        assert_eq!(got, [(4, "super", None, Some("A")), (5, "g", Some("B"), None)]);
+        // The error is outside any parameter list. An error only inside one (`void h( {}`) hides no method, and such a file is read as clean (`broken_outside`).
+        let facts = read("src/q/Two.java", "package q;\nclass A {}\nclass B extends A {\n    B() { super(); }\n    void f() { g(); }\n    void h() { int x = ; }\n}\n");
+        assert!(facts.calls.iter().all(|c| c.via.is_none() && c.target.is_none()));
+    }
+
+    /// A bare call in an anonymous class body gets `outer`: the T of each further anonymous class around, then the class around the outermost one, where Java looks next.
+    /// A local class without ancestors inside the anonymous body is passed on the way, as before. Not recorded: super.f(), a body that declares the name (no `via`),
+    /// a further anonymous body that declares the name, and an anonymous class in an enum constant body.
+    #[test]
+    fn java_의_익명_클래스_안의_이름만으로_부른_호출에_다음에_찾을_클래스를_적는다() {
+        let facts = read(
+            "src/q/Use.java",
+            "package q;
+class Use {
+    void go() {
+        new A() { void a() { f(); super.f(); own(); } void own() {} };
+        new A() { void a() { new B<String>() { void b() { f(); } }; } void f() {} };
+        new A() { void a() { new B() { void b() { f(); } }; } };
+        new A() { void a() { class L { void l() { f(); } } } };
+    }
+}
+enum E { X { void x() { new A() { void a() { f(); } }; } } }
+",
+        );
+        let got: Vec<_> = facts.calls.iter().filter(|c| c.lexical).map(|c| (c.line, c.name.as_str(), c.via.as_deref(), c.outer.as_deref())).collect();
+        assert_eq!(
+            got,
+            [
+                (4, "A", None, None),
+                (4, "f", Some("A"), Some("Use")),
+                (4, "own", None, None),
+                (5, "A", None, None),
+                (5, "B", None, None),
+                (5, "f", Some("B"), None),
+                (6, "A", None, None),
+                (6, "B", None, None),
+                (6, "f", Some("B"), Some("A Use")),
+                (7, "A", None, None),
+                (7, "f", Some("A"), Some("Use")),
+                (10, "A", None, None),
+                (10, "f", Some("A"), None),
+            ]
+        );
+        let sup: Vec<_> = facts.calls.iter().filter(|c| !c.lexical).map(|c| (c.line, c.name.as_str(), c.via.as_deref(), c.outer.as_deref())).collect();
+        assert_eq!(sup, [(4, "f", Some("A"), None)]);
+    }
+
+    /// Calls through Java type names. Types visible in this file link in Java's order (type parameters, local classes, member types, same file).
+    /// Names not visible here keep their object or become empty-spec import rows, to be found in other files.
+    /// Not linked: type parameters, objects that are variables or static-imported names, overloads the argument count does not tell apart, instance methods, package-qualified new.
+    #[test]
+    fn java_의_타입_이름을_거친_호출을_찾는_차례대로_잇는다() {
+        let source = "package p;
+
+import q.Thread;
+import static q.Util.helper;
+
+class Top {
+    static Top make() { return null; }
+    static void twice() {}
+    static void twice(int n) {}
+    void inst() {}
+    static class Box {}
+}
+
+class User<T> {
+    Top Named = null;
+    void run(Top param) {
+        class Thread {}
+        new Thread();
+        new Top();
+        new T();
+        Top.make();
+        Top.twice();
+        Top.inst();
+        param.make();
+        helper.make();
+        Named.make();
+        new Gone();
+        Gone.call();
+        new Top.Box();
+        new Runnable() {};
+        new q.Top();
+    }
+    <Top> void generic() { new Top(); }
+    class Named {}
+}
+";
+        let facts = read("src/p/User.java", source);
+        // (line, name, line of the linked definition, object kept)
+        let got: Vec<_> = facts.calls.iter().map(|c| (c.line, c.name.as_str(), c.target.map(|t| facts.symbols[t].line), c.receiver.as_deref())).collect();
+        assert_eq!(
+            got,
+            [
+                (18, "Thread", Some(17), None),
+                (19, "Top", Some(6), None),
+                (20, "T", None, None),
+                (21, "make", Some(7), None),
+                (22, "twice", Some(8), None),
+                (23, "inst", None, None),
+                (24, "make", None, None),
+                (25, "make", None, None),
+                (26, "make", None, None),
+                (27, "Gone", None, None),
+                (28, "call", None, Some("Gone")),
+                (29, "Box", Some(11), None),
+                (30, "Runnable", None, None),
+                // The qualifier of a package-qualified new is a package unless it is a type. Not found here, so it is kept.
+                (31, "Top", None, Some("q")),
+                (33, "Top", None, None),
+            ]
+        );
+        let unnamed: Vec<_> = facts.imports.iter().filter(|import| import.spec.is_empty()).map(|import| (import.name.as_str(), import.local.as_str())).collect();
+        // q in new q.Top() is a type if the same package has one by that name, else a package (JLS 6.5.4.1). So it is written.
+        assert_eq!(unnamed, [("Gone", "Gone"), ("Runnable", "Runnable"), ("q", "q")], "only type names not declared here; Thread has a single-type import, which comes first");
+        let module: Vec<_> = facts.symbols.iter().filter(|s| s.binding == Some(Binding::Module)).map(|s| s.name.as_str()).collect();
+        assert_eq!(module, ["Top", "User"], "top-level types are bound at file scope");
+    }
+
+    /// Picks the Java bare method calls whose enclosing and outer types lack the name (`Call::free`). The trailing comment on each line is the expectation.
+    /// Not free when any enclosing body defines the name directly, the name is an Object or Enum method, or the body can hold unread members:
+    /// a type that names an ancestor, a record, an annotation type, an anonymous class body, an enum constant body. Lambdas and local classes do not change scope.
+    #[test]
+    fn java_의_이름만으로_부른_메서드가_감싼_타입에_없는_이름인지_본다() {
+        let source = "\
+package p;
+class Top {
+    void own() {}
+    void run() {
+        free(); // free
+        own(); // -
+        toString(); // -
+        this.free(); // -
+        Runnable r = () -> free(); // free
+        new Runnable() { public void run() { free(); } }; // -
+        class Local {
+            void go() { free(); local(); } // free -
+            void local() {}
+        }
+    }
+    static class Nested {
+        void go() { free(); own(); } // free -
+    }
+    class Child extends Base {
+        void go() { free(); } // -
+    }
+    interface Api extends Other {
+        default void go() { free(); } // -
+    }
+    interface Plain {
+        default void go() { free(); hashCode(); } // free -
+    }
+    enum Kind {
+        A, B { void f() { free(); } }; // -
+        void go() { free(); name(); } // free -
+    }
+    enum Shown implements Api {
+        X;
+        void go() { free(); } // -
+    }
+    record Point(int x) {
+        void go() { free(); } // -
+    }
+    @interface Tag {
+        String value() default \"\";
+    }
+}
+";
+        let facts = read("p/Top.java", source);
+        assert!(!facts.unreadable);
+        for (line, text) in source.lines().enumerate().map(|(at, text)| (at + 1, text)) {
+            let Some((_, want)) = text.split_once(" // ") else { continue };
+            let got: Vec<&str> = facts.calls.iter().filter(|c| c.line == line && c.name != "Runnable").map(|c| if c.free { c.name.as_str() } else { "-" }).collect();
+            assert_eq!(got.join(" "), want, "{line}: {text}");
+        }
+        // Nothing is free in a file with a syntax error: the error may hide a method of that name.
+        let broken = read("p/Broken.java", "class Broken {\n    void g() { free(); int x = ; }\n}\n");
+        assert!(broken.unreadable);
+        assert!(broken.calls.iter().all(|c| !c.free));
     }
 
     /// 손으로 적은 Java 정답(`measure/truth-java/fixture`)과 견준다. 정답이 읽은 파일마다 호출하는 곳의 열쇠 집합이 같고,
@@ -4238,6 +5460,13 @@ public class Outer<T> extends Base {
             let got: BTreeSet<(u64, &str, bool)> = facts.calls.iter().map(|c| (c.line as u64, c.name.as_str(), c.lexical)).collect();
             let want: BTreeSet<(u64, &str, bool)> = expected.iter().filter(|row| row["f"] == *file).map(|row| (row["l"].as_u64().unwrap(), row["n"].as_str().unwrap(), row["x"] == 1)).collect();
             assert_eq!(got, want, "{file} 의 호출하는 곳");
+            // A same-file link points at the definition the truth names. A link to a type is right when the truth's constructor lies inside it (the scorer's rule in measure/calls-compare.mjs).
+            for call in facts.calls.iter().filter(|c| c.target.is_some()) {
+                let to = &facts.symbols[call.target.unwrap()];
+                let row = expected.iter().find(|row| row["f"] == *file && row["l"] == call.line as u64 && row["n"] == call.name.as_str() && (row["x"] == 1) == call.lexical).unwrap();
+                let pointed = row["d"].as_array().unwrap().iter().any(|d| d[0] == *file && d[1] == to.name.as_str() && (to.line..=to.end_line).contains(&(d[2].as_u64().unwrap() as usize)));
+                assert!(pointed, "{file}:{} {} 를 정답에 없는 {} {} 로 이었다", call.line, call.name, to.kind, to.line);
+            }
         }
         let mut pointed = BTreeSet::new();
         for d in expected.iter().flat_map(|row| row["d"].as_array().unwrap()).filter(|d| d[4] == true) {
@@ -4256,6 +5485,224 @@ public class Outer<T> extends Base {
         assert_eq!(pointed.len(), 38, "정답이 가리킨 정의의 수");
     }
 
+    /// Reads the type written for x in Java calls through a receiver (x.f()). One (name, via, field) per call; every call has its own name.
+    #[test]
+    fn java_의_대상에_적힌_타입을_읽는다() {
+        let source = "\
+package p;
+class C {
+    Bar x;
+    Foo y;
+    Foo UP;
+    class In { void m() { y.outer(); } }
+    void m(Foo p, java.util.List<Foo> xs, Object o) {
+        p.param();
+        xs.generic();
+        x.beforeLocal();
+        Foo x = null;
+        x.local();
+        y.field();
+        this.y.thisField();
+        y.z.chain();
+        y //
+            ./* note */ commented();
+        ((Foo) o).cast();
+        for (Foo f : xs) { f.each(); }
+        try { } catch (E e) { e.caught(); } catch (A | B u) { u.union(); }
+        if (o instanceof Foo t && t.pattern()) { t.patternBody(); }
+        switch (o) { case Foo s -> s.switched(); default -> { } }
+        java.util.function.Function<Foo, Foo> typed = (Foo q) -> q.lambdaTyped();
+        java.util.function.Function<Foo, Foo> untyped = r -> r.lambdaUntyped();
+        var made = new Foo<>();
+        made.varNew();
+        var called = make();
+        called.varCall();
+        var anon = new Foo() { };
+        anon.varAnon();
+        Foo[] arr = null;
+        Foo arr2[] = null;
+        arr2.array();
+        boolean b = o instanceof Foo t2 && t2.patternOutside();
+        C.super.toString();
+        new Base() { void n() { y.inAnonymous(); } };
+        int size = 0;
+        size();
+        Foo.FIELD.statics();
+        UP.z.upperField();
+        low.er.lowerChain();
+    }
+    <T> void g(T tp) { tp.typeVariable(); }
+    <B extends Foo> void h(B bp) { bp.bounded(); B bl = bp; bl.boundedLocal(); }
+    <M extends Foo & Bar> void k(M mp) { mp.twoBounds(); }
+}
+class H<E extends java.util.List<Foo>> {
+    E he;
+    void m(E pe) { he.boundField(); this.he.thisBoundField(); pe.boundParam(); }
+    <E> void n(E ne) { ne.shadowedBound(); he.shadowedField(); }
+    class HI { void i() { he.innerBound(); } }
+}
+class S extends H<Foo> {
+    void s() { he.subclassField(); }
+}
+class D extends Base {
+    void m() { w.inherited(); }
+}
+class G<T> {
+    T gt;
+    void m() { gt.classVariable(); }
+}
+";
+        let facts = read("p/C.java", source);
+        assert!(!facts.unreadable);
+        let got: std::collections::BTreeMap<&str, (Option<&str>, Option<&str>)> = facts.calls.iter().map(|c| (c.name.as_str(), (c.via.as_deref(), c.field.as_deref()))).collect();
+        let want: std::collections::BTreeMap<&str, (Option<&str>, Option<&str>)> = [
+            // The enclosing class In neither declares y nor names ancestors, so y is the outer class C's field.
+            ("outer", (Some("C"), Some("y"))),
+            ("param", (Some("Foo"), None)),
+            // Type arguments are erased.
+            ("generic", (Some("java.util.List"), None)),
+            // A local is visible only after its declaration. x before it is the field.
+            ("beforeLocal", (Some("C"), Some("x"))),
+            ("local", (Some("Foo"), None)),
+            ("field", (Some("C"), Some("y"))),
+            ("thisField", (Some("C"), Some("y"))),
+            ("chain", (Some("C"), Some("y.z"))),
+            ("commented", (Some("C"), Some("y"))),
+            ("cast", (Some("Foo"), None)),
+            ("each", (Some("Foo"), None)),
+            ("caught", (Some("E"), None)),
+            ("pattern", (Some("Foo"), None)),
+            ("patternBody", (Some("Foo"), None)),
+            ("switched", (Some("Foo"), None)),
+            ("lambdaTyped", (Some("Foo"), None)),
+            ("varNew", (Some("Foo"), None)),
+            // In a class that names ancestors, an undeclared field may be inherited. The walk starts from that class.
+            ("inherited", (Some("D"), Some("w"))),
+            // A field typed by a type parameter gets an empty type, so the walk stops there (typed below).
+            ("classVariable", (Some("G"), Some("gt"))),
+            // Not read: a union catch, an untyped lambda parameter, var from a call, var holding an anonymous class, an array with dimensions after the name,
+            // a pattern variable outside an if condition, T.super.f(), a bare name inside an anonymous class (it may be a field of that class's ancestor), and a name typed by a type parameter.
+            ("union", (None, None)),
+            ("lambdaUntyped", (None, None)),
+            ("make", (None, None)),
+            ("varCall", (None, None)),
+            ("varAnon", (None, None)),
+            ("array", (None, None)),
+            ("patternOutside", (None, None)),
+            ("toString", (None, None)),
+            ("inAnonymous", (None, None)),
+            ("typeVariable", (None, None)),
+            // A parameter or local typed by a type parameter with one bound is read as the bound (type arguments erased). Two bounds, and a type parameter
+            // without a bound that hides one with a bound, are not read.
+            ("bounded", (Some("Foo"), None)),
+            ("boundedLocal", (Some("Foo"), None)),
+            ("twoBounds", (None, None)),
+            ("boundParam", (Some("java.util.List"), None)),
+            ("shadowedBound", (None, None)),
+            // A field typed that way is read as the bound only where its type parameter is in scope: in the generic class and its inner classes.
+            // Its row keeps no type, so a subclass (H<Foo>) and a method hiding E stop at the field.
+            ("boundField", (Some("java.util.List"), None)),
+            ("thisBoundField", (Some("java.util.List"), None)),
+            ("innerBound", (Some("java.util.List"), None)),
+            ("shadowedField", (Some("H"), Some("he"))),
+            ("subclassField", (Some("S"), Some("he"))),
+            // A bare method call stays a call even when a local of the same name exists. Methods and variables have separate namespaces.
+            ("size", (None, None)),
+            // A name no enclosing class declares, starting uppercase and followed by a field, is a type: the walk starts at its static field.
+            // An uppercase field of an enclosing class stays a field, and a lowercase name stays a variable from the file's top level ("").
+            ("statics", (Some("Foo"), Some("FIELD"))),
+            ("upperField", (Some("C"), Some("UP.z"))),
+            ("lowerChain", (Some(""), Some("low.er"))),
+            ("Foo", (None, None)),
+            ("Base", (None, None)),
+        ]
+        .into_iter()
+        .collect();
+        assert_eq!(got, want);
+        let typed: Vec<_> = facts.typed.iter().map(|row| (row.holder.as_str(), row.name.as_str(), row.of.as_str())).collect();
+        assert_eq!(typed, [("C", "UP", "Foo"), ("C", "x", "Bar"), ("C", "y", "Foo"), ("D", "", "Base"), ("G", "gt", ""), ("H", "he", ""), ("S", "", "H")]);
+    }
+
+    #[test]
+    fn java_의_반환_타입과_값을_낸_호출을_읽는다() {
+        let source = "\
+package p;
+class C<T> {
+    Foo make() { return null; }
+    Foo make(int a) { return null; }
+    Bar two() { return null; }
+    Baz two(int a) { return null; }
+    T held() { return null; }
+    <U> U gen() { return null; }
+    Foo[] arr() { return null; }
+    Foo old()[] { return null; }
+    java.util.List<Foo> list() { return null; }
+    q.Out.In dotted() { return null; }
+    void v() {}
+    int n() { return 0; }
+    Ret ret() { return null; }
+    C() {}
+    void m(Foo f) {
+        make().a();
+        f.next().b();
+        new Foo<>().c();
+        new Foo() { }.d();
+        var x = make();
+        x.e();
+        (make()).g();
+        make().h.i();
+        two().j();
+        f.<Foo>next().k();
+    }
+}
+";
+        let facts = read("p/C.java", source);
+        assert!(!facts.unreadable);
+        // Each method keeps its own type, also when same-named ones return different types (two): the query follows the one it picks. Type parameters, arrays, void and primitives are not read.
+        let returns: Vec<_> = facts.symbols.iter().filter(|s| s.kind == "method").map(|s| (s.name.as_str(), s.returns.as_deref())).collect();
+        assert_eq!(
+            returns,
+            [
+                ("make", Some("Foo")),
+                ("make", Some("Foo")),
+                ("two", Some("Bar")),
+                ("two", Some("Baz")),
+                ("held", None),
+                ("gen", None),
+                ("arr", None),
+                ("old", None),
+                ("list", Some("java.util.List")),
+                ("dotted", Some("q.Out.In")),
+                ("v", None),
+                ("n", None),
+                ("ret", Some("Ret")),
+                ("m", None)
+            ]
+        );
+        let name = |at: usize| facts.calls[at].name.as_str();
+        let got: Vec<_> = facts.calls.iter().filter(|c| !c.lexical).map(|c| (c.name.as_str(), c.via.as_deref(), c.field.as_deref(), c.value.map(name))).collect();
+        assert_eq!(
+            got,
+            [
+                ("a", None, None, Some("make")),
+                ("next", Some("Foo"), None, None),
+                ("b", None, None, Some("next")),
+                // new T() is a T; an anonymous class is not.
+                ("c", Some("Foo"), None, None),
+                ("d", None, None, None),
+                ("e", None, None, Some("make")),
+                ("g", None, None, Some("make")),
+                ("i", None, Some("h"), Some("make")),
+                ("j", None, None, Some("two")),
+                ("next", Some("Foo"), None, None),
+                ("k", None, None, Some("next")),
+            ]
+        );
+        // Return types this file does not declare are looked up in the package like other written types (Ret). Dotted ones starting lowercase are packages.
+        let asked: Vec<_> = facts.imports.iter().filter(|import| import.spec.is_empty()).map(|import| import.name.as_str()).collect();
+        assert_eq!(asked, ["Bar", "Baz", "Foo", "Ret"]);
+    }
+
     #[test]
     fn java_의_import_문은_적힌_이름과_static_과_별표로_한_줄씩_적는다() {
         let facts = read(
@@ -4270,7 +5717,49 @@ public class Outer<T> extends Base {
         );
         let exports: Vec<_> = facts.exports.iter().map(|export| (export.name.as_str(), export.local.as_deref())).collect();
         assert_eq!(exports, [("", Some("a.p")), ("A", Some("A")), ("B", Some("B")), ("E", Some("E")), ("N", Some("N")), ("R", Some("R"))], "패키지 줄과 맨 바깥 타입마다 한 줄");
-        let none = read("Top.java", "class Top { class Inner {} }\n");
-        assert_eq!(none.exports.iter().map(|export| export.name.as_str()).collect::<Vec<_>>(), ["Top"], "package 문이 없으면 패키지 줄이 없고, 안쪽 타입은 내보내지 않는다");
+        let none = read("Top.java", "class Top { class Inner {} void f() { class Local { class Deep {} } } }\n");
+        assert_eq!(none.exports.iter().map(|export| export.name.as_str()).collect::<Vec<_>>(), ["Top", "Top.Inner"], "package 문이 없으면 패키지 줄이 없다");
+        // A type inside a method has no path, nor do its member types. Two types of one simple name in a file get no row.
+        let twice = read("Top.java", "class Top { class Inner {} static class Other { class Inner {} } }\n");
+        assert_eq!(twice.exports.iter().map(|export| export.name.as_str()).collect::<Vec<_>>(), ["Top", "Top.Other"]);
+    }
+
+    /// Argument types (`Call::args`) and parameter types (`Symbol::accepts`) read for choosing overloads by argument type (`overload.rs`).
+    /// Read: literals, declared names (parameters, locals, fields, `var x = new T()`), new T() and casts. Not read (`?`): a method call's value, a lambda, this, an array element, a field through a value.
+    #[test]
+    fn java_의_인자_타입과_매개변수_타입을_읽는다() {
+        let source = "package p;\n\nclass A<T> {\n    String name;\n    private void f(int x) {}\n    protected void f(T x, java.util.List<? extends T> xs) {}\n    <U> void g(U u, java.util.List<U> us, Class<?> c, String... rest) {}\n    public void h(java.util.List<String> xs, Map<String, ?> m) {}\n    void run(long n, String[] words, T t) {\n        var made = new StringBuilder();\n        int local = 1;\n        f(1, 2L, 3.0f, 4.0, 'c', true, \"s\", A.class, null, -1, 0x1F);\n        f(name, n, words, t, local, made, new A<String>(), (Object) name);\n        f(made.toString(), x -> x, this, words[0], this.name);\n    }\n}\n";
+        let facts = read("src/p/A.java", source);
+        let accepts: Vec<_> = facts.symbols.iter().filter_map(|s| Some((s.name.as_str(), s.accepts.as_deref()?))).collect();
+        assert_eq!(
+            accepts,
+            [
+                ("f", "-int"),
+                // T is the class's: what it accepts depends on the receiver (`^`).
+                ("f", "#^java.lang.Object;^java.util.List"),
+                // U is the method's own: inference fits it to any argument.
+                ("g", "~java.lang.Object;java.util.List;Class;String[]..."),
+                ("h", "java.util.List<String>;Map<String,?>"),
+                ("run", "~long;String[];^java.lang.Object"),
+            ]
+        );
+        let args: Vec<_> = facts.calls.iter().filter(|c| c.name == "f").map(|c| c.args.as_deref().unwrap_or("")).collect();
+        assert_eq!(
+            args,
+            [
+                "int;long;float;double;char;boolean;java.lang.String;java.lang.Class;null;int;int",
+                "String;long;String[];java.lang.Object;int;StringBuilder;A<String>;Object",
+                "?;?;?;?;?",
+            ]
+        );
+    }
+
+    /// A method-call argument whose call links to a method of the same file has the type that method returns. A generic return type, a type variable, an unlinked call and an overload stay unread.
+    #[test]
+    fn java_의_같은_파일의_메서드가_돌려준_값인_인자는_그_반환_타입으로_읽는다() {
+        let source = "package p;\n\nclass A<T> {\n    Foo make() { return null; }\n    java.util.List<Foo> list() { return null; }\n    T held() { return null; }\n    Bar two() { return null; }\n    Bar two(int a) { return null; }\n    void run(Other o) {\n        f(make(), list(), held(), o.other(), two(1), this.make());\n    }\n}\n";
+        let facts = read("src/p/A.java", source);
+        let args: Vec<_> = facts.calls.iter().filter(|c| c.name == "f").map(|c| c.args.as_deref().unwrap_or("")).collect();
+        assert_eq!(args, ["Foo;?;?;?;Bar;Foo"]);
     }
 }

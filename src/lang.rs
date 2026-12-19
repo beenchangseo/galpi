@@ -29,6 +29,9 @@ pub struct Lang {
     pub module_suffixes: &'static [&'static str],
     /// 반환 타입 자리에 적으면 그 메서드를 가진 클래스를 뜻하는 낱말.
     pub receiver_type: &'static str,
+    /// Methods a type has without writing them: (kind of type that has it, name, argument count). Kind "" means every type.
+    /// Languages that look up bare method calls in the enclosing types (Java) count these as candidates; a call one of them fits is not linked to a repository definition.
+    pub implicit: &'static [(&'static str, &'static str, i64)],
     /// 색인이 읽는 빌드 하나. 그 빌드가 엮지 않는 파일의 이름은 다른 파일에 보이지 않고, 그 파일의 호출은 다른 파일의 정의로 잇지 않는다. 빌드마다 엮는 파일이 갈리지 않는 언어는 None 이다.
     pub build: Option<Build>,
 }
@@ -273,6 +276,7 @@ pub static LANGS: &[Lang] = &[
         package_init: &[],
         module_suffixes: &[],
         receiver_type: "this",
+        implicit: &[],
         build: None,
     },
     // Python.
@@ -289,6 +293,7 @@ pub static LANGS: &[Lang] = &[
         module_suffixes: &[".py", ".pyi"],
         // Python 의 Self 는 규칙 파일이 읽는다. 이 낱말은 표를 만들기 전에 모든 언어에 쓰던 값 그대로다.
         receiver_type: "this",
+        implicit: &[],
         build: None,
     },
     // Go. 정의, 호출하는 곳, import 문을 읽고 import 를 저장소 안의 폴더로 푼다. 이름은 파일 안에서만 묶는다. 다른 파일로는 패키지 맨 바깥의 이름으로만 잇는다(`index.rs` 의 `scope`). 메서드 호출은 리시버, 매개변수, 함수 안에서 선언한 변수에 적힌 타입과 호출이 돌려준 첫 값의 타입으로 잇는다(`query.rs` 의 SIBLING).
@@ -309,6 +314,7 @@ pub static LANGS: &[Lang] = &[
         module_suffixes: &[],
         // 맞을 수 없는 값이다. Go 에는 그런 낱말이 없고, 적힌 타입 이름은 빈 글자가 아니다.
         receiver_type: "",
+        implicit: &[],
         // ponytail: 빌드는 linux/amd64 에 cgo 를 끈 것 하나다. 어느 저장소든 어느 사용자든 같다. 다른 운영체제의 파일이 정의한 이름으로도, 그 파일에서 다른 파일로도 잇지 않는다.
         //   저장소마다 빌드를 달리 읽어야 하면 이 값을 색인을 열 때 받는다. 그때는 색인이 호스트마다 달라진다.
         build: Some(Build {
@@ -327,7 +333,7 @@ pub static LANGS: &[Lang] = &[
             absent: &["C"],
         }),
     },
-    // Java. 정의, 호출하는 곳, package 문과 import 문을 읽고 import 를 저장소 안의 타입을 적은 파일이나 패키지로 푼다(`index.rs` 의 `JavaTypes`). 호출은 아직 잇지 않는다.
+    // Java. Reads definitions, call sites, package and import statements, and resolves imports to the repository file that declares the type, or to a package (`JavaTypes` in `index.rs`). Calls link to enclosing types, ancestors, type names, the written types of receivers and static imports; the argument count picks among same-named methods (`rules/java.scm`).
     Lang {
         // 문법 라이브러리가 싣고 있는 규칙(tags.scm)은 쓰지 않는다. 호출하는 곳을 세는 계약(measure/truth-java/Truth.java)과 다르게 센다.
         grammars: &[Grammar { extensions: &["java"], language: || tree_sitter_java::LANGUAGE.into(), rules: &[JAVA] }],
@@ -344,6 +350,29 @@ pub static LANGS: &[Lang] = &[
         module_suffixes: &[],
         // 맞을 수 없는 값이다. 적힌 타입 이름은 빈 글자가 아니다.
         receiver_type: "",
+        // Every type has java.lang.Object's methods (interfaces its public ones). An enum also has java.lang.Enum's methods and the compiler-made values() and valueOf(String).
+        // Listing too many only links fewer calls; listing too few links wrongly. So methods that vary by JDK version (describeConstable) are listed too.
+        implicit: &[
+            ("", "equals", 1),
+            ("", "hashCode", 0),
+            ("", "toString", 0),
+            ("", "getClass", 0),
+            ("", "notify", 0),
+            ("", "notifyAll", 0),
+            ("", "wait", 0),
+            ("", "wait", 1),
+            ("", "wait", 2),
+            ("", "clone", 0),
+            ("", "finalize", 0),
+            ("enum", "name", 0),
+            ("enum", "ordinal", 0),
+            ("enum", "compareTo", 1),
+            ("enum", "getDeclaringClass", 0),
+            ("enum", "describeConstable", 0),
+            ("enum", "values", 0),
+            ("enum", "valueOf", 1),
+            ("enum", "valueOf", 2),
+        ],
         build: None,
     },
 ];
@@ -356,6 +385,48 @@ impl Lang {
         (!self.skip_suffixes.iter().any(|end| path.ends_with(end))).then_some(grammar)
     }
 }
+
+/// Java: java.lang type names a file means without importing them, for choosing overloads by argument type (`overload.rs`).
+/// Only names whose meaning there matters are listed: Object, the box types, String, Class and the supertypes `JAVA_FINAL` lists. A name listed here that a file neither declares, imports nor finds in its package is java.lang's:
+/// another type of that name from a star import would make the name ambiguous, which javac rejects (JLS 6.4.1).
+pub const JAVA_LANG: &[&str] = &["Object", "String", "Class", "Boolean", "Byte", "Character", "Short", "Integer", "Long", "Float", "Double", "Number", "CharSequence", "Comparable", "Cloneable"];
+/// Java: primitive types and their box classes (JLS 5.1.7).
+pub const JAVA_BOXES: &[(&str, &str)] = &[
+    ("boolean", "java.lang.Boolean"),
+    ("byte", "java.lang.Byte"),
+    ("char", "java.lang.Character"),
+    ("short", "java.lang.Short"),
+    ("int", "java.lang.Integer"),
+    ("long", "java.lang.Long"),
+    ("float", "java.lang.Float"),
+    ("double", "java.lang.Double"),
+];
+/// Java: final classes of java.lang that literals, boxing and class literals give (JLS 15.8), each with every supertype it has in Java SE 21.
+/// A final class has no subtype but itself, so these decide both ways. A supertype missing here would make a method that applies look as if it did not.
+pub const JAVA_FINAL: &[(&str, &[&str])] = &[
+    ("java.lang.String", &["java.lang.Object", "java.lang.CharSequence", "java.lang.Comparable", "java.io.Serializable", "java.lang.constant.Constable", "java.lang.constant.ConstantDesc"]),
+    ("java.lang.Integer", &["java.lang.Object", "java.lang.Number", "java.lang.Comparable", "java.io.Serializable", "java.lang.constant.Constable", "java.lang.constant.ConstantDesc"]),
+    ("java.lang.Long", &["java.lang.Object", "java.lang.Number", "java.lang.Comparable", "java.io.Serializable", "java.lang.constant.Constable", "java.lang.constant.ConstantDesc"]),
+    ("java.lang.Float", &["java.lang.Object", "java.lang.Number", "java.lang.Comparable", "java.io.Serializable", "java.lang.constant.Constable", "java.lang.constant.ConstantDesc"]),
+    ("java.lang.Double", &["java.lang.Object", "java.lang.Number", "java.lang.Comparable", "java.io.Serializable", "java.lang.constant.Constable", "java.lang.constant.ConstantDesc"]),
+    ("java.lang.Short", &["java.lang.Object", "java.lang.Number", "java.lang.Comparable", "java.io.Serializable", "java.lang.constant.Constable"]),
+    ("java.lang.Byte", &["java.lang.Object", "java.lang.Number", "java.lang.Comparable", "java.io.Serializable", "java.lang.constant.Constable"]),
+    ("java.lang.Character", &["java.lang.Object", "java.lang.Comparable", "java.io.Serializable", "java.lang.constant.Constable"]),
+    ("java.lang.Boolean", &["java.lang.Object", "java.lang.Comparable", "java.io.Serializable", "java.lang.constant.Constable"]),
+    (
+        "java.lang.Class",
+        &[
+            "java.lang.Object",
+            "java.io.Serializable",
+            "java.lang.reflect.GenericDeclaration",
+            "java.lang.reflect.AnnotatedElement",
+            "java.lang.reflect.Type",
+            "java.lang.invoke.TypeDescriptor",
+            "java.lang.invoke.TypeDescriptor.OfField",
+            "java.lang.constant.Constable",
+        ],
+    ),
+];
 
 /// 이 경로를 색인하는 언어. 색인하지 않는 파일이면 None 이다.
 pub fn of(path: &str) -> Option<&'static Lang> {

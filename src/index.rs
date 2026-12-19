@@ -24,7 +24,7 @@ use crate::{
 };
 
 /// 저장 형식이 바뀌면 올린다. 다르면 색인을 버리고 다시 만든다.
-const FORMAT: &str = "20";
+const FORMAT: &str = "23";
 /// 서버가 `settle` 한 번에 가리려는 호출 수. 파일 단위로 끊으므로 호출이 많은 파일 하나가 이 수를 넘길 수 있다. 한 번이 길면 그동안 온 수정의 반영이 늦는다. `초안` 이다.
 pub const SETTLE: usize = 4000;
 /// 나눠 가릴 때 한쪽이 맡는 호출 수. 나눈 쪽은 연결을 새로 열고 쓰기가 끝날 때마다 읽어 둔 것을 버려서, 일이 적으면 나누지 않는 쪽이 빠르다. `초안` 이다.
@@ -54,8 +54,14 @@ CREATE TABLE file (id INTEGER PRIMARY KEY AUTOINCREMENT, path TEXT NOT NULL UNIQ
 -- member(container 의 인스턴스에서 부르는 멤버), static(container 이름에서 바로 부르는 멤버), shared(둘 다. Python 의 메서드). 이름으로 찾아갈 수 없는 정의는 NULL.
 -- returns 는 함수와 메서드가 돌려주는 타입의 이름이다. 적힌 그대로이고, 질의할 때 이 파일의 import 를 따라 정의한 파일까지 간다.
 -- passes 는 첫 인자와 같은 타입을 돌려주는 함수(add<T>(o: T): T)면 1 이다. 부른 값의 타입은 그 호출의 arg 다.
+-- arity is the argument count a method takes, in languages that tell overloads apart by count (Java). With varargs it is the parameter count negated (accepts one fewer and up).
+--   NULL when the parameter list could not be read (accepts any count), and for other languages and definitions.
+-- params holds the parameter types written on a method, for languages that tell overloads apart by parameter types (Java). Joined with commas as written, without whitespace; varargs get a trailing ....
+--   Same-named methods in an ancestor and a descendant override each other only if this text is equal. NULL when the list could not be read, and for other languages and definitions.
+-- accepts holds the parameter types that choosing among overloads by argument type compares (Java, `overload.rs`), joined with ';': type variables erased to their first bound,
+--   type arguments of wildcards and type variables dropped, varargs as T[]..., '-' first for a private method. NULL where params is NULL.
 CREATE TABLE symbol (id INTEGER PRIMARY KEY, file INTEGER NOT NULL, name TEXT NOT NULL, kind TEXT NOT NULL,
-    container TEXT, binding TEXT, line INTEGER NOT NULL, end_line INTEGER NOT NULL, returns TEXT, passes INTEGER NOT NULL);
+    container TEXT, binding TEXT, line INTEGER NOT NULL, end_line INTEGER NOT NULL, returns TEXT, passes INTEGER NOT NULL, arity INTEGER, params TEXT, accepts TEXT);
 CREATE INDEX symbol_by_file ON symbol (file, name);
 CREATE INDEX symbol_by_name ON symbol (name);
 -- 호출. caller 는 감싼 정의, target 은 같은 파일 안에서 정해진 정의.
@@ -65,8 +71,15 @@ CREATE INDEX symbol_by_name ON symbol (name);
 -- 멤버는 질의할 때 그 타입과 조상에서 찾는다(typed).
 -- value 는 대상이 같은 파일의 그 호출이 돌려준 값일 때 그 호출이다(f().g() 의 f()). 그 호출이 이어진 정의의 returns 에서 멤버를 찾는다.
 -- arg 는 첫 인자의 타입 이름이다(new T() 의 T, 타입을 적은 이름). 적힌 그대로이고, 질의할 때 이 파일의 import 를 따라 간다.
+-- arity is the argument count written in a Java method call. NULL when the argument list could not be read, and for other calls.
+-- Java bare method calls, this.f() and this(...) get a same-file target when exactly one method of that name in the enclosing type fits the argument count.
+-- free is 1 for a Java bare method call when no enclosing or outer type declares that name and none can hold members the engine does not read; otherwise NULL.
+--   Only these calls link to statically imported methods (STATIC_IMPORTED in query.rs).
+-- args holds the argument types of a Java method call, joined with ';' (literal types, written types of new and casts, declared types of names; '' where not read), as `Call::args` in extract.rs.
+--   NULL when the argument list could not be read, and for other calls.
+-- outer: for a Java bare call whose via is the T of the anonymous class (new T() { }) around it, the class whose body holds that anonymous class; otherwise NULL.
 CREATE TABLE call (id INTEGER PRIMARY KEY, file INTEGER NOT NULL, line INTEGER NOT NULL, name TEXT NOT NULL, lexical INTEGER NOT NULL,
-    caller INTEGER, target INTEGER, receiver TEXT, via TEXT, field TEXT, value INTEGER, arg TEXT);
+    caller INTEGER, target INTEGER, receiver TEXT, via TEXT, field TEXT, value INTEGER, arg TEXT, arity INTEGER, free INTEGER, args TEXT, outer TEXT);
 CREATE INDEX call_by_file ON call (file, name);
 CREATE INDEX call_by_name ON call (name);
 CREATE INDEX call_by_target ON call (target);
@@ -82,6 +95,7 @@ CREATE INDEX typed_by_holder ON typed (file, holder, name);
 -- Go 파일은 name 이 '' 인 줄 하나에 그 파일의 패키지 이름을 local 로 적는다. 같은 폴더에서 그 이름이 같은 파일들이 한 패키지다.
 -- Java 파일도 name 이 '' 인 줄 하나에 package 문의 이름을 local 로 적는다(package 문이 없으면 그 줄이 없다). 맨 바깥 타입마다 name 과 local 이 그 이름인 줄이다.
 --   Java 의 패키지는 폴더가 아니라 이 이름이다. 소스 뿌리가 다른 여러 폴더의 파일이 한 패키지일 수 있다.
+--   A member type whose simple name no other type in the file has is a row too: name is its path from the top-level type ('Outer.Inner'), local its simple name.
 CREATE TABLE export (file INTEGER NOT NULL, name TEXT NOT NULL, local TEXT, from_spec TEXT, from_file INTEGER, from_other TEXT, from_name TEXT);
 CREATE INDEX export_by_file ON export (file, name);
 CREATE INDEX export_by_from ON export (from_file);
@@ -95,18 +109,24 @@ CREATE INDEX export_by_other ON export (from_other) WHERE from_other IS NOT NULL
 -- p 가 이 파일이 가져온 패키지 하나의 이름이고 그 패키지의 파일 하나만 X 를 내보내면 그 정의다. 통째로 가져온 이름을 거쳐 부른 멤버와 같은 길로 확정된다.
 -- Java 의 import 는 문 하나가 한 줄이다. spec 은 적힌 이름이고 static 이면 앞에 'static ', 끝에 * 를 적었으면 뒤에 '.*' 가 붙는다.
 --   import a.b.C;          name 'C', local 'C', target 은 C 를 적은 파일, def 는 그 파일의 C. TypeScript 의 import { C } 와 같은 줄이라 new C() 와 C.m() 이 같은 길로 이어진다.
---   import a.b.C.D;        name 'D', local 'D', target 은 맨 바깥 타입 C 를 적은 파일. 안쪽 타입은 내보내는 이름이 아니라 def 가 비어 있다.
+--   import a.b.C.D;        name 'D', local 'D', target 은 맨 바깥 타입 C 를 적은 파일. def is that file's export row 'C.D' if it has one (below), else empty.
 --   import static a.b.C.m; name 'm', local 'm', target 은 C 를 적은 파일. m 은 내보내는 이름이 아니라 def 가 비어 있다. 멤버를 찾을 주인(C)은 spec 의 끝에서 둘째 마디다.
 --   import static a.b.C.*; name '*', local '', target 은 C 를 적은 파일, def 는 (그 파일, '*').
 --   import a.b.C.*;        a.b.C 가 타입으로 풀리면 static 과 같다. 아니면 패키지다.
 --   import a.b.*;          name '*', local '', 패키지 a.b 의 파일이 저장소에 있으면 other 가 패키지 이름 'a.b' 다. 경로가 아니다.
 --   풀지 못했거나(저장소 밖, 같은 타입을 적은 파일 가운데 하나를 고르지 못함) 이름 없는 패키지의 타입이면 target 과 other 가 비어 있다.
+--   Some rows are not import statements: spec is '' and name, local are a type name the file uses but does not declare (T in new T(), T.f()). Only files with a package line have them.
+--     def is the top-level type of that name in the same package, else the type from the only star-imported package that has it (`java_scope`). target and other are empty.
+--     So new T() and T.f() link the same way as calls through import {C}. Rows importing a member type are linked separately by MEMBER_TYPE in query.rs.
 CREATE TABLE import (file INTEGER NOT NULL, spec TEXT NOT NULL, name TEXT NOT NULL, local TEXT NOT NULL,
     target INTEGER, other TEXT, def_file INTEGER, def_name TEXT);
 CREATE INDEX import_by_file ON import (file, local);
 CREATE INDEX import_by_target ON import (target);
 CREATE INDEX import_by_def ON import (def_file, def_name);
 CREATE INDEX import_by_other ON import (other) WHERE other IS NOT NULL;
+-- The empty-spec rows alone, with every column the walk reads from them (SIBLING, SIBLINGS, BRIDGE and RENAMED in query.rs). Each judging connection collects them once per chunk;
+-- without this index that read scans the whole table (vscode: 330,194 rows, 16 of them empty-spec, read by every worker of every chunk).
+CREATE INDEX import_by_package ON import (def_file, def_name, file, local, name) WHERE spec = '';
 -- TypeScript 와 JavaScript 의 import 나 다시 내보내기를 풀면서 읽은 설정. 알림을 받는 연결이 달라도 같은 설정을 다시 읽는다.
 CREATE TABLE typescript_input (path TEXT PRIMARY KEY) WITHOUT ROWID;
 -- 대상을 거친 호출을 질의가 어느 쪽으로 답하는지 미리 가려 둔 것. 파일 file 의 호출 call 이 이름 name 을 불렀다.
@@ -614,6 +634,8 @@ impl Index {
         // 2. 없어진 파일을 지우고, 새 파일의 자리를 먼저 만든다. 새 파일끼리 서로 가리킬 수 있어서다.
         // 패키지 줄이 있는 파일이 없어지면 같은 폴더의 파일들이 이름만으로 찾던 정의가 달라질 수 있다. 줄을 지우기 전에 그 폴더를 적어 둔다.
         let mut rescope: BTreeSet<String> = BTreeSet::new();
+        let java_file = |path: &str| lang::of(path).is_some_and(|lang| matches!(lang.resolver, lang::Resolver::Java));
+        let mut java_names_moved = stored.iter().any(|(path, &(id, _))| removed.contains(&id) && java_file(path));
         for id in &removed {
             let packaged: Option<String> =
                 tx.prepare_cached("SELECT f.path FROM file f JOIN export e ON e.file = f.id AND e.name = '' WHERE f.id = ?1")?.query_row([id], |row| row.get(0)).optional()?;
@@ -691,8 +713,11 @@ impl Index {
                 Err(_) => (0, Facts { unreadable: true, ..Facts::default() }),
             };
             let id = work.file_id(rel)?.expect("앞에서 자리를 만든 파일");
+            let types_before = if java_file(rel) { declared_types(&tx, id)? } else { Vec::new() };
+            let read = if java_file(rel) && !added.contains(rel) { Some(read_rows(&tx, id)?) } else { None };
             let (exports_changed, kept, hosts) = work.rewrite(id, &path, hash, &facts)?;
-            rewritten.push(Rewritten { id, path, calls: facts.calls.len(), imports: facts.imports, exports_changed, kept, hosts });
+            let types_moved = java_file(rel) && declared_types(&tx, id)? != types_before;
+            rewritten.push(Rewritten { id, path, calls: facts.calls.len(), imports: facts.imports, exports_changed, types_moved, kept, hosts, read });
         }
         report.modified = rewritten.len() - report.added.min(rewritten.len());
 
@@ -700,8 +725,13 @@ impl Index {
         // 가져오는 이름을 쓰기(4) 전에 한다. 다시 쓴 파일의 줄은 위에서 지워 아직 없으므로 고치지 않은 파일의 줄만 본다. 처음 색인에서는 볼 줄이 없다.
         // 다시 쓴 파일의 줄은 4 가 내보내기를 모두 쓴 뒤에 적으므로 처음부터 맞다. 4 뒤에 하면 그 줄을 그 파일이 가져온 폴더 수만큼 다시 본다.
         let mut memo = Memo::new();
-        for folder in work.rescope.take() {
-            report.relinked += work.relink_folder(&mut memo, &folder)?;
+        let folders = work.rescope.take();
+        for folder in &folders {
+            report.relinked += work.relink_folder(&mut memo, folder)?;
+        }
+        // A Java package is a name, not a folder: when a package line or a top-level type changes, every Java file's empty-spec rows are looked up again.
+        if !folders.is_empty() {
+            report.relinked += work.relink_java(&mut memo)?;
         }
 
         // 4. 가져오는 이름을 쓴다. 내보내기를 모두 쓴 뒤라야 정의를 찾을 수 있다.
@@ -734,6 +764,8 @@ impl Index {
         // 본문만 고친 수정이 그렇다. 나머지는 그 파일을 거쳐 타입을 따라가는 파일까지 넓힌다(seed 1).
         {
             let mut mark = tx.prepare_cached(MARK)?;
+            let mut reshaped: Vec<i64> = Vec::new();
+            let mut narrowed: Vec<(i64, BTreeSet<String>)> = Vec::new();
             for file in &rewritten {
                 let same = match &file.kept {
                     Some((names, before)) => *before == work.links(file.id, names)?,
@@ -742,13 +774,64 @@ impl Index {
                 // 이 파일이 멤버를 단 타입의 파일이 달라졌으면 고치기 전의 그 파일에서도 넓힌다. 그 파일을 거쳐 이 파일의 멤버를 읽던 호출이 있다.
                 // 지금의 그 파일로는 이 파일에서 넓혀 간다(`settle_some`). 빌드에서 빠지게 된 파일은 지문이 그대로여도 여기서 걸린다.
                 let moved = hosts(&tx, file.id)? != file.hosts;
-                mark.execute(params![file.id, !same || moved])?;
+                // A Java file whose rows changed only in members (`members_moved`) is widened below to the calls of those names only.
+                let members = match &file.read {
+                    Some(before) if !same && !moved && !file.exports_changed && !file.types_moved => members_moved(&tx, file.id, before)?,
+                    _ => None,
+                };
+                // Only a change to the names `inherited` looks up across the repository (exports, declared types) moves an unresolved ancestor. A new method does not.
+                java_names_moved |= (file.exports_changed || file.types_moved || moved) && java(&file.path);
+                if !same && java(&file.path) && members.is_none() {
+                    reshaped.push(file.id);
+                }
+                mark.execute(params![file.id, (!same || moved) && members.is_none()])?;
+                narrowed.extend(members.map(|names| (file.id, names)));
                 for host in file.hosts.iter().filter(|_| moved) {
                     mark.execute(params![host, true])?;
                 }
             }
             for id in work.touched.take() {
                 mark.execute(params![id, true])?;
+            }
+            // Java's walk looks up ancestor names that no import resolves (outside the repository when no repo type has that name) and package-qualified ancestor names across all types and packages of the repository (`inherited` in query.rs).
+            // That path has no import row, so widening (`settle_some`) never reaches it. When a Java file appears, disappears or changes the rows other files read, widen from every file naming such an ancestor.
+            // A file whose rows changed but whose names did not still matters to files naming one of its types package-qualified (a.b.C): their walk lands in it without an import row.
+            // ponytail: re-judges all such files whichever type names changed. If structural edits that rename types get slow on large repos, collect the changed names and packages and pick only the files naming them.
+            if java_names_moved {
+                let unresolved: Vec<(i64, String)> = tx
+                    .prepare_cached(
+                        "SELECT DISTINCT f.id, f.path FROM typed t JOIN file f ON f.id = t.file
+                          WHERE t.name = '' AND NOT EXISTS (SELECT 1 FROM import i WHERE i.file = t.file AND i.def_file IS NOT NULL
+                                AND i.local = CASE instr(t.type, '.') WHEN 0 THEN t.type ELSE substr(t.type, 1, instr(t.type, '.') - 1) END)",
+                    )?
+                    .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+                    .collect::<Result<_, _>>()?;
+                for (id, _) in unresolved.iter().filter(|(_, path)| java_file(path)) {
+                    mark.execute(params![id, true])?;
+                }
+            } else {
+                let mut naming = tx.prepare_cached(NAMING)?;
+                for file in reshaped {
+                    let ids: Vec<i64> = naming.query_map([file], |row| row.get(0))?.collect::<Result<_, _>>()?;
+                    for id in ids {
+                        mark.execute(params![id, true])?;
+                    }
+                }
+            }
+            // The files widening would reach from such a file (and from the files naming its types package-qualified, as above) re-judge their calls only when they call a changed name.
+            // Every lookup of a member or constructor in another file is by the called name or by the name of a call on whose value it was made, and that call is in the same file.
+            for (id, names) in narrowed {
+                let hit: HashSet<i64> = tx
+                    .prepare_cached(&format!("WITH RECURSIVE hit(file) AS (SELECT ?1 UNION {} {WIDEN}) SELECT file FROM hit", NAMING.replacen("DISTINCT ", "", 1)))?
+                    .query_map([id], |row| row.get(0))?
+                    .collect::<Result<_, _>>()?;
+                let mut calling = tx.prepare_cached("SELECT DISTINCT file FROM call WHERE name = ?1")?;
+                for name in &names {
+                    let files: Vec<i64> = calling.query_map([name], |row| row.get(0))?.collect::<Result<_, _>>()?;
+                    for file in files.into_iter().filter(|file| hit.contains(file)) {
+                        mark.execute(params![file, false])?;
+                    }
+                }
             }
         }
         // 7. 다시 가릴 것이 이번에 고친 파일의 호출뿐이고 적으면 여기서 가린다. 본문만 고친 수정이 그렇다.
@@ -792,7 +875,7 @@ impl Index {
     }
 
     /// 미뤄 둔 호출 가리기를 한 묶음 한다. 파일을 하나씩 더해 호출이 `calls` 개를 채우면 거기까지만 한다. 남은 것이 없으면 true 다.
-    /// 묶음의 호출이 `share` 의 두 배 이상이면 `share` 개마다 한쪽씩, 코어 수까지 나눠 가린다.
+    /// 묶음의 호출이 `share` 보다 많으면 한쪽이 `share` 개를 넘지 않게, 코어 수까지 나눠 가린다.
     /// 가려 둔 것은 그래프에서 나오는 값이라 질의의 답을 바꾸지 않는다. 그래서 그래프 시점은 올리지 않는다.
     pub fn settle(&mut self, calls: usize, share: usize) -> rusqlite::Result<bool> {
         // 서버는 알림을 반영할 때마다 여기를 부른다. 가릴 것이 없으면 쓰기를 쥐지 않고 돌아간다.
@@ -813,11 +896,11 @@ impl Index {
         let path = |table: &str, id: &str| format!("CASE WHEN {id} IS NOT NULL AND {table}.id IS NULL THEN '!끊김' ELSE {table}.path END");
         let queries = [
             "SELECT 'file', path, hash, unreadable, shape FROM file".to_string(),
-            "SELECT 'symbol', f.path, s.name, s.kind, s.container, s.binding, s.line, s.end_line, s.returns, s.passes
+            "SELECT 'symbol', f.path, s.name, s.kind, s.container, s.binding, s.line, s.end_line, s.returns, s.passes, s.arity, s.params, s.accepts
                FROM symbol s JOIN file f ON f.id = s.file"
                 .to_string(),
             "SELECT 'call', f.path, c.line, c.name, c.lexical, c.caller IS NOT NULL, k.name, k.line, c.target IS NOT NULL, t.name, t.line,
-                    c.receiver, c.via, c.field, c.value IS NOT NULL, v.line, v.name, c.arg
+                    c.receiver, c.via, c.field, c.value IS NOT NULL, v.line, v.name, c.arg, c.arity, c.free, c.args, c.outer
                FROM call c JOIN file f ON f.id = c.file LEFT JOIN symbol k ON k.id = c.caller LEFT JOIN symbol t ON t.id = c.target
                LEFT JOIN call v ON v.id = c.value"
                 .to_string(),
@@ -1201,7 +1284,12 @@ impl JavaTypes {
     /// 이름 없는 패키지의 타입은 import 로 가져올 수 없어 보지 않는다.
     /// 같은 타입을 여러 파일이 적었으면 가져온 파일과 소스 뿌리가 같은 파일이 꼭 하나일 때 그 파일이다. 다른 뿌리의 것을 고르면 잘못된 연결이 된다.
     fn type_of(&self, from: &str, parts: &[&str]) -> Option<Option<i64>> {
-        let found = (1..parts.len()).find_map(|end| self.types.get(&parts[..=end].join(".")))?;
+        (1..parts.len()).find_map(|end| self.named(from, &parts[..=end].join(".")))
+    }
+
+    /// The file declaring the top-level type with the qualified name `a.b.C`. None if there is none, Some(None) if several files declare it and none can be picked.
+    fn named(&self, from: &str, name: &str) -> Option<Option<i64>> {
+        let found = self.types.get(name)?;
         if let [(only, _)] = found[..] {
             return Some(Some(only));
         }
@@ -1314,19 +1402,16 @@ fn settle_some(tx: &Connection, calls: usize, share: usize) -> rusqlite::Result<
     // 그래서 멤버를 단 파일에서는 그 타입을 정의한 파일로도 넓힌다. 패키지 줄이 없는 파일(그런 줄을 적지 않는 언어)에서는 파일마다 한 번 찾아보고 끝난다.
     // 타입에 붙인 다른 이름(별칭)을 적은 파일에서도 그 타입을 정의한 파일로 넓힌다. 걸음은 그 타입에서 별칭을 거쳐, 별칭 이름으로 멤버를 단 파일로 간다(`query.rs` 의 RENAMED).
     // 다른 파일이 읽는 줄이 그대로인 파일(seed 0)에서는 넓히지 않는다.
+    // Java static imports (their rows have a target but no def_file) are followed too: a bare call's overload choice among statically imported methods is judged here (`imported_typed` in query.rs),
+    // a walk can start from the method a static import supplies (`made().go()`), and a bare call no enclosing class answers links to a statically imported method (`outward` in query.rs).
     if tx.query_row("SELECT EXISTS (SELECT 1 FROM stale WHERE seed = 1)", [], |row| row.get(0))? {
-        tx.execute_batch(
+        tx.execute_batch(&format!(
             "WITH RECURSIVE hit(file) AS (
                  SELECT file FROM stale WHERE seed = 1
-                 UNION SELECT i.file FROM hit CROSS JOIN import i ON i.def_file = hit.file
-                 UNION SELECT j.def_file FROM hit CROSS JOIN export p ON p.file = hit.file AND p.name = ''
-                        CROSS JOIN symbol s ON s.file = p.file AND s.binding = 'member'
-                        CROSS JOIN import j ON j.file = s.file AND j.local = s.container AND j.spec = '' AND j.def_file IS NOT NULL
-                 UNION SELECT j.def_file FROM hit CROSS JOIN export p ON p.file = hit.file AND p.name = ''
-                        CROSS JOIN import j ON j.file = p.file AND j.spec = '' AND j.local <> j.name AND instr(j.local, '.') = 0 AND j.def_file IS NOT NULL)
+                 {WIDEN})
              INSERT OR IGNORE INTO stale (file, seed) SELECT file, 0 FROM hit;
              UPDATE stale SET seed = 0 WHERE seed = 1;",
-        )?;
+        ))?;
     }
     // 이번에 가릴 파일. 호출 수가 calls 를 넘을 때까지 고른다.
     let (mut files, mut picked): (Vec<i64>, usize) = (Vec::new(), 0);
@@ -1344,12 +1429,34 @@ fn settle_some(tx: &Connection, calls: usize, share: usize) -> rusqlite::Result<
     }
     // 타입을 따라가는 계산이 가리는 시간의 대부분이고, 파일마다 따로 할 수 있다. 일이 많으면 코어 수까지 나눠 읽기만 하는 연결에서 돌린다.
     // 이 연결이 쓰기를 쥐고 있어 그동안 다른 쓰기가 끼어들지 못한다. 여기까지 고친 표(stale, tied, loose, loose_file)는 가릴 때 읽지 않으므로 읽는 쪽이 보는 그래프는 지금 것과 같다.
-    let parts = (picked / share).clamp(1, std::thread::available_parallelism().map_or(1, |cores| cores.get()));
+    // A chunk of up to `share` calls stays on this connection. A larger one is split so no part takes more: the last, smaller chunk of a large first index
+    // (java-netty: 26,046 of 226,046 calls) ran alone on this connection, without the workers' page cache, while every other core waited.
+    let parts = picked.div_ceil(share).clamp(1, std::thread::available_parallelism().map_or(1, |cores| cores.get()));
+    // The larger worker cache (below) pays off only for Java's walk, and costs up to its size per worker.
+    // vscode (TypeScript, two Java fixture files) peaked at 515-610 MB with a 64 MB cache against 390 MB without, so only chunks whose files are mostly Java get it.
+    let java = {
+        let mut path = tx.prepare_cached("SELECT path FROM file WHERE id = ?1")?;
+        let mut java = 0;
+        for file in &files {
+            let at: String = path.query_row([file], |row| row.get(0))?;
+            java += usize::from(lang::of(&at).is_some_and(|lang| matches!(lang.resolver, lang::Resolver::Java)));
+        }
+        java * 2 > files.len()
+    };
     let (path, files) = (&path, &files);
     let judged: Vec<rusqlite::Result<Vec<_>>> = match parts {
         1 => vec![judge_some(tx, files.iter())],
         _ => std::thread::scope(|scope| {
-            let running: Vec<_> = (0..parts).map(|part| scope.spawn(move || judge_some(&reader(path)?, files.iter().skip(part).step_by(parts)))).collect();
+            // The walk reads the same type, import and symbol pages over and over. SQLite's default page cache (2 MB) misses on most of them on a large Java index
+            // (java-netty: about 40% of first-index time in page reads), so each worker gets a larger one. It lives only as long as this chunk.
+            let worker = |path: &Path| -> rusqlite::Result<Connection> {
+                let db = reader(path)?;
+                if java {
+                    db.execute_batch(JUDGE_CACHE)?;
+                }
+                Ok(db)
+            };
+            let running: Vec<_> = (0..parts).map(|part| scope.spawn(move || judge_some(&worker(path)?, files.iter().skip(part).step_by(parts)))).collect();
             running.into_iter().map(|worker| worker.join().expect("가리는 쪽이 죽지 않았다")).collect()
         }),
     };
@@ -1379,7 +1486,90 @@ fn settle_some(tx: &Connection, calls: usize, share: usize) -> rusqlite::Result<
     Ok(done)
 }
 
+/// The recursive part of widening (`settle_some`): from the files in `hit`, the files whose walk goes through them.
+const WIDEN: &str = "UNION SELECT i.file FROM hit CROSS JOIN import i ON i.def_file = hit.file
+                 UNION SELECT i.file FROM hit CROSS JOIN import i ON i.target = hit.file AND i.spec LIKE 'static %'
+                 UNION SELECT j.def_file FROM hit CROSS JOIN export p ON p.file = hit.file AND p.name = ''
+                        CROSS JOIN symbol s ON s.file = p.file AND s.binding = 'member'
+                        CROSS JOIN import j ON j.file = s.file AND j.local = s.container AND j.spec = '' AND j.def_file IS NOT NULL
+                 UNION SELECT j.def_file FROM hit CROSS JOIN export p ON p.file = hit.file AND p.name = ''
+                        CROSS JOIN import j ON j.file = p.file AND j.spec = '' AND j.local <> j.name AND instr(j.local, '.') = 0 AND j.def_file IS NOT NULL";
+
+/// The files whose ancestor rows name a type of Java file ?1 package-qualified (a.b.C). Their walk lands in that file without an import row (`sync` 6).
+const NAMING: &str = "SELECT DISTINCT t.file FROM export p CROSS JOIN export e ON e.file = p.file AND e.from_name IS NULL AND e.name <> ''
+                       CROSS JOIN typed t ON t.name = '' AND (t.type = p.local || '.' || e.name OR substr(t.type, 1, length(p.local || '.' || e.name) + 1) = p.local || '.' || e.name || '.')
+                      WHERE p.file = ?1 AND p.name = ''";
+
+/// What other files' calls can read from a Java file, apart from its exports and `hosts`: its definitions without lines, its written types, its import rows. Each sorted.
+type Read = [Vec<Vec<rusqlite::types::Value>>; 3];
+
+fn read_rows(tx: &Connection, file: i64) -> rusqlite::Result<Read> {
+    let rows = |sql: &str, columns: usize| -> rusqlite::Result<Vec<Vec<rusqlite::types::Value>>> {
+        tx.prepare_cached(sql)?.query_map([file], |row| (0..columns).map(|at| row.get(at)).collect())?.collect()
+    };
+    Ok([
+        rows("SELECT name, kind, container, binding, returns, passes, arity, params, accepts FROM symbol WHERE file = ?1 ORDER BY 1, 2, 3, 4, 5, 6, 7, 8, 9", 9)?,
+        rows("SELECT holder, name, type, rank FROM typed WHERE file = ?1 ORDER BY 1, 2, 3, 4", 4)?,
+        rows("SELECT spec, name, local, target, other, def_file, def_name FROM import WHERE file = ?1 ORDER BY 1, 2, 3, 4, 5, 6, 7", 7)?,
+    ])
+}
+
+/// The member names another file's calls must be judged again for after Java file `file` was rewritten from `before`, when nothing else they read from it changed. None otherwise.
+/// - Types and top-level definitions are read without the called name (APART, kinds, ancestors, `made`): they must be equal, as must the written types.
+/// - `through_type` builds Java's walk when any definition has parameter types: that must stay so.
+/// - Other files resolve the names written in this file (ancestors, return and parameter types) through its import rows (`links`). An import row that changed adds the members naming it.
+fn members_moved(tx: &Connection, file: i64, before: &Read) -> rusqlite::Result<Option<BTreeSet<String>>> {
+    use rusqlite::types::Value;
+    fn text(value: &Value) -> &str {
+        match value {
+            Value::Text(text) => text,
+            _ => "",
+        }
+    }
+    fn words(rows: &[&Vec<Value>]) -> HashSet<String> {
+        rows.iter().flat_map(|row| row.iter()).flat_map(|value| text(value).split(|c: char| !(c.is_alphanumeric() || c == '_' || c == '$'))).filter(|word| !word.is_empty()).map(str::to_string).collect()
+    }
+    let after = read_rows(tx, file)?;
+    let typeish = |row: &&Vec<Value>| matches!(text(&row[1]), "class" | "interface" | "enum" | "record" | "annotation") || text(&row[3]) == "module";
+    let types = |read: &Read| read[0].iter().filter(typeish).cloned().collect::<Vec<_>>();
+    if before[1] != after[1] || types(before) != types(&after) {
+        return Ok(None);
+    }
+    let params = |read: &Read| read[0].iter().any(|row| row[7] != Value::Null);
+    if params(before) != params(&after) && !tx.prepare_cached("SELECT EXISTS (SELECT 1 FROM symbol WHERE params IS NOT NULL AND file <> ?1)")?.query_row([file], |row| row.get::<_, bool>(0))? {
+        return Ok(None);
+    }
+    // Rows grouped by a column, in their sorted order.
+    fn by<'a>(rows: &'a [Vec<Value>], column: usize, keep: impl Fn(&&Vec<Value>) -> bool) -> BTreeMap<String, Vec<&'a Vec<Value>>> {
+        let mut by: BTreeMap<String, Vec<&Vec<Value>>> = BTreeMap::new();
+        for row in rows.iter().filter(keep) {
+            by.entry(text(&row[column]).to_string()).or_default().push(row);
+        }
+        by
+    }
+    let moved = |old: &BTreeMap<String, Vec<&Vec<Value>>>, new: &BTreeMap<String, Vec<&Vec<Value>>>| -> BTreeSet<String> {
+        old.keys().chain(new.keys()).filter(|key| old.get(*key) != new.get(*key)).cloned().collect()
+    };
+    let (old, new) = (by(&before[0], 0, |row| !typeish(row)), by(&after[0], 0, |row| !typeish(row)));
+    let mut names = moved(&old, &new);
+    let fixed = words(&before[1].iter().chain(before[0].iter().filter(typeish)).collect::<Vec<_>>());
+    for local in moved(&by(&before[2], 2, |_| true), &by(&after[2], 2, |_| true)).into_iter().filter(|local| !local.is_empty()) {
+        if fixed.contains(&local) {
+            return Ok(None);
+        }
+        for (name, rows) in old.iter().chain(&new) {
+            if words(rows).contains(&local) {
+                names.insert(name.clone());
+            }
+        }
+    }
+    Ok(Some(names))
+}
+
 /// 파일 몇 개의 호출을 가린다.
+/// Page cache of a worker connection that judges calls, in KiB (negative cache_size). `초안`: 16 MB, measured on java-netty only (16, 32, 64 and 256 MB took the same time there).
+const JUDGE_CACHE: &str = "PRAGMA cache_size = -16384;";
+
 fn judge_some<'a>(db: &Connection, files: impl Iterator<Item = &'a i64>) -> rusqlite::Result<Vec<(String, i64, i64, Option<i64>)>> {
     db.execute_batch("CREATE TEMP TABLE IF NOT EXISTS chunk (file INTEGER PRIMARY KEY); DELETE FROM chunk;")?;
     {
@@ -1439,7 +1629,9 @@ fn shape(facts: &Facts) -> i64 {
     }
     // 이름이 같은 클래스가 둘 이상이고 그 가운데 하나라도 맨 바깥의 것이 아니면 걸음은 그 이름을 거쳐 가지 않는다(`query.rs` 의 APART).
     let mut classes: HashMap<&str, (usize, bool)> = HashMap::new();
-    for symbol in facts.symbols.iter().filter(|symbol| matches!(symbol.kind.as_str(), "class" | "interface")) {
+    // Java's enum counts too: only in a file with a package row, as in APART.
+    let packaged = facts.exports.iter().any(|export| export.name.is_empty());
+    for symbol in facts.symbols.iter().filter(|symbol| matches!(symbol.kind.as_str(), "class" | "interface" | "record" | "annotation") || packaged && symbol.kind == "enum") {
         let known = classes.entry(&symbol.name).or_default();
         *known = (known.0 + 1, known.1 || symbol.binding != Some(Binding::Module));
     }
@@ -1453,6 +1645,14 @@ fn shape(facts: &Facts) -> i64 {
             _ => continue,
         };
         seen.push((kind, symbol.container.as_deref(), &symbol.name, symbol.returns.as_deref(), None, u32::from(symbol.passes)));
+        // Java's overload gate and walk also read the argument count and parameter types of same-named methods, and the kind of a type (enum, record) (`inherited` in query.rs). Only Java files have such rows.
+        if symbol.params.is_some() || symbol.arity.is_some() {
+            seen.push((7, symbol.container.as_deref(), &symbol.name, symbol.params.as_deref(), symbol.accepts.as_deref(), symbol.arity.map_or(u32::MAX, |arity| arity as i32 as u32)));
+        }
+    }
+    // class, enum and annotation in a file with a package row are Java's. Their presence tells them from interfaces.
+    for symbol in facts.symbols.iter().filter(|symbol| symbol.kind == "record" || (packaged && matches!(symbol.kind.as_str(), "enum" | "class" | "annotation"))) {
+        seen.push((8, symbol.container.as_deref(), &symbol.name, Some(symbol.kind.as_str()), None, 0));
     }
     for typed in &facts.typed {
         // 조상은 적은 차례도 읽는다. 차례가 바뀌면 멤버를 고르는 클래스가 달라진다.
@@ -1466,6 +1666,13 @@ fn shape(facts: &Facts) -> i64 {
     hasher.finish() as i64
 }
 
+/// The types a file declares as (name, kind), sorted: what `inherited` (query.rs) finds across the repository for an ancestor name no import resolves (ANYWHERE).
+fn declared_types(tx: &Connection, file: i64) -> rusqlite::Result<Vec<(String, String)>> {
+    tx.prepare_cached("SELECT name, kind FROM symbol WHERE file = ?1 AND kind IN ('class', 'interface', 'enum', 'record', 'annotation') ORDER BY name, kind")?
+        .query_map([file], |row| Ok((row.get(0)?, row.get(1)?)))?
+        .collect()
+}
+
 /// 가져온 이름 하나가 이어진 곳: (이 파일 안의 이름, 정의한 파일, 정의의 이름).
 type Links = Vec<(String, Option<i64>, Option<String>)>;
 
@@ -1477,10 +1684,14 @@ struct Rewritten {
     calls: usize,
     imports: Vec<Import>,
     exports_changed: bool,
+    /// A Java file whose declared types (name, kind) differ from before the rewrite (`declared_types`).
+    types_moved: bool,
     /// 다른 파일이 읽는 줄(`shape`)이 고치기 전과 같으면, 그 줄에 적힌 타입 이름들과 고치기 전에 그 이름들이 이어져 있던 곳.
     kept: Option<(HashSet<String>, Links)>,
     /// 고치기 전에 이 파일이 멤버를 달아 둔 타입의 파일들(`hosts`).
     hosts: Vec<i64>,
+    /// A Java file that was indexed before: its rows before the rewrite (`read_rows`).
+    read: Option<Read>,
 }
 
 /// (파일, 내보내는 이름) → 그 이름이 실제로 정의된 (파일, 이름)
@@ -1585,8 +1796,10 @@ impl Work<'_> {
             }
             let (name, local): (String, Option<String>) = (row.get(2)?, row.get(3)?);
             let file = files.entry(row.get(0)?).or_insert_with(|| (path, String::new(), Vec::new()));
+            // Member types (`Outer.Inner`) are found through their top-level type (`type_of`).
             match name.is_empty() {
                 true => file.1 = local.unwrap_or_default(),
+                false if name.contains('.') => {}
                 false => file.2.push(name),
             }
         }
@@ -1604,9 +1817,10 @@ impl Work<'_> {
 
     /// 타입 이름 `names` 를 이 파일의 import 가 어디로 잇는지. 걸음은 다른 파일에 적힌 타입 이름을 그 파일의 import 로 푼다.
     /// 그 밖의 import 는 그 파일의 호출만 쓰므로 달라져도 다른 파일의 호출을 다시 가릴 일이 아니다.
+    /// An import that no repository file answers is compared by its spec: Java's overload choice reads a type outside the repository by its qualified name (`overload.rs`).
     fn links(&self, id: i64, names: &HashSet<String>) -> rusqlite::Result<Links> {
         let mut links: Links =
-            self.tx.prepare_cached("SELECT local, def_file, def_name FROM import WHERE file = ?1")?.query_map([id], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?.collect::<Result<_, _>>()?;
+            self.tx.prepare_cached("SELECT local, def_file, COALESCE(def_name, spec) FROM import WHERE file = ?1")?.query_map([id], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?.collect::<Result<_, _>>()?;
         links.retain(|(local, ..)| names.contains(local));
         links.sort_unstable();
         links.dedup();
@@ -1624,7 +1838,9 @@ impl Work<'_> {
                 // 걸음이 이 파일의 import 로 푸는 이름은 적힌 타입과 반환 타입이다.
                 // 가져온 이름을 그대로 내보낸 것은 다시 내보내기로 적히므로(`extract.rs`), 그 이름이 달라지면 가져간 파일의 연결이 다시 맞춰져 그 파일이 표시된다. 그렇게 적는지는 `extract.rs` 의 시험이 본다.
                 let returns = facts.symbols.iter().filter_map(|symbol| symbol.returns.clone());
-                let names: HashSet<String> = facts.typed.iter().map(|typed| typed.of.clone()).chain(returns).collect();
+                // Java: choosing overloads by argument type also reads parameter types (`Symbol::accepts`) through this file's imports (`overload.rs`).
+                let accepts = facts.symbols.iter().filter_map(|symbol| symbol.accepts.as_deref()).flat_map(|list| list.split(|c: char| !(c.is_alphanumeric() || c == '_' || c == '$')));
+                let names: HashSet<String> = facts.typed.iter().map(|typed| typed.of.clone()).chain(returns).chain(accepts.filter(|name| !name.is_empty()).map(str::to_string)).collect();
                 let links = self.links(id, &names)?;
                 Some((names, links))
             }
@@ -1638,7 +1854,7 @@ impl Work<'_> {
 
         let mut ids = Vec::with_capacity(facts.symbols.len());
         let mut insert = tx.prepare_cached(
-            "INSERT INTO symbol (file, name, kind, container, binding, line, end_line, returns, passes) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            "INSERT INTO symbol (file, name, kind, container, binding, line, end_line, returns, passes, arity, params, accepts) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
         )?;
         for symbol in &facts.symbols {
             let binding = symbol.binding.map(|binding| match binding {
@@ -1648,16 +1864,16 @@ impl Work<'_> {
                 Binding::Static => "static",
                 Binding::Shared => "shared",
             });
-            insert.execute(params![id, symbol.name, symbol.kind, symbol.container, binding, symbol.line, symbol.end_line, symbol.returns, symbol.passes])?;
+            insert.execute(params![id, symbol.name, symbol.kind, symbol.container, binding, symbol.line, symbol.end_line, symbol.returns, symbol.passes, symbol.arity, symbol.params, symbol.accepts])?;
             ids.push(tx.last_insert_rowid());
         }
         let mut insert = tx.prepare_cached(
-            "INSERT INTO call (file, line, name, lexical, caller, target, receiver, via, field, value, arg) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+            "INSERT INTO call (file, line, name, lexical, caller, target, receiver, via, field, value, arg, arity, free, args, outer) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
         )?;
         let mut calls = Vec::with_capacity(facts.calls.len());
         for call in &facts.calls {
             let (caller, target) = (call.caller.map(|i| ids[i]), call.target.map(|i| ids[i]));
-            insert.execute(params![id, call.line, call.name, call.lexical, caller, target, call.receiver, call.via, call.field, None::<i64>, call.arg])?;
+            insert.execute(params![id, call.line, call.name, call.lexical, caller, target, call.receiver, call.via, call.field, None::<i64>, call.arg, call.arity, call.free.then_some(1), call.args, call.outer])?;
             calls.push(tx.last_insert_rowid());
         }
         // 값을 낸 호출은 그 값을 쓰는 호출보다 뒤에 있을 수 있으므로 번호를 다 받은 뒤에 적는다.
@@ -1780,6 +1996,19 @@ impl Work<'_> {
         Ok(found)
     }
 
+    /// A Java single-type import of a member type (`import a.b.Outer.Inner`) is defined by that type's export row in the top-level type's file (`Outer.Inner`, written by `type_facts`).
+    /// The row's name must be the end of the spec, so a member type inherited from an ancestor is not taken for another type of that simple name in the file.
+    fn member(&self, target: Option<i64>, spec: &str, name: &str) -> rusqlite::Result<Option<(i64, String)>> {
+        let Some(target) = target.filter(|_| !spec.starts_with("static ") && !spec.ends_with(".*")) else { return Ok(None) };
+        let mut paths = self.tx.prepare_cached("SELECT name FROM export WHERE file = ?1 AND local = ?2 AND instr(name, '.') > 0")?;
+        let paths: Vec<String> = paths.query_map(params![target, name], |row| row.get(0))?.collect::<Result<_, _>>()?;
+        let mut ending = paths.into_iter().filter(|path| spec.strip_suffix(path.as_str()).is_some_and(|rest| rest.ends_with('.')));
+        Ok(match (ending.next(), ending.next()) {
+            (Some(path), None) => Some((target, path)),
+            _ => None,
+        })
+    }
+
     /// 경로가 빈 글자인 import 줄의 이름 `name` 이 정의된 곳. `local` 은 그 줄에 적힌, 파일 `path`(번호 `file`) 안에서 부르는 이름이다.
     /// 패키지는 같은 폴더에서 패키지 줄의 이름이 같은 파일들이다. 한 파일만 그 이름을 내보내면 그 파일의 정의다.
     /// 여러 파일이 내보내면 잇지 않는다. 빌드 조건으로 갈린 파일들이 같은 이름을 정의한 것이고, 빌드가 어느 파일을 쓰는지는 읽지 않는다. 하나를 고르면 잘못된 연결이 된다.
@@ -1789,6 +2018,9 @@ impl Work<'_> {
     /// - 다른 폴더에서는 대문자로 시작하는 이름만 찾는다(`imported`).
     /// 패키지 줄이 없는 파일(다른 언어의 `import x from ""`)은 패키지가 없어 None 이다. `define` 이 그런 줄에 내던 답과 같다.
     fn scope(&self, path: &str, file: i64, name: &str, local: &str) -> rusqlite::Result<Option<(i64, String)>> {
+        if lang::of(path).is_some_and(|lang| matches!(lang.resolver, lang::Resolver::Java)) {
+            return self.java_scope(path, file, name);
+        }
         let folder = parent(path);
         let package = self.package(folder)?;
         let Some(clause) = package.clauses.get(&file) else { return Ok(None) };
@@ -1820,6 +2052,34 @@ impl Work<'_> {
                     }
                 }
             },
+        };
+        Ok(defined.map(|defined| (defined, name.to_string())))
+    }
+
+    /// The definition for a Java empty-spec row: a type name the file uses, does not declare and does not import by a single-type import (`type_facts` in extract.rs).
+    /// A top-level type of the same package (by name, not folder) comes first. Otherwise the type from the only star-imported package that has it (JLS 6.4.1).
+    /// If the same package has it in several source roots and none can be picked, nothing links; star imports are not tried.
+    /// Two star-imported packages with that name is code javac rejects. Star imports of packages outside the repository (the JDK) are not read.
+    /// javac also rejects a name given by both an outside package and a repository package, so one repository hit is the answer.
+    fn java_scope(&self, path: &str, file: i64, name: &str) -> rusqlite::Result<Option<(i64, String)>> {
+        let package: Option<String> = self.tx.prepare_cached("SELECT local FROM export WHERE file = ?1 AND name = ''")?.query_row([file], |row| row.get(0)).optional()?.flatten();
+        let Some(package) = package else { return Ok(None) };
+        let table = self.java_types()?;
+        let defined = match table.named(path, &format!("{package}.{name}")) {
+            Some(found) => found,
+            None => {
+                let mut found = BTreeSet::new();
+                let packages: Vec<String> =
+                    self.tx.prepare_cached("SELECT other FROM import WHERE file = ?1 AND name = '*' AND other IS NOT NULL")?.query_map([file], |row| row.get(0))?.collect::<Result<_, _>>()?;
+                for package in packages {
+                    found.extend(table.named(path, &format!("{package}.{name}")));
+                }
+                let mut found = found.into_iter();
+                match (found.next(), found.next()) {
+                    (Some(only), None) => only,
+                    _ => None,
+                }
+            }
         };
         Ok(defined.map(|defined| (defined, name.to_string())))
     }
@@ -1898,7 +2158,7 @@ impl Work<'_> {
             let (target, other) = resolved[import.spec.as_str()].columns();
             let found = match import.spec.is_empty() {
                 true => self.scope(rel, file.id, &import.name, &import.local)?,
-                false => self.define(memo, target, other, &import.name)?,
+                false => self.define(memo, target, other, &import.name)?.map_or_else(|| self.member(target, &import.spec, &import.name), |found| Ok(Some(found)))?,
             };
             let (def_file, def_name) = found.unzip();
             insert.execute(params![file.id, import.spec, import.name, import.local, target, other, def_file, def_name])?;
@@ -1976,6 +2236,20 @@ impl Work<'_> {
         self.relink(memo, &select, rusqlite::params_from_iter(bounds))
     }
 
+    /// Relinks the empty-spec import rows of all Java files (`java_scope`). A package spans folders and source roots, so this is not narrowed to a folder.
+    fn relink_java(&self, memo: &mut Memo) -> rusqlite::Result<usize> {
+        let files: Vec<(i64, String)> = self.tx.prepare("SELECT id, path FROM file")?.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?.collect::<Result<_, _>>()?;
+        let mut relinked = 0;
+        for (id, _) in files.iter().filter(|(_, path)| lang::of(path).is_some_and(|lang| matches!(lang.resolver, lang::Resolver::Java))) {
+            relinked += self.relink(
+                memo,
+                "SELECT i.rowid, i.target, i.name, i.def_file, i.def_name, i.file, i.other, f.path, i.local FROM import i CROSS JOIN file f ON f.id = i.file WHERE i.file = ?1 AND i.spec = ''",
+                [id],
+            )?;
+        }
+        Ok(relinked)
+    }
+
     /// `id` 파일의 내보내기가 달라졌을 때, 그 파일을 가져오는 파일과 그 파일을 다시 내보내는 파일을 가져오는 파일의 연결을 다시 맞춘다.
     fn relink_through(&self, memo: &mut Memo, id: i64) -> rusqlite::Result<usize> {
         self.relink(
@@ -1997,10 +2271,15 @@ impl Work<'_> {
         let mut update = self.tx.prepare_cached("UPDATE import SET def_file = ?2, def_name = ?3 WHERE rowid = ?1")?;
         let mut updated = 0;
         let mut holds = self.tx.prepare_cached("SELECT EXISTS (SELECT 1 FROM symbol WHERE file = ?1 AND container = ?2 AND binding = 'member')")?;
+        let mut spec = self.tx.prepare_cached("SELECT spec FROM import WHERE rowid = ?1")?;
         for (rowid, target, name, def_file, def_name, file, other, scoped, local) in rows {
             let found = match &scoped {
                 Some(path) => self.scope(path, file, &name, &local)?,
-                None => self.define(memo, target, other.as_deref(), &name)?,
+                None => match self.define(memo, target, other.as_deref(), &name)? {
+                    Some(found) => Some(found),
+                    None if target.is_some() => self.member(target, &spec.query_row([rowid], |row| row.get::<_, String>(0))?, &name)?,
+                    None => None,
+                },
             };
             let now = found.unzip();
             if now != (def_file, def_name) {
