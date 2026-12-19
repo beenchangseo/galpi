@@ -1,4 +1,4 @@
-//! Java: choosing among same-named methods that fit a call's argument count by the arguments' types (user decision 2026-12-18, "인자 타입까지 봄").
+//! Java: among same-named methods that fit a call's argument count, choose by the arguments' types.
 //!
 //! JLS 15.12.2: of the methods a call can reach, the applicable ones are found in three phases, strict (identity, widening primitive, widening reference),
 //! loose (boxing and unboxing too) and variable arity; the first phase with an applicable method decides, and of its applicable methods the most specific one is chosen.

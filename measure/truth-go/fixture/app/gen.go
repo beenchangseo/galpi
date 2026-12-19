@@ -4,7 +4,7 @@ package main
 
 import "fmt"
 
-// 빌드에서 빼 둔 생성 스크립트 꼴이다.
+// The form of a generator script kept out of the build.
 func main() {
 	fmt.Println("gen")
 }

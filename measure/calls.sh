@@ -1,15 +1,15 @@
 #!/bin/sh
-# 엔진의 호출 연결을 TypeScript 컴파일러가 푼 결과와 대조한다(docs/design.md 2절 "호출 연결"의 측정).
-# 사용: measure/calls.sh [결과를 둘 폴더]
-# 필요: node, cargo, 내려받은 저장소(.corpus/), 컴파일러(measure/truth-ts 에서 npm install --ignore-scripts)
-# 내려받은 저장소에는 아무것도 쓰지 않는다. 색인 파일과 정답은 결과 폴더에 둔다.
-# 정답은 엔진과 상관없다. 규칙만 고쳐 다시 잴 때는 TRUTH=keep 으로 있는 정답을 그대로 쓴다. ONLY="이름 이름" 이면 그 저장소만 잰다.
-# PYTHON=1 이면 Python 저장소(measure/corpus/python.txt)를 pyright 가 푼 결과와 대조한다. 기본 결과 폴더는 target/measure-calls-python 이다.
-#   필요: python3, pyright(measure/truth-py 에서 npm install --ignore-scripts)
-# GO=1 이면 Go 저장소(measure/corpus/go.txt)를 go/types 가 푼 결과(measure/truth-go.sh)와 대조한다. 기본 결과 폴더는 target/measure-calls-go 다.
-#   필요: docker. 정답은 호출하는 곳과 함께 읽은 파일의 목록(<이름>.files.jsonl)을 낸다. 대조는 그 목록을 쓴다.
-# JAVA=1 이면 Java 저장소(measure/corpus/java.txt)를 javac 가 푼 결과(measure/truth-java.sh)와 대조한다. 기본 결과 폴더는 target/measure-calls-java 다.
-#   필요: docker. 라이브러리 jar 를 주려면 TRUTH_JAVA_JARS 를 준다(measure/truth-java.sh). 정답은 Go 처럼 읽은 파일의 목록을 낸다.
+# Compares the engine's call links with the result the TypeScript compiler resolved (the "call links" measurement).
+# Usage: measure/calls.sh [folder for results]
+# Needs: node, cargo, downloaded repositories (.corpus/), the compiler (npm install --ignore-scripts in measure/truth-ts)
+# Nothing is written to the downloaded repositories. Index files and truths go in the results folder.
+# The truth does not depend on the engine. When measuring again after changing only rules, TRUTH=keep reuses the existing truth. ONLY="name name" measures only those repositories.
+# PYTHON=1 compares Python repositories (measure/corpus/python.txt) with the result pyright resolved. The default results folder is target/measure-calls-python.
+#   Needs: python3, pyright (npm install --ignore-scripts in measure/truth-py)
+# GO=1 compares Go repositories (measure/corpus/go.txt) with the result go/types resolved (measure/truth-go.sh). The default results folder is target/measure-calls-go.
+#   Needs: docker. The truth writes, along with the call sites, the list of files it read (<name>.files.jsonl). The comparison uses that list.
+# JAVA=1 compares Java repositories (measure/corpus/java.txt) with the result javac resolved (measure/truth-java.sh). The default results folder is target/measure-calls-java.
+#   Needs: docker. To give library jars, set TRUTH_JAVA_JARS (measure/truth-java.sh). Like Go, the truth writes the list of files it read.
 set -eu
 here=$(cd "$(dirname "$0")/.." && pwd)
 if [ -n "${JAVA:-}" ]; then list=java suffix=-java; elif [ -n "${GO:-}" ]; then list=go suffix=-go; elif [ -n "${PYTHON:-}" ]; then list=python suffix=-python; else list=typescript suffix=; fi
@@ -20,7 +20,7 @@ names=""
 while read -r name _; do
   case "$name" in ''|'#'*) continue ;; esac
   case " ${ONLY:-$name} " in *" $name "*) ;; *) continue ;; esac
-  # vscode 는 프로젝트 126개를 차례로 컴파일러에 올리고 타입 검사까지 한다. 기본 메모리 한도로는 모자란다.
+  # vscode loads 126 projects into the compiler one after another and type-checks them. The default memory limit is not enough.
   if [ "${TRUTH:-}" = keep ] && [ -s "$out/$name.truth.jsonl" ]; then
     :
   elif [ -n "${JAVA:-}" ]; then
@@ -28,7 +28,7 @@ while read -r name _; do
   elif [ -n "${GO:-}" ]; then
     "$here/measure/truth-go.sh" "$here/.corpus/$name" "$out/$name"
   elif [ -n "${PYTHON:-}" ]; then
-    # 내려받은 코드를 읽는 스크립트다. 그 폴더의 파일을 모듈로 싣지 않게 -I 로 돌린다.
+    # A script that reads downloaded code. Run with -I so it does not load files in that folder as modules.
     python3 -I "$here/measure/calls-truth.py" "$here/.corpus/$name" "$out/$name.truth.jsonl"
   else
     node --max-old-space-size=12288 "$here/measure/calls-truth.mjs" "$here/.corpus/$name" "$out/$name.truth.jsonl"

@@ -1,13 +1,13 @@
-; Java 의 정의, 호출하는 곳, package 문과 import 문을 읽는 규칙이다. 문법 라이브러리가 싣고 있는 규칙은 쓰지 않는다.
-; 호출하는 곳을 세는 계약은 measure/truth-java/Truth.java 머리에 있다. 이 규칙은 그 계약과 같은 자리를 같은 열쇠로 적는다.
-; 열쇠는 이름이 적힌 줄, 이름, 이름만으로 불렀는지다. 엔진은 이름 마디의 부모가 @reference.call 마디일 때 이름만으로 부른 호출로 읽는다.
-; Java 의 a.f() 는 이름 f 의 부모가 호출 마디 자체라서, 대상을 거친 꼴은 인자 목록을 @reference.call 로 적어 그 판정을 거짓으로 만든다.
+; Rules that read Java definitions, call sites, package clauses and import statements. The rules shipped with the grammar library are not used.
+; The contract for counting call sites is at the top of measure/truth-java/Truth.java. These rules record the same places with the same key as that contract.
+; The key is the line the name is on, the name, and whether it is a bare call. The engine reads a call as bare when the name node's parent is the @reference.call node.
+; In Java's a.f() the parent of the name f is the call node itself, so calls through an object capture the argument list as @reference.call to make that test false.
 ; Calls link to enclosing types in the same file (@seek.*), to ancestors' methods (@inherits), through type names (@name.type), through the written types of receivers
 ; (@typed, @field) and to statically imported methods. Among same-named methods, the argument count (@arity) picks the one that fits.
 
-; 정의. 타입(class, interface, enum, record, 어노테이션 타입), 메서드, 생성자다. 정답(javac)이 정의로 치는 것과 같다.
-; 선언의 첫 줄은 어노테이션과 꾸밈말이 시작한 줄이다. 문서 주석은 선언 마디 밖에 있어 들지 않는다. 끝 줄은 닫는 중괄호나 세미콜론의 줄이다.
-; record 의 구성 요소와 enum 상수는 정의가 아니다. 정답도 정의로 치지 않는다(구성 요소는 RecordComponent 이고 정의가 아니다, enum 상수는 필드다).
+; Definitions: types (class, interface, enum, record, annotation type), methods and constructors. The same as what the ground truth (javac) counts as definitions.
+; A declaration's first line is the line where its annotations and modifiers start. Doc comments lie outside the declaration node and are not included. The last line is the line of the closing brace or semicolon.
+; Record components and enum constants are not definitions. The ground truth does not count them either (a component is a RecordComponent, not a definition; an enum constant is a field).
 (class_declaration name: (identifier) @name) @definition.class
 (interface_declaration name: (identifier) @name) @definition.interface
 (enum_declaration name: (identifier) @name) @definition.enum
@@ -24,14 +24,14 @@
 (method_declaration parameters: (formal_parameters (formal_parameter type: (_) @param)))
 (method_declaration parameters: (formal_parameters (formal_parameter dimensions: (_) @param)))
 (method_declaration parameters: (formal_parameters (spread_parameter [(type_identifier) (scoped_type_identifier) (generic_type) (array_type) (integral_type) (floating_point_type) (boolean_type)] @param) @param.rest))
-; 어노테이션 타입에 적은 요소(String value() default "")는 javac 가 메서드로 본다.
+; An element declared in an annotation type (String value() default "") is a method to javac.
 (annotation_type_element_declaration name: (identifier) @name) @definition.method
 (constructor_declaration name: (identifier) @name) @definition.constructor
-; record 의 간결한 생성자(R { ... })도 생성자다.
+; A record's compact constructor (R { ... }) is a constructor too.
 (compact_constructor_declaration name: (identifier) @name) @definition.constructor
 
-; 멤버. 타입의 몸통 바로 아래 정의가 그 타입의 멤버다. enum 은 상수 뒤의 선언 묶음이 한 겹 더 있다.
-; 이름 없는 클래스(new T() { })와 enum 상수의 몸통도 class_body 지만, 그 위가 정의가 아니라 주인이 없다.
+; Members: definitions directly under a type's body are that type's members. An enum has one more layer, the declarations after its constants.
+; Anonymous class bodies (new T() { }) and enum constant bodies are class_body too, but what lies above them is not a definition, so they have no holder.
 [(class_body) (interface_body) (annotation_type_body) (enum_body)] @members
 (enum_body_declarations) @members.through
 ; A type that names an ancestor also has the ancestor's methods, which the engine does not read (@members.open). A call in its body stops at that type unlinked.
@@ -43,8 +43,8 @@
 (annotation_type_body) @members.open
 ; A record has compiler-made accessors and a canonical constructor the engine does not read (@members.hidden). this(...) may call that constructor, so it is not linked either.
 (record_declaration body: (class_body) @members.hidden)
-; static 으로 적은 메서드와 클래스는 타입 이름에서 부르는 멤버다. 생성자도 인스턴스가 아니라 타입 이름(new T())으로 부른다.
-; 안에 적은 interface, enum, record, 어노테이션 타입과 인터페이스 안의 클래스는 static 을 적지 않아도 static 이다.
+; Methods and classes declared static are members called through the type name. Constructors are also called through the type name (new T()), not an instance.
+; Nested interfaces, enums, records and annotation types, and classes inside interfaces, are static even without the static keyword.
 (method_declaration (modifiers "static")) @static
 (class_declaration (modifiers "static")) @static
 [(constructor_declaration) (compact_constructor_declaration) (interface_declaration) (enum_declaration) (record_declaration) (annotation_type_declaration)] @static
@@ -60,13 +60,13 @@
 (record_declaration interfaces: (super_interfaces (type_list [(type_identifier) @type (scoped_type_identifier) @type (generic_type . [(type_identifier) (scoped_type_identifier)] @type)]))) @extends
 (interface_declaration (extends_interfaces (type_list [(type_identifier) @type (scoped_type_identifier) @type (generic_type . [(type_identifier) (scoped_type_identifier)] @type)]))) @extends
 
-; 호출하는 곳. 이름 하나로 부른 메서드(f())는 이름만으로 부른 호출이다.
+; Call sites. A method called by a single name (f()) is a bare call.
 ; From the innermost enclosing type out, the first type with a method of that name decides; the call links to its method that fits the argument count (@seek.outward, count in @arity).
 (method_invocation !object name: (identifier) @name arguments: (argument_list) @arity) @reference.call @seek.outward
 ; Methods and variables have separate namespaces. A bare method call and the type name of a new expression are never looked up among scoped variables (@lexical.apart).
 (method_invocation !object name: (identifier) @lexical.apart)
 (object_creation_expression type: [(type_identifier) @lexical.apart (generic_type . (type_identifier) @lexical.apart)])
-; 대상을 거친 메서드(a.f(), super.f(), T.super.f(), a.<T>f()). 열쇠의 줄은 이름 f 의 줄이다.
+; Methods called through an object (a.f(), super.f(), T.super.f(), a.<T>f()). The key's line is the line of the name f.
 (method_invocation object: (_) @_object @receiver name: (identifier) @name arguments: (argument_list) @reference.call @arity (#not-eq? @_object "this"))
 ; this.f() is a method of the innermost enclosing type only (@seek.this). Inside a lambda, this is still the enclosing type.
 (method_invocation object: (this) name: (identifier) @name arguments: (argument_list) @reference.call @arity @seek.this)
@@ -78,23 +78,23 @@
 (method_invocation object: (identifier) (super) name: (identifier) @inherits.qualified)
 ; An anonymous class (new T() { }) is a type with T as its ancestor. f() and super.f() in its body become members of T. Dotted names (new a.T() { }) are not read.
 (object_creation_expression type: [(type_identifier) @anonymous (generic_type . (type_identifier) @anonymous)] (class_body))
-; 다른 생성자를 부르는 첫 문. this(...), super(...) 는 이름만으로 부른 호출이고 바깥 객체를 거친 outer.super(...) 는 아니다.
+; The first statement that calls another constructor. this(...) and super(...) are bare calls; outer.super(...) through an enclosing object is not.
 ; this(...) is a constructor of the innermost enclosing type and links to that type (@seek.type). super(...) calls the superclass's constructor and links to that class (@inherits.super).
 (explicit_constructor_invocation !object constructor: (this) @name) @reference.call @seek.type
 (explicit_constructor_invocation !object constructor: (super) @name) @reference.call
 (explicit_constructor_invocation object: (_) constructor: (_) @name arguments: (argument_list) @reference.call)
-; new T(...). 이름은 타입의 마지막 이름이다. 타입 인자(T<A>, T<>)와 어노테이션(new @A T())은 벗긴다. 이름 없는 클래스를 만드는 것도 자리다.
-; 타입을 이름 하나로 적었으면 이름만으로 부른 호출이다. 타입 인자를 적은 꼴은 이름의 부모가 generic_type 이라 그 마디를 @reference.call 로 적는다.
-; 바깥 객체를 거쳐 만든 것(outer.new T())은 마디가 new 로 시작하지 않는다. 이름만으로 부른 호출이 아니다.
+; new T(...). The name is the last name of the type. Type arguments (T<A>, T<>) and annotations (new @A T()) are stripped. Creating an anonymous class is a call site too.
+; A type written as one name is a bare call. With type arguments the name's parent is generic_type, so that node is captured as @reference.call.
+; Creation through an enclosing object (outer.new T()) is a node that does not start with new. It is not a bare call.
 ((object_creation_expression type: (type_identifier) @name) @reference.call (#match? @reference.call "^new"))
 ((object_creation_expression type: (generic_type . (type_identifier) @name) @reference.call) @_new (#match? @_new "^new"))
 ((object_creation_expression type: [(type_identifier) @name (generic_type . (type_identifier) @name)] arguments: (argument_list) @reference.call) @_new (#not-match? @_new "^new"))
-; 이름에 점을 적은 타입(new a.b.T(), new Outer.Inner<A>())은 이름만으로 부른 호출이 아니다.
+; A type written with dots (new a.b.T(), new Outer.Inner<A>()) is not a bare call.
 (object_creation_expression type: [
   (scoped_type_identifier (type_identifier) @name .)
   (generic_type (scoped_type_identifier (type_identifier) @name .))
 ] arguments: (argument_list) @reference.call)
-; 자리가 아닌 것: 메서드 참조(T::f, T::new), 어노테이션, 인자를 적은 enum 상수(RED("r")), 배열을 만드는 식(new T[n]). 규칙을 두지 않는다.
+; Not call sites: method references (T::f, T::new), annotations, enum constants with arguments (RED("r")) and array creation (new T[n]). No rules for them.
 
 ; Places where a type name is written (@name.type). The name there is resolved in Java's order for type names (`structure` in extract.rs).
 ; They are type declaration names, T in new T() and new T<A>() written as one name, and a in a.f() when the object is one name.
@@ -130,11 +130,11 @@
 (instanceof_expression name: (identifier) @name.variable)
 (enum_constant name: (identifier) @name.variable)
 
-; 파일이 속한 패키지. 맨 바깥 타입과 함께 내보내는 이름이 된다(`extract.rs` 의 `type_facts`). 앞에 붙은 어노테이션(package-info.java)은 읽지 않는다.
+; The file's package. Together with the top-level types it becomes an exported name (`type_facts` in `extract.rs`). A preceding annotation (package-info.java) is not read.
 (package_declaration [(identifier) (scoped_identifier)] @package)
 
-; import 문. 적힌 이름과, 끝의 `.*` 와, static 이다.
-; Java 의 import 에는 붙이는 이름이 없다. 그 자리(@import.alias)에 static 낱말을 적어 static import 를 가른다(`extract.rs` 의 `type_facts`).
+; Import statements: the written name, a trailing `.*`, and static.
+; A Java import has no alias. The static keyword is captured in that slot (@import.alias) to tell static imports apart (`type_facts` in `extract.rs`).
 (import_declaration
   "static"? @import.alias
   [(identifier) (scoped_identifier)] @import.module

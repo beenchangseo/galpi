@@ -1,7 +1,7 @@
-// 같은 저장소의 정답 둘을 맞춰 본다: 라이브러리 jar 를 덜 주고 낸 것과 더 주고 낸 것.
-// 사용: node measure/truth-java/agree.mjs <덜 준 앞머리> <더 준 앞머리>
-// 정답 도구는 모르는 타입 때문에 달라질 수 있는 답을 답 없음(r=false)으로 낸다(Truth.java 의 계약 9).
-// 그 규칙이 다 막았다면 jar 를 더 줘도 이미 낸 답은 그대로이고, 답 없던 자리에만 답이 생긴다. 달라진 답이 있으면 그 자리를 적는다.
+// Compares two truths of the same repository: one made with fewer library jars and one made with more.
+// Usage: node measure/truth-java/agree.mjs <prefix with fewer> <prefix with more>
+// The truth tool gives no answer (r=false) where an unknown type could change the answer (contract 9 in Truth.java).
+// If that rule blocked everything, giving more jars keeps every answer already given, and answers appear only where there were none. Any changed answer is written out with its place.
 import fs from 'node:fs';
 
 const [less, more] = process.argv.slice(2);
@@ -30,7 +30,7 @@ for (const [kind, label, key] of [
         } else count.none++;
     }
     for (const at of b.keys()) if (!a.has(at)) count.missing++;
-    // import 는 대상이 열쇠에 들어 있다. 답이 생기며 대상이 정해진 줄은 짝이 없는 줄로 센다.
+    // For imports the target is part of the key. A line whose target was decided as an answer appeared counts as a line without a pair.
     console.error(`${label}: 둘 다 답이 있고 같음 ${count.same}, 둘 다 답이 있는데 다름 ${count.changed}, 답이 생김 ${count.gained}(저장소 안 ${count.inside}), 답이 사라짐 ${count.lost}, 둘 다 답 없음 ${count.none}, 한쪽에만 있는 줄 ${count.missing}`);
     if (count.changed || (kind === 'truth' && count.missing)) failed = true;
 }

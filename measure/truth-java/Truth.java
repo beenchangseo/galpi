@@ -1,73 +1,73 @@
-// 정답 쪽(Java): javac 가 호출마다 부르는 이름을 어느 선언으로 풀었는지, import 마다 어느 파일이나 폴더로 풀었는지 낸다
-// (docs/design.md 2절 "호출 연결의 측정", 3절 "측정").
-// 사용: java Truth <저장소 폴더> <결과 앞머리> [클래스 경로]     measure/truth-java.sh 가 컨테이너 안에서 돌린다.
+// Truth side (Java): for each call, which declaration javac resolved the called name to, and for each import,
+// which file or folder javac resolved it to.
+// Usage: java Truth <repository folder> <output prefix> [class path]     measure/truth-java.sh runs it inside a container.
 //
-//	<앞머리>.truth.jsonl    호출하는 곳마다 한 줄. truth-go 와 같은 꼴이라 calls-compare.mjs 가 그대로 읽는다.
-//	    파일(f), 줄(l), 이름(n), 이름만으로 불렀는지(x), 언제나 0(j), 답이 있는지(r), 저장소 밖 선언이 있는지(o), 선언들(d).
-//	    선언은 [파일, 이름, 줄, 종류, 정의인가, 선언의 첫 줄, 끝 줄, 언제나 0] 이고 저장소 안의 것만 적는다.
-//	<앞머리>.imports.jsonl  import 선언마다 한 줄. measure/imports-compare.mjs 가 읽는 정답의 꼴이다.
-//	    소스 뿌리(project), 파일(file), 적힌 이름(spec, static 이면 앞에 "static "), 대상(target), javac 가 그 타입이나 패키지를 찾았는지(r).
-//	    대상은 이름이 타입을 가리키면 그 타입을 적은 파일이다(import a.b.C, import static a.B.m, import static a.B.*, import a.B.*).
-//	    패키지를 가리키면(import a.b.*) 그 패키지의 읽은 파일이 있는 폴더다. 폴더가 여럿이면 폴더마다 한 줄이다. 저장소 밖이면 null 이다.
-//	<앞머리>.files.jsonl    디스크의 .java 파일마다 한 줄: 소스 뿌리(project, 정하지 못했으면 null), 파일(file), javac 가 읽지 않은 까닭(why, 읽었으면 "").
-//	표준 오류: 요약, 읽지 않은 파일의 까닭별 수, 답이 없는 자리의 까닭별 수와 몰랐던 타입을 들여온 패키지별 수.
+//	<prefix>.truth.jsonl    One line per call site. Same form as truth-go, so calls-compare.mjs reads it as is.
+//	        file (f), line (l), name (n), whether called bare (x), always 0 (j), whether there is an answer (r), whether there is a declaration outside the repository (o), declarations (d).
+//	        A declaration is [file, name, line, kind, is definition, first line of the declaration, last line, always 0], and only those inside the repository are written.
+//	<prefix>.imports.jsonl  One line per import declaration. The truth form measure/imports-compare.mjs reads.
+//	        source root (project), file (file), written name (spec, prefixed with "static " if static), target (target), whether javac found that type or package (r).
+//	        When the name points to a type, the target is the file declaring that type (import a.b.C, import static a.B.m, import static a.B.*, import a.B.*).
+//	        When it points to a package (import a.b.*), it is the folder holding read files of that package. With several folders there is one line per folder. Outside the repository it is null.
+//	<prefix>.files.jsonl    One line per .java file on disk: source root (project, null if not determined), file (file), why javac did not read it (why, "" if read).
+//	standard error: a summary, counts of unread files per reason, and counts of sites without an answer per reason and per package that brought in the unknown type.
 //
-// 경로는 모두 저장소 폴더 기준이고 저장소 폴더 자체는 "." 이다. 줄은 줄바꿈 문자(\n)만 센다.
+// All paths are relative to the repository folder, and the repository folder itself is ".". Lines count only newline characters (\n).
 //
-// 호출하는 곳을 세는 계약. Java 규칙 파일은 이 계약과 같은 자리를 같은 열쇠로 적어야 한다.
+// The contract for counting call sites. The Java rule file must write the same sites with the same keys as this contract.
 //
-//  1. MethodInvocationTree 하나가 한 자리다. 부르는 식은 이름 하나(f(), x=1)거나 선택 식(a.f(), T.f(), this.f(), super.f(), x=0)이다.
-//     Java 문법에는 그 밖의 꼴이 없다. this(...), super(...) 도 자리이고 이름은 this, super 다.
-//  2. NewClassTree 하나가 한 자리다(new T(...)). 이름은 타입의 마지막 이름이다.
-//     타입을 이름 하나로 적었으면 x=1, a.b.T 로 적었거나 바깥 객체를 거쳤으면(outer.new T()) x=0 이다.
-//     enum 상수(RED("r"))는 new 를 적지 않은 것이라 자리가 아니다. 배열(new T[n])도 자리가 아니다.
-//  3. 열쇠는 파일, 그 이름이 적힌 줄, 그 이름, x 다. 식이 시작한 줄이 아니다.
-//     열쇠가 같은 호출이 한 줄에 여럿이면 한 줄로 합치고 선언을 모두 적는다. 그 가운데 하나라도 답이 없으면 합친 줄도 답이 없다.
-//  4. 선언은 javac 가 오버로드까지 가려 고른 메서드다. 물려받은 메서드는 그것을 적은 조상(클래스, 인터페이스)의 것이다.
-//     인터페이스를 거친 호출은 인터페이스에 적힌 메서드를 적는다. 구현한 메서드로 따라가지 않는다.
-//     함수형 인터페이스 타입의 변수나 필드를 부른 호출(f.apply(x))에도 javac 는 그 인터페이스의 메서드를 준다. 변수나 필드를 적지 않는다.
-//  5. new T(...), this(...), super(...) 는 고른 생성자가 소스에 적혀 있으면 그 생성자를 적는다(이름은 클래스 이름, 종류 Constructor).
-//     적히지 않은 생성자면(기본 생성자, record 의 머리) 그 타입을 적는다(Class, Interface, Enum, Record, Annotation).
-//     이름 없는 클래스(new T(...) { })는 T 의 생성자를, T 가 인터페이스면 T 를 적는다.
-//  6. record 의 머리에만 적힌 접근자(p.x())는 그 구성 요소를 적는다(RecordComponent, 정의가 아니다).
-//     enum 의 values(), valueOf() 처럼 소스에 적힌 자리가 없는 멤버는 선언 없이 r=true, o=false 다.
-//  7. JDK 와 jar 의 선언은 저장소 밖이다(r=true, o=true, 선언 없음).
-//  8. 자리가 아닌 것: 메서드 참조(T::f, T::new), 어노테이션. 람다 몸통과 이름 없는 클래스 안의 호출은 자리다.
-//  9. 답이 없는 자리는 r=false 이고 선언이 없다. 채점기는 이 자리의 확정을 옳고 그름을 가릴 수 없는 것으로 센다(docs/decisions.md D26).
-//     javac 가 답을 냈어도 모르는 타입 때문에 그 답이 달라질 수 있으면 답이 없는 것으로 친다.
-//     - javac 가 이름을 풀지 못했다.
-//     - 이름과 받을 수 있는 인자 수가 같은 후보가 둘 이상인데, 타입을 믿을 수 없는 인자가 있거나 후보 가운데 타입을 모르는 매개변수가 있다.
-//       javac 는 모르는 타입을 무엇과도 맞는 것으로 보고 후보 하나를 오류 없이 고른다.
-//       후보는 물려받은 것까지 세고, 저장소의 클래스는 적힌 선언에서 읽는다. javac 가 타입을 모르는 매개변수의 오버로드를 같은 메서드로 보고 버리기 때문이다.
-//       타입을 믿을 수 없는 식은 타입을 모르는 식, 조상을 모르는 클래스의 식, 답이 없는 호출이 돌려준 값이다.
-//       필드나 배열 요소를 거친 식(a.b, a[0])은 앞의 식을, 타입을 적지 않은 변수(var, 람다 매개변수, 반복 변수)는 값을 준 식이나 람다를 받은 호출을 따라간다.
-//     - 받는 쪽(a.f() 의 a)의 타입을 믿을 수 없다.
-//     - 메서드를 찾은 클래스의 조상 가운데 javac 가 찾지 못한 타입이 있다. 그 조상이 더 맞는 오버로드를 가질 수 있다.
-//       이름만으로 부른 호출은 그 메서드를 가진 클래스에 이를 때까지 거친 바깥 클래스들도 본다.
-//     - static import 로 들어온 메서드인데 같은 이름을 들여올 수 있는 static import 를 javac 가 찾지 못했다.
-//     - 그 파일에 javac 가 찾지 못한 import a.b.C 가 있는데 C 라는 이름이 다른 클래스로 이어졌다. javac 는 이때 같은 패키지의 C 를 오류 없이 고른다.
-//       ponytail: 그런 파일은 자리 전부를 답이 없는 것으로 친다. 아까우면 C 를 거친 자리만 가린다.
-//     - 선언이 든 클래스가 저장소에 여럿이고 호출한 파일의 소스 뿌리에 그것이 하나만 있지 않다.
-//     - javac 가 저장소 밖(JDK, jar)에서 찾은 클래스를 저장소도 적고 있다(JDK 를 흉내 낸 파일, 읽지 않은 파일).
+//   1. One MethodInvocationTree is one site. The calling expression is one name (f(), x=1) or a selector (a.f(), T.f(), this.f(), super.f(), x=0).
+//         Java's grammar has no other form. this(...) and super(...) are sites too, named this and super.
+//   2. One NewClassTree is one site (new T(...)). The name is the type's last name.
+//         x=1 when the type is written as one name; x=0 when written as a.b.T or through an outer object (outer.new T()).
+//         An enum constant (RED("r")) has no written new, so it is not a site. Neither is an array (new T[n]).
+//   3. The key is the file, the line the name is written on, the name, and x. Not the line the expression starts on.
+//         Several calls with the same key on one line are merged into one line that lists every declaration. If any of them has no answer, the merged line has none either.
+//   4. The declaration is the method javac chose, overloads included. An inherited method belongs to the ancestor (class, interface) that declares it.
+//         A call through an interface writes the method declared in the interface. It is not followed to the implementing method.
+//         For a call to a variable or field of a functional interface type (f.apply(x)), javac gives that interface's method too. The variable or field is not written.
+//   5. For new T(...), this(...) and super(...), the chosen constructor is written when it is written in the source (named as the class, kind Constructor).
+//         For a constructor not written (a default constructor, a record header), the type is written (Class, Interface, Enum, Record, Annotation).
+//         An anonymous class (new T(...) { }) writes T's constructor, or T when T is an interface.
+//   6. An accessor written only in a record header (p.x()) writes that component (RecordComponent, not a definition).
+//         Members with no written place in the source, such as an enum's values() and valueOf(), have r=true, o=false with no declaration.
+//   7. Declarations in the JDK and jars are outside the repository (r=true, o=true, no declaration).
+//   8. Not sites: method references (T::f, T::new) and annotations. Calls in lambda bodies and anonymous classes are sites.
+//   9. A site without an answer has r=false and no declaration. The scorer counts a confirmed link at such a site as one that cannot be judged right or wrong.
+//         Even when javac gave an answer, it counts as no answer when an unknown type could change that answer.
+//         - javac could not resolve the name.
+//         - Two or more candidates match the name and the argument count, and some argument has a type that cannot be trusted or some candidate has a parameter of unknown type.
+//             javac treats an unknown type as matching anything and picks one candidate without an error.
+//             Inherited candidates count too, and repository classes are read from their written declarations, because javac treats overloads with parameters of unknown type as the same method and drops one.
+//             Expressions whose type cannot be trusted are expressions of unknown type, expressions of a class with unknown ancestors, and values returned by calls without an answer.
+//             An expression through a field or array element (a.b, a[0]) follows the expression before it, and a variable without a written type (var, lambda parameter, loop variable) follows the expression that gave its value or the call that took the lambda.
+//         - The type of the receiving side (a in a.f()) cannot be trusted.
+//         - Among the ancestors of the class where the method was found is a type javac did not find. That ancestor could have a better overload.
+//             For a bare call, the outer classes passed on the way to the class holding the method are checked too.
+//         - The method came in through a static import, and javac did not find a static import that could bring in the same name.
+//         - The file has an import a.b.C javac did not find, and the name C linked to another class. javac then picks C of the same package without an error.
+//             ponytail: every site of such a file counts as having no answer. If that costs too much, exclude only the sites going through C.
+//         - The class holding the declaration exists several times in the repository, and the calling file's source root does not have exactly one of them.
+//         - The repository also declares a class javac found outside the repository (JDK, jar) (files imitating the JDK, unread files).
 //
-// 정의인가(d[4]): 메서드, 생성자, 타입이 정의다. record 의 구성 요소는 아니다.
-// 선언의 첫 줄은 어노테이션과 꾸밈말(public, static)이 시작한 줄이고 문서 주석은 넣지 않는다. 끝 줄은 닫는 중괄호나 세미콜론의 줄이다.
+// Is a definition (d[4]): methods, constructors and types are definitions. Record components are not.
+// The first line of a declaration is where annotations and modifiers (public, static) start, without the doc comment. The last line is the line of the closing brace or semicolon.
 //
-// javac 가 읽는 파일. 빌드 도구를 돌리지 않으므로 저장소의 .java 파일을 한 번에 모두 준다. 점으로 시작하는 폴더의 파일도 준다.
-//   - 소스 뿌리는 파일마다 package 선언으로 찾는다: package x.y 인 …/x/y/Z.java 의 뿌리는 … 이다. package 선언이 없으면 그 폴더가 뿌리다.
-//     폴더가 package 와 맞지 않는 파일은 읽지 않는다(package does not match path). 시험 자료나 틀 파일이 그렇다.
-//   - module-info.java 는 읽지 않는다. 하나라도 주면 javac 가 모든 파일을 그 모듈로 보고, 모듈이 내보이지 않은 JDK 패키지를 못 찾는다.
-//   - package-info.java 는 다른 파일처럼 읽는다. import 만 낸다.
-//   - 시험 코드(src/test)와 저장소에 넣어 둔 생성 코드도 다른 파일처럼 읽는다. main 과 test 를 가르지 않는다.
-//   - 문법 오류가 있는 파일(JDK 21 뒤의 문법 포함)은 읽지 않는다(syntax error).
-//   - 맨 바깥 타입의 이름이 같은 파일이 여럿이면 경로 순으로 첫 파일만 읽는다(duplicate class).
-//     ponytail: 뿌리마다 제 사본을 먼저 보게 하지 않는다. 같은 클래스를 두 벌 가진 저장소(guava 의 android)는 절반을 읽지 못한다. 필요하면 뿌리별로 javac 를 따로 돌린다.
-//   - JDK 모듈의 패키지를 적은 파일은 javac 가 받지 않는다(jdk package).
-//   - 읽은 파일은 javac 작업 하나로 타입 검사한다. 나눠 돌리지 않는다. 가장 큰 시험 저장소(3,683 파일)가 메모리 1GB 안에서 끝난다(힙 한도 1,100MB).
-// 클래스 경로(: 로 이은 jar 와 폴더)를 주면 javac 가 거기서 라이브러리의 클래스를 읽는다. 자료로만 읽는다(-proc:none 이라 jar 의 어노테이션 처리기도 돌지 않는다).
-// 저장소의 코드는 읽기만 한다. 클래스 파일은 만들지 않는다(JavacTask.analyze 까지만 한다).
+// Files javac reads. No build tool runs, so every .java file in the repository is given at once, including files in folders starting with a dot.
+//     - The source root is found per file from its package declaration: the root of …/x/y/Z.java with package x.y is …. Without a package declaration, its folder is the root.
+//         Files whose folder does not match the package are not read (package does not match path). Test data and template files are like that.
+//     - module-info.java is not read. Given even one, javac treats every file as that module and cannot find JDK packages the module does not export.
+//     - package-info.java is read like any other file. It yields only imports.
+//     - Test code (src/test) and generated code checked into the repository are read like any other file. main and test are not told apart.
+//     - Files with syntax errors (including syntax newer than JDK 21) are not read (syntax error).
+//     - When several files have a top-level type of the same name, only the first by path is read (duplicate class).
+//         ponytail: each root is not made to see its own copy first. A repository with two copies of the same classes (guava's android) loses half of them. If needed, run javac per root.
+//     - javac does not accept files declaring a JDK module's package (jdk package).
+//     - Read files are type-checked in one javac task, not split. The largest test repository (3,683 files) finishes within 1 GB of memory (heap limit 1,100 MB).
+// Given a class path (jars and folders joined with :), javac reads library classes from it. They are read only as data (-proc:none, so annotation processors in the jars do not run either).
+// Repository code is only read. No class files are made (it goes only as far as JavacTask.analyze).
 //
-// 모르는 타입이 javac 의 답을 바꾸는 길 가운데 막지 못한 것이 있을 수 있다. jar 없이 낸 정답과 jar 를 주고 낸 정답을 맞춰 보면 드러난다.
+// Some ways an unknown type changes javac's answer may remain unblocked. Comparing the truth made without jars with the truth made with jars shows them.
 import com.sun.source.tree.AnnotatedTypeTree;
 import com.sun.source.tree.ArrayAccessTree;
 import com.sun.source.tree.ArrayTypeTree;
@@ -140,31 +140,31 @@ import javax.tools.StandardLocation;
 import javax.tools.ToolProvider;
 
 public final class Truth {
-    // [파일, 이름, 줄, 종류, 정의인가, 선언의 첫 줄, 끝 줄]
+    // [file, name, line, kind, is definition, first line of the declaration, last line]
     record Decl(String file, String name, int line, String kind, boolean defines, int first, int last) {}
 
-    // 호출 식 하나의 답.
+    // The answer for one call expression.
     sealed interface Answer {}
 
     record Declared(Decl decl) implements Answer {}
 
-    // 저장소 밖의 선언, 소스에 적힌 자리가 없는 멤버.
+    // A declaration outside the repository, or a member with no written place in the source.
     enum Elsewhere implements Answer { OUTSIDE, UNWRITTEN }
 
-    // 답이 없다: 까닭과, 몰랐던 타입을 들여온 패키지(따라가지 못했으면 null).
+    // No answer: the reason, and the package that brought in the unknown type (null if it could not be traced).
     record None(String why, String lost) implements Answer {}
 
     record Key(String file, int line, String name, int lexical) {}
 
     record Link(String project, String file, String spec, String target, boolean resolved) {}
 
-    // 호출 식 하나와, 이름만으로 불렀는지.
+    // One call expression, and whether it was called bare.
     record Call(TreePath path, boolean lexical) {}
 
-    // 오버로드 후보 하나: 매개변수 수, 마지막 매개변수가 배열인지(가변 인자일 수 있다), 타입을 모르는 매개변수가 있으면 그것을 들여온 패키지("" 는 따라가지 못함).
+    // One overload candidate: parameter count, whether the last parameter is an array (it may be varargs), and the package that brought in a parameter of unknown type if any ("" means it could not be traced).
     record Candidate(int parameters, boolean spread, String lost) {}
 
-    // 디스크의 .java 파일 하나.
+    // One .java file on disk.
     static final class Source {
         final Path path;
         final String file;
@@ -184,19 +184,19 @@ public final class Truth {
         }
     }
 
-    // javac 가 읽은 파일 하나와, 줄 번호와 import 를 찾을 때 쓰는 것.
+    // One file javac read, and what is used to find line numbers and imports.
     final class Unit {
         final CompilationUnitTree tree;
         final Source source;
         final CharSequence text;
         final int[] breaks;
-        final Set<String> statics = new HashSet<>();     // 이름을 적어 들여온 static 멤버
-        final Set<String> lostStatics = new HashSet<>(); // 그 가운데 javac 가 타입을 찾지 못한 것
-        final List<String> lostStars = new ArrayList<>(); // 찾지 못한 import a.b.*, import static a.B.* 의 앞 이름
-        final List<String> lostStaticStars = new ArrayList<>(); // 그 가운데 static 인 것. 메서드는 여기서만 들어온다
-        final Map<String, String> lostNames = new HashMap<>(); // 찾지 못한 import a.b.C, import static a.B.m 의 끝 이름 → 앞 이름
-        String shadowed; // 그 끝 이름을 javac 가 다른 클래스로 이었으면 그 import 의 앞 이름
-        final Set<TypeElement> staticFrom = new LinkedHashSet<>(); // javac 가 찾은 static import 의 타입
+        final Set<String> statics = new HashSet<>();     // static members imported by name
+        final Set<String> lostStatics = new HashSet<>(); // those of them whose type javac did not find
+        final List<String> lostStars = new ArrayList<>(); // leading names of import a.b.*, import static a.B.* that were not found
+        final List<String> lostStaticStars = new ArrayList<>(); // those of them that are static. Methods come in only through these
+        final Map<String, String> lostNames = new HashMap<>(); // last name → leading name of import a.b.C, import static a.B.m that were not found
+        String shadowed; // the leading name of that import, if javac linked that last name to another class
+        final Set<TypeElement> staticFrom = new LinkedHashSet<>(); // types of static imports javac found
 
         Unit(CompilationUnitTree tree, Source source) throws IOException {
             this.tree = tree;
@@ -229,21 +229,21 @@ public final class Truth {
     final List<Source> sources = new ArrayList<>();
     final Map<URI, Source> byUri = new HashMap<>();
     final Map<String, Source> byFile = new HashMap<>();
-    final Set<String> repoTypes = new HashSet<>();                    // 저장소의 파일이 적은 맨 바깥 타입(읽지 않은 파일의 것도)
-    final Map<String, Set<String>> packageFolders = new HashMap<>();  // 패키지 → 읽은 파일이 있는 폴더
-    final Map<String, List<String>> rivals = new HashMap<>();         // 같은 클래스를 적은 파일이 또 있는 파일 → 그 파일들의 소스 뿌리
+    final Set<String> repoTypes = new HashSet<>();                    // top-level types the repository's files declare (including those of unread files)
+    final Map<String, Set<String>> packageFolders = new HashMap<>();  // package → folders holding read files
+    final Map<String, List<String>> rivals = new HashMap<>();         // file whose class another file also declares → source roots of those files
     final Map<CompilationUnitTree, Unit> units = new LinkedHashMap<>();
     final Map<Element, Answer> declared = new HashMap<>();
     final Map<Tree, Answer> answers = new HashMap<>();
     final Map<TypeElement, Map<String, List<Candidate>>> candidates = new HashMap<>();
-    final List<TreePath> untyped = new ArrayList<>(); // 타입을 적지 않은 변수의 선언
+    final List<TreePath> untyped = new ArrayList<>(); // declarations of variables without a written type
     final Map<Element, TreePath> inferred = new HashMap<>();
     final Map<TypeElement, Optional<String>> ancestors = new HashMap<>();
     final Map<Key, List<Answer>> sites = new HashMap<>();
     final Set<Link> links = new TreeSet<>(Comparator.comparing(Link::file).thenComparing(Link::spec)
         .thenComparing(Link::target, Comparator.nullsFirst(Comparator.naturalOrder())));
     final Set<URI> refused = new HashSet<>();
-    final Map<Element, String> stopped = new LinkedHashMap<>(); // javac 가 검사하다 멈춘 클래스 → 멈춘 자리
+    final Map<Element, String> stopped = new LinkedHashMap<>(); // class javac stopped at while checking → where it stopped
     Element analyzing;
     int errors;
     int expressions;
@@ -262,7 +262,7 @@ public final class Truth {
     }
 
     void walk() throws IOException {
-        // 점으로 시작하는 폴더도 본다. 링크된 파일은 가리킨 것을 보고, 링크된 폴더에는 들어가지 않는다.
+        // Folders starting with a dot are looked at too. A linked file is seen as its target, and linked folders are not entered.
         try (Stream<Path> found = Files.walk(root)) {
             found.filter(file -> file.getFileName().toString().endsWith(".java") && Files.isRegularFile(file)).forEach(file -> {
                 Source source = new Source(file, rel(file));
@@ -280,7 +280,7 @@ public final class Truth {
         return found;
     }
 
-    // 파일마다 package 와 맨 바깥 타입을 읽어 소스 뿌리와 읽지 않을 까닭을 정한다. 타입 검사는 하지 않는다.
+    // Read each file's package and top-level types to decide its source root and any reason not to read it. No type checking.
     void scan(JavaCompiler javac, StandardJavaFileManager files) throws IOException {
         Set<URI> broken = new HashSet<>();
         DiagnosticListener<JavaFileObject> listener = found -> {
@@ -319,7 +319,7 @@ public final class Truth {
         }
     }
 
-    // 읽을 파일을 javac 작업 하나로 타입 검사하고 파일마다 import 와 호출하는 곳을 적는다.
+    // Type-check the files to read in one javac task and write each file's imports and call sites.
     void attribute(JavaCompiler javac, StandardJavaFileManager files) throws IOException {
         DiagnosticListener<JavaFileObject> listener = found -> {
             if (found.getKind() != Diagnostic.Kind.ERROR) return;
@@ -338,8 +338,8 @@ public final class Truth {
                 if (event.getKind() == TaskEvent.Kind.ANALYZE) analyzing = event.getTypeElement();
             }
         });
-        // 호출 식은 타입 검사 전에 모은다. javac 가 검사하며 끼워 넣는 것(기본 생성자의 super())을 세지 않고,
-        // 검사하며 고쳐 쓰는 것(outer.new T() { } 의 outer)을 고치기 전의 꼴로 읽으려는 것이다.
+        // Call expressions are collected before type checking, so that what javac inserts while checking (super() of a default constructor) is not counted,
+        // and what it rewrites while checking (outer in outer.new T() { }) is read in its form before the rewrite.
         Map<Unit, List<Call>> calls = new LinkedHashMap<>();
         for (CompilationUnitTree tree : task.parse()) {
             Unit unit = new Unit(tree, byUri.get(tree.getSourceFile().toUri()));
@@ -358,7 +358,7 @@ public final class Truth {
                     return super.visitNewClass(created, none);
                 }
 
-                // 타입을 적지 않은 변수(var, 람다 매개변수)는 검사 전에만 가려낼 수 있다. 검사하면 javac 가 타입을 채워 넣는다.
+                // Variables without a written type (var, lambda parameters) can be picked out only before checking. Checking makes javac fill in the type.
                 @Override
                 public Void visitVariable(VariableTree variable, Void none) {
                     if (variable.getType() == null) untyped.add(getCurrentPath());
@@ -367,7 +367,7 @@ public final class Truth {
             }.scan(tree, null);
             calls.put(unit, found);
         }
-        // javac 21 은 오류가 있는 코드에서 멈추기도 한다(AssertionError). 멈춘 클래스를 건너뛰고 남은 클래스를 이어서 검사한다.
+        // javac 21 sometimes stops on code with errors (AssertionError). The stopped class is skipped and the remaining classes are checked on.
         for (int left = read.size(); ; left--) {
             try {
                 task.analyze();
@@ -391,7 +391,7 @@ public final class Truth {
         for (Unit unit : calls.keySet()) {
             for (ImportTree imported : unit.tree.getImports()) imports(unit, imported);
             if (unit.lostNames.isEmpty()) continue;
-            // 찾지 못한 import 의 이름을 javac 는 같은 패키지나 import a.b.* 의 같은 이름 클래스로 잇는다. 그런 파일의 답은 믿을 수 없다.
+            // javac links the name of an import it did not find to a same-named class of the same package or of import a.b.*. Answers of such files cannot be trusted.
             new TreePathScanner<Void, Void>() {
                 @Override
                 public Void visitIdentifier(IdentifierTree named, Void none) {
@@ -430,7 +430,7 @@ public final class Truth {
         return at instanceof TypeElement type ? type : null;
     }
 
-    // import 하나: 적힌 이름이 가리키는 타입의 파일이나 패키지의 폴더.
+    // One import: the file of the type the written name points to, or the folder of the package.
     void imports(Unit unit, ImportTree imported) {
         MemberSelectTree name = (MemberSelectTree) imported.getQualifiedIdentifier();
         boolean star = name.getIdentifier().contentEquals("*");
@@ -438,7 +438,7 @@ public final class Truth {
         Element found = element(star || imported.isStatic() ? new TreePath(whole, name.getExpression()) : whole);
         String spec = (imported.isStatic() ? "static " : "") + name;
         List<String> targets = new ArrayList<>();
-        // seen 은 javac 가 찾았는지, resolved 는 찾은 것을 답으로 믿을 수 있는지다(judge).
+        // seen is whether javac found it, and resolved is whether what it found can be trusted as the answer (judge).
         boolean seen = false;
         boolean resolved = false;
         if (found instanceof PackageElement named) {
@@ -459,12 +459,12 @@ public final class Truth {
         for (String target : targets) links.add(new Link(unit.source.project, unit.source.file, spec, target, resolved));
     }
 
-    // 호출 식 하나를 열쇠와 답으로 적는다.
+    // Write one call expression as a key and an answer.
     void site(Unit unit, TreePath path, boolean lexical) {
         Tree name;
         Answer answer;
         if (path.getLeaf() instanceof NewClassTree created) {
-            // enum 상수는 파서가 new 식으로 바꿔 둔 것이다.
+            // An enum constant is one the parser turned into a new expression.
             if (path.getParentPath().getLeaf() instanceof VariableTree holder && holder.getInitializer() == created) {
                 Element constant = element(path.getParentPath());
                 if (constant != null && constant.getKind() == ElementKind.ENUM_CONSTANT) return;
@@ -477,12 +477,12 @@ public final class Truth {
         if (unit.shadowed != null) answer = new None("찾지 못한 import 의 이름이 다른 클래스로 이어짐", unit.shadowed);
         expressions++;
         String text = name instanceof MemberSelectTree select ? select.getIdentifier().toString() : ((IdentifierTree) name).getName().toString();
-        // 선택 식은 마지막 이름에서 끝난다. 이름 하나는 그 자리에서 시작한다.
+        // A selector ends at its last name. One name starts on its own line.
         long at = name instanceof MemberSelectTree ? positions.getEndPosition(unit.tree, name) - text.length() : positions.getStartPosition(unit.tree, name);
         sites.computeIfAbsent(new Key(unit.source.file, unit.line(at), text, lexical ? 1 : 0), key -> new ArrayList<>()).add(answer);
     }
 
-    // 호출 식 하나의 답. 받는 쪽이나 인자가 호출이면 그 답을 다시 묻게 되므로 적어 둔다.
+    // The answer for one call expression. When the receiver or an argument is a call, its answer is asked again, so it is cached.
     Answer answer(Unit unit, TreePath path) {
         Answer seen = answers.get(path.getLeaf());
         if (seen != null) return seen;
@@ -492,7 +492,7 @@ public final class Truth {
         return answer;
     }
 
-    // 타입 인자, 어노테이션을 벗긴 타입 이름.
+    // A type name with type arguments and annotations stripped.
     static Tree bare(Tree type) {
         while (true) {
             if (type instanceof ParameterizedTypeTree applied) type = applied.getType();
@@ -516,7 +516,7 @@ public final class Truth {
         TreePath named = barePath(new TreePath(path, created.getIdentifier()));
         Element found = element(path);
         if (created.getClassBody() != null) {
-            // 이름 없는 클래스의 생성자는 javac 가 지어 넣은 것이다. 그 첫 문장 super(...) 가 T 의 생성자를 부른다.
+            // An anonymous class's constructor is one javac generated. Its first statement super(...) calls T's constructor.
             found = null;
             TreePath body = new TreePath(path, created.getClassBody());
             for (Tree member : created.getClassBody().getMembers()) {
@@ -536,14 +536,14 @@ public final class Truth {
         return created(unit, path, chosen, created.getArguments());
     }
 
-    // new T(...), this(...), super(...) 가 고른 생성자.
+    // The constructor new T(...), this(...) or super(...) chose.
     Answer created(Unit unit, TreePath path, ExecutableElement chosen, List<? extends ExpressionTree> arguments) {
         TypeElement owner = (TypeElement) chosen.getEnclosingElement();
         String lost = vague(unit, path, arguments, candidates(owner).getOrDefault("<init>", List.of()));
         return lost != null ? new None("오버로드를 가릴 수 없음", lost) : judge(unit, chosen);
     }
 
-    // javac 가 풀지 못한 호출. 검사하다 멈춘 클래스 안이면 그렇게 적는다.
+    // A call javac could not resolve. If it is inside a class where checking stopped, that is written.
     None unsolved(Unit unit, TreePath path) {
         for (TreePath at = path; at != null; at = at.getParentPath()) {
             if (at.getLeaf() instanceof ClassTree && stopped.containsKey(element(at))) return new None("javac 가 멈춘 클래스 안", null);
@@ -567,7 +567,7 @@ public final class Truth {
             if (lost != null) return lost;
             searched = holder(path, owner);
         }
-        // static import 로 들어온 이름은 그 파일이 static import 한 타입 모두가 후보를 낸다.
+        // For a name that came in through a static import, every type the file statically imports offers candidates.
         Set<TypeElement> from = new LinkedHashSet<>(searched == null && call.getMethodSelect() instanceof IdentifierTree ? unit.staticFrom : List.of());
         from.add(searched == null ? owner : searched);
         List<Candidate> named = new ArrayList<>();
@@ -579,7 +579,7 @@ public final class Truth {
         return lost != null ? new None("오버로드를 가릴 수 없음", lost) : judge(unit, chosen);
     }
 
-    // 이름 하나로 적은 멤버(메서드, 필드)를 가진 클래스: 안쪽 클래스부터 그 멤버를 물려받았거나 적은 첫 클래스다. 없으면 static import 로 들어온 것이다.
+    // The class holding a member (method, field) written as one name: the first class, from the innermost out, that inherits or declares that member. If none, it came in through a static import.
     TypeElement holder(TreePath path, TypeElement owner) {
         for (TreePath at = path; at != null; at = at.getParentPath()) {
             if (at.getLeaf() instanceof ClassTree && element(at) instanceof TypeElement enclosing
@@ -588,9 +588,9 @@ public final class Truth {
         return null;
     }
 
-    // 이름 하나로 적은 멤버를 javac 가 찾은 길을 믿을 수 없으면 그 까닭을 낸다. 믿을 수 있으면 null 이다.
-    // 그 멤버를 가진 클래스에 이르기까지 거친 클래스 가운데 조상을 모르는 것이 있으면 그 조상이 같은 이름의 멤버를 가질 수 있다.
-    // static import 로 들어왔는데 같은 이름을 들여올 수 있는 static import 를 찾지 못했어도 그렇다.
+    // If the path javac took to find a member written as one name cannot be trusted, returns the reason. Returns null if it can.
+    // If any class passed on the way to the class holding that member has unknown ancestors, those ancestors could have a member of the same name.
+    // The same holds when it came in through a static import and no static import that could bring in the same name was found.
     None reach(Unit unit, TreePath path, TypeElement owner, String name) {
         TypeElement holder = holder(path, owner);
         for (TreePath at = path; at != null; at = at.getParentPath()) {
@@ -603,8 +603,8 @@ public final class Truth {
         return certain ? null : new None("static import 를 모름", String.join("|", unit.lostStaticStars));
     }
 
-    // 이름과 인자 수가 맞는 후보가 둘 이상일 때, 타입을 믿을 수 없는 인자나 타입을 모르는 매개변수가 있으면 javac 의 선택을 믿을 수 없다.
-    // javac 는 모르는 타입을 무엇과도 맞는 것으로 본다. 그때 몰랐던 타입을 들여온 패키지("" 는 따라가지 못함)를 내고, 믿을 수 있으면 null 을 낸다.
+    // When two or more candidates match the name and argument count, javac's choice cannot be trusted if an argument's type cannot be trusted or a parameter's type is unknown.
+    // javac treats an unknown type as matching anything. Then returns the package that brought in the unknown type ("" means it could not be traced), or null if it can be trusted.
     String vague(Unit unit, TreePath path, List<? extends ExpressionTree> arguments, List<Candidate> candidates) {
         List<Candidate> fitting = candidates.stream()
             .filter(candidate -> candidate.spread() ? arguments.size() >= candidate.parameters() - 1 : arguments.size() == candidate.parameters()).toList();
@@ -616,9 +616,9 @@ public final class Truth {
         return fitting.stream().map(Candidate::lost).filter(lost -> lost != null).findFirst().orElse(null);
     }
 
-    // 타입이 가진 메서드와 생성자(<init>)를 이름별로 낸다. 물려받은 메서드까지 넣고, 매개변수를 적은 글자가 같은 것은 가장 아래 클래스의 것만 둔다.
-    // 소스의 클래스는 Element 가 아니라 적힌 선언(MethodTree)에서 읽는다. javac 는 타입을 모르는 매개변수를 가진 메서드와
-    // 인자 수가 같은 다른 오버로드를 같은 메서드로 보고 하나를 버린다(Element 에도 getAllMembers 에도 나오지 않는다).
+    // Returns a type's methods and constructors (<init>) by name. Inherited methods are included, and among those with the same written parameters only the lowest class's is kept.
+    // Source classes are read from their written declarations (MethodTree), not from Element. javac treats a method with a parameter of unknown type
+    // and another overload with the same argument count as the same method and drops one (it appears neither in Element nor in getAllMembers).
     Map<String, List<Candidate>> candidates(TypeElement type) {
         Map<String, List<Candidate>> seen = candidates.get(type);
         if (seen != null) return seen;
@@ -660,7 +660,7 @@ public final class Truth {
         return found;
     }
 
-    // 식의 타입이 라이브러리를 알면 달라질 수 있으면 그 까닭이 된 패키지("" 는 따라가지 못함)를, 믿을 수 있으면 null 을 낸다.
+    // If the expression's type could change once the libraries are known, returns the package behind it ("" means it could not be traced); returns null if it can be trusted.
     String doubt(Unit unit, TreePath path) {
         if (path.getLeaf() instanceof ParenthesizedTree wrapped) return doubt(unit, new TreePath(path, wrapped.getExpression()));
         TypeMirror found = type(path);
@@ -669,21 +669,21 @@ public final class Truth {
             return lost == null ? "" : lost;
         }
         if (classOf(found) != null && ancestor(classOf(found)) != null) return ancestor(classOf(found));
-        // 이름 하나로 적은 필드도 메서드처럼 조상이나 static import 를 몰라 다른 것으로 이어졌을 수 있다.
+        // A field written as one name, like a method, may have linked elsewhere because of unknown ancestors or static imports.
         if (path.getLeaf() instanceof IdentifierTree named && element(path) instanceof VariableElement field && field.getKind().isField()
             && field.getEnclosingElement() instanceof TypeElement owner && reach(unit, path, owner, named.getName().toString()) instanceof None lost) {
             return lost.lost() == null ? "" : lost.lost();
         }
-        // 고른 메서드를 믿을 수 없으면 그것이 돌려주는 타입도 믿을 수 없다.
+        // If the chosen method cannot be trusted, neither can the type it returns.
         if (path.getLeaf() instanceof MethodInvocationTree && answer(unit, path) instanceof None none) return none.lost() == null ? "" : none.lost();
-        // 필드나 배열 요소를 거친 식(a.b, a[0])은 그 앞의 식을 믿을 수 있어야 한다. 타입이나 패키지 이름을 거친 것(T.b)은 식이 아니다.
+        // An expression through a field or array element (a.b, a[0]) needs a trustworthy expression before it. Going through a type or package name (T.b) is not an expression.
         if (path.getLeaf() instanceof MemberSelectTree through) {
             TreePath before = new TreePath(path, through.getExpression());
             return element(before) instanceof TypeElement || element(before) instanceof PackageElement ? null : doubt(unit, before);
         }
         if (path.getLeaf() instanceof ArrayAccessTree indexed) return doubt(unit, new TreePath(path, indexed.getExpression()));
-        // 타입을 적지 않은 변수의 타입은 담은 값, 도는 대상, 람다를 받은 호출에서 온다.
-        // ponytail: 람다는 호출의 인자로 바로 적힌 것만 본다. 조건식이나 return 을 거친 람다의 매개변수는 믿는다.
+        // The type of a variable without a written type comes from the value held, the thing iterated over, or the call that took the lambda.
+        // ponytail: only lambdas written directly as call arguments are considered. Parameters of lambdas through a conditional or return are trusted.
         if (!(path.getLeaf() instanceof IdentifierTree) || !(inferred.get(element(path)) instanceof TreePath written)) return null;
         TreePath user = written.getParentPath();
         if (((VariableTree) written.getLeaf()).getInitializer() instanceof ExpressionTree value) return doubt(unit, new TreePath(written, value));
@@ -704,7 +704,7 @@ public final class Truth {
         return type instanceof DeclaredType applied && applied.getTypeArguments().stream().anyMatch(argument -> argument.getKind() == TypeKind.ERROR);
     }
 
-    // 클래스의 조상 가운데 javac 가 찾지 못한 타입이 있으면 그 타입을 들여온 패키지("" 는 따라가지 못함), 없으면 null.
+    // The package that brought in a type javac did not find among a class's ancestors ("" means it could not be traced), or null if there is none.
     String ancestor(TypeElement type) {
         Optional<String> seen = ancestors.get(type);
         if (seen != null) return seen.orElse(null);
@@ -732,7 +732,7 @@ public final class Truth {
         return dot < 0 ? null : name.substring(0, dot);
     }
 
-    // 그 파일에서 이름 name 을 들여온 패키지: 이름을 적은 import, 패키지까지 적은 이름, 찾지 못한 import a.b.*, 제 패키지 순이다.
+    // The package that brought name into that file: an import naming it, a package-qualified name, an import a.b.* that was not found, then its own package, in that order.
     String imported(Unit unit, String name) {
         String first = name.contains(".") ? name.substring(0, name.indexOf('.')) : name;
         for (ImportTree imported : unit.tree.getImports()) {
@@ -743,7 +743,7 @@ public final class Truth {
         return unit.lostStars.isEmpty() ? unit.source.packageName : String.join("|", unit.lostStars);
     }
 
-    // 답이 없는 식이 어느 타입을 몰라서인지 따라가 그 타입을 들여온 패키지를 낸다. 따라가지 못했으면 null.
+    // Traces which type an expression without an answer did not know, and returns the package that brought that type in. null if it could not be traced.
     String blame(Unit unit, TreePath path, int depth) {
         if (depth > 8 || unit == null) return null;
         Tree leaf = path.getLeaf();
@@ -762,7 +762,7 @@ public final class Truth {
                 searched = classOf(targetType);
             }
             if (element(path) instanceof ExecutableElement chosen) {
-                // 풀린 호출이 모르는 타입을 돌려준다.
+                // A resolved call returns an unknown type.
                 TreePath written = trees.getPath(chosen);
                 if (written == null || !(written.getLeaf() instanceof MethodTree method) || method.getReturnType() == null) return null;
                 return lostType(units.get(written.getCompilationUnit()), new TreePath(written, method.getReturnType()));
@@ -788,7 +788,7 @@ public final class Truth {
         return null;
     }
 
-    // 변수의 타입을 모르면 그 타입이 적힌 자리나 변수에 담은 값을 따라간다.
+    // If a variable's type is unknown, follow where that type is written or the value held in the variable.
     String lostVariable(VariableElement variable, int depth) {
         TreePath written = trees.getPath(variable);
         if (written == null || !(written.getLeaf() instanceof VariableTree holder)) return null;
@@ -796,7 +796,7 @@ public final class Truth {
         Tree type = holder.getType();
         if (type != null && unit != null && positions.getStartPosition(unit.tree, type) >= 0) return lostType(unit, new TreePath(written, type));
         if (holder.getInitializer() != null) return blame(unit, new TreePath(written, holder.getInitializer()), depth + 1);
-        // 타입을 적지 않은 람다 매개변수와 반복 변수는 그 람다를 받은 호출이나 도는 대상에서 온다.
+        // Lambda parameters and loop variables without a written type come from the call that took the lambda or the thing iterated over.
         for (TreePath at = written.getParentPath(); at != null; at = at.getParentPath()) {
             if (at.getLeaf() instanceof MethodInvocationTree || at.getLeaf() instanceof NewClassTree) return blame(unit, at, depth + 1);
             if (at.getLeaf() instanceof EnhancedForLoopTree loop) return blame(unit, new TreePath(at, loop.getExpression()), depth + 1);
@@ -812,7 +812,7 @@ public final class Truth {
         return imported(unit, named.getLeaf().toString());
     }
 
-    // javac 가 고른 것의 선언: 저장소 안의 적힌 자리, 저장소 밖, 적힌 자리가 없는 멤버.
+    // The declaration of what javac chose: a written place in the repository, outside the repository, or a member with no written place.
     Answer declare(Element chosen) {
         Answer seen = declared.get(chosen);
         if (seen != null) return seen;
@@ -822,14 +822,14 @@ public final class Truth {
         if (top == null || trees.getPath(top) == null) {
             answer = Elsewhere.OUTSIDE;
         } else if (chosen.getKind() == ElementKind.CONSTRUCTOR) {
-            // 적히지 않은 생성자는 그 타입을 가리킨다.
+            // A constructor not written points to its type.
             TypeElement owner = (TypeElement) chosen.getEnclosingElement();
             boolean explicit = written != null && elements.getOrigin(chosen) == Elements.Origin.EXPLICIT;
             answer = explicit ? row(written, owner.getSimpleName().toString(), "Constructor", true) : declare(owner);
         } else if (chosen.getKind() == ElementKind.METHOD && written != null) {
             answer = row(written, chosen.getSimpleName().toString(), "Method", true);
         } else if (chosen.getKind() == ElementKind.METHOD) {
-            // record 의 머리에만 적힌 접근자는 같은 이름의 필드가 그 구성 요소의 자리다.
+            // For an accessor written only in a record header, the field of the same name is the place of that component.
             answer = Elsewhere.UNWRITTEN;
             if (elements.recordComponentFor((ExecutableElement) chosen) != null) {
                 for (VariableElement field : ElementFilter.fieldsIn(chosen.getEnclosingElement().getEnclosedElements())) {
@@ -848,7 +848,7 @@ public final class Truth {
         return answer;
     }
 
-    // 선언 한 줄. 이름의 줄은 소스에서 찾는다: 꾸밈말, 타입 매개변수, 반환 타입이 끝난 뒤의 이름이다.
+    // One declaration line. The line of the name is found in the source: the name after modifiers, type parameters and return type.
     Answer row(TreePath written, String name, String kind, boolean defines) {
         Unit unit = units.get(written.getCompilationUnit());
         Tree tree = written.getLeaf();
@@ -867,12 +867,12 @@ public final class Truth {
         }
         long start = from;
         for (Tree part : before) start = Math.max(start, positions.getEndPosition(unit.tree, part));
-        // 타입은 이름 앞에 키워드(class, interface, enum, record)가 하나 있다.
+        // A type has one keyword (class, interface, enum, record) before its name.
         int at = nameAt(unit.text, (int) start, name, tree instanceof ClassTree ? 1 : 0);
         return new Declared(new Decl(unit.source.file, name, unit.line(at), kind, defines, unit.line(from), unit.line(last - 1)));
     }
 
-    // from 부터 주석을 건너뛰며 name 이 적힌 자리를 찾는다. 앞의 식별자 skip 개는 건너뛴다.
+    // Finds where name is written from `from`, skipping comments. The first skip identifiers are skipped.
     static int nameAt(CharSequence text, int from, String name, int skip) {
         for (int at = from; at < text.length(); ) {
             char c = text.charAt(at);
@@ -893,7 +893,7 @@ public final class Truth {
         return from;
     }
 
-    // javac 가 고른 것의 선언을 그대로 믿을 수 없는 경우를 가린다: 같은 클래스가 저장소에 여럿일 때, 받지 않은 파일의 것일 때, 저장소가 적은 클래스를 밖에서 찾았을 때.
+    // Picks out cases where the declaration javac chose cannot be trusted as is: the same class exists several times in the repository, it belongs to a file not accepted, or a class the repository declares was found outside.
     Answer judge(Unit unit, Element chosen) {
         Answer answer = declare(chosen);
         if (answer instanceof Declared written) {
@@ -936,7 +936,7 @@ public final class Truth {
         walk();
         JavaCompiler javac = ToolProvider.getSystemJavaCompiler();
         try (StandardJavaFileManager files = javac.getStandardFileManager(null, null, StandardCharsets.UTF_8)) {
-            // 소스 경로를 빈 폴더로 둔다. 두지 않으면 javac 가 클래스 경로(jar 안의 .java 포함)에서 소스를 찾는다.
+            // The source path is set to an empty folder. Otherwise javac looks for sources on the class path (including .java inside jars).
             files.setLocationFromPaths(StandardLocation.SOURCE_PATH, List.of(Files.createTempDirectory("truth-java")));
             files.setLocationFromPaths(StandardLocation.CLASS_PATH, classpath);
             scan(javac, files);
@@ -959,7 +959,7 @@ public final class Truth {
             if (none != null) {
                 unresolved++;
                 count(whys, none.why());
-                // 후보가 여럿이면(찾지 못한 import a.b.* 가 여럿) 모두 저장소 밖이거나 모두 안일 때만 그쪽으로 센다.
+                // With several candidates (several import a.b.* that were not found), count it to that side only when all are outside the repository or all are inside.
                 List<String> from = none.lost() == null || none.lost().isEmpty() ? List.of() : List.of(none.lost().split("\\|"));
                 long ours = from.stream().filter(name -> packageFolders.containsKey(name) || repoTypes.contains(name)).count();
                 if (from.isEmpty() || ours > 0 && ours < from.size()) lostNowhere++;
@@ -996,7 +996,7 @@ public final class Truth {
         write(prefix + ".files.jsonl", sources.stream().map(source -> "{\"project\":" + quote(source.project) + ",\"file\":" + quote(source.file)
             + ",\"why\":" + quote(source.why) + "}").toList());
 
-        // 이 프로세스가 가장 많이 쓴 메모리. 리눅스가 KB 로 준다.
+        // The most memory this process used. Linux gives it in KB.
         long peak = 0;
         for (String line : Files.readAllLines(Path.of("/proc/self/status"))) {
             if (line.startsWith("VmHWM:")) peak = Long.parseLong(line.replaceAll("\\D", "")) / 1024;

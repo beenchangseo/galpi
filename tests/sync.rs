@@ -1,5 +1,5 @@
-//! `docs/design.md` 5절의 시험: 수정을 반영한 그래프는 같은 상태에서 처음부터 다시 색인한 그래프와 같다.
-//! 2절의 시험 가운데 서버를 띄우지 않고 볼 수 있는 둘도 여기 있다: 시점 확인 뒤에 끼어든 갱신, 시점 식별값과 그래프의 대응.
+//! Refresh tests: a graph that applied edits equals the graph indexed from scratch in the same state.
+//! Two snapshot tests that need no server are here too: an update that slips in after the snapshot check, and the match between snapshot ids and graphs.
 use std::{
     collections::HashSet,
     fs,
@@ -19,13 +19,13 @@ use galpi::{
 use rusqlite::Connection;
 use serde_json::json;
 
-/// 시험마다 따로 쓰는 임시 폴더. `repo` 가 색인할 폴더이고 색인 파일은 그 밖에 둔다.
+/// A temporary folder per test. `repo` is the folder to index, and the index file is kept outside it.
 struct Bench {
     dir: PathBuf,
     repo: PathBuf,
     fresh: usize,
-    /// 마지막 `check` 가 반영을 끝낸 때 아직 다시 가려야 하는 파일과, 그 파일을 거치는 파일까지 넓히는지.
-    /// 본문만 고친 작은 파일은 반영 안에서 가리므로 여기 남지 않는다.
+    /// When the last `check` finished applying: the files whose calls still have to be judged again, and whether widening goes on to the files that go through them.
+    /// A small file whose body alone changed is judged inside the refresh, so it is not left here.
     marked: Vec<(String, bool)>,
 }
 
@@ -46,34 +46,34 @@ impl Bench {
         let mut index = Index::open(&self.repo, &self.dir.join("kept.sqlite")).unwrap();
         index.sync(Scan::Everything).unwrap();
         settle(&mut index);
-        both_ways(&index, "처음 색인");
+        both_ways(&index, "first index");
         index
     }
 
-    /// 지금 디스크를 처음부터 색인한 그래프.
+    /// The graph of the current disk indexed from scratch.
     fn rebuilt(&mut self) -> Vec<String> {
         self.fresh += 1;
         rebuilt_at(&self.repo, &self.dir.join(format!("fresh-{}.sqlite", self.fresh)))
     }
 
-    /// 알림이 온 경로만 반영한 그래프가 다시 색인한 그래프와 같은지 본다.
+    /// Checks that the graph that applied only the notified paths equals the re-indexed graph.
     fn check(&mut self, index: &mut Index, events: &[PathBuf], what: &str) -> galpi::index::Report {
         settle(index);
         let before = (fingerprint(index.db()).unwrap(), index.dump().unwrap());
         let report = index.sync(Scan::Paths(events)).unwrap();
         self.marked = marked(index);
-        // 반영한 직후에는 다시 가릴 파일이 남아 있다. 그때의 답도 다 가려 둔 뒤의 답과 같아야 한다.
+        // Right after applying, files to judge again remain. The answers at that point must equal the answers after everything is judged.
         let unsettled = answers(index);
         settle(index);
-        assert_eq!(unsettled, both_ways(index, what), "{what}: 다시 가리기 전의 답이 가린 뒤의 답과 다름");
+        assert_eq!(unsettled, both_ways(index, what), "{what}: answers before judging again differ from answers after");
         let (got, want) = (index.dump().unwrap(), self.rebuilt());
-        // 색인 상태의 지문이 같으면 그래프가 같고, 그래프가 달라졌으면 지문도 달라졌다.
-        assert_eq!(before.0 != fingerprint(index.db()).unwrap(), before.1 != got, "{what}: 지문과 그래프가 따로 바뀜");
+        // If the fingerprints of the index state are equal the graphs are equal, and if the graph changed the fingerprint changed too.
+        assert_eq!(before.0 != fingerprint(index.db()).unwrap(), before.1 != got, "{what}: fingerprint and graph changed separately");
         if got != want {
             let only = |a: &[String], b: &[String]| a.iter().filter(|line| !b.contains(line)).cloned().collect::<Vec<_>>().join("\n  ");
-            panic!("{what}: 그래프가 다름\n갱신한 쪽에만:\n  {}\n다시 색인한 쪽에만:\n  {}", only(&got, &want), only(&want, &got));
+            panic!("{what}: graphs differ\nonly in the refreshed one:\n  {}\nonly in the re-indexed one:\n  {}", only(&got, &want), only(&want, &got));
         }
-        assert!(!got.iter().any(|line| line.contains("!끊김")), "{what}: 끊긴 연결");
+        assert!(!got.iter().any(|line| line.contains("!broken")), "{what}: broken link");
         report
     }
 }
@@ -85,7 +85,7 @@ fn write(repo: &Path, rel: &str, text: &str) -> PathBuf {
     path
 }
 
-/// `root` 를 처음부터 `path` 에 색인한 그래프. 색인 파일은 지운다.
+/// The graph of `root` indexed from scratch into `path`. The index file is deleted.
 fn rebuilt_at(root: &Path, path: &Path) -> Vec<String> {
     let mut index = Index::open(root, path).unwrap();
     index.sync(Scan::Everything).unwrap();
@@ -96,21 +96,21 @@ fn rebuilt_at(root: &Path, path: &Path) -> Vec<String> {
     lines
 }
 
-/// 아직 다시 가려야 하는 파일과, 그 파일을 거치는 파일까지 넓히는지.
+/// The files whose calls still have to be judged again, and whether widening goes on to the files that go through them.
 fn marked(index: &Index) -> Vec<(String, bool)> {
     let mut read = index.db().prepare("SELECT f.path, s.seed FROM stale s JOIN file f ON f.id = s.file ORDER BY 1").unwrap();
     read.query_map([], |row| Ok((row.get(0)?, row.get(1)?))).unwrap().collect::<Result<_, _>>().unwrap()
 }
 
-/// 미뤄 둔 호출 가리기를 끝까지 한다.
+/// Finishes the deferred judging of calls.
 fn settle(index: &mut Index) {
-    // 한 번 걸러 한 번은 파일마다 다른 연결에서 나눠 가린다. 나누든 안 나누든 적어 두는 것은 같아야 한다.
+    // Every other time, the files are split up and judged on different connections. What is recorded must be the same either way.
     static TURN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     let share = if TURN.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % 2 == 0 { galpi::index::SHARE } else { 1 };
     while !index.settle(galpi::index::SETTLE, share).unwrap() {}
 }
 
-/// 정의마다 물은 답 전부. 작은 한도로 끝까지 넘겨 가며 모은다.
+/// Every answer asked per definition. Collected by paging to the end with a small limit.
 fn answers(index: &Index) -> Vec<String> {
     let db = index.db();
     let definitions: Vec<(String, String)> = db
@@ -136,20 +136,20 @@ fn answers(index: &Index) -> Vec<String> {
     pages
 }
 
-/// 색인할 때 가려 둔 것을 읽은 답이, 질의하며 그 자리에서 가린 답과 같은지 본다. 다 가려 둔 색인에서 부른다.
-/// 다시 가릴 파일이 남아 있으면 질의는 가려 둔 것을 쓰지 않는다. 없는 파일 번호를 적어 그렇게 만든다.
+/// Checks that answers reading what was judged at index time equal answers judged on the spot during the query. Called on a fully judged index.
+/// While files to judge again remain, queries do not use what was judged ahead. Recording a missing file id makes that so.
 fn both_ways(index: &Index, what: &str) -> Vec<String> {
-    // 가릴 파일이 남아 있으면 가려 둔 것을 읽지 않고 그 자리에서 가린다. 그러면 아래 비교가 같은 것끼리의 비교가 된다.
+    // While files to judge remain, calls are judged on the spot instead of reading what was judged ahead. That makes the comparison below compare like with like.
     let left: i64 = index.db().query_row("SELECT COUNT(*) FROM stale", [], |row| row.get(0)).unwrap();
-    assert_eq!(left, 0, "{what}: 다 가렸는데 가릴 파일이 남음");
+    assert_eq!(left, 0, "{what}: files to judge remain after judging everything");
     let kept = answers(index);
     index.db().execute("INSERT INTO stale (file, seed) VALUES (0, 0)", []).unwrap();
     let judged = answers(index);
     index.db().execute("DELETE FROM stale WHERE file = 0", []).unwrap();
     for (kept, judged) in kept.iter().zip(&judged) {
-        assert_eq!(kept, judged, "{what}: 가려 둔 답(왼쪽)이 그 자리에서 가린 답과 다름");
+        assert_eq!(kept, judged, "{what}: answers judged ahead (left) differ from answers judged on the spot");
     }
-    assert_eq!(kept.len(), judged.len(), "{what}: 답의 쪽수가 다름");
+    assert_eq!(kept.len(), judged.len(), "{what}: answer page counts differ");
     kept
 }
 
@@ -160,7 +160,7 @@ impl Drop for Bench {
 }
 
 #[test]
-fn 정해_둔_수정을_반영한_그래프는_다시_색인한_그래프와_같다() {
+fn a_graph_that_applied_set_edits_equals_the_reindexed_graph() {
     let mut bench = Bench::new("scripted");
     bench.write("tsconfig.json", r#"{ "compilerOptions": { "paths": { "@lib/*": ["./lib/*"] } } }"#);
     bench.write("lib/util.ts", "export function work() { return 1; }\nexport function rest() { return 2; }\n");
@@ -171,127 +171,127 @@ fn 정해_둔_수정을_반영한_그래프는_다시_색인한_그래프와_같
     assert_eq!(index.dump().unwrap(), bench.rebuilt());
 
     let util = bench.write("lib/util.ts", "export function work() { return 10; }\nexport function rest() { return 2; }\n");
-    let report = bench.check(&mut index, &[util.clone()], "본문만 수정");
+    let report = bench.check(&mut index, &[util.clone()], "body-only edit");
     assert_eq!((report.modified, report.relinked, report.structural), (1, 0, false));
 
     bench.write("lib/util.ts", "export function labor() { return 10; }\nexport function rest() { return 2; }\n");
-    let report = bench.check(&mut index, &[util.clone()], "내보내는 이름 변경");
-    assert!(report.relinked > 0 && !report.structural, "다시 내보내기를 거쳐 가져온 파일까지 다시 맞춘다: {report:?}");
+    let report = bench.check(&mut index, &[util.clone()], "exported name changed");
+    assert!(report.relinked > 0 && !report.structural, "files importing through a re-export are relinked too: {report:?}");
 
     bench.write("lib/util.ts", "export function work() { return 10; }\nexport function rest() { return 2; }\n");
-    bench.check(&mut index, &[util.clone()], "이름 되돌림");
+    bench.check(&mut index, &[util.clone()], "name restored");
 
     let later = bench.write("app/later.ts", "export function gone(x: unknown) { return x; }\n");
-    let report = bench.check(&mut index, &[later.clone()], "파일 추가");
+    let report = bench.check(&mut index, &[later.clone()], "file added");
     assert_eq!((report.added, report.structural), (1, true));
 
     let data = bench.write("app/data.json", "{}");
-    bench.check(&mut index, &[data.clone()], "색인하지 않는 파일 추가");
+    bench.check(&mut index, &[data.clone()], "unindexed file added");
     bench.write("app/data.json", "{ \"a\": 1 }");
-    let report = bench.check(&mut index, &[data.clone()], "색인하지 않는 파일 수정");
-    assert!(!report.structural && !report.changed, "이미 반영한 파일의 수정은 그래프를 건드리지 않는다: {report:?}");
+    let report = bench.check(&mut index, &[data.clone()], "unindexed file edited");
+    assert!(!report.structural && !report.changed, "an edit to an already applied file leaves the graph alone: {report:?}");
     fs::remove_file(&data).unwrap();
-    bench.check(&mut index, &[data], "색인하지 않는 파일 삭제");
+    bench.check(&mut index, &[data], "unindexed file deleted");
 
     fs::remove_file(&later).unwrap();
-    let report = bench.check(&mut index, &[later], "파일 삭제");
+    let report = bench.check(&mut index, &[later], "file deleted");
     assert_eq!(report.removed, 1);
 
     let moved = bench.repo.join("lib/tool.ts");
     fs::rename(&util, &moved).unwrap();
-    bench.check(&mut index, &[util.clone(), moved.clone()], "파일 이름 변경");
+    bench.check(&mut index, &[util.clone(), moved.clone()], "file renamed");
     fs::rename(&moved, &util).unwrap();
-    bench.check(&mut index, &[util, moved], "파일 이름 되돌림");
+    bench.check(&mut index, &[util, moved], "file name restored");
 
     let config = bench.write("tsconfig.json", r#"{ "compilerOptions": { "paths": { "@lib/*": ["./other/*"] } } }"#);
-    bench.check(&mut index, &[config.clone()], "설정 파일의 경로 별칭 변경");
+    bench.check(&mut index, &[config.clone()], "config path alias changed");
     bench.write("other/util.ts", "export function rest() { return 3; }\n");
-    bench.check(&mut index, &[bench.repo.join("other")], "폴더 추가");
+    bench.check(&mut index, &[bench.repo.join("other")], "folder added");
     fs::rename(bench.repo.join("lib"), bench.repo.join("core")).unwrap();
-    bench.check(&mut index, &[bench.repo.join("lib"), bench.repo.join("core")], "폴더 이름 변경");
+    bench.check(&mut index, &[bench.repo.join("lib"), bench.repo.join("core")], "folder renamed");
     fs::remove_file(&config).unwrap();
-    bench.check(&mut index, &[config], "설정 파일 삭제");
+    bench.check(&mut index, &[config], "config file deleted");
 
-    // 새 파일이, 자기를 다시 내보내는 파일을 거쳐 자기 이름을 가져온다. 새 파일을 쓸 때 찾아 둔 정의가 낡은 것이면 틀린다.
+    // A new file imports its own name through a file that re-exports it. If the definition found when the new file was written is stale, this is wrong.
     let hub = bench.write("app/hub.ts", "export { late } from './late';\n");
-    bench.check(&mut index, &[hub], "아직 없는 파일을 다시 내보내는 파일");
+    bench.check(&mut index, &[hub], "a file re-exporting a file that does not exist yet");
     let late = bench.write("app/late.ts", "import { late as again } from './hub';\nexport function late() { again(); }\n");
-    bench.check(&mut index, &[late], "다시 내보내기가 가리키던 파일 추가");
+    bench.check(&mut index, &[late], "the file the re-export pointed to added");
 
-    // 폴더가 통째로 옮겨지면 그 안의 색인하지 않는 파일은 알림이 따로 오지 않는다.
+    // When a folder is moved whole, unindexed files inside it get no notification of their own.
     let data = bench.write("app/data.json", "{}");
-    bench.check(&mut index, &[data.clone()], "색인하지 않는 파일 다시 추가");
+    bench.check(&mut index, &[data.clone()], "unindexed file added again");
     let (app, old) = (bench.repo.join("app"), bench.repo.join("old"));
     fs::rename(&app, &old).unwrap();
-    bench.check(&mut index, &[app.clone(), old.clone()], "색인하지 않는 파일이 든 폴더를 옮김");
+    bench.check(&mut index, &[app.clone(), old.clone()], "folder holding an unindexed file moved");
     fs::remove_file(old.join("data.json")).unwrap();
-    bench.check(&mut index, &[old.join("data.json")], "옮긴 폴더에서 그 파일 삭제");
+    bench.check(&mut index, &[old.join("data.json")], "that file deleted from the moved folder");
     fs::rename(&old, &app).unwrap();
-    bench.check(&mut index, &[old, app], "폴더를 되돌림");
+    bench.check(&mut index, &[old, app], "folder moved back");
     bench.write("app/data.json", "{}");
-    bench.check(&mut index, &[data], "되돌린 폴더에 그 파일 추가");
+    bench.check(&mut index, &[data], "that file added to the restored folder");
 
     let ignore = bench.write(".gitignore", "other/\n");
-    let report = bench.check(&mut index, &[ignore], "무시 목록에 폴더 추가");
+    let report = bench.check(&mut index, &[ignore], "folder added to the ignore list");
     assert_eq!(report.removed, 1);
 
     let broken = bench.write("app/main.ts", "export function main( {\n");
-    bench.check(&mut index, &[broken.clone()], "문법 오류");
+    bench.check(&mut index, &[broken.clone()], "syntax error");
     fs::write(&broken, [0xff, 0xfe, 0x00]).unwrap();
-    bench.check(&mut index, &[broken], "글자로 읽을 수 없는 파일");
+    bench.check(&mut index, &[broken], "file that cannot be read as text");
 
-    // 알림을 놓쳤어도 전체 점검이 맞춘다.
+    // A full check fixes things even when notifications were missed.
     bench.write("app/missed.ts", "import { side } from './side';\nside();\n");
     index.sync(Scan::Everything).unwrap();
     settle(&mut index);
     assert_eq!(index.dump().unwrap(), bench.rebuilt());
-    // 달라진 것이 없으면 그래프 시점도 그대로다.
+    // If nothing changed, the graph snapshot stays too.
     assert!(!index.sync(Scan::Everything).unwrap().changed);
 }
 
-/// 호출을 가려 둔 줄은 그 파일만이 아니라 타입을 따라가며 읽은 다른 파일에도 달려 있다. 그 파일이 달라지면 고치지 않은 파일의 호출도 다시 가려야 한다.
+/// The lines that record judged calls depend not only on their own file but on other files read while following types. When such a file changes, calls in files that were not edited must be judged again.
 #[test]
-fn 다른_파일의_타입이_달라지면_그_타입을_거친_호출을_다시_가린다() {
+fn when_a_type_in_another_file_changes_calls_through_that_type_are_judged_again() {
     let mut bench = Bench::new("depends");
     let kind = bench.write("lib/kind.ts", "export class Kind {\n  run() {}\n}\n");
     bench.write("lib/other.ts", "export class Kind {\n  run() {}\n  stop() {}\n}\n");
     let barrel = bench.write("lib/index.ts", "export { Kind } from './kind';\n");
     let user = bench.write("app/use.ts", "import { Kind } from '../lib';\nexport function use(k: Kind) { k.run(); k.stop(); }\n");
-    // 같은 줄, 같은 감싼 정의에서 한 번은 같은 파일의 멤버로, 한 번은 적힌 타입을 따라가 같은 정의로 이어진다. 한 곳으로 센다.
+    // On the same line and in the same enclosing definition, one call links as a member of the same file and one by following the declared type, to the same definition. They count as one site.
     bench.write("app/twice.ts", "export class Twice {\n  go() {}\n  both(t: Twice) { this.go(); t.go(); }\n}\n");
     let mut index = bench.open();
     assert_eq!(callers_of(&index, "run", "lib/kind.ts"), ["app/use.ts:2 confirmed"]);
     assert_eq!(callers_of(&index, "stop", "lib/other.ts"), ["app/use.ts:2 unconfirmed"]);
     assert_eq!(callers_of(&index, "go", "app/twice.ts"), ["app/twice.ts:3 confirmed"]);
 
-    // 고친 것은 타입을 정의한 파일뿐이다. 그 타입을 적은 파일의 호출이 미확정에서 확정으로 바뀐다.
+    // Only the file that defines the type is edited. Calls in the file that declares that type go from unconfirmed to confirmed.
     fs::write(&kind, "export class Kind {\n  run() {}\n  stop() {}\n}\n").unwrap();
-    bench.check(&mut index, &[kind.clone()], "타입에 멤버를 더함");
+    bench.check(&mut index, &[kind.clone()], "member added to the type");
     assert_eq!(callers_of(&index, "stop", "lib/kind.ts"), ["app/use.ts:2 confirmed"]);
     assert_eq!(callers_of(&index, "stop", "lib/other.ts"), [] as [&str; 0]);
 
-    // 다시 내보내는 파일이 다른 정의를 가리키게 한다. 호출한 파일은 그 파일을 거쳐 가져올 뿐이고, 가져온 이름이 정의된 곳만 달라진다.
+    // Point the re-exporting file at another definition. The calling file only imports through that file, and only where the imported name is defined changes.
     fs::write(&barrel, "export { Kind } from './other';\n").unwrap();
-    bench.check(&mut index, &[barrel.clone()], "다시 내보내는 곳을 바꿈");
+    bench.check(&mut index, &[barrel.clone()], "re-export target changed");
     assert_eq!(callers_of(&index, "run", "lib/other.ts"), ["app/use.ts:2 confirmed"]);
     assert_eq!(callers_of(&index, "run", "lib/kind.ts"), [] as [&str; 0]);
 
-    // 타입을 정의한 파일이 없어진다. 그 타입을 거친 호출은 다시 미확정이다.
+    // The file that defines the type goes away. Calls through that type are unconfirmed again.
     fs::remove_file(bench.repo.join("lib/other.ts")).unwrap();
-    bench.check(&mut index, &[bench.repo.join("lib/other.ts")], "타입을 정의한 파일을 지움");
+    bench.check(&mut index, &[bench.repo.join("lib/other.ts")], "file defining the type deleted");
     assert_eq!(callers_of(&index, "run", "lib/kind.ts"), ["app/use.ts:2 unconfirmed"]);
 
-    // 호출한 파일이 없어지면 가려 둔 줄도 없어진다.
+    // When the calling file goes away, its judged lines go too.
     fs::remove_file(&user).unwrap();
-    bench.check(&mut index, &[user], "호출한 파일을 지움");
+    bench.check(&mut index, &[user], "calling file deleted");
     assert_eq!(callers_of(&index, "run", "lib/kind.ts"), [] as [&str; 0]);
 }
 
-/// 본문만 고친 파일은 그 파일의 호출만 다시 가린다. 호출이 적으면 반영 안에서 가려, 반영이 끝난 때 다시 가릴 파일이 남지 않는다.
-/// 다른 파일이 그 파일에서 읽는 줄이 달라졌을 때만 그 파일을 거치는 파일까지 넓힌다.
-/// 넓히지 않아도 되는지는 그래프가 다시 색인한 그래프와 같은지로 본다(`check`). 넓히지 않았는지는 반영을 끝낸 때 남은 표시로 본다.
+/// A file whose body alone changed has only its own calls judged again. With few calls it is judged inside the refresh, and no files to judge again remain when the refresh ends.
+/// Widening to the files that go through a file happens only when lines other files read from it changed.
+/// Whether widening can be skipped is checked by the graph equalling the re-indexed graph (`check`). Whether it was skipped is checked by the marks left when the refresh ends.
 #[test]
-fn 다른_파일이_읽는_줄이_그대로면_고친_파일만_다시_가린다() {
+fn when_lines_other_files_read_are_unchanged_only_the_edited_file_is_judged_again() {
     let mut bench = Bench::new("narrow");
     bench.write("lib/a.ts", "export class Base { run() {} }\n");
     bench.write("lib/b.ts", "export class Base { stop() {} }\n");
@@ -303,74 +303,74 @@ fn 다른_파일이_읽는_줄이_그대로면_고친_파일만_다시_가린다
     assert_eq!(callers_of(&index, "run", "lib/a.ts"), ["app/use.ts:2 confirmed"]);
     assert_eq!(callers_of(&index, "stop", "lib/b.ts"), ["app/use.ts:2 unconfirmed"]);
 
-    // 줄을 밀고, 메서드의 본문을 고치고, 내보내지 않는 함수를 더한다. 다른 파일이 읽는 줄은 그대로다.
+    // Shift lines, edit a method body, and add a function that is not exported. The lines other files read stay the same.
     let body = "export class Mid extends Base { own(): Mid { helper(); return this; } }\nexport function make(): Mid { return new Mid(); }\nfunction helper() { make().own(); }\n";
     fs::write(&mid, format!("// moved\nimport {{ Base }} from './pick';\n{body}")).unwrap();
-    bench.check(&mut index, &[mid.clone()], "본문만 수정");
-    assert_eq!(bench.marked, [], "본문만 고친 작은 파일은 반영 안에서 가린다");
+    bench.check(&mut index, &[mid.clone()], "body-only edit");
+    assert_eq!(bench.marked, [], "a small body-only file is judged inside the refresh");
     assert_eq!(callers_of(&index, "own", "lib/mid.ts"), ["app/use.ts:2 confirmed", "lib/mid.ts:5 confirmed"]);
 
-    // 본문에서만 쓰는 이름을 새로 가져온다. 다른 파일의 걸음은 이 파일에 적힌 타입 이름만 이 파일의 import 로 푼다.
+    // Import a new name used only in bodies. Another file's walk resolves through this file's imports only the type names declared in this file.
     fs::write(&mid, format!("import {{ Base }} from './pick';\nimport {{ Base as Other }} from './b';\n{body}function more() {{ new Other().stop(); }}\n")).unwrap();
-    bench.check(&mut index, &[mid.clone()], "본문에서만 쓰는 이름을 가져옴");
+    bench.check(&mut index, &[mid.clone()], "name used only in bodies imported");
     assert_eq!(bench.marked, []);
     assert_eq!(callers_of(&index, "stop", "lib/b.ts"), ["lib/mid.ts:6 confirmed", "app/use.ts:2 unconfirmed"]);
 
-    // 본문만 고쳤어도, 같은 반영에서 그 파일에 적힌 타입 이름이 다른 정의로 이어지면 넓힌다.
-    // 다시 내보내는 파일을 거쳐 가져온 조상이 다른 파일의 것이 된다. 호출한 파일은 고친 두 파일 어느 쪽에서도 그 조상을 직접 가져오지 않는다.
+    // Even when only bodies changed, widen if in the same refresh a type name declared in that file links to another definition.
+    // An ancestor imported through a re-exporting file becomes another file's. The calling file imports that ancestor directly from neither of the two edited files.
     fs::write(&pick, "export { Base } from './b';\n").unwrap();
     fs::write(&mid, format!("// moved\nimport {{ Base }} from './pick';\n{class}")).unwrap();
-    bench.check(&mut index, &[pick.clone(), mid.clone()], "본문만 고친 파일의 조상이 같은 반영에서 달라짐");
+    bench.check(&mut index, &[pick.clone(), mid.clone()], "ancestor of a body-only file changed in the same refresh");
     assert_eq!(bench.marked, [("lib/mid.ts".to_string(), true), ("lib/pick.ts".to_string(), true)]);
     assert_eq!(callers_of(&index, "stop", "lib/b.ts"), ["app/use.ts:2 confirmed"]);
     assert_eq!(callers_of(&index, "run", "lib/a.ts"), ["app/use.ts:2 unconfirmed"]);
 
-    // 호출이 많은 파일은 본문만 고쳐도 반영 안에서 가리지 않는다. 반영의 시간을 가리기가 쓰지 않게 하려는 것이다. 그 파일만 표시해 두고 뒤에서 가린다.
-    // 호출을 한 줄에 몰아 둔다. 답은 줄마다 한 곳으로 세므로 질의의 쪽수가 늘지 않는다.
+    // A file with many calls is not judged inside the refresh even when only its body changed, so judging does not use up the refresh's time. Only that file is marked and judged later.
+    // Put the calls on one line. Answers count one site per line, so the query's page count does not grow.
     let many = |extra: &str| format!("import {{ Mid }} from './mid';\nexport function big(m: Mid) {{\n  {}\n{extra}}}\n", "m.own(); ".repeat(galpi::index::SETTLE + 1));
     let big = bench.write("lib/big.ts", &many(""));
-    bench.check(&mut index, &[big.clone()], "호출이 많은 파일을 더함");
+    bench.check(&mut index, &[big.clone()], "file with many calls added");
     fs::write(&big, many("  m.own().own();\n")).unwrap();
-    bench.check(&mut index, &[big.clone()], "호출이 많은 파일의 본문만 수정");
+    bench.check(&mut index, &[big.clone()], "body-only edit of the file with many calls");
     assert_eq!(bench.marked, [("lib/big.ts".to_string(), false)]);
 
-    // 미뤄 둔 것이 남아 있는 동안에는 작은 파일의 본문만 고쳐도 반영 안에서 가리지 않는다. 남은 것까지 반영 안에서 가리게 되기 때문이다.
+    // While deferred work remains, even a body-only edit of a small file is not judged inside the refresh, because the remaining work would then be judged inside the refresh too.
     fs::write(&big, many("")).unwrap();
     index.sync(Scan::Paths(&[big.clone()])).unwrap();
     fs::write(&mid, format!("import {{ Base }} from './pick';\n{class}")).unwrap();
     index.sync(Scan::Paths(&[mid.clone()])).unwrap();
     assert_eq!(marked(&index), [("lib/big.ts".to_string(), false), ("lib/mid.ts".to_string(), false)]);
-    bench.check(&mut index, &[], "미뤄 둔 것을 마저 가림");
+    bench.check(&mut index, &[], "deferred work judged");
 
-    // 넓혀야 하는 수정을 아직 가리지 않았는데 같은 파일의 본문만 또 고치면 넓히는 표시가 남는다.
+    // If an edit that needs widening has not been judged yet and the body of the same file changes again, the widening mark stays.
     let wider = class.replace("own()", "stop() {} own()");
     fs::write(&mid, format!("import {{ Base }} from './pick';\n{wider}")).unwrap();
     index.sync(Scan::Paths(&[mid.clone()])).unwrap();
     fs::write(&mid, format!("// moved\nimport {{ Base }} from './pick';\n{wider}")).unwrap();
     index.sync(Scan::Paths(&[mid.clone()])).unwrap();
     assert_eq!(marked(&index), [("lib/mid.ts".to_string(), true)]);
-    bench.check(&mut index, &[], "넓히는 표시가 남은 채 본문만 고침");
+    bench.check(&mut index, &[], "body-only edit with the widening mark still set");
     assert_eq!(callers_of(&index, "stop", "lib/mid.ts"), ["app/use.ts:2 confirmed"]);
 
-    // 부르던 이름을 본문에서 지우면 그 이름으로 적어 둔 미확정 줄도 없어진다.
-    // 가려 둔 미확정 줄은 그 파일이 부르는 이름으로 찾으므로, 파일을 다시 쓸 때 호출을 지우기 전에 지워야 한다.
+    // Removing a called name from the body also removes the unconfirmed lines recorded under that name.
+    // Judged unconfirmed lines are found by the names the file calls, so when the file is rewritten they must be removed before its calls are.
     fs::write(&mid, format!("import {{ Base }} from './pick';\n{wider}function lost(x) {{ x.vanish(); }}\n")).unwrap();
-    bench.check(&mut index, &[mid.clone()], "미확정 호출을 더함");
-    assert!(index.dump().unwrap().iter().any(|line| line.starts_with("'loose'") && line.contains("vanish")), "미확정으로 적어 둔 줄이 없음");
+    bench.check(&mut index, &[mid.clone()], "unconfirmed call added");
+    assert!(index.dump().unwrap().iter().any(|line| line.starts_with("'loose'") && line.contains("vanish")), "no line recorded as unconfirmed");
     fs::write(&mid, format!("import {{ Base }} from './pick';\n{wider}function lost(x) {{}}\n")).unwrap();
-    bench.check(&mut index, &[mid.clone()], "미확정 호출을 지움");
+    bench.check(&mut index, &[mid.clone()], "unconfirmed call removed");
     assert_eq!(bench.marked, []);
 }
 
-/// 다른 파일이 읽는 줄을 하나씩만 바꿔 본다. 그 줄이 지문에서 빠져 있으면 본문만 고친 것으로 보고 넘어가, 고치지 않은 파일의 가려 둔 줄이 낡는다.
-/// 경우마다 고치지 않은 파일(app/use.ts)의 가려 둔 줄이 실제로 달라지는지도 본다. 달라지지 않는 경우는 아무것도 시험하지 않는다.
+/// Change the lines other files read one at a time. If such a line is left out of the fingerprint, the edit is taken as body-only and skipped, and the judged lines of the unedited file go stale.
+/// Each case also checks that the judged lines of the unedited file (app/use.ts) really change. A case where they do not would test nothing.
 #[test]
-fn 다른_파일이_읽는_줄이_하나라도_달라지면_그_파일을_거치는_파일까지_다시_가린다() {
+fn when_any_line_other_files_read_changes_files_going_through_it_are_judged_again() {
     let mut bench = Bench::new("widen");
     bench.write("lib/a.ts", "export class Base { run() {} }\n");
     bench.write("lib/b.ts", "export class Base { stop() {} }\n");
     let pick = bench.write("lib/pick.ts", "export { Base } from './a';\n");
-    // 줄마다 걸음 하나: 멤버의 반환 타입, 내보낸 함수의 반환 타입, static 멤버, 적힌 속성, 조상, 첫 인자를 돌려주는 함수, 가져온 변수, 멤버가 있는지, 다른 이름으로 내보낸 타입.
+    // One walk step per line: a member's return type, an exported function's return type, a static member, a declared property, an ancestor, a function returning its first argument, an imported variable, whether a member exists, a type exported under another name.
     bench.write(
         "app/use.ts",
         "import { Mid, make, same, k, I } from '../lib/mid';\n\
@@ -387,68 +387,68 @@ fn 다른_파일이_읽는_줄이_하나라도_달라지면_그_파일을_거치
            i.run();\n\
          }\n",
     );
-    // 타입 이름 Base 는 적힌 타입(조상, 변수)에만 나온다.
+    // The type name Base appears only in declared types (ancestor, variable).
     const WHOLE: &str = "import { Base } from './pick';\n\
         export class Mid extends Base { p: Mid; only() {} own(): Mid { return this; } static of(): Mid { return new Mid(); } }\n\
         export function make(): Mid { return new Mid(); }\nexport function same<T>(o: T): T { return o; }\nexport const k: Base = new Base();\n\
         interface Ia { run(): void }\ninterface Ib { stop(): void }\nexport { Ia as I };\n";
-    // 타입 이름 Base 가 반환 타입에만 나오는 파일.
+    // A file where the type name Base appears only in return types.
     const RETURNS: &str = "import { Base } from './pick';\nexport class Mid { only() {} }\nexport function make(): Base { return null!; }\n\
         export function same<T>(o: T): T { return o; }\nexport const k = 1;\nexport interface I { run(): void }\n";
     let mid = bench.write("lib/mid.ts", WHOLE);
     let mut index = bench.open();
-    // app/use.ts 의 호출을 가려 둔 줄.
+    // The judged lines for the calls of app/use.ts.
     let leaning = |index: &Index| -> Vec<String> { index.dump().unwrap().into_iter().filter(|line| (line.starts_with("'tied'") || line.starts_with("'loose'")) && line.contains("'app/use.ts'")).collect() };
 
-    // (무엇을 바꾸나, 고치기 전의 내용, 바꿀 글자, 바꾼 글자). 한 군데만 바꾼다.
+    // (what changes, content before the edit, text to replace, replacement text). Only one place changes.
     let one_line = [
-        ("멤버의 반환 타입", "own(): Mid", "own(): Base"),
-        ("내보낸 함수의 반환 타입", "make(): Mid", "make(): Base"),
-        ("static 멤버의 반환 타입", "static of(): Mid", "static of(): Base"),
-        ("static 멤버가 있는지", " static of(): Mid { return new Mid(); }", ""),
-        ("속성에 적힌 타입", "p: Mid", "p: Base"),
-        ("조상", " extends Base", ""),
-        ("멤버가 있는지", "only() {}", "only() {} stop() {}"),
-        ("첫 인자의 타입을 돌려주는지", "same<T>(o: T): T", "same<T>(n: number, o: T): T"),
-        ("맨 바깥 변수에 적힌 타입", "k: Base = new Base()", "k: Mid = new Mid()"),
-        ("내보낸 이름이 가리키는 이 파일 안의 이름", "export { Ia as I }", "export { Ib as I }"),
+        ("member return type", "own(): Mid", "own(): Base"),
+        ("exported function return type", "make(): Mid", "make(): Base"),
+        ("static member return type", "static of(): Mid", "static of(): Base"),
+        ("whether a static member exists", " static of(): Mid { return new Mid(); }", ""),
+        ("declared property type", "p: Mid", "p: Base"),
+        ("ancestor", " extends Base", ""),
+        ("whether a member exists", "only() {}", "only() {} stop() {}"),
+        ("whether it returns the first argument's type", "same<T>(o: T): T", "same<T>(n: number, o: T): T"),
+        ("declared type of a top-level variable", "k: Base = new Base()", "k: Mid = new Mid()"),
+        ("name in this file an export points to", "export { Ia as I }", "export { Ib as I }"),
     ];
     for (what, from, to) in one_line {
         assert_eq!(WHOLE.matches(from).count(), 1, "{what}");
         fs::write(&mid, WHOLE).unwrap();
-        bench.check(&mut index, &[mid.clone()], &format!("{what}: 고치기 전"));
+        bench.check(&mut index, &[mid.clone()], &format!("{what}: before the edit"));
         let before = leaning(&index);
         fs::write(&mid, WHOLE.replace(from, to)).unwrap();
         bench.check(&mut index, &[mid.clone()], what);
         assert_eq!(bench.marked, [("lib/mid.ts".to_string(), true)], "{what}");
-        assert_ne!(leaning(&index), before, "{what}: 고치지 않은 파일의 가려 둔 줄이 그대로임");
+        assert_ne!(leaning(&index), before, "{what}: judged lines of the unedited file did not change");
     }
 
-    // 본문만 고쳤는데, 같은 반영에서 그 파일에 적힌 타입 이름이 다른 정의로 이어지는 경우. 이름이 적힌 타입과 반환 타입 가운데 한 곳에만 나온다.
-    for (what, text) in [("적힌 타입의 이름", WHOLE), ("반환 타입의 이름", RETURNS)] {
+    // Only bodies changed, but in the same refresh a type name declared in that file links to another definition. The name appears in only one of declared types and return types.
+    for (what, text) in [("name in a declared type", WHOLE), ("name in a return type", RETURNS)] {
         fs::write(&pick, "export { Base } from './a';\n").unwrap();
         fs::write(&mid, text).unwrap();
-        bench.check(&mut index, &[pick.clone(), mid.clone()], &format!("{what}: 고치기 전"));
+        bench.check(&mut index, &[pick.clone(), mid.clone()], &format!("{what}: before the edit"));
         let before = leaning(&index);
         fs::write(&pick, "export { Base } from './b';\n").unwrap();
         fs::write(&mid, format!("{text}function extra() {{}}\n")).unwrap();
         bench.check(&mut index, &[pick.clone(), mid.clone()], what);
         assert_eq!(bench.marked, [("lib/mid.ts".to_string(), true), ("lib/pick.ts".to_string(), true)], "{what}");
-        assert_ne!(leaning(&index), before, "{what}: 고치지 않은 파일의 가려 둔 줄이 그대로임");
-        // 같은 내용에서 본문만 고치면 그 파일만 다시 가린다.
+        assert_ne!(leaning(&index), before, "{what}: judged lines of the unedited file did not change");
+        // With the same content, a body-only edit judges only that file again.
         fs::write(&mid, format!("// moved\n{text}function extra() {{ make(); }}\n")).unwrap();
-        bench.check(&mut index, &[mid.clone()], &format!("{what}: 본문만"));
-        assert_eq!(bench.marked, [], "{what}: 본문만");
+        bench.check(&mut index, &[mid.clone()], &format!("{what}: body only"));
+        assert_eq!(bench.marked, [], "{what}: body only");
     }
 }
 
 #[test]
-fn 파이썬에서도_다른_파일이_읽는_줄이_달라지면_그_파일을_거치는_파일까지_다시_가린다() {
+fn in_python_too_when_a_line_other_files_read_changes_files_going_through_it_are_judged_again() {
     let mut bench = Bench::new("widen-py");
     bench.write("lib/__init__.py", "");
     bench.write("lib/a.py", "class A:\n    def run(self): ...\n    def both(self): ...\n");
     bench.write("lib/b.py", "class B:\n    def both(self): ...\n");
-    // 줄마다 걸음 하나: 부모가 여럿일 때 멤버를 고르는 차례, 조상의 멤버, with 로 받은 값, 클래스를 담은 속성을 부른 값.
+    // One walk step per line: the order members are picked in with several parents, an ancestor's member, a value received with `with`, a value called from a property holding a class.
     bench.write("app/use.py", "from lib.mid import Mid\ndef use(m: Mid):\n    m.both()\n    m.run()\n    with m as held:\n        held.run()\n    m.made().run()\n");
     const WHOLE: &str = "from .a import A\nfrom .b import B\nclass Mid(A, B):\n    made = A\n    def __enter__(self): return self\ndef helper():\n    class Other: ...\n";
     let mid = bench.write("lib/mid.py", WHOLE);
@@ -456,33 +456,33 @@ fn 파이썬에서도_다른_파일이_읽는_줄이_달라지면_그_파일을_
     let leaning = |index: &Index| -> Vec<String> { index.dump().unwrap().into_iter().filter(|line| (line.starts_with("'tied'") || line.starts_with("'loose'")) && line.contains("'app/use.py'")).collect() };
     assert_eq!(leaning(&index).iter().filter(|line| line.starts_with("'tied'")).count(), 4, "{:?}", leaning(&index));
     let one_line = [
-        ("부모를 적은 차례", "class Mid(A, B)", "class Mid(B, A)"),
-        ("with 로 받는 값의 타입", "    def __enter__(self): return self\n", ""),
-        ("클래스를 담은 속성", "made = A", "made = B"),
-        // 멤버가 없는 클래스다. 멤버나 적힌 타입의 줄은 그대로이고 이름이 겹치는지만 달라진다.
-        ("이름이 같은 클래스가 함수 안에 또 있는지", "class Other:", "class Mid:"),
+        ("order of the written parents", "class Mid(A, B)", "class Mid(B, A)"),
+        ("type of the value received with `with`", "    def __enter__(self): return self\n", ""),
+        ("property holding a class", "made = A", "made = B"),
+        // A class with no members. Member and declared type lines stay the same; only whether names overlap changes.
+        ("whether a same-named class is also inside a function", "class Other:", "class Mid:"),
     ];
     for (what, from, to) in one_line {
         assert_eq!(WHOLE.matches(from).count(), 1, "{what}");
         fs::write(&mid, WHOLE).unwrap();
-        bench.check(&mut index, &[mid.clone()], &format!("{what}: 고치기 전"));
+        bench.check(&mut index, &[mid.clone()], &format!("{what}: before the edit"));
         let before = leaning(&index);
         fs::write(&mid, WHOLE.replace(from, to)).unwrap();
         bench.check(&mut index, &[mid.clone()], what);
         assert_eq!(bench.marked, [("lib/mid.py".to_string(), true)], "{what}");
-        assert_ne!(leaning(&index), before, "{what}: 고치지 않은 파일의 가려 둔 줄이 그대로임");
+        assert_ne!(leaning(&index), before, "{what}: judged lines of the unedited file did not change");
     }
-    // 본문만 고치면 그 파일만 다시 가린다.
+    // A body-only edit judges only that file again.
     fs::write(&mid, WHOLE).unwrap();
-    bench.check(&mut index, &[mid.clone()], "본문만: 고치기 전");
+    bench.check(&mut index, &[mid.clone()], "body only: before the edit");
     fs::write(&mid, format!("# moved\n{WHOLE}    helper()\n")).unwrap();
-    bench.check(&mut index, &[mid.clone()], "본문만");
-    assert_eq!(bench.marked, [], "본문만");
+    bench.check(&mut index, &[mid.clone()], "body only");
+    assert_eq!(bench.marked, [], "body only");
 }
 
 #[test]
-fn 같은_이름을_두_곳에서_다시_내보내면_경로가_앞서는_쪽을_따른다() {
-    // 파일 번호는 색인에 들어온 순서로 붙는다. 번호가 작은 쪽을 고르면 나중에 더한 파일이 낀 그래프가 다시 색인한 그래프와 달라진다.
+fn when_two_files_re_export_the_same_name_the_earlier_path_wins() {
+    // File ids are given in the order files enter the index. Picking the smaller id would make a graph with a later added file differ from the re-indexed graph.
     let mut bench = Bench::new("twice");
     bench.write("z/first.ts", "export function both() {}\n");
     bench.write("lib/named.ts", "export { missing as pick } from '../z/first';\nexport { real as pick } from '../a/second';\n");
@@ -492,15 +492,15 @@ fn 같은_이름을_두_곳에서_다시_내보내면_경로가_앞서는_쪽을
     assert_eq!(callers_of(&index, "both", "z/first.ts"), ["app/main.ts:3 confirmed"]);
 
     let second = bench.write("a/second.ts", "export function real() {}\nexport function both() {}\n");
-    bench.check(&mut index, &[second], "경로가 앞서는 파일을 나중에 더함");
+    bench.check(&mut index, &[second], "file with the earlier path added later");
     assert_eq!(callers_of(&index, "both", "a/second.ts"), ["app/main.ts:3 confirmed"]);
     assert_eq!(callers_of(&index, "both", "z/first.ts"), [] as [&str; 0]);
     assert_eq!(callers_of(&index, "real", "a/second.ts"), ["app/main.ts:3 confirmed"]);
 }
 
 #[test]
-fn 다시_내보내던_파일을_지우면서_그것을_거쳐_가져오는_파일을_고쳐도_반영한다() {
-    // 지운 파일을 가리키는 다시 내보내기는 연결을 다시 맞출 때까지 남는다. 같은 반영에서 고친 파일의 import 가 그 줄을 따라간다.
+fn deleting_a_re_exporting_file_while_editing_a_file_importing_through_it_is_applied() {
+    // A re-export pointing at a deleted file stays until links are matched again. The import of a file edited in the same refresh follows that line.
     let mut bench = Bench::new("gone");
     let real = bench.write("lib/real.ts", "export function work() {}\n");
     bench.write("lib/index.ts", "export { work } from './real';\n");
@@ -510,14 +510,14 @@ fn 다시_내보내던_파일을_지우면서_그것을_거쳐_가져오는_파�
 
     fs::remove_file(&real).unwrap();
     let main = bench.write("app/main.ts", "import { work } from '../lib';\nexport function main() { work(); work(); }\n");
-    let report = bench.check(&mut index, &[real, main], "다시 내보내던 파일 삭제와 가져오는 파일 수정");
+    let report = bench.check(&mut index, &[real, main], "re-exporting file deleted and importing file edited");
     assert_eq!((report.removed, report.modified), (1, 1));
 }
 
 #[test]
-fn 다른_프로젝트_둘에_있어_잇지_못한_파이썬_모듈은_색인하지_않는_쪽이_없어지면_남은_쪽으로_잇는다() {
-    // 같은 이름의 모듈이 다른 프로젝트 둘에 있으면 import 를 잇지 않는다. 색인하지 않는 쪽은 어느 import 도 가리키지 않지만, 없어지면 그 import 가 남은 쪽으로 이어진다.
-    for (what, rival, ignored) in [("스텁 삭제", "b/m.pyi", ""), ("무시 목록에 든 모듈 삭제", "b/m.py", "b/m.py\n")] {
+fn a_python_module_left_unlinked_in_two_projects_links_to_the_remaining_one_when_the_unindexed_one_goes() {
+    // When modules of the same name are in two projects, the import is not linked. The unindexed one is pointed at by no import, but when it goes away the import links to the remaining one.
+    for (what, rival, ignored) in [("stub deleted", "b/m.pyi", ""), ("ignored module deleted", "b/m.py", "b/m.py\n")] {
         let mut bench = Bench::new("python-rival");
         bench.write(".gitignore", ignored);
         bench.write("b/pyproject.toml", "");
@@ -534,10 +534,10 @@ fn 다른_프로젝트_둘에_있어_잇지_못한_파이썬_모듈은_색인하
     }
 }
 
-/// 폴더나 링크가 없어지면 알림은 그 경로 하나에만 온다. 그 아래에 색인한 파일이 없어도 그 아래를 보던 import 는 다시 푼다.
+/// When a folder or link goes away, a notification comes only for that one path. Imports that looked under it are resolved again even when no indexed file was under it.
 #[cfg(unix)]
 #[test]
-fn 색인한_파일이_없는_폴더나_링크가_없어져도_그_아래를_보던_import_를_다시_푼다() {
+fn imports_that_looked_under_a_folder_or_link_without_indexed_files_are_resolved_again_when_it_goes() {
     let mut bench = Bench::new("folder-gone");
     bench.write("b/pyproject.toml", "");
     bench.write("b/m.pyi", "");
@@ -548,7 +548,7 @@ fn 색인한_파일이_없는_폴더나_링크가_없어져도_그_아래를_보
     assert_eq!(callers_of(&index, "f", "c/m.py"), [] as [&str; 0]);
     let folder = bench.repo.join("b");
     fs::rename(&folder, bench.dir.join("moved-out")).unwrap();
-    bench.check(&mut index, &[folder], "스텁만 든 프로젝트 폴더를 저장소 밖으로 옮김");
+    bench.check(&mut index, &[folder], "project folder holding only stubs moved out of the repository");
     assert_eq!(callers_of(&index, "f", "c/m.py"), ["a/use.py:2 confirmed"]);
 
     let mut bench = Bench::new("link-gone");
@@ -559,57 +559,57 @@ fn 색인한_파일이_없는_폴더나_링크가_없어져도_그_아래를_보
     let mut index = bench.open();
     assert_eq!(callers_of(&index, "f", "real/x.ts"), ["app/main.ts:2 confirmed"]);
     fs::remove_file(&link).unwrap();
-    bench.check(&mut index, &[link], "import 가 거치던 폴더 링크를 지움");
+    bench.check(&mut index, &[link], "folder link the import went through deleted");
     assert_eq!(callers_of(&index, "f", "real/x.ts"), [] as [&str; 0]);
 }
 
 #[test]
-fn go_의_모듈_파일을_고치면_import_가_가리키는_폴더를_다시_푼다() {
+fn editing_a_go_module_file_resolves_again_the_folders_imports_point_to() {
     let mut bench = Bench::new("go-modules");
     bench.write("main.go", "package main\n\nimport (\n\t\"example.com/x/a\"\n\t\"example.com/y\"\n\t\"fmt\"\n)\n");
     bench.write("a/a.go", "package a\n\nimport \"example.com/x\"\n");
     let only = bench.write("b/b.go", "package b\n");
     let mut index = bench.open();
-    // 폴더로 풀린 import. "파일 경로>폴더" 이고 저장소 폴더는 빈 글자다.
+    // Imports resolved to a folder: "file path>folder", where the repository folder is the empty string.
     let pointed = |index: &Index| -> Vec<String> {
         let mut read = index.db().prepare("SELECT f.path || ' ' || i.spec || '>' || i.other FROM import i JOIN file f ON f.id = i.file WHERE i.other IS NOT NULL ORDER BY 1").unwrap();
         read.query_map([], |row| row.get(0)).unwrap().collect::<Result<_, _>>().unwrap()
     };
-    assert_eq!(pointed(&index), [] as [&str; 0], "모듈 파일이 없으면 풀지 않는다");
+    assert_eq!(pointed(&index), [] as [&str; 0], "nothing resolves without a module file");
 
     let module = bench.write("go.mod", "module example.com/x\n");
-    let report = bench.check(&mut index, &[module.clone()], "저장소 폴더에 모듈 파일을 둠");
+    let report = bench.check(&mut index, &[module.clone()], "module file placed in the repository folder");
     assert!(report.structural && report.relinked > 0, "{report:?}");
     assert_eq!(pointed(&index), ["a/a.go example.com/x>", "main.go example.com/x/a>a"]);
 
     let inner = bench.write("a/go.mod", "module example.com/x/a\n");
-    bench.check(&mut index, &[inner], "폴더가 안쪽 모듈이 됨");
-    assert_eq!(pointed(&index), [] as [&str; 0], "안쪽 모듈의 폴더는 바깥 모듈에서, 바깥 모듈의 폴더는 안쪽 모듈에서 풀리지 않는다");
+    bench.check(&mut index, &[inner], "folder became an inner module");
+    assert_eq!(pointed(&index), [] as [&str; 0], "inner module folders do not resolve from the outer module, nor outer module folders from the inner module");
 
     let workspace = bench.write("go.work", "use (\n\t.\n\t./a\n)\n");
-    bench.check(&mut index, &[workspace.clone()], "두 모듈을 워크스페이스로 묶음");
+    bench.check(&mut index, &[workspace.clone()], "two modules joined in a workspace");
     assert_eq!(pointed(&index), ["a/a.go example.com/x>", "main.go example.com/x/a>a"]);
 
     fs::remove_file(&workspace).unwrap();
     fs::write(&module, "module example.com/x\n\nreplace example.com/y => ./b\n").unwrap();
     let swapped = bench.write("b/go.mod", "module example.com/y\n");
-    bench.check(&mut index, &[workspace, module, swapped], "워크스페이스를 지우고 다른 모듈을 상대 경로로 바꿔 끼움");
+    bench.check(&mut index, &[workspace, module, swapped], "workspace deleted and another module swapped in by relative path");
     assert_eq!(pointed(&index), ["main.go example.com/y>b"]);
 
     fs::remove_file(&only).unwrap();
-    bench.check(&mut index, &[only], "가리키던 폴더의 마지막 Go 파일을 지움");
+    bench.check(&mut index, &[only], "last Go file of the pointed folder deleted");
     assert_eq!(pointed(&index), [] as [&str; 0]);
 }
 
-/// Java 의 import 는 다른 파일이 적은 package 문과 맨 바깥 타입으로 풀린다. 그 파일을 더하고, 옮기고, 고치고, 지울 때마다 다시 푼다.
-/// 고친 것이 package 문이나 맨 바깥 타입뿐이면 파일 구성은 그대로다. 그때도 고치지 않은 파일의 import 를 다시 풀어야 한다.
+/// Java imports resolve through the package statements and top-level types other files declare. They are resolved again whenever such a file is added, moved, edited or deleted.
+/// When only package statements or top-level types changed, the set of files stays the same. Imports of unedited files must still be resolved again then.
 #[test]
-fn java_의_import_는_타입을_적은_파일을_더하고_옮기고_고치고_지우면_다시_푼다() {
+fn java_imports_are_resolved_again_when_a_file_declaring_the_type_is_added_moved_edited_or_deleted() {
     let mut bench = Bench::new("java-imports");
     bench.write("app/src/x/Main.java", "package x;\n\nimport p.C;\nimport p.C.Inner;\nimport static p.C.m;\nimport p.*;\nimport java.util.List;\n\nclass Main {}\n");
     bench.write("app/src/x/Other.java", "package x;\n\nclass Other {}\n");
     let mut index = bench.open();
-    // "spec>가리킨 곳". 타입은 파일 경로, 패키지는 패키지 이름이다.
+    // "spec>target": a file path for a type, a package name for a package.
     let pointed = |index: &Index| -> Vec<String> {
         let mut read = index
             .db()
@@ -618,44 +618,44 @@ fn java_의_import_는_타입을_적은_파일을_더하고_옮기고_고치고_
         read.query_map([], |row| row.get(0)).unwrap().collect::<Result<_, _>>().unwrap()
     };
     let unresolved = ["java.util.List>", "p.*>", "p.C.Inner>", "p.C>", "static p.C.m>"];
-    assert_eq!(pointed(&index), unresolved, "타입을 적은 파일이 없다");
+    assert_eq!(pointed(&index), unresolved, "no file declares the type");
 
     let lib = bench.write("lib/src/p/C.java", "package p;\n\npublic class C { public static void m() {} public static class Inner {} }\n");
-    bench.check(&mut index, &[lib.clone()], "가져온 타입을 적은 파일을 더함");
+    bench.check(&mut index, &[lib.clone()], "file declaring the imported type added");
     let found = ["java.util.List>", "p.*>p", "p.C.Inner>lib/src/p/C.java", "p.C>lib/src/p/C.java", "static p.C.m>lib/src/p/C.java"];
     assert_eq!(pointed(&index), found);
 
     fs::write(&lib, "package p;\n\npublic class D { public static void m() {} public static class Inner {} }\n").unwrap();
-    let report = bench.check(&mut index, &[lib.clone()], "그 파일의 맨 바깥 타입 이름을 바꿈");
-    assert!(!report.structural && report.relinked > 0, "파일 구성은 그대로인데 import 를 다시 풀었다: {report:?}");
+    let report = bench.check(&mut index, &[lib.clone()], "that file's top-level type renamed");
+    assert!(!report.structural && report.relinked > 0, "imports resolved again with the set of files unchanged: {report:?}");
     assert_eq!(pointed(&index), ["java.util.List>", "p.*>p", "p.C.Inner>", "p.C>", "static p.C.m>"]);
 
     fs::write(&lib, "package p;\n\npublic class C { public static void m() {} public static class Inner {} }\n").unwrap();
-    bench.check(&mut index, &[lib.clone()], "맨 바깥 타입 이름을 되돌림");
+    bench.check(&mut index, &[lib.clone()], "top-level type name restored");
     assert_eq!(pointed(&index), found);
 
     fs::write(&lib, "package q;\n\npublic class C { public static void m() {} public static class Inner {} }\n").unwrap();
-    bench.check(&mut index, &[lib.clone()], "제자리에서 package 문만 바꿔 폴더와 맞지 않게 됨");
-    assert_eq!(pointed(&index), unresolved, "폴더가 package 문과 맞지 않는 파일은 찾지 않는다");
+    bench.check(&mut index, &[lib.clone()], "package statement changed in place so it no longer matches the folder");
+    assert_eq!(pointed(&index), unresolved, "files whose folder does not match the package statement are not looked up");
 
     fs::remove_file(&lib).unwrap();
     let moved = bench.write("lib/src/q/C.java", "package q;\n\npublic class C { public static void m() {} public static class Inner {} }\n");
-    bench.check(&mut index, &[lib.clone(), moved.clone()], "다른 패키지로 옮김");
+    bench.check(&mut index, &[lib.clone(), moved.clone()], "moved to another package");
     assert_eq!(pointed(&index), unresolved);
 
     fs::remove_file(&moved).unwrap();
     bench.write("lib/src/p/C.java", "package p;\n\npublic class C {}\n");
     let twin = bench.write("test/src/p/C.java", "package p;\n\npublic class C {}\n");
-    bench.check(&mut index, &[moved, lib.clone(), twin.clone()], "되돌려 옮기고 다른 소스 뿌리에 같은 타입을 하나 더 둠");
-    assert_eq!(pointed(&index), ["java.util.List>", "p.*>p", "p.C.Inner>", "p.C>", "static p.C.m>"], "다른 뿌리 둘이 적은 타입은 고르지 않는다");
+    bench.check(&mut index, &[moved, lib.clone(), twin.clone()], "moved back and the same type added under another source root");
+    assert_eq!(pointed(&index), ["java.util.List>", "p.*>p", "p.C.Inner>", "p.C>", "static p.C.m>"], "a type declared under two roots is not picked");
 
     let own = bench.write("app/src/p/C.java", "package p;\n\npublic class C {}\n");
-    bench.check(&mut index, &[own.clone()], "가져온 파일과 같은 뿌리에 그 타입을 둠");
-    assert_eq!(pointed(&index), ["java.util.List>", "p.*>p", "p.C.Inner>app/src/p/C.java", "p.C>app/src/p/C.java", "static p.C.m>app/src/p/C.java"], "같은 뿌리의 것을 고른다");
+    bench.check(&mut index, &[own.clone()], "that type placed under the importing file's root");
+    assert_eq!(pointed(&index), ["java.util.List>", "p.*>p", "p.C.Inner>app/src/p/C.java", "p.C>app/src/p/C.java", "static p.C.m>app/src/p/C.java"], "the one under the same root is picked");
 
     for gone in [own, twin, lib] {
         fs::remove_file(&gone).unwrap();
-        bench.check(&mut index, &[gone], "타입을 적은 파일을 지움");
+        bench.check(&mut index, &[gone], "file declaring the type deleted");
     }
     assert_eq!(pointed(&index), unresolved);
 }
@@ -663,7 +663,7 @@ fn java_의_import_는_타입을_적은_파일을_더하고_옮기고_고치고_
 /// A Java method call links to the one method in its enclosing types that fits the argument count. Changing a parameter count in the declaring file re-picks that file's calls.
 /// A method of the same name in another file of the package is never picked.
 #[test]
-fn java_의_메서드의_매개변수_수를_바꾸면_그_파일의_호출을_다시_고른다() {
+fn java_changing_a_methods_parameter_count_picks_again_for_calls_in_that_file() {
     let mut bench = Bench::new("java-arity");
     let a = bench.write("src/p/A.java", "package p;\n\nclass A {\n    void f(int x) {}\n    void f(int x, int y) {}\n    void g() { f(1); this.f(1, 2); }\n}\n");
     bench.write("src/p/B.java", "package p;\n\nclass B {\n    void g() { f(1); }\n    void f(int x) {}\n}\n");
@@ -676,19 +676,19 @@ fn java_의_메서드의_매개변수_수를_바꾸면_그_파일의_호출을_�
     assert_eq!(linked(&index), ["src/p/A.java:6 f>4", "src/p/A.java:6 f>5", "src/p/B.java:4 f>5"]);
 
     fs::write(&a, "package p;\n\nclass A {\n    void f() {}\n    void f(int x, int y) {}\n    void g() { f(1); this.f(1, 2); }\n}\n").unwrap();
-    bench.check(&mut index, &[a.clone()], "매개변수 하나인 메서드의 매개변수를 지움");
-    assert_eq!(linked(&index), ["src/p/A.java:6 f>5", "src/p/B.java:4 f>5"], "인자 하나를 받는 메서드가 없어 f(1) 은 끊긴다");
+    bench.check(&mut index, &[a.clone()], "parameter of the one-parameter method removed");
+    assert_eq!(linked(&index), ["src/p/A.java:6 f>5", "src/p/B.java:4 f>5"], "f(1) breaks because no method takes one argument");
 
     fs::write(&a, "package p;\n\nclass A {\n    void f(int... xs) {}\n    void f(int x, int y) {}\n    void g() { f(1); this.f(1, 2); }\n}\n").unwrap();
-    bench.check(&mut index, &[a.clone()], "그 메서드를 가변 매개변수로 바꿈");
-    assert_eq!(linked(&index), ["src/p/A.java:6 f>4", "src/p/B.java:4 f>5"], "인자 둘은 두 메서드가 다 받아 고르지 않는다");
+    bench.check(&mut index, &[a.clone()], "that method made variadic");
+    assert_eq!(linked(&index), ["src/p/A.java:6 f>4", "src/p/B.java:4 f>5"], "both methods take two arguments, so none is picked");
 }
 
 /// The overload gate across files: a call in another file links to the one same-named method that fits its argument count, through a type name (A.f(1)),
 /// an ancestor (f(1, 2), g(1, 2) in a subclass), a declared type (a.g(1)) and a static import (f(1) in C). Editing only a parameter count in the declaring file
 /// (A.java) re-picks those calls; the shape of a file includes each method's parameter count (`shape` in index.rs).
 #[test]
-fn java_의_메서드의_매개변수_수를_바꾸면_다른_파일의_호출을_다시_고른다() {
+fn java_changing_a_methods_parameter_count_picks_again_for_calls_in_other_files() {
     const A: &str = "package p;\n\npublic class A {\n    public static void f(int x) {}\n    public static void f(int x, int y) {}\n    public void g(int x) {}\n    public void g(int x, int y) {}\n}\n";
     let mut bench = Bench::new("java-arity-across");
     let a = bench.write("src/p/A.java", A);
@@ -721,7 +721,7 @@ fn java_의_메서드의_매개변수_수를_바꾸면_다른_파일의_호출�
 /// The callers (Child.java, Use.java) stay as they are. A same-named overload in an ancestor, a superclass extending a class outside the repository, or a vanished ancestor means no link.
 /// Use.java looks a member up in a type from another file (Child), the same path a call through a declared type (x.f()) takes.
 #[test]
-fn java_의_물려받은_메서드를_부른_호출은_조상을_적은_파일을_고치면_다시_가린다() {
+fn java_calls_to_inherited_methods_are_judged_again_when_the_file_declaring_the_ancestor_changes() {
     const BASE: &str = "package a;\n\npublic class Base implements Api {\n    public void go() {}\n    public void only(int n) {}\n}\n";
     const API: &str = "package a;\n\npublic interface Api {\n    default void hook() {}\n}\n";
     let mut bench = Bench::new("java-inherited");
@@ -820,7 +820,7 @@ fn java_의_물려받은_메서드를_부른_호출은_조상을_적은_파일�
 /// Java calls through type names (new T(), T.f()) link to types in other folders or source roots of the same package.
 /// Editing the file that declares the type, not the caller, relinks them.
 #[test]
-fn java_의_타입을_적은_파일을_고치면_그_타입을_거친_호출을_다시_잇는다() {
+fn java_editing_a_file_declaring_a_type_links_calls_through_that_type_again() {
     let mut bench = Bench::new("java-types");
     bench.write("app/src/p/Main.java", "package p;\n\nimport p.Box.Inner;\n\nclass Main {\n    void g() {\n        new Box();\n        Box.make();\n        new Inner();\n    }\n}\n");
     let declared = |tail: &str| format!("package p;\n\npublic class Box {{\n    public static Box make() {{ return null; }}\n{tail}}}\n");
@@ -866,7 +866,7 @@ fn java_의_타입을_적은_파일을_고치면_그_타입을_거친_호출을_
 /// In Java a call through a receiver (x.f()) links to a member of the type written for x: a parameter, a local, a field, a cast, or a field of a field.
 /// Editing only the file declaring that type (T.java) relinks the calls in the untouched file (Use.java). Of two methods of that name that both fit the argument count, the argument types choose.
 #[test]
-fn java_의_대상에_적힌_타입을_거친_호출은_그_타입을_적은_파일을_고치면_다시_가린다() {
+fn java_calls_through_a_receivers_declared_type_are_judged_again_when_the_file_declaring_that_type_changes() {
     const KIND: &str = "package p;\n\nimport q.U;\n\npublic class T {\n    public U next;\n    public void m() {}\n}\n";
     let mut bench = Bench::new("java-typed");
     let kind = bench.write("lib/src/p/T.java", KIND);
@@ -912,7 +912,7 @@ fn java_의_대상에_적힌_타입을_거친_호출은_그_타입을_적은_파
 /// When the method the walk finds first (B.one(int)) is not the one Java chooses (the inherited A.one()), nothing links; neither does a value from a static method that does not fit (B.make(1)).
 /// A value from a statically imported method (`made().go()`) follows that method's return type, and moves when only its file (H.java) changes.
 #[test]
-fn java_의_반환된_값을_거친_호출은_그_메서드를_적은_파일을_고치면_다시_가린다() {
+fn java_calls_through_a_returned_value_are_judged_again_when_the_file_declaring_the_method_changes() {
     const MAKER: &str = "package p;\n\npublic class B {\n    public R one() { return null; }\n}\n";
     let mut bench = Bench::new("java-returned");
     let maker = bench.write("lib/src/p/B.java", MAKER);
@@ -965,7 +965,7 @@ fn java_의_반환된_값을_거친_호출은_그_메서드를_적은_파일을_
 /// A Java super(...) links to the superclass it builds, declared in another file of the package. A file may build several superclasses (rows named super, one per class).
 /// super(...) in a class that names no superclass builds Object and links nowhere. Renaming the superclass in its own file drops only that link.
 #[test]
-fn java_의_super_호출은_파일마다_여러_조상의_생성자에_잇는다() {
+fn java_super_calls_link_to_the_constructors_of_different_ancestors_per_file() {
     let mut bench = Bench::new("java-super");
     let base = bench.write("src/p/A.java", "package p;\n\nclass A {\n    A(int x) {}\n}\n");
     bench.write("src/p/C.java", "package p;\n\nclass C {}\n");
@@ -987,7 +987,7 @@ fn java_의_super_호출은_파일마다_여러_조상의_생성자에_잇는다
 /// A Java class whose superclass the repository does not have (`extends Exception`) links a bare call to its own method when it declares exactly one method of that name
 /// and the argument count fits (the user's "only one" rule). A second method of that name in the class drops the link; removing it brings the link back.
 #[test]
-fn java_의_읽지_못한_조상이_있어도_감싼_클래스에_하나뿐인_메서드면_이름만으로_부른_호출을_잇는다() {
+fn java_a_bare_call_links_with_an_unread_ancestor_when_the_enclosing_class_has_the_only_method() {
     const OWN: &str = "package p;\n\nclass Failure extends Exception {\n    private static String format(String fmt) { return fmt; }\n    static String make(String fmt) {\n        return format(fmt);\n    }\n}\n";
     let mut bench = Bench::new("java-only-one");
     let own = bench.write("src/p/Failure.java", OWN);
@@ -1006,7 +1006,7 @@ fn java_의_읽지_못한_조상이_있어도_감싼_클래스에_하나뿐인_�
 /// A receiver typed `Sub extends Failure` does not: Sub declares no format, and the rule covers only the class the receiver's type names.
 /// A second format in Failure.java drops the link from the untouched Use.java; removing it brings the link back.
 #[test]
-fn java_의_읽지_못한_조상이_있어도_대상의_타입에_하나뿐인_메서드면_대상을_거친_호출을_잇는다() {
+fn java_a_call_through_a_receiver_links_with_an_unread_ancestor_when_the_receiver_type_has_the_only_method() {
     const OWN: &str = "package p;\n\npublic class Failure extends Exception {\n    public String format(String fmt) { return fmt; }\n}\n";
     let mut bench = Bench::new("java-only-one-member");
     let own = bench.write("lib/src/p/Failure.java", OWN);
@@ -1027,7 +1027,7 @@ fn java_의_읽지_못한_조상이_있어도_대상의_타입에_하나뿐인_�
 /// A class whose superclass is unread (`extends RuntimeException`) may inherit one, so its call is not linked.
 /// An overload added to the holder (Help.java) drops the link, and so does a method of that name, of any argument count, added to the superclass (Base.java).
 #[test]
-fn java_의_조상을_적은_클래스도_조상에_그_이름이_없으면_static_import_한_메서드에_잇는다() {
+fn java_a_class_declaring_ancestors_links_to_a_static_imported_method_when_no_ancestor_has_the_name() {
     const HELP: &str = "package p;\n\npublic class Help {\n    public static void check(String s) {}\n}\n";
     const BASE: &str = "package p;\n\npublic class Base {\n}\n";
     let mut bench = Bench::new("java-static-past-ancestors");
@@ -1056,7 +1056,7 @@ fn java_의_조상을_적은_클래스도_조상에_그_이름이_없으면_stat
 /// A holder two classes below Object (Deep extends Mid extends Top) is not climbed, so its call is not linked.
 /// A fitting method of that name added to the superclass (Parent.java) drops the link from the untouched Use.java; removing it brings the link back.
 #[test]
-fn java_의_static_import_한_메서드의_주인이_조상을_적었으면_그_조상까지_보고_잇는다() {
+fn java_when_the_owner_of_a_static_imported_method_declares_ancestors_they_are_searched_too() {
     const PARENT: &str = "package p;\n\npublic class Parent {\n}\n";
     let mut bench = Bench::new("java-static-holder-parent");
     let parent = bench.write("lib/src/p/Parent.java", PARENT);
@@ -1079,7 +1079,7 @@ fn java_의_static_import_한_메서드의_주인이_조상을_적었으면_그_
 /// A Java call through a static field written after a type name (`Codec.STRICT.encode()`) links to a member of that field's written type.
 /// Editing only the file declaring the type and its field (Codec.java) relinks the untouched Use.java: a new field type moves the link, and renaming the method drops it.
 #[test]
-fn java_의_타입_이름_뒤_static_필드를_거친_호출은_그_필드를_적은_파일을_고치면_다시_가린다() {
+fn java_calls_through_a_static_field_after_a_type_name_are_judged_again_when_the_file_declaring_the_field_changes() {
     const CODEC: &str = "package p;\n\npublic class Codec {\n    public static final Codec STRICT = null;\n    public void encode() {}\n}\n";
     let mut bench = Bench::new("java-type-field");
     let codec = bench.write("lib/src/p/Codec.java", CODEC);
@@ -1102,7 +1102,7 @@ fn java_의_타입_이름_뒤_static_필드를_거친_호출은_그_필드를_�
 /// A Java parameter typed by a type parameter with one bound (`<T extends Api> void go(T t)`) has the bound's members: `t.run()` links to Api's run.
 /// Editing only Api.java relinks the untouched Use.java: renaming run drops the link, restoring it brings the link back.
 #[test]
-fn java_의_한계를_하나_적은_타입_매개변수로_적은_매개변수의_호출은_그_한계의_멤버에_잇는다() {
+fn java_calls_on_a_parameter_typed_by_a_type_parameter_with_one_bound_link_to_the_bounds_members() {
     const API: &str = "package p;\n\npublic interface Api {\n    void run();\n}\n";
     let mut bench = Bench::new("java-bound");
     let api = bench.write("lib/src/p/Api.java", API);
@@ -1122,7 +1122,7 @@ fn java_의_한계를_하나_적은_타입_매개변수로_적은_매개변수�
 /// A subclass (Sub extends Box<Api>) reads the field through its own type argument, so its call is not linked.
 /// Editing only Api.java relinks the untouched Box.java: renaming run drops the link, restoring it brings the link back.
 #[test]
-fn java_의_한계를_하나_적은_타입_매개변수로_적은_필드의_호출은_그_클래스_안에서만_한계의_멤버에_잇는다() {
+fn java_calls_on_a_field_typed_by_a_type_parameter_with_one_bound_link_to_the_bounds_members_only_inside_that_class() {
     const API: &str = "package p;\n\npublic interface Api {\n    void run();\n}\n";
     let mut bench = Bench::new("java-bound-field");
     let api = bench.write("lib/src/p/Api.java", API);
@@ -1142,7 +1142,7 @@ fn java_의_한계를_하나_적은_타입_매개변수로_적은_필드의_호�
 /// A Java bare call inside an inner class whose chain has no method of that name is the enclosing class's method (JLS 15.12.1).
 /// Adding a method of that name to the inner class's interface in another file moves the call to the interface; removing it moves the call back.
 #[test]
-fn java_의_안쪽_클래스에서_이름만으로_부른_호출은_조상에_없으면_바깥_클래스의_메서드에_잇는다() {
+fn java_a_bare_call_in_an_inner_class_links_to_the_outer_classs_method_when_no_ancestor_has_it() {
     const FACE: &str = "package p;\n\npublic interface I {\n    void run();\n}\n";
     let mut bench = Bench::new("java-outward");
     let face = bench.write("src/p/I.java", FACE);
@@ -1163,7 +1163,7 @@ fn java_의_안쪽_클래스에서_이름만으로_부른_호출은_조상에_�
 /// With T unread (Runnable), the user's "only one" exception applies: that call links only while the class around declares one method of that name,
 /// while the calls under the read I keep choosing by argument count.
 #[test]
-fn java_의_익명_클래스에서_이름만으로_부른_호출은_t_에_없으면_감싼_클래스의_메서드에_잇는다() {
+fn java_a_bare_call_in_an_anonymous_class_links_to_the_enclosing_classs_method_when_t_lacks_it() {
     const FACE: &str = "package p;\n\npublic interface I {\n    void run();\n}\n";
     const USE: &str = "package p;\n\nclass B {\n    void helper() {}\n    void go() {\n        new I() {\n            public void run() {\n                helper();\n                new I() {\n                    public void run() {\n                        helper();\n                    }\n                };\n            }\n        };\n        new Runnable() {\n            public void run() {\n                helper();\n            }\n        };\n    }\n}\n";
     let mut bench = Bench::new("java-anonymous");
@@ -1192,7 +1192,7 @@ fn java_의_익명_클래스에서_이름만으로_부른_호출은_t_에_없으
 /// A Java member type may name as its ancestor a member type its outer class inherits (`class In extends Base`, Base declared in A, the outer class's superclass; JLS 8.5).
 /// No import names Base, so `inherited` finds it among the outer class's ancestors. Renaming Base in A.java drops the link from the untouched B.java; restoring it brings it back.
 #[test]
-fn java_의_바깥_클래스가_물려받은_안쪽_타입을_조상으로_적은_클래스의_호출은_그_타입을_적은_파일을_고치면_다시_가린다() {
+fn java_calls_in_a_class_extending_an_inner_type_inherited_by_the_outer_class_are_judged_again_when_the_file_declaring_it_changes() {
     const BASE: &str = "package p;\n\npublic class A {\n    public abstract class Base {\n        protected void shared() {}\n    }\n}\n";
     let mut bench = Bench::new("java-inherited-member-type");
     let base = bench.write("lib/src/p/A.java", BASE);
@@ -1212,7 +1212,7 @@ fn java_의_바깥_클래스가_물려받은_안쪽_타입을_조상으로_적�
 /// The walk reaches I.m through the import of I; `inherited` reads A too. A method m added to A.java, which changes no type name, takes the call from I.m
 /// (`outward` links what `inherited` picks when the walk cannot climb to it), and removing it gives the call back to I.m.
 #[test]
-fn java_의_패키지까지_적은_조상에_메서드를_더하면_물려받은_호출을_다시_가린다() {
+fn java_adding_a_method_to_a_package_qualified_ancestor_judges_inherited_calls_again() {
     const BASE: &str = "package p;\n\npublic class A {\n}\n";
     let mut bench = Bench::new("java-qualified-ancestor");
     let base = bench.write("lib/src/p/A.java", BASE);
@@ -1233,7 +1233,7 @@ fn java_의_패키지까지_적은_조상에_메서드를_더하면_물려받은
 /// and static calls through its name link to its methods. Its import row points at T's export row `T.In`. Editing only T.java relinks the untouched Use.java:
 /// a second type named In in T.java, or renaming In, drops the links.
 #[test]
-fn java_의_안쪽_타입을_가져와_거친_호출은_그_타입을_적은_파일을_고치면_다시_가린다() {
+fn java_calls_through_an_imported_inner_type_are_judged_again_when_the_file_declaring_it_changes() {
     const KIND: &str = "package p;\n\npublic class T {\n    public static class In {\n        public void m() {}\n        public static void s() {}\n    }\n}\n";
     let mut bench = Bench::new("java-member-type");
     let kind = bench.write("lib/src/p/T.java", KIND);
@@ -1260,7 +1260,7 @@ fn java_의_안쪽_타입을_가져와_거친_호출은_그_타입을_적은_파
 /// from import rows, definitions and typed rows. No link when several static imports can supply the name, one resolves outside the repository,
 /// the name has two methods, the holder has a superclass, or an enclosing type has the name.
 #[test]
-fn java_의_static_import_로_가져온_메서드를_적은_파일을_고치면_그_호출을_다시_잇는다() {
+fn java_editing_the_file_declaring_a_static_imported_method_links_its_calls_again() {
     let mut bench = Bench::new("java-static");
     let c = bench.write("lib/src/p/C.java", "package p;\n\npublic class C {\n    public static void m() {}\n}\n");
     bench.write("lib/src/p/D.java", "package p;\n\npublic class D {\n    public static void m() {}\n    public static void n() {}\n}\n");
@@ -1307,7 +1307,7 @@ fn java_의_static_import_로_가져온_메서드를_적은_파일을_고치면_
 /// the file declaring an argument's type (its ancestors), and the file declaring the methods (the imports that resolve its parameter types, which its shape does not hold,
 /// including one outside the repository, read by its qualified name). The caller (Use.java) stays as it is. An argument whose type is not read (a method call's value) links nothing.
 #[test]
-fn java_의_메서드만_고친_파일에서는_그_이름을_부르는_파일만_다시_가린다() {
+fn java_in_a_file_where_only_methods_changed_only_files_calling_those_names_are_judged_again() {
     const UTIL: &str = "package p;\n\npublic class U {\n    public static R one() { return null; }\n    public static void two() {}\n}\n";
     let mut bench = Bench::new("java-members");
     let util = bench.write("lib/src/p/U.java", UTIL);
@@ -1330,7 +1330,7 @@ fn java_의_메서드만_고친_파일에서는_그_이름을_부르는_파일�
 }
 
 #[test]
-fn java_의_인자_타입으로_고른_오버로드는_인자_타입의_조상이나_매개변수_타입을_푸는_import_를_고치면_다시_고른다() {
+fn java_an_overload_chosen_by_argument_types_is_chosen_again_when_an_import_resolving_an_argument_ancestor_or_parameter_type_changes() {
     const D: &str = "package p;\n\nimport a.Foo;\n\npublic class D {\n    public static void f(Foo x) {}\n    public static void f(Object o) {}\n    public static void f(String s) {}\n}\n";
     const E: &str = "package p;\n\nimport java.util.List;\n\npublic class E {\n    public static void g(List x) {}\n    public static void g(Object o) {}\n}\n";
     const BAR: &str = "package a;\n\npublic class Bar {}\n";
@@ -1385,10 +1385,10 @@ fn java_의_인자_타입으로_고른_오버로드는_인자_타입의_조상�
     assert_eq!(linked(&index), first);
 }
 
-/// Go 는 같은 폴더에서 `package` 문의 이름이 같은 파일들이 한 패키지다. 이름만으로 부른 호출은 그 패키지에서 한 파일만 정의한 이름으로 잇는다.
-/// 패키지 줄이나 맨 바깥의 이름이 달라지면, 고치지 않은 같은 폴더의 파일이 찾아 둔 정의도 다시 찾는다.
+/// In Go, files in one folder whose `package` statements have the same name form one package. A bare call links to a name that exactly one file of that package defines.
+/// When the package line or a top-level name changes, the definitions found by unedited files in the same folder are found again too.
 #[test]
-fn go_의_이름만으로_부른_호출은_같은_패키지에서_한_파일만_정의한_이름으로_잇는다() {
+fn go_a_bare_call_links_to_a_name_only_one_file_of_the_same_package_defines() {
     let mut bench = Bench::new("go-package");
     bench.write("p/a.go", "package p\n\nfunc A() {\n\tb()\n\town()\n\ttwice()\n\thelper()\n\tlen(nil)\n\tfmt.Print()\n}\nfunc own() {}\n");
     let b = bench.write("p/b.go", "package p\n\nfunc b() { A() }\nfunc twice() {}\n");
@@ -1396,8 +1396,8 @@ fn go_의_이름만으로_부른_호출은_같은_패키지에서_한_파일만_
     let test = bench.write("p/a_test.go", "package p_test\n\nfunc helper() {}\nfunc T() {\n\tA()\n\thelper()\n}\n");
     let far = bench.write("q/a.go", "package p\n\nfunc far() { b() }\n");
     let mut index = bench.open();
-    // 이름만으로 부른 호출을 패키지에서 찾으라고 적은 줄. "파일 이름>정의한 파일" 이고 잇지 못했으면 정의한 파일이 빈 글자다.
-    // 호출의 대상 이름을 패키지의 변수로 찾으라는 줄은 `named` 가 따로 낸다.
+    // Lines asking for a bare call to be looked up in the package: "file name>defining file", where the defining file is empty if not linked.
+    // Lines asking for a call's receiver name to be looked up as a package variable are produced separately by `named`.
     let rows = |index: &Index, named: &str| -> Vec<String> {
         let sql = format!(
             "SELECT f.path || ' ' || i.name || '>' || COALESCE(d.path, '') FROM import i JOIN file f ON f.id = i.file LEFT JOIN file d ON d.id = i.def_file
@@ -1406,62 +1406,62 @@ fn go_의_이름만으로_부른_호출은_같은_패키지에서_한_파일만_
         index.db().prepare(&sql).unwrap().query_map([], |row| row.get(0)).unwrap().collect::<Result<_, _>>().unwrap()
     };
     let (asked, named) = (|index: &Index| rows(index, "NOT"), |index: &Index| rows(index, ""));
-    // 이 파일이 정의한 이름(own)은 패키지에서 찾지 않는다. 가져오지 않은 이름을 거친 호출(fmt.Print)은 같은 패키지의 이름으로 찾지 않는다.
-    // 두 파일이 정의한 이름(twice), 같은 폴더의 다른 패키지가 정의한 이름(p 에서 본 helper, p_test 에서 본 A), 다른 폴더의 같은 이름 패키지가 정의한 이름(q 에서 본 b)은 잇지 않는다.
+    // Names this file defines (own) are not looked up in the package. A call through a name that was not imported (fmt.Print) is not looked up among the same package's names.
+    // Not linked: a name two files define (twice), a name another package in the same folder defines (helper seen from p, A seen from p_test), and a name a same-named package in another folder defines (b seen from q).
     assert_eq!(asked(&index), ["p/a.go b>p/b.go", "p/a.go helper>", "p/a.go len>", "p/a.go twice>", "p/a_test.go A>", "p/b.go A>p/a.go", "q/a.go b>"]);
-    // 그 호출의 대상 이름(fmt)은 이 파일이 가져온 패키지의 이름이 아니라서 같은 패키지의 다른 파일이 선언한 변수로 찾는다. 선언한 파일이 없다.
+    // That call's receiver name (fmt) is not the name of a package this file imports, so it is looked up as a variable declared by another file of the same package. No file declares it.
     assert_eq!(named(&index), ["p/a.go fmt>"]);
     let own = [edge("p/a.go", 5, "p/a.go", "own"), edge("p/a_test.go", 6, "p/a_test.go", "helper")];
     assert_eq!(confirmed_edges(&index), [vec![edge("p/a.go", 4, "p/b.go", "b")], own.to_vec(), vec![edge("p/b.go", 3, "p/a.go", "A")]].concat());
     assert_eq!(callers_of(&index, "twice", "p/b.go"), [] as [&str; 0]);
 
     fs::write(&b, "package other\n\nfunc b() { A() }\nfunc twice() {}\n").unwrap();
-    let report = bench.check(&mut index, &[b.clone()], "package 문의 이름을 바꿈");
-    assert!(report.relinked > 0 && !report.structural, "고치지 않은 파일의 연결을 다시 맞춘다: {report:?}");
+    let report = bench.check(&mut index, &[b.clone()], "package statement name changed");
+    assert!(report.relinked > 0 && !report.structural, "links of unedited files are matched again: {report:?}");
     assert_eq!(asked(&index), ["p/a.go b>", "p/a.go helper>", "p/a.go len>", "p/a.go twice>p/c.go", "p/a_test.go A>", "p/b.go A>", "q/a.go b>"]);
     assert_eq!(confirmed_edges(&index), [vec![edge("p/a.go", 5, "p/a.go", "own"), edge("p/a.go", 6, "p/c.go", "twice")], own[1..].to_vec()].concat());
 
     fs::write(&b, "package p\n\nfunc twice() {}\n").unwrap();
     fs::write(&c, "package p\n\nfunc twice() {}\nfunc b() { A() }\n").unwrap();
-    bench.check(&mut index, &[b.clone(), c.clone()], "함수를 같은 패키지의 다른 파일로 옮김");
+    bench.check(&mut index, &[b.clone(), c.clone()], "function moved to another file of the same package");
     assert_eq!(asked(&index), ["p/a.go b>p/c.go", "p/a.go helper>", "p/a.go len>", "p/a.go twice>", "p/a_test.go A>", "p/c.go A>p/a.go", "q/a.go b>"]);
 
     fs::write(&b, "package p\n\nfunc twice() {}\nfunc b() {}\n").unwrap();
-    let report = bench.check(&mut index, &[b.clone()], "다른 파일이 정의한 이름을 또 정의함");
+    let report = bench.check(&mut index, &[b.clone()], "name another file defines defined again");
     assert_eq!(report.relinked, 1, "{report:?}");
-    assert_eq!(asked(&index)[0], "p/a.go b>", "두 파일이 정의한 이름은 어느 쪽으로도 잇지 않는다");
+    assert_eq!(asked(&index)[0], "p/a.go b>", "a name two files define links to neither");
     assert_eq!(callers_of(&index, "b", "p/b.go"), [] as [&str; 0]);
     assert_eq!(callers_of(&index, "b", "p/c.go"), [] as [&str; 0]);
     fs::write(&b, "package p\n\nfunc twice() {}\n").unwrap();
-    bench.check(&mut index, &[b.clone()], "또 정의한 것을 지움");
+    bench.check(&mut index, &[b.clone()], "second definition removed");
     assert_eq!(asked(&index)[0], "p/a.go b>p/c.go");
     assert_eq!(callers_of(&index, "b", "p/c.go"), ["p/a.go:4 confirmed"]);
 
-    // 시험 패키지(p_test)가 같은 이름을 정의해도 p 의 이름과 겹치지 않는다. 그 패키지의 파일끼리는 잇는다.
+    // A test package (p_test) defining the same name does not clash with p's name. Files of that package link to each other.
     let more = bench.write("p/b_test.go", "package p_test\n\nfunc b() {}\nfunc U() { helper() }\n");
-    let report = bench.check(&mut index, &[more.clone()], "시험 패키지의 파일을 더함");
+    let report = bench.check(&mut index, &[more.clone()], "test package file added");
     assert_eq!((report.added, report.relinked), (1, 0), "{report:?}");
     assert_eq!(asked(&index), ["p/a.go b>p/c.go", "p/a.go helper>", "p/a.go len>", "p/a.go twice>", "p/a_test.go A>", "p/b_test.go helper>p/a_test.go", "p/c.go A>p/a.go", "q/a.go b>"]);
 
     fs::remove_file(&test).unwrap();
-    let report = bench.check(&mut index, &[test], "다른 파일이 부르는 이름을 정의한 파일을 지움");
+    let report = bench.check(&mut index, &[test], "file defining a name other files call deleted");
     assert_eq!((report.removed, report.relinked), (1, 1), "{report:?}");
     assert_eq!(asked(&index)[4], "p/b_test.go helper>");
     fs::remove_file(&more).unwrap();
-    bench.check(&mut index, &[more], "패키지의 마지막 파일을 지움");
+    bench.check(&mut index, &[more], "last file of the package deleted");
     fs::remove_file(&far).unwrap();
-    bench.check(&mut index, &[far], "폴더의 마지막 Go 파일을 지움");
+    bench.check(&mut index, &[far], "last Go file of the folder deleted");
     fs::remove_file(&c).unwrap();
-    bench.check(&mut index, &[c], "두 파일이 정의하던 이름의 한쪽을 지움");
+    bench.check(&mut index, &[c], "one of the two definitions of a name removed");
     assert_eq!(asked(&index), ["p/a.go b>", "p/a.go helper>", "p/a.go len>", "p/a.go twice>p/b.go"]);
     assert_eq!(confirmed_edges(&index), [edge("p/a.go", 5, "p/a.go", "own"), edge("p/a.go", 6, "p/b.go", "twice")]);
 }
 
-/// Go 는 패키지 이름을 거쳐 부른 호출(`p.X()`)을 p 라는 이름으로 가져온 폴더 하나에서 찾는다. 이름을 붙인 import 는 붙인 이름이 p 고,
-/// 붙이지 않은 import 는 가져온 폴더의 `package` 문의 이름이 p 다. 점 import 로 들여온 이름은 이름만으로 부른 호출에서 찾는다.
-/// 가져온 폴더의 패키지 줄이나 맨 바깥의 이름이 달라지면, 고치지 않은 가져온 쪽 파일이 찾아 둔 정의도 다시 찾는다.
+/// Go looks up a call through a package name (`p.X()`) in the one folder imported under the name p. For a named import, p is the given name;
+/// for an unnamed import, p is the name in the imported folder's `package` statements. Names brought in by a dot import are looked up for bare calls.
+/// When the imported folder's package line or top-level names change, the definitions found by unedited importing files are found again too.
 #[test]
-fn go_의_패키지_이름을_거쳐_부른_호출은_그_이름으로_가져온_폴더_하나에서_찾는다() {
+fn go_a_call_through_a_package_name_is_looked_up_in_the_one_folder_imported_under_that_name() {
     const MAIN: &str = "package main\n\nimport (\n\t\"example.com/m/client/v3\"\n\t\"example.com/m/mixed\"\n\t\"example.com/m/solo\"\n\tu \"example.com/m/util\"\n\t\"fmt\"\n)\n\n\
         func main() {\n\tclientv3.New()\n\tv3.New()\n\tclientv3.Twice()\n\tu.Dot()\n\tutil.Dot()\n\tmixed.F()\n\tsolo.One()\n\tsibling.Run()\n\tfmt.Println()\n\tu.min()\n}\n";
     let mut bench = Bench::new("go-selector");
@@ -1481,8 +1481,8 @@ fn go_의_패키지_이름을_거쳐_부른_호출은_그_이름으로_가져온
     bench.write("app/two.go", "package main\n\nimport (\n\t\"example.com/m/alt\"\n\t\"example.com/m/util\"\n)\n\nfunc two() {\n\tutil.Only()\n\tutil.Dot()\n}\n");
     let dot = bench.write("app/dot.go", "package main\n\nfunc dot() {\n\tDot()\n\tNew()\n\tmin()\n}\n");
     let mut index = bench.open();
-    // 경로가 빈 줄. "파일 이 파일 안에서 부르는 이름>정의한 파일" 이고 잇지 못했으면 정의한 파일이 빈 글자다.
-    // 호출의 대상 이름을 패키지의 변수로 찾으라는 줄은 `named` 가 따로 낸다.
+    // Lines with an empty path: "file name called in this file>defining file", where the defining file is empty if not linked.
+    // Lines asking for a call's receiver name to be looked up as a package variable are produced separately by `named`.
     let rows = |index: &Index, named: &str| -> Vec<String> {
         let sql = format!(
             "SELECT f.path || ' ' || i.local || '>' || COALESCE(d.path, '') FROM import i JOIN file f ON f.id = i.file LEFT JOIN file d ON d.id = i.def_file
@@ -1492,12 +1492,12 @@ fn go_의_패키지_이름을_거쳐_부른_호출은_그_이름으로_가져온
     };
     let (asked, named) = (|index: &Index| rows(index, "NOT"), |index: &Index| rows(index, ""));
     let linked = |index: &Index| -> Vec<String> { asked(index).into_iter().filter(|row| !row.ends_with('>')).collect() };
-    // 이은 것: 이름을 붙이지 않은 import 는 폴더(client/v3)가 아니라 `package` 문의 이름(clientv3)으로, 이름을 붙인 import 는 붙인 이름(u)으로.
-    // 시험 패키지(clientv3_test)가 제 폴더를 가져와 부른 것도 잇는다.
-    // 잇지 않은 것: 경로의 마지막 마디(v3), 이름을 붙인 import 의 원래 이름(util), 두 파일이 정의한 이름(Twice), `package` 문의 이름이 둘인 폴더(mixed),
-    // 같은 패키지의 다른 파일이 정의한 변수(sibling. 같은 이름의 폴더가 있어도 가져오지 않았다), 저장소 밖의 패키지(fmt),
-    // 같은 이름(util)으로 가져온 폴더가 둘인 것(two.go. 한쪽만 정의한 이름도 잇지 않는다), 점 import 없이 이름만으로 부른 다른 폴더의 이름(dot.go),
-    // 가져온 폴더가 정의했지만 소문자로 시작해 밖에서 보이지 않는 이름(u.min. dot.go 의 min 은 점 import 를 더한 뒤에도 미리 선언된 min 이다).
+    // Linked: an unnamed import by the `package` statement's name (clientv3), not by the folder (client/v3), and a named import by the given name (u).
+    // A test package (clientv3_test) importing its own folder and calling into it is linked too.
+    // Not linked: the last path segment (v3), the original name of a named import (util), a name two files define (Twice), a folder with two `package` names (mixed),
+    // a variable another file of the same package defines (sibling; a folder of that name exists but was not imported), a package outside the repository (fmt),
+    // two folders imported under the same name (util) (two.go; even a name only one of them defines is not linked), a name of another folder called bare without a dot import (dot.go),
+    // and a name the imported folder defines but that starts in lowercase so it is not visible outside (u.min; min in dot.go is still the predeclared min after the dot import is added).
     let first = [
         "app/dot.go Dot>", "app/dot.go New>", "app/dot.go min>",
         "app/main.go clientv3.New>client/v3/api.go", "app/main.go clientv3.Twice>", "app/main.go fmt.Println>", "app/main.go mixed.F>", "app/main.go sibling.Run>",
@@ -1506,77 +1506,77 @@ fn go_의_패키지_이름을_거쳐_부른_호출은_그_이름으로_가져온
         "client/v3/api_test.go clientv3.New>client/v3/api.go",
     ];
     assert_eq!(asked(&index), first);
-    // 대상 이름은 이 파일이 가져온 패키지의 이름으로 보이지 않을 때 패키지의 변수로도 찾는다. 가져온 패키지의 이름은 붙인 이름(u)이거나 경로의 마지막 마디(mixed, solo, fmt)로 본다.
-    // 마지막 마디가 판 번호면 그 앞 마디(client)로 본다. 그래서 clientv3 과 v3, 붙인 이름에 가린 util 도 찾는다. 변수를 선언한 파일이 있는 것은 sibling 뿐이고, 그 변수의 타입은 읽지 않는 꼴이라 호출은 이어지지 않는다.
+    // A receiver name is also looked up as a package variable when it does not look like the name of a package this file imports. An imported package's name is taken as the given name (u) or the last path segment (mixed, solo, fmt).
+    // When the last segment is a version number, the segment before it (client) is taken. So clientv3, v3 and util hidden by a given name are looked up too. Only sibling has a file declaring the variable, and its type is in a form that is not read, so the call does not link.
     assert_eq!(named(&index), ["app/main.go clientv3>", "app/main.go sibling>app/vars.go", "app/main.go util>", "app/main.go v3>", "client/v3/api_test.go clientv3>"]);
     let through = [edge("app/main.go", 12, "client/v3/api.go", "New"), edge("app/main.go", 15, "util/u.go", "Dot"), edge("app/main.go", 18, "solo/s.go", "One"), edge("client/v3/api_test.go", 5, "client/v3/api.go", "New")];
     assert_eq!(confirmed_edges(&index), through);
-    // 다른 정의로 이어진 호출(clientv3.New)은 이름만 같은 정의의 확정하지 못한 호출로 싣지 않는다. 어디로도 잇지 못한 v3.New 만 싣는다.
+    // A call that linked to another definition (clientv3.New) is not listed as an unconfirmed call of a definition that only shares the name. Only v3.New, linked nowhere, is listed.
     assert_eq!(callers_of(&index, "New", "util/u.go"), ["app/main.go:13 unconfirmed"]);
     assert_eq!(callers_of(&index, "New", "client/v3/api.go"), ["app/main.go:12 confirmed", "client/v3/api_test.go:5 confirmed", "app/main.go:13 unconfirmed"]);
 
     fs::write(&dot, "package main\n\nimport . \"example.com/m/util\"\n\nfunc dot() {\n\tDot()\n\tNew()\n\tmin()\n}\n").unwrap();
-    bench.check(&mut index, &[dot.clone()], "점 import 를 더함");
+    bench.check(&mut index, &[dot.clone()], "dot import added");
     assert_eq!(linked(&index)[..2], ["app/dot.go Dot>util/u.go", "app/dot.go New>util/u.go"]);
     let dotted = [edge("app/dot.go", 6, "util/u.go", "Dot"), edge("app/dot.go", 7, "util/u.go", "New")];
     assert_eq!(confirmed_edges(&index), [&dotted[..], &through[..]].concat());
 
     fs::write(&main, MAIN.replace("\t\"example.com/m/client/v3\"", "\tv3 \"example.com/m/client/v3\"")).unwrap();
-    bench.check(&mut index, &[main.clone()], "import 에 이름을 붙임");
+    bench.check(&mut index, &[main.clone()], "name given to the import");
     assert_eq!(linked(&index)[2..], ["app/main.go solo.One>solo/s.go", "app/main.go u.Dot>util/u.go", "app/main.go v3.New>client/v3/api.go", "client/v3/api_test.go clientv3.New>client/v3/api.go"]);
     fs::write(&main, MAIN).unwrap();
-    bench.check(&mut index, &[main.clone()], "붙인 이름을 지움");
+    bench.check(&mut index, &[main.clone()], "given name removed");
     let settled = [&["app/dot.go Dot>util/u.go", "app/dot.go New>util/u.go"][..], &first[2..]].concat();
     assert_eq!(asked(&index), settled);
 
     fs::write(&spare, "package util\n\nfunc Dot() {}\n").unwrap();
-    let report = bench.check(&mut index, &[spare.clone()], "가져온 폴더의 다른 파일이 같은 이름을 또 정의함");
-    assert!((report.relinked, report.structural) == (2, false), "고치지 않은 가져온 쪽 파일 둘의 연결을 다시 맞춘다: {report:?}");
+    let report = bench.check(&mut index, &[spare.clone()], "another file of the imported folder defines the same name again");
+    assert!((report.relinked, report.structural) == (2, false), "links of the two unedited importing files are matched again: {report:?}");
     assert_eq!(linked(&index), ["app/dot.go New>util/u.go", "app/main.go clientv3.New>client/v3/api.go", "app/main.go solo.One>solo/s.go", "client/v3/api_test.go clientv3.New>client/v3/api.go"]);
     assert_eq!(callers_of(&index, "Dot", "util/u.go"), ["app/main.go:15 unconfirmed", "app/main.go:16 unconfirmed", "app/two.go:10 unconfirmed"]);
     fs::write(&spare, "package util\n").unwrap();
-    let report = bench.check(&mut index, &[spare], "또 정의한 것을 지움");
+    let report = bench.check(&mut index, &[spare], "second definition removed");
     assert_eq!(report.relinked, 2, "{report:?}");
     assert_eq!(asked(&index), settled);
 
     fs::write(&api, "package v3\n\nfunc New() {}\nfunc Twice() {}\n").unwrap();
-    let report = bench.check(&mut index, &[api.clone()], "가져온 폴더의 파일 하나가 package 문의 이름을 바꿈");
+    let report = bench.check(&mut index, &[api.clone()], "one file of the imported folder changed its package statement name");
     assert!((report.relinked, report.structural) == (2, false), "{report:?}");
-    assert_eq!(linked(&index)[2..], ["app/main.go solo.One>solo/s.go", "app/main.go u.Dot>util/u.go"], "package 문의 이름이 둘인 폴더는 어느 이름으로도 잇지 않는다");
+    assert_eq!(linked(&index)[2..], ["app/main.go solo.One>solo/s.go", "app/main.go u.Dot>util/u.go"], "a folder with two package names links under neither");
     fs::write(&more, "package v3\n\nfunc Twice() {}\n").unwrap();
-    let report = bench.check(&mut index, &[more.clone()], "나머지 파일도 package 문의 이름을 바꿈");
+    let report = bench.check(&mut index, &[more.clone()], "the other files changed their package statement name too");
     assert_eq!(report.relinked, 1, "{report:?}");
     assert_eq!(linked(&index)[2..], ["app/main.go solo.One>solo/s.go", "app/main.go u.Dot>util/u.go", "app/main.go v3.New>client/v3/api.go"]);
     assert_eq!(callers_of(&index, "New", "client/v3/api.go"), ["app/main.go:13 confirmed", "app/main.go:12 unconfirmed", "client/v3/api_test.go:5 unconfirmed"]);
     fs::write(&api, "package clientv3\n\nfunc New() {}\nfunc Twice() {}\n").unwrap();
     fs::write(&more, "package clientv3\n\nfunc Twice() {}\n").unwrap();
-    bench.check(&mut index, &[api, more], "package 문의 이름을 되돌림");
+    bench.check(&mut index, &[api, more], "package statement names restored");
     assert_eq!(asked(&index), settled);
 
     fs::write(&module, "module example.com/n\n").unwrap();
-    let report = bench.check(&mut index, &[module.clone()], "모듈 경로를 바꿈");
+    let report = bench.check(&mut index, &[module.clone()], "module path changed");
     assert!(report.structural && report.relinked > 0, "{report:?}");
-    assert_eq!(linked(&index), [] as [&str; 0], "import 가 폴더로 풀리지 않으면 패키지 이름을 거친 호출도 점 import 의 이름도 잇지 않는다");
+    assert_eq!(linked(&index), [] as [&str; 0], "when imports do not resolve to folders, neither calls through package names nor dot-imported names link");
     assert_eq!(confirmed_edges(&index), []);
     fs::write(&module, "module example.com/m\n").unwrap();
-    bench.check(&mut index, &[module], "모듈 경로를 되돌림");
+    bench.check(&mut index, &[module], "module path restored");
     assert_eq!(asked(&index), settled);
 
     fs::remove_file(&solo).unwrap();
-    bench.check(&mut index, &[solo.clone()], "가져온 폴더의 마지막 Go 파일을 지움");
+    bench.check(&mut index, &[solo.clone()], "last Go file of the imported folder deleted");
     assert!(!linked(&index).iter().any(|row| row.contains("solo")));
     fs::write(&solo, "package solo\n\nfunc One() {}\n").unwrap();
-    bench.check(&mut index, &[solo], "그 파일을 다시 둠");
+    bench.check(&mut index, &[solo], "that file placed again");
     assert_eq!(asked(&index), settled);
     assert_eq!(confirmed_edges(&index), [&dotted[..], &through[..]].concat());
 }
 
-/// Go 는 빌드 하나(linux/amd64, cgo 끔)를 정해 두고, 그 빌드가 엮지 않는 파일이 정의한 이름을 다른 파일에 보이지 않는다.
-/// 같은 이름을 정의한 파일이 빌드 조건으로 갈려 있으면 빌드에 남는 한 파일로 잇는다. 빠지는 파일의 정의와 그 파일 안의 호출은 그대로 색인에 있다.
-/// 빠지는 파일은 다른 파일의 이름을 찾지도 않는다. 그 파일의 호출은 같은 파일의 정의로만 이어진다.
-/// 빌드 줄이나 파일 이름을 고치면 그 파일의 내보내는 이름이 달라져, 고치지 않은 파일이 찾아 둔 정의도 다시 찾는다.
+/// Go fixes one build (linux/amd64, cgo off), and names defined by files that build does not compile are not visible to other files.
+/// When files defining the same name are split by build constraints, the one file that stays in the build is linked. The excluded file's definitions and the calls inside it stay in the index.
+/// An excluded file does not look up other files' names either. Its calls link only to definitions in the same file.
+/// Editing a build line or file name changes what that file exports, so definitions found by unedited files are found again too.
 #[test]
-fn go_의_빌드에서_빠지는_파일이_정의한_이름은_다른_파일에_보이지_않는다() {
+fn go_names_defined_by_a_file_excluded_from_the_build_are_not_visible_to_other_files() {
     const OTHER: &str = "package p\n\nfunc twice() {}\nfunc Twice() {}\nfunc only() {}\nfunc inside() { only(); solo() }\n";
     const GENERATOR: &str = "package main\n\nfunc main() { Twice() }\n";
     let mut bench = Bench::new("go-build");
@@ -1584,75 +1584,75 @@ fn go_의_빌드에서_빠지는_파일이_정의한_이름은_다른_파일에_
     bench.write("p/a.go", "package p\n\nfunc A() {\n\ttwice()\n\tonly()\n}\nfunc solo() {}\n");
     bench.write("p/b.go", "package p\n\nfunc twice() {}\nfunc Twice() {}\n");
     let other = bench.write("p/c.go", &format!("//go:build windows\n\n{OTHER}"));
-    // 빌드에서 뺀 생성 스크립트다. `package` 문의 이름이 달라도 이 폴더를 가져오는 쪽이 보는 패키지 이름을 흐리지 않는다.
+    // A generator script excluded from the build. Its different `package` name does not blur the package name importers of this folder see.
     let generator = bench.write("p/gen.go", &format!("//go:build ignore\n\n{GENERATOR}"));
     bench.write("q/q.go", "package q\n\nimport \"example.com/m/p\"\n\nfunc Q() { p.Twice() }\n");
     let mut index = bench.open();
-    // 경로가 빈 줄. "파일 이 파일 안에서 부르는 이름>정의한 파일" 이고 잇지 못했으면 정의한 파일이 빈 글자다.
+    // Lines with an empty path: "file name called in this file>defining file", where the defining file is empty if not linked.
     let asked = |index: &Index| -> Vec<String> {
         let sql = "SELECT f.path || ' ' || i.local || '>' || COALESCE(d.path, '') FROM import i JOIN file f ON f.id = i.file LEFT JOIN file d ON d.id = i.def_file WHERE i.spec = '' ORDER BY 1";
         index.db().prepare(sql).unwrap().query_map([], |row| row.get(0)).unwrap().collect::<Result<_, _>>().unwrap()
     };
-    // 두 파일이 정의한 이름(twice, Twice)은 빌드에 남는 b.go 로 잇는다. 빠지는 파일만 정의한 이름(only)은 잇지 않는다.
-    // 빠지는 파일(c.go, gen.go)은 경로가 빈 줄을 적지 않는다. c.go 가 부른 solo 는 남는 파일 하나만 정의했어도 잇지 않는다.
+    // Names two files define (twice, Twice) link to b.go, which stays in the build. A name only excluded files define (only) is not linked.
+    // Excluded files (c.go, gen.go) write no empty-path lines. solo called by c.go is not linked even though only one remaining file defines it.
     let split = ["p/a.go only>", "p/a.go twice>p/b.go", "q/q.go p.Twice>p/b.go"];
     assert_eq!(asked(&index), split);
     let edges = [edge("p/a.go", 4, "p/b.go", "twice"), edge("p/c.go", 8, "p/c.go", "only"), edge("q/q.go", 5, "p/b.go", "Twice")];
     assert_eq!(confirmed_edges(&index), edges);
-    // 빠지는 파일의 정의도 이름으로 물으면 나온다. 그 파일 안에서 부른 곳은 확정이고, 다른 파일이 이름만으로 부른 곳(a.go 의 5줄)은 그 정의의 호출로 싣지 않는다.
+    // Asking by name also returns definitions in excluded files. Calls inside that file are confirmed, and bare calls from other files (line 5 of a.go) are not listed as calls of that definition.
     assert_eq!(callers_of(&index, "only", "p/c.go"), ["p/c.go:8 confirmed"]);
     assert_eq!(callers_of(&index, "twice", "p/c.go"), [] as [&str; 0]);
     assert_eq!(callers_of(&index, "twice", "p/b.go"), ["p/a.go:4 confirmed"]);
     assert_eq!(callers_of(&index, "solo", "p/a.go"), [] as [&str; 0]);
 
     fs::write(&other, OTHER).unwrap();
-    let report = bench.check(&mut index, &[other.clone()], "빌드 줄을 지움");
-    assert!(report.relinked == 3 && !report.structural, "고치지 않은 파일 둘의 연결을 다시 맞춘다: {report:?}");
-    // 이제 두 파일이 모두 빌드에 남아 twice 와 Twice 는 어느 쪽으로도 잇지 않는다. only 는 한 파일만 정의한 이름이 됐다.
+    let report = bench.check(&mut index, &[other.clone()], "build line removed");
+    assert!(report.relinked == 3 && !report.structural, "links of the two unedited files are matched again: {report:?}");
+    // Now both files stay in the build, so twice and Twice link nowhere. only has become a name one file defines.
     let both = ["p/a.go only>p/c.go", "p/a.go twice>", "p/c.go solo>p/a.go", "q/q.go p.Twice>"];
     assert_eq!(asked(&index), both);
     assert_eq!(confirmed_edges(&index), [edge("p/a.go", 5, "p/c.go", "only"), edge("p/c.go", 6, "p/a.go", "solo"), edge("p/c.go", 6, "p/c.go", "only")]);
     fs::write(&other, format!("//go:build windows\n\n{OTHER}")).unwrap();
-    let report = bench.check(&mut index, &[other.clone()], "빌드 줄을 다시 적음");
+    let report = bench.check(&mut index, &[other.clone()], "build line written again");
     assert_eq!(report.relinked, 3, "{report:?}");
     assert_eq!(asked(&index), split);
     assert_eq!(confirmed_edges(&index), edges);
 
     fs::write(&generator, GENERATOR).unwrap();
-    bench.check(&mut index, &[generator.clone()], "다른 패키지 이름을 적은 파일의 빌드 줄을 지움");
-    assert_eq!(asked(&index), [&split[..2], &["p/gen.go Twice>", "q/q.go p.Twice>"]].concat(), "`package` 문의 이름이 둘인 폴더는 어느 이름으로도 잇지 않는다");
+    bench.check(&mut index, &[generator.clone()], "build line removed from the file with another package name");
+    assert_eq!(asked(&index), [&split[..2], &["p/gen.go Twice>", "q/q.go p.Twice>"]].concat(), "a folder with two `package` names links under neither");
     fs::write(&generator, format!("//go:build ignore\n\n{GENERATOR}")).unwrap();
-    bench.check(&mut index, &[generator], "그 빌드 줄을 다시 적음");
+    bench.check(&mut index, &[generator], "that build line written again");
     assert_eq!(asked(&index), split);
 
     fs::write(&other, OTHER).unwrap();
-    bench.check(&mut index, &[other.clone()], "빌드 줄을 다시 지움");
+    bench.check(&mut index, &[other.clone()], "build line removed again");
     assert_eq!(asked(&index), both);
     let named = bench.repo.join("p/c_windows.go");
     fs::rename(&other, &named).unwrap();
-    bench.check(&mut index, &[other.clone(), named.clone()], "파일 이름의 끝에 다른 운영체제를 적음");
+    bench.check(&mut index, &[other.clone(), named.clone()], "another operating system written at the end of the file name");
     assert_eq!(asked(&index), split);
     assert_eq!(callers_of(&index, "only", "p/c_windows.go"), ["p/c_windows.go:6 confirmed"]);
     fs::rename(&named, &other).unwrap();
-    bench.check(&mut index, &[named, other.clone()], "파일 이름을 되돌림");
+    bench.check(&mut index, &[named, other.clone()], "file name restored");
     assert_eq!(asked(&index), both);
     let skipped = bench.repo.join("p/_c.go");
     fs::rename(&other, &skipped).unwrap();
-    bench.check(&mut index, &[other.clone(), skipped.clone()], "파일 이름의 앞에 밑줄을 적음");
+    bench.check(&mut index, &[other.clone(), skipped.clone()], "underscore written at the start of the file name");
     assert_eq!(asked(&index), split);
     fs::rename(&skipped, &other).unwrap();
-    bench.check(&mut index, &[skipped, other.clone()], "파일 이름을 되돌림");
+    bench.check(&mut index, &[skipped, other.clone()], "file name restored");
     assert_eq!(asked(&index), both);
 
     fs::write(&other, OTHER.replacen("\n\n", "\n\nimport \"C\"\n\n", 1)).unwrap();
-    bench.check(&mut index, &[other], "C 를 가져옴");
+    bench.check(&mut index, &[other], "C imported");
     assert_eq!(asked(&index), split);
     assert_eq!(confirmed_edges(&index), edges);
 }
 
-/// 메서드는 타입을 정의한 파일 밖에도 적는다. 메서드를 적은 파일을 고치면, 고치지 않은 파일이 그 타입을 거쳐 부른 호출도 다시 가린다.
+/// Methods are also declared outside the file that defines the type. Editing a file declaring methods judges again the calls unedited files make through that type.
 #[test]
-fn go_의_타입에_단_메서드는_같은_패키지의_다른_파일에_적어도_잇는다() {
+fn go_methods_on_a_type_link_even_when_declared_in_another_file_of_the_same_package() {
     const KIND: &str = "package p\n\ntype T struct{}\n\nfunc (t *T) Own() {}\n";
     const FAR: &str = "package p\n\nfunc (t *T) Far() {}\n";
     let mut bench = Bench::new("go-member");
@@ -1660,12 +1660,12 @@ fn go_의_타입에_단_메서드는_같은_패키지의_다른_파일에_적어
     let kind = bench.write("p/t.go", KIND);
     let far = bench.write("p/far.go", FAR);
     bench.write("p/use.go", "package p\n\nfunc use(t *T) {\n\tt.Far()\n\tt.Own()\n}\nfunc (t *T) Mine() {\n\tt.Far()\n\tt.Mine()\n}\n");
-    // 타입 매개변수 T 는 패키지의 T 가 아니다. 그 값으로 부른 Own 은 T 의 메서드로 이어지지 않는다.
+    // The type parameter T is not the package's T. Own called on such a value does not link to T's method.
     bench.write("p/gen.go", "package p\n\nfunc g[T any](x T) {\n\tx.Own()\n}\n");
     bench.write("q/q.go", "package q\n\nimport \"example.com/m/p\"\n\nfunc Q(t *p.T) {\n\tt.Far()\n\tt.Own()\n}\n");
     let mut index = bench.open();
-    // Far 를 적은 파일이 `far` 일 때의 확정 연결. None 이면 Far 로는 이어지지 않는다.
-    // 타입을 찾지 못해도(`typed` 가 거짓) 호출한 파일이 그 이름의 타입에 단 메서드(Mine)로는 이어진다.
+    // The confirmed links when the file declaring Far is `far`. None means nothing links through Far.
+    // Even when the type is not found (`typed` false), the call links to a method (Mine) the calling file attached to a type of that name.
     let linked = |far: Option<&str>, typed: bool| -> Vec<Edge> {
         let far = far.filter(|_| typed);
         let mut edges = vec![edge("p/use.go", 9, "p/use.go", "Mine")];
@@ -1680,87 +1680,87 @@ fn go_의_타입에_단_메서드는_같은_패키지의_다른_파일에_적어
     let near = bench.repo.join("p/near.go");
     fs::write(&far, "package p\n").unwrap();
     fs::write(&near, FAR).unwrap();
-    bench.check(&mut index, &[far.clone(), near.clone()], "메서드를 같은 패키지의 다른 파일로 옮김");
+    bench.check(&mut index, &[far.clone(), near.clone()], "method moved to another file of the same package");
     assert_eq!(confirmed_edges(&index), linked(Some("p/near.go"), true));
     fs::remove_file(&near).unwrap();
     fs::write(&far, FAR).unwrap();
-    bench.check(&mut index, &[near, far.clone()], "메서드를 되돌림");
+    bench.check(&mut index, &[near, far.clone()], "method moved back");
     assert_eq!(confirmed_edges(&index), linked(Some("p/far.go"), true));
 
     fs::write(&far, "package p\n\nfunc helper() {}\n").unwrap();
-    bench.check(&mut index, &[far.clone()], "다른 파일의 타입에 단 마지막 메서드를 지움");
+    bench.check(&mut index, &[far.clone()], "last method on another file's type removed");
     assert_eq!(confirmed_edges(&index), linked(None, true));
     fs::write(&far, FAR).unwrap();
-    bench.check(&mut index, &[far.clone()], "그 메서드를 다시 적음");
+    bench.check(&mut index, &[far.clone()], "that method written again");
     assert_eq!(confirmed_edges(&index), linked(Some("p/far.go"), true));
-    // 메서드 하나의 이름만 바꾼다. 그 파일이 타입 이름을 찾던 줄은 그대로다. 그 파일에서 타입을 정의한 파일로 넓혀야 고치지 않은 파일의 호출을 다시 가린다.
+    // Rename just one method. The lines in that file that looked up the type name stay the same. Calls of unedited files are judged again only if widening goes from that file to the file defining the type.
     fs::write(&far, format!("{FAR}func (t *T) Other() {{}}\n")).unwrap();
-    bench.check(&mut index, &[far.clone()], "같은 타입에 메서드를 하나 더 적음");
+    bench.check(&mut index, &[far.clone()], "another method written on the same type");
     fs::write(&far, format!("{}func (t *T) Other() {{}}\n", FAR.replace("Far", "Farther"))).unwrap();
-    bench.check(&mut index, &[far.clone()], "두 메서드 가운데 하나의 이름을 바꿈");
+    bench.check(&mut index, &[far.clone()], "one of the two methods renamed");
     assert_eq!(confirmed_edges(&index), linked(None, true));
     fs::write(&far, FAR).unwrap();
-    bench.check(&mut index, &[far.clone()], "이름을 되돌림");
+    bench.check(&mut index, &[far.clone()], "name restored");
     assert_eq!(confirmed_edges(&index), linked(Some("p/far.go"), true));
 
-    // 빌드에서 빠지는 파일이 적은 메서드는 다른 파일에서 닿지 않는다. 타입 이름을 패키지에서 찾으라는 줄을 적지 않는다.
+    // A method declared by a file excluded from the build is not reachable from other files. No line is written asking to look up the type name in the package.
     let named = bench.repo.join("p/far_windows.go");
     fs::rename(&far, &named).unwrap();
-    bench.check(&mut index, &[far.clone(), named.clone()], "메서드를 적은 파일 이름의 끝에 다른 운영체제를 적음");
+    bench.check(&mut index, &[far.clone(), named.clone()], "another operating system written at the end of the method file's name");
     assert_eq!(confirmed_edges(&index), linked(None, true));
     fs::rename(&named, &far).unwrap();
-    bench.check(&mut index, &[named, far.clone()], "파일 이름을 되돌림");
+    bench.check(&mut index, &[named, far.clone()], "file name restored");
     assert_eq!(confirmed_edges(&index), linked(Some("p/far.go"), true));
-    // 메서드만 적은 파일은 빌드 줄을 적어도 내보내는 이름과 정의가 그대로다. 달라지는 것은 타입 이름을 찾던 줄뿐이다.
+    // A file declaring only methods keeps the same exports and definitions even with a build line. Only the lines that looked up the type name change.
     fs::write(&far, format!("//go:build windows\n\n{FAR}")).unwrap();
-    bench.check(&mut index, &[far.clone()], "메서드만 적은 파일에 빌드 줄을 적음");
+    bench.check(&mut index, &[far.clone()], "build line written in the methods-only file");
     assert_eq!(confirmed_edges(&index), linked(None, true));
     fs::write(&far, FAR).unwrap();
-    bench.check(&mut index, &[far.clone()], "그 빌드 줄을 지움");
+    bench.check(&mut index, &[far.clone()], "that build line removed");
     assert_eq!(confirmed_edges(&index), linked(Some("p/far.go"), true));
 
-    // 한 메서드를 두 파일이 적었고 색인이 읽는 빌드가 둘을 가르지 못한다. 어느 쪽으로도 잇지 않는다. 하나를 지우면 남은 쪽으로 다시 잇는다.
+    // Two files declare one method and the build the index reads cannot tell them apart. Neither is linked. Deleting one links to the remaining one again.
     let twin = bench.write("p/far_too.go", &format!("//go:build !tiny\n\n{FAR}"));
-    bench.check(&mut index, &[twin.clone()], "같은 메서드를 적은 파일을 더함");
+    bench.check(&mut index, &[twin.clone()], "file declaring the same method added");
     assert_eq!(confirmed_edges(&index), linked(None, true));
     assert_eq!(callers_of(&index, "Far", "p/far.go"), ["p/use.go:4 unconfirmed", "p/use.go:8 unconfirmed", "q/q.go:6 unconfirmed"]);
     fs::remove_file(&twin).unwrap();
-    bench.check(&mut index, &[twin], "그 파일을 지움");
+    bench.check(&mut index, &[twin], "that file deleted");
     assert_eq!(confirmed_edges(&index), linked(Some("p/far.go"), true));
 
     fs::remove_file(&kind).unwrap();
-    bench.check(&mut index, &[kind.clone()], "타입을 정의한 파일을 지움");
+    bench.check(&mut index, &[kind.clone()], "file defining the type deleted");
     assert_eq!(confirmed_edges(&index), linked(None, false));
     fs::write(&kind, KIND).unwrap();
-    bench.check(&mut index, &[kind], "그 파일을 다시 둠");
+    bench.check(&mut index, &[kind], "that file placed again");
     assert_eq!(confirmed_edges(&index), linked(Some("p/far.go"), true));
-    // 빌드에 남는 두 파일이 정의한 타입 이름은 어느 파일로도 찾지 않는다.
+    // A type name defined by two files that stay in the build is looked up in neither file.
     let again = bench.write("p/t_too.go", "package p\n\ntype T struct{}\n");
-    bench.check(&mut index, &[again.clone()], "같은 타입을 정의한 파일을 더함");
+    bench.check(&mut index, &[again.clone()], "file defining the same type added");
     assert_eq!(confirmed_edges(&index), linked(None, false));
     fs::remove_file(&again).unwrap();
-    bench.check(&mut index, &[again], "그 파일을 지움");
+    bench.check(&mut index, &[again], "that file deleted");
     assert_eq!(confirmed_edges(&index), linked(Some("p/far.go"), true));
 
-    // 메서드의 주인을 찾던 줄이, 그 줄을 적은 파일도 호출한 파일도 고치지 않았는데 다른 파일을 가리키게 된다. 그 줄이 가리키던 파일을 거쳐 온 호출을 다시 가린다.
-    // Go 는 다른 패키지의 타입에 메서드를 달지 못한다. 색인은 적힌 대로 읽으므로, 점 import 로 들여온 타입에 메서드를 단 파일로도 갱신한 색인이 다시 색인한 것과 같아야 한다.
+    // A line that looked up a method's owner comes to point at another file though neither the file writing that line nor the calling file changed. Calls that came through the file that line pointed at are judged again.
+    // Go cannot attach methods to another package's type. The index reads what is written, so even with a file that attaches methods to a type brought in by a dot import the refreshed index must equal the re-indexed one.
     let odd = [bench.write("e/odd.go", "package e\n\nimport . \"example.com/m/p\"\n\nfunc (t *T) Odd() {}\n"), bench.write("p/odd.go", "package p\n\nfunc odd(t *T) {\n\tt.Odd()\n}\n")];
-    bench.check(&mut index, &odd, "점 import 로 들여온 타입에 메서드를 단 파일을 더함");
+    bench.check(&mut index, &odd, "file attaching a method to a dot-imported type added");
     let mut reached = linked(Some("p/far.go"), true);
     reached.insert(0, edge("p/odd.go", 4, "e/odd.go", "Odd"));
     assert_eq!(confirmed_edges(&index), reached);
     let nearer = bench.write("e/t.go", "package e\n\ntype T struct{}\n");
-    bench.check(&mut index, &[nearer.clone()], "그 파일의 패키지가 같은 이름의 타입을 정의함");
+    bench.check(&mut index, &[nearer.clone()], "that file's package defines a type of the same name");
     assert_eq!(confirmed_edges(&index), linked(Some("p/far.go"), true));
     fs::remove_file(&nearer).unwrap();
-    bench.check(&mut index, &[nearer], "그 정의를 지움");
+    bench.check(&mut index, &[nearer], "that definition removed");
     assert_eq!(confirmed_edges(&index), reached);
 }
 
-/// Go 에서 반환 타입에 적은 패키지 이름이 가리키는 폴더가 바뀌면, 함수를 적은 파일이 다른 파일에 보이는 줄이 그대로여도 그 값을 거친 호출을 다시 가린다.
-/// import 줄의 경로만 바꾼 수정이다. 맨 바깥의 이름과 반환 타입의 글자(`a.T`)는 그대로고, 그 이름이 이어지는 정의만 달라진다.
+/// In Go, when the folder a package name in a return type points to changes, calls through that value are judged again even if the lines the declaring file shows other files are unchanged.
+/// This edit changes only an import line's path. Top-level names and the return type text (`a.T`) stay; only the definition that name links to changes.
 #[test]
-fn go_의_반환_타입에_적은_패키지가_가리키는_폴더가_바뀌면_다시_가린다() {
+fn go_calls_are_judged_again_when_the_folder_a_package_in_a_return_type_points_to_changes() {
     const NEW: &str = "package k\n\nimport a \"example.com/m/a\"\n\nfunc New() a.T { return a.T{} }\n";
     let mut bench = Bench::new("go-import-swap");
     bench.write("go.mod", "module example.com/m\n");
@@ -1777,14 +1777,14 @@ fn go_의_반환_타입에_적은_패키지가_가리키는_폴더가_바뀌면_
     };
     assert_eq!(confirmed_edges(&index), linked("a/t.go"));
     fs::write(&new, NEW.replace("m/a\"", "m/b\"")).unwrap();
-    bench.check(&mut index, &[new.clone()], "import 줄의 경로만 바꿈");
+    bench.check(&mut index, &[new.clone()], "only the import line's path changed");
     assert_eq!(confirmed_edges(&index), linked("b/t.go"));
 }
 
-/// Go 에서 그릇에서 꺼낸 원소를 거친 호출은 그 그릇을 적은 자리의 원소 타입을 따른다. 그릇을 적은 파일을 고치면 호출한 파일을 고치지 않아도 다시 가린다.
-/// 그릇은 모두 hold.go 가 적는다. 필드, 이름 붙인 그릇, 맨 바깥의 변수, 맵을 돌려주는 함수, 채널을 돌려주는 함수다. 호출한 파일(use.go, q.go)은 한 번도 고치지 않는다.
+/// In Go, a call through an element taken from a container follows the element type where the container was declared. Editing the file declaring the container judges it again without editing the calling file.
+/// hold.go declares every container: a field, a named container, a top-level variable, a function returning a map, and a function returning a channel. The calling files (use.go, q.go) are never edited.
 #[test]
-fn go_의_그릇에서_꺼낸_원소를_거친_호출은_그릇을_적은_파일을_고치면_다시_가린다() {
+fn go_calls_through_an_element_taken_from_a_container_are_judged_again_when_the_file_declaring_the_container_changes() {
     const HOLD: &str = "package p\n\ntype S struct {\n\titems []*T\n}\n\ntype Ts []*T\n\nvar all = map[string]*T{}\n\nfunc Each() map[string]*T { return nil }\n\nfunc Feed() chan *T { return nil }\n";
     let mut bench = Bench::new("go-elements");
     bench.write("go.mod", "module example.com/m\n");
@@ -1794,7 +1794,7 @@ fn go_의_그릇에서_꺼낸_원소를_거친_호출은_그릇을_적은_파일
     bench.write("p/use.go", "package p\n\nfunc use(s *S, ts Ts) {\n\ts.items[0].M()\n\tfor _, x := range s.items {\n\t\tx.M()\n\t}\n\tts[0].M()\n\tall[\"k\"].M()\n\tfor _, x := range Each() {\n\t\tx.M()\n\t}\n\tx := <-Feed()\n\tx.M()\n}\n");
     bench.write("q/q.go", "package q\n\nimport \"example.com/m/p\"\n\nfunc Q(s *p.S) {\n\tfor _, x := range p.Each() {\n\t\tx.M()\n\t}\n\ty := <-p.Feed()\n\ty.M()\n}\n");
     let mut index = bench.open();
-    // 필드의 원소(field), 이름 붙인 그릇과 변수의 원소(named), 맵을 돌려준 값의 원소(each), 채널에서 받은 값(feed)의 M 을 정의한 파일일 때의 확정 연결.
+    // The confirmed links when the file defines M for the field's element (field), the elements of the named container and variable (named), the element of the returned map (each), and the value received from the channel (feed).
     let linked = |field: Option<&str>, named: Option<&str>, each: Option<&str>, feed: Option<&str>| -> Vec<Edge> {
         let through = |file: &'static str, lines: &[u64], to: Option<&str>| -> Vec<Edge> { to.into_iter().flat_map(|to| lines.iter().map(move |&line| edge(file, line, to, "M"))).collect() };
         let mut edges = vec![edge("p/use.go", 10, "p/hold.go", "Each"), edge("p/use.go", 13, "p/hold.go", "Feed"), edge("q/q.go", 6, "p/hold.go", "Each"), edge("q/q.go", 9, "p/hold.go", "Feed")];
@@ -1809,39 +1809,39 @@ fn go_의_그릇에서_꺼낸_원소를_거친_호출은_그릇을_적은_파일
     let first = linked(t, t, t, t);
     assert_eq!(confirmed_edges(&index), first);
 
-    // 필드에 적은 그릇의 원소 타입을 바꾼다.
+    // Change the element type of the container declared in the field.
     fs::write(&hold, HOLD.replace("items []*T", "items []*U")).unwrap();
-    bench.check(&mut index, &[hold.clone()], "필드에 적은 그릇의 원소 타입을 바꿈");
+    bench.check(&mut index, &[hold.clone()], "element type of the field's container changed");
     assert_eq!(confirmed_edges(&index), linked(u, t, t, t));
-    // 그릇이 아니게 바꾸면 원소를 꺼낸 호출은 이어지지 않는다. 원소를 읽지 못하는 그릇도 같다.
-    for (written, what) in [("items *T", "필드를 그릇이 아니게 바꿈"), ("items []func() *T", "필드를 원소를 읽지 못하는 그릇으로 바꿈")] {
+    // Once it is no longer a container, calls on taken elements do not link. The same goes for containers whose element cannot be read.
+    for (written, what) in [("items *T", "field changed to a non-container"), ("items []func() *T", "field changed to a container whose element cannot be read")] {
         fs::write(&hold, HOLD.replace("items []*T", written)).unwrap();
         bench.check(&mut index, &[hold.clone()], what);
         assert_eq!(confirmed_edges(&index), linked(None, t, t, t), "{what}");
     }
-    // 이름 붙인 그릇과 변수에 적은 그릇의 원소 타입을 바꾼다. 겹을 더하면 한 번 꺼낸 것은 아직 그릇이다.
+    // Change the element type of the named container and of the variable's container. With an added layer, what is taken once is still a container.
     fs::write(&hold, HOLD.replace("Ts []*T", "Ts []*U").replace("map[string]*T{}", "map[string]*U{}")).unwrap();
-    bench.check(&mut index, &[hold.clone()], "이름 붙인 그릇과 변수의 원소 타입을 바꿈");
+    bench.check(&mut index, &[hold.clone()], "element type of the named container and the variable changed");
     assert_eq!(confirmed_edges(&index), linked(t, u, t, t));
     fs::write(&hold, HOLD.replace("Ts []*T", "Ts [][]*T").replace("map[string]*T{}", "map[string][]*T{}")).unwrap();
-    bench.check(&mut index, &[hold.clone()], "이름 붙인 그릇과 변수의 그릇에 겹을 더함");
+    bench.check(&mut index, &[hold.clone()], "layer added to the named container and the variable's container");
     assert_eq!(confirmed_edges(&index), linked(t, None, t, t));
-    // 함수가 돌려주는 그릇을 바꾼다. 다른 패키지의 파일(q.go)도 다시 가린다. 채널을 슬라이스로 바꾸면 받아서 꺼낸 값은 이어지지 않는다.
+    // Change the container the function returns. The file in another package (q.go) is judged again too. Turning the channel into a slice stops values received and taken from linking.
     fs::write(&hold, HOLD.replace("func Each() map[string]*T", "func Each() []*U").replace("chan *T", "[]*T")).unwrap();
-    bench.check(&mut index, &[hold.clone()], "함수가 돌려주는 그릇을 바꿈");
+    bench.check(&mut index, &[hold.clone()], "container the function returns changed");
     assert_eq!(confirmed_edges(&index), linked(t, t, u, None));
     fs::write(&hold, HOLD.replace("chan *T", "<-chan U")).unwrap();
-    bench.check(&mut index, &[hold.clone()], "함수가 돌려주는 채널의 원소 타입을 바꿈");
+    bench.check(&mut index, &[hold.clone()], "element type of the channel the function returns changed");
     assert_eq!(confirmed_edges(&index), linked(t, t, t, u));
     fs::write(&hold, HOLD).unwrap();
-    bench.check(&mut index, &[hold.clone()], "그릇을 모두 되돌림");
+    bench.check(&mut index, &[hold.clone()], "all containers restored");
     assert_eq!(confirmed_edges(&index), first);
 }
 
-/// Go 에서 호출이 돌려준 값을 거친 호출은 그 값을 낸 정의의 반환 타입을 따른다. 그 타입이 달라지면 호출한 파일을 고치지 않아도 다시 가린다.
-/// 호출한 파일(use.go)은 함수 G 만 이름으로 찾는다. G 가 돌려주는 타입 T, T 의 메서드 M, M 이 돌려주는 타입은 저마다 다른 파일에 있다.
+/// In Go, a call through a value a call returned follows the return type of the definition that produced the value. When that type changes, it is judged again without editing the calling file.
+/// The calling file (use.go) looks up only the function G by name. The type T that G returns, T's method M, and the type M returns are each in a different file.
 #[test]
-fn go_의_호출이_돌려준_값을_거친_호출은_반환_타입이_달라지면_다시_가린다() {
+fn go_calls_through_a_value_a_call_returned_are_judged_again_when_the_return_type_changes() {
     const M: &str = "package p\n\nfunc (t *T) M() *U { return nil }\n";
     const G: &str = "package p\n\nfunc G() *T { return nil }\n";
     const KIND: &str = "package p\n\ntype T struct{}\n\nfunc (t *T) Own() *U { return nil }\n";
@@ -1853,12 +1853,12 @@ fn go_의_호출이_돌려준_값을_거친_호출은_반환_타입이_달라지
     let m = bench.write("p/m.go", M);
     let g = bench.write("p/g.go", G);
     bench.write("p/use.go", "package p\n\nfunc use() {\n\ty := G()\n\tx := y.M()\n\tx.N()\n\tG().M().N()\n}\n");
-    // 타입을 적어 선언한 변수에서 출발한 호출. G 를 거치지 않는다.
+    // Calls starting from a variable declared with a type. They do not go through G.
     bench.write("p/lit.go", "package p\n\nfunc lit() {\n\tz := &T{}\n\tz.M().N()\n\tz.Own().N()\n}\n");
     bench.write("q/q.go", "package q\n\nimport \"example.com/m/p\"\n\nfunc Q() {\n\ty := p.G()\n\tx, ok := y.M(), true\n\tx.N()\n\tw := y.M()\n\tw.N()\n\tp.G().M().N()\n}\n");
     let mut index = bench.open();
-    // G 를 정의한 파일이 g 고 G 가 T 를 돌려주는지(chained), M 을 확정한 파일이 m 이고, M 과 Own 이 돌려준 값의 N 을 정의한 파일이 n, own 일 때의 확정 연결.
-    // 값을 둘 적은 선언(q.go 7줄)의 x 는 값을 받지 않는다. 그 줄의 M 은 이어지고 8줄의 N 은 어느 때도 이어지지 않는다.
+    // The confirmed links when the file defining G is g and G returns T (chained), the file confirming M is m, and the files defining N on the values M and Own return are n and own.
+    // In a declaration with two values (q.go line 7), x receives no value. M on that line links and N on line 8 never links.
     let linked = |g: Option<&str>, chained: bool, m: Option<&str>, n: Option<&str>, own: Option<&str>| -> Vec<Edge> {
         let mut edges: Vec<Edge> = g.into_iter().flat_map(|g| [edge("p/use.go", 4, g, "G"), edge("p/use.go", 7, g, "G"), edge("q/q.go", 6, g, "G"), edge("q/q.go", 11, g, "G")]).collect();
         let through = |file: &'static str, lines: &[u64], to: Option<&str>, name: &str| -> Vec<Edge> { to.into_iter().flat_map(|to| lines.iter().map(move |&line| edge(file, line, to, name))).collect() };
@@ -1880,106 +1880,106 @@ fn go_의_호출이_돌려준_값을_거친_호출은_반환_타입이_달라지
     assert_eq!(confirmed_edges(&index), first);
     assert_eq!(callers_of(&index, "N", "p/u.go"), ["p/lit.go:5 confirmed", "p/lit.go:6 confirmed", "p/use.go:6 confirmed", "p/use.go:7 confirmed", "q/q.go:10 confirmed", "q/q.go:11 confirmed", "q/q.go:8 unconfirmed"]);
 
-    // 메서드가 타입을 정의한 파일 밖에 있다. 그 메서드가 돌려주는 타입을 바꾸면 세 파일 건너의 호출(use.go 는 G 만 찾고, G 는 g.go, T 는 t.go, M 은 m.go)도 다시 가린다.
+    // The method lies outside the file that defines the type. Changing the type it returns judges again calls three files away (use.go looks up only G; G is in g.go, T in t.go, M in m.go).
     fs::write(&m, M.replace("*U", "*V")).unwrap();
-    bench.check(&mut index, &[m.clone()], "타입을 정의한 파일 밖의 메서드가 돌려주는 타입을 바꿈");
+    bench.check(&mut index, &[m.clone()], "type returned by a method outside the type's file changed");
     assert_eq!(confirmed_edges(&index), linked(g_at, true, m_at, v, u));
     fs::write(&m, M.replace("*U", "[]U")).unwrap();
-    bench.check(&mut index, &[m.clone()], "그 메서드가 슬라이스를 돌려줌");
+    bench.check(&mut index, &[m.clone()], "that method returns a slice");
     assert_eq!(confirmed_edges(&index), linked(g_at, true, m_at, None, u));
     fs::write(&m, M).unwrap();
-    bench.check(&mut index, &[m.clone()], "그 메서드의 반환 타입을 되돌림");
+    bench.check(&mut index, &[m.clone()], "that method's return type restored");
     assert_eq!(confirmed_edges(&index), first);
-    // 타입을 정의한 파일에 적은 메서드도 같다.
+    // The same goes for a method declared in the file that defines the type.
     fs::write(&kind, KIND.replace("*U", "(V, error)")).unwrap();
-    bench.check(&mut index, &[kind.clone()], "타입을 정의한 파일의 메서드가 돌려주는 타입을 바꿈");
+    bench.check(&mut index, &[kind.clone()], "type returned by a method in the type's file changed");
     assert_eq!(confirmed_edges(&index), linked(g_at, true, m_at, u, v));
     fs::write(&kind, KIND).unwrap();
-    bench.check(&mut index, &[kind.clone()], "그 메서드의 반환 타입을 되돌림");
+    bench.check(&mut index, &[kind.clone()], "that method's return type restored");
 
-    // 함수가 돌려주는 타입을 바꾼다. 같은 패키지의 다른 파일(use.go)과 다른 패키지의 파일(q.go)이 그 값을 거친 호출을 다시 가린다. U 에는 M 이 없다.
+    // Change the type the function returns. Calls through that value in another file of the same package (use.go) and in a file of another package (q.go) are judged again. U has no M.
     fs::write(&g, G.replace("*T", "*U")).unwrap();
-    bench.check(&mut index, &[g.clone()], "함수가 돌려주는 타입을 바꿈");
+    bench.check(&mut index, &[g.clone()], "type the function returns changed");
     assert_eq!(confirmed_edges(&index), linked(g_at, false, m_at, u, u));
     fs::write(&g, G.replace("func G() *T", "func G[T any]() *T")).unwrap();
-    bench.check(&mut index, &[g.clone()], "함수의 타입 매개변수가 반환 타입의 이름을 가림");
+    bench.check(&mut index, &[g.clone()], "the function's type parameter hides the return type's name");
     assert_eq!(confirmed_edges(&index), linked(g_at, false, m_at, u, u));
     fs::write(&g, G).unwrap();
-    bench.check(&mut index, &[g.clone()], "함수의 반환 타입을 되돌림");
+    bench.check(&mut index, &[g.clone()], "function's return type restored");
     assert_eq!(confirmed_edges(&index), first);
-    // 함수를 같은 패키지의 다른 파일로 옮긴다.
+    // Move the function to another file of the same package.
     let moved = bench.repo.join("p/g_moved.go");
     fs::write(&g, "package p\n").unwrap();
     fs::write(&moved, G).unwrap();
-    bench.check(&mut index, &[g.clone(), moved.clone()], "함수를 같은 패키지의 다른 파일로 옮김");
+    bench.check(&mut index, &[g.clone(), moved.clone()], "function moved to another file of the same package");
     assert_eq!(confirmed_edges(&index), linked(Some("p/g_moved.go"), true, m_at, u, u));
-    // 그 함수를 두 파일이 정의하면 어느 쪽으로도 잇지 않는다. 그 값을 거친 호출도 이어지지 않는다.
+    // When two files define the function, neither is linked. Calls through its value do not link either.
     fs::write(&g, G.replace("*T", "*U")).unwrap();
-    bench.check(&mut index, &[g.clone()], "같은 함수를 다른 타입을 돌려주게 한 번 더 정의함");
+    bench.check(&mut index, &[g.clone()], "same function defined again returning another type");
     assert_eq!(confirmed_edges(&index), linked(None, false, m_at, u, u));
     fs::remove_file(&moved).unwrap();
     fs::write(&g, G).unwrap();
-    bench.check(&mut index, &[moved, g.clone()], "함수를 되돌림");
+    bench.check(&mut index, &[moved, g.clone()], "function moved back");
     assert_eq!(confirmed_edges(&index), first);
 
-    // 한 메서드를 두 파일이 적었고 색인이 읽는 빌드가 둘을 가르지 못한다(cgo 를 쓰는 파일과 쓰지 않는 파일). 두 메서드가 서로 다른 타입을 돌려주고 두 타입 모두 N 이 있다.
-    // M 도, M 이 돌려준 값의 N 도 확정하지 않는다. 어느 파일이 빌드에 드는지 모르면 값의 타입도 모른다.
+    // Two files declare one method and the build the index reads cannot tell them apart (a file using cgo and one that does not). The two methods return different types, both of which have N.
+    // Neither M nor N on the value M returns is confirmed. Without knowing which file is in the build, the value's type is unknown too.
     let twin = bench.write("p/m_too.go", &format!("//go:build !tiny\n\n{}", M.replace("*U", "*V")));
-    bench.check(&mut index, &[twin.clone()], "같은 메서드를 다른 타입을 돌려주게 적은 파일을 더함");
+    bench.check(&mut index, &[twin.clone()], "file declaring the same method returning another type added");
     assert_eq!(confirmed_edges(&index), linked(g_at, true, None, None, u));
     assert_eq!(callers_of(&index, "N", "p/v.go"), ["p/lit.go:5 unconfirmed", "p/use.go:6 unconfirmed", "p/use.go:7 unconfirmed", "q/q.go:8 unconfirmed", "q/q.go:10 unconfirmed", "q/q.go:11 unconfirmed"]);
-    // 두 메서드가 같은 타입을 돌려주면 값의 타입은 어느 파일이 빌드에 들든 같다. M 은 확정하지 않고 N 은 그 타입의 것으로 잇는다.
+    // When both methods return the same type, the value's type is the same whichever file is in the build. M is not confirmed and N links to that type's method.
     fs::write(&twin, format!("//go:build !tiny\n\n{M}")).unwrap();
-    bench.check(&mut index, &[twin.clone()], "두 파일의 메서드가 같은 타입을 돌려줌");
+    bench.check(&mut index, &[twin.clone()], "both files' methods return the same type");
     let mut same = linked(g_at, true, None, None, u);
     same.extend(linked(g_at, true, m_at, u, u).into_iter().filter(|link| link.3 == "N"));
     same.sort();
     same.dedup();
     assert_eq!(confirmed_edges(&index), same);
     assert_eq!(callers_of(&index, "M", "p/m.go"), ["p/lit.go:5 unconfirmed", "p/use.go:5 unconfirmed", "p/use.go:7 unconfirmed", "q/q.go:7 unconfirmed", "q/q.go:9 unconfirmed", "q/q.go:11 unconfirmed"]);
-    // 빌드에서 빠지는 파일이 적은 메서드에서는 이어 가지 않는다. 빌드에 남는 파일의 메서드만 본다.
+    // Nothing continues from a method declared by a file excluded from the build. Only methods of files that stay in the build are considered.
     let aside = bench.repo.join("p/m_windows.go");
     fs::rename(&twin, &aside).unwrap();
     fs::write(&aside, M.replace("*U", "*V")).unwrap();
-    bench.check(&mut index, &[twin, aside.clone()], "다른 타입을 돌려주는 메서드를 빌드에서 빠지는 파일에 적음");
+    bench.check(&mut index, &[twin, aside.clone()], "method returning another type written in a file excluded from the build");
     assert_eq!(confirmed_edges(&index), first);
     fs::write(&m, "package p\n").unwrap();
-    bench.check(&mut index, &[m.clone()], "빌드에 남는 파일의 메서드를 지움");
+    bench.check(&mut index, &[m.clone()], "method of the file that stays in the build removed");
     assert_eq!(confirmed_edges(&index), linked(g_at, true, None, None, u));
     fs::remove_file(&aside).unwrap();
     fs::write(&m, M).unwrap();
-    bench.check(&mut index, &[aside, m], "메서드를 되돌림");
+    bench.check(&mut index, &[aside, m], "method moved back");
     assert_eq!(confirmed_edges(&index), first);
 
-    // M 이 돌려주는 타입의 메서드를 그 타입을 정의한 파일 밖으로 옮긴다. 그 파일을 고쳐도 세 파일 건너의 호출을 다시 가린다.
+    // Move the methods of the type M returns out of the file defining that type. Editing that file still judges again the calls three files away.
     let u_file = bench.repo.join("p/u.go");
     let n = bench.write("p/n.go", "package p\n\nfunc (u *U) N() {}\n");
     fs::write(&u_file, "package p\n\ntype U struct{}\n").unwrap();
-    bench.check(&mut index, &[u_file, n.clone()], "값의 타입에 단 메서드를 다른 파일로 옮김");
+    bench.check(&mut index, &[u_file, n.clone()], "method on the value's type moved to another file");
     assert_eq!(confirmed_edges(&index), linked(g_at, true, m_at, Some("p/n.go"), Some("p/n.go")));
     fs::write(&n, "package p\n\nfunc (u *U) Other() {}\n").unwrap();
-    bench.check(&mut index, &[n], "그 메서드의 이름을 바꿈");
+    bench.check(&mut index, &[n], "that method renamed");
     assert_eq!(confirmed_edges(&index), linked(g_at, true, m_at, None, None));
 }
 
-/// Go 에서 함수 값을 부른 값을 거친 호출은 그 함수 타입에 적힌 첫 결과의 타입을 따른다. 그 타입을 적은 파일(decl.go)을 고치면 호출한 파일을 고치지 않아도 다시 가린다.
-/// 함수 타입을 적은 필드, 이름 붙인 함수 타입, 함수 리터럴을 담은 변수, sync.OnceValue 로 선언한 변수가 한 파일에 있고 같은 패키지와 다른 패키지가 부른다.
+/// In Go, a call through the value of calling a function value follows the type of the first result written in that function type. Editing the file declaring that type (decl.go) judges it again without editing the calling file.
+/// One file holds a field with a function type, a named function type, a variable holding a function literal, and a variable declared with sync.OnceValue; the same package and another package call them.
 #[test]
-fn go_의_함수_값을_부른_값을_거친_호출은_그_함수_타입을_적은_파일을_고치면_다시_가린다() {
+fn go_calls_through_the_value_of_calling_a_function_value_are_judged_again_when_the_file_declaring_that_function_type_changes() {
     const DECL: &str = "package p\n\nimport \"sync\"\n\ntype F func() *T\n\ntype S struct {\n\tGet func() *T\n}\n\nvar Mk = func() *T { return nil }\n\nvar Once = sync.OnceValue(func() *T { return nil })\n";
     let mut bench = Bench::new("go-called");
     bench.write("go.mod", "module example.com/m\n");
     bench.write("p/t.go", "package p\n\ntype T struct{}\n\nfunc (t *T) M() {}\n");
     bench.write("p/u.go", "package p\n\ntype U struct{}\n\nfunc (u *U) M() {}\n");
-    // 메서드 값을 담은 변수를 부른 값. 끼워 넣은 타입에 같은 이름의 필드(이름 붙인 함수 타입)가 있어도 그 필드를 부른 값으로 잇지 않는다.
+    // The value of calling a variable holding a method value. Even when an embedded type has a field of the same name (a named function type), it is not linked as the value of calling that field.
     bench.write("p/mv.go", "package p\n\ntype EV struct{ Get F }\ntype MV struct{ EV }\n\nfunc (MV) Get() *U { return nil }\n\nfunc mv(m MV) {\n\tg := m.Get\n\tg().M()\n}\n");
-    // 표준 라이브러리의 sync 와 마지막 마디가 같은 패키지. 이 패키지의 OnceValue 는 받은 함수와 결과가 다른 함수를 돌려준다.
+    // A package whose last segment equals the standard library's sync. Its OnceValue returns a function whose result differs from the function it receives.
     bench.write("sync/sync.go", "package sync\n\nfunc OnceValue[A any](f func() A) func() int { return nil }\n");
     let decl = bench.write("p/decl.go", DECL);
     bench.write("p/use.go", "package p\n\nfunc use(s S, n F) {\n\ts.Get().M()\n\tn().M()\n\tMk().M()\n\tOnce().M()\n}\n");
     bench.write("q/q.go", "package q\n\nimport \"example.com/m/p\"\n\nfunc Q(s p.S, n p.F) {\n\ts.Get().M()\n\tn().M()\n\tp.Mk().M()\n\tp.Once().M()\n}\n");
     let mut index = bench.open();
-    // 필드, 이름 붙인 함수 타입, 리터럴을 담은 변수를 부른 값의 M 이 to 로, once 면 sync.OnceValue 로 선언한 변수를 부른 값의 M 도 to 로 이어진 확정 연결.
+    // The confirmed links where M on the values of calling the field, the named function type and the variable holding a literal links to `to`, and with `once` M on the value of calling the variable declared with sync.OnceValue links to `to` too.
     let linked = |to: Option<&str>, once: bool| -> Vec<Edge> {
         let mut edges = vec![edge("p/use.go", 6, "p/decl.go", "Mk"), edge("p/use.go", 7, "p/decl.go", "Once"), edge("q/q.go", 8, "p/decl.go", "Mk"), edge("q/q.go", 9, "p/decl.go", "Once")];
         for to in to {
@@ -1994,32 +1994,32 @@ fn go_의_함수_값을_부른_값을_거친_호출은_그_함수_타입을_적�
     assert_eq!(confirmed_edges(&index), first);
 
     fs::write(&decl, DECL.replace("*T", "*U")).unwrap();
-    bench.check(&mut index, &[decl.clone()], "함수 타입에 적힌 결과의 타입을 바꿈");
+    bench.check(&mut index, &[decl.clone()], "result type written in the function type changed");
     assert_eq!(confirmed_edges(&index), linked(u, true));
     fs::write(&decl, DECL.replace("*T", "(error, *T)")).unwrap();
-    bench.check(&mut index, &[decl.clone()], "그 타입을 둘째 결과로 적음");
+    bench.check(&mut index, &[decl.clone()], "that type written as the second result");
     assert_eq!(confirmed_edges(&index), linked(None, false));
     fs::write(&decl, DECL).unwrap();
-    bench.check(&mut index, &[decl.clone()], "결과의 타입을 되돌림");
+    bench.check(&mut index, &[decl.clone()], "result type restored");
     assert_eq!(confirmed_edges(&index), first);
-    // sync 가 표준 라이브러리의 패키지가 아니면 그 변수를 부른 값은 읽지 않는다. 다른 이름을 붙여 가져온 것도 읽지 않는다.
+    // If sync is not the standard library package, the value of calling that variable is not read. Nor is it when imported under another name.
     fs::write(&decl, DECL.replace("\"sync\"", "\"example.com/m/sync\"")).unwrap();
-    bench.check(&mut index, &[decl.clone()], "sync 를 다른 경로의 패키지로 바꿈");
+    bench.check(&mut index, &[decl.clone()], "sync replaced by a package at another path");
     let mut other = linked(t, false);
     other.insert(0, edge("p/decl.go", 13, "sync/sync.go", "OnceValue"));
     assert_eq!(confirmed_edges(&index), other);
     fs::write(&decl, DECL.replace("\"sync\"", "s \"sync\"").replace("sync.OnceValue", "s.OnceValue")).unwrap();
-    bench.check(&mut index, &[decl.clone()], "sync 를 다른 이름으로 가져옴");
+    bench.check(&mut index, &[decl.clone()], "sync imported under another name");
     assert_eq!(confirmed_edges(&index), linked(t, false));
     fs::write(&decl, DECL).unwrap();
-    bench.check(&mut index, &[decl.clone()], "import 를 되돌림");
+    bench.check(&mut index, &[decl.clone()], "import restored");
     assert_eq!(confirmed_edges(&index), first);
 }
 
-/// Go 에서 대상의 타입을 호출한 자리에 적은 호출(타입 단언, 리터럴, 타입 스위치의 case, 변환, 타입 인자를 적은 호출이 돌려준 값)은 그 타입을 선언한 파일을 따른다.
-/// 호출한 파일(use.go, q.go)은 고치지 않는다. 타입을 선언한 파일(t.go)과 값을 낸 함수를 선언한 파일(make.go)만 고쳐도 그 호출을 다시 가린다.
+/// In Go, a call whose receiver type is written where it is called (a type assertion, a literal, a type switch case, a conversion, the value returned by a call with type arguments) follows the file declaring that type.
+/// The calling files (use.go, q.go) are not edited. Editing only the file declaring the type (t.go) or the file declaring the function that produced the value (make.go) judges those calls again.
 #[test]
-fn go_의_호출한_자리에_적힌_타입을_거친_호출은_그_타입을_선언한_파일을_고치면_다시_가린다() {
+fn go_calls_through_a_type_written_at_the_call_are_judged_again_when_the_file_declaring_that_type_changes() {
     const KIND: &str = "package p\n\ntype T struct{}\n\nfunc (t T) M() {}\n";
     const MAKE: &str = "package p\n\nfunc Make[K any](k K) *T { return nil }\n";
     let mut bench = Bench::new("go-written-at-call");
@@ -2034,8 +2034,8 @@ fn go_의_호출한_자리에_적힌_타입을_거친_호출은_그_타입을_�
     );
     bench.write("q/q.go", "package q\n\nimport \"example.com/m/p\"\n\nfunc Q(y any, z struct{}) {\n\ty.(*p.T).M()\n\tp.T{}.M()\n\tswitch v := y.(type) {\n\tcase p.T:\n\t\tv.M()\n\t}\n\tp.T(z).M()\n\tp.Make[int](1).M()\n}\n");
     let mut index = bench.open();
-    // T 라는 이름을 정의한 파일이 t, 타입을 적은 호출의 M 을 정의한 파일이 typed, 변환한 값의 M 을 정의한 파일이 converted, Make 가 돌려준 값의 M 을 정의한 파일이 made 일 때의 확정 연결.
-    // 이름 없는 인터페이스의 값을 거친 호출(use.go 20줄)은 언제나 그 인터페이스에 적힌 메서드(19줄)다. 타입을 여럿 적은 case 의 호출(11줄)은 어느 때도 이어지지 않는다.
+    // The confirmed links when the file defining the name T is t, the file defining M on the call with a written type is typed, the file defining M on the converted value is converted, and the file defining M on the value Make returns is made.
+    // A call through a value of an unnamed interface (use.go line 20) is always the method written in that interface (line 19). A call in a case listing several types (line 11) never links.
     let linked = |t: &str, typed: Option<&str>, converted: Option<&str>, made: Option<&str>| -> Vec<Edge> {
         let through = |to: Option<&str>, at: &[(&'static str, u64)]| -> Vec<Edge> { to.into_iter().flat_map(|to| at.iter().map(move |&(file, line)| edge(file, line, to, "M"))).collect() };
         let mut edges = vec![edge("p/use.go", 13, t, "T"), edge("p/use.go", 14, t, "T"), edge("q/q.go", 12, t, "T"), edge("p/use.go", 20, "p/use.go", "M")];
@@ -2050,46 +2050,46 @@ fn go_의_호출한_자리에_적힌_타입을_거친_호출은_그_타입을_�
     let first = linked("p/t.go", t, t, t);
     assert_eq!(confirmed_edges(&index), first);
 
-    // 타입을 선언한 파일에서 메서드의 이름을 바꾼다. 그 타입을 적은 호출이 모두 떨어진다.
+    // Rename the method in the file declaring the type. Every call written with that type drops.
     fs::write(&kind, KIND.replace("M()", "N()")).unwrap();
-    bench.check(&mut index, &[kind.clone()], "타입을 선언한 파일에서 메서드의 이름을 바꿈");
+    bench.check(&mut index, &[kind.clone()], "method renamed in the file declaring the type");
     assert_eq!(confirmed_edges(&index), linked("p/t.go", None, None, None));
-    // 타입이 같은 이름의 함수가 된다. T(z) 는 이제 변환이 아니라 호출이고, 그 값은 함수가 돌려준 타입 U 다. T 를 타입으로 적은 호출은 이어지지 않는다.
+    // The type becomes a function of the same name. T(z) is now a call, not a conversion, and its value is the function's return type U. Calls written with T as the type do not link.
     fs::write(&kind, "package p\n\nfunc T(z struct{}) *U { return nil }\n").unwrap();
-    bench.check(&mut index, &[kind.clone()], "타입이 같은 이름의 함수가 됨");
+    bench.check(&mut index, &[kind.clone()], "type became a function of the same name");
     assert_eq!(confirmed_edges(&index), linked("p/t.go", None, u, None));
-    // 타입이 별칭이 된다. 걸음은 별칭이 가리키는 타입으로 간다. 별칭은 자기 이름을 돌려준다고 적지 않아 변환한 값의 호출은 이어지지 않는다.
+    // The type becomes an alias. The walk goes to the type the alias points to. An alias is not written as returning its own name, so calls on the converted value do not link.
     fs::write(&kind, "package p\n\ntype T = U\n").unwrap();
-    bench.check(&mut index, &[kind.clone()], "타입이 별칭이 됨");
+    bench.check(&mut index, &[kind.clone()], "type became an alias");
     assert_eq!(confirmed_edges(&index), linked("p/t.go", u, None, u));
     fs::write(&kind, KIND).unwrap();
-    bench.check(&mut index, &[kind.clone()], "타입을 되돌림");
+    bench.check(&mut index, &[kind.clone()], "type restored");
     assert_eq!(confirmed_edges(&index), first);
 
-    // 타입 인자를 적어 부른 함수가 돌려주는 타입을 바꾼다. 그 값을 거친 호출만 다시 가려진다.
+    // Change the type returned by a function called with type arguments. Only calls through that value are judged again.
     fs::write(&make, MAKE.replace("*T", "*U")).unwrap();
-    bench.check(&mut index, &[make.clone()], "타입 인자를 적어 부른 함수가 돌려주는 타입을 바꿈");
+    bench.check(&mut index, &[make.clone()], "type returned by the function called with type arguments changed");
     assert_eq!(confirmed_edges(&index), linked("p/t.go", t, t, u));
     fs::write(&make, MAKE.replace("[K any](k K)", "[T any](k T)")).unwrap();
-    bench.check(&mut index, &[make.clone()], "그 함수의 타입 매개변수가 반환 타입의 이름을 가림");
+    bench.check(&mut index, &[make.clone()], "that function's type parameter hides the return type's name");
     assert_eq!(confirmed_edges(&index), linked("p/t.go", t, t, None));
     fs::write(&make, MAKE).unwrap();
-    bench.check(&mut index, &[make], "그 함수를 되돌림");
+    bench.check(&mut index, &[make], "that function restored");
     assert_eq!(confirmed_edges(&index), first);
 
-    // 타입을 같은 패키지의 다른 파일로 옮긴다.
+    // Move the type to another file of the same package.
     let moved = bench.write("p/t_moved.go", KIND);
     fs::write(&kind, "package p\n").unwrap();
-    bench.check(&mut index, &[kind, moved], "타입을 같은 패키지의 다른 파일로 옮김");
+    bench.check(&mut index, &[kind, moved], "type moved to another file of the same package");
     let there = Some("p/t_moved.go");
     assert_eq!(confirmed_edges(&index), linked("p/t_moved.go", there, there, there));
 }
 
-/// Go 에서 필드를 거친 호출은 그 필드에 적힌 타입을, 끼워 넣은 타입의 메서드를 부른 호출은 그 타입을, 패키지 맨 바깥의 변수를 거친 호출은 그 변수에 적힌 타입을 따른다.
-/// 그 타입을 적은 파일(s.go, vars.go)만 고쳐도 같은 패키지의 다른 파일(use.go, call.go)과 다른 패키지의 파일(q.go)의 호출을 다시 가린다.
-/// 바깥 타입에 단 메서드는 같은 패키지의 어느 파일에 적어도 끼워 넣은 타입의 같은 이름 메서드를 가린다.
+/// In Go, a call through a field follows the field's declared type, a call to an embedded type's method follows that type, and a call through a package top-level variable follows the variable's declared type.
+/// Editing only the files declaring those types (s.go, vars.go) judges again the calls of other files in the same package (use.go, call.go) and of a file in another package (q.go).
+/// A method on the outer type hides the embedded type's method of the same name, whichever file of the same package declares it.
 #[test]
-fn go_의_필드와_끼워_넣은_타입과_패키지_변수를_거친_호출은_그_타입을_적은_파일을_고치면_다시_가린다() {
+fn go_calls_through_fields_embedded_types_and_package_variables_are_judged_again_when_the_file_declaring_the_type_changes() {
     const KIND: &str = "package p\n\ntype S struct {\n\tF *T\n\tBase\n}\n";
     const HELD: &str = "package p\n\nvar Held T\n";
     const OUTER: &str = "package p\n\nfunc (s *S) Own() {}\n";
@@ -2098,28 +2098,28 @@ fn go_의_필드와_끼워_넣은_타입과_패키지_변수를_거친_호출은
     let kind = bench.write("p/s.go", KIND);
     bench.write("p/t.go", "package p\n\ntype T struct{}\n\nfunc (t *T) M() {}\n");
     bench.write("p/u.go", "package p\n\ntype U struct{}\n\nfunc (u *U) M() {}\n");
-    // 끼워 넣은 타입도 같은 이름의 필드(F)를 적었다. 바깥 타입의 F 가 가린다. 바깥의 F 가 타입을 읽지 못하는 꼴이어도 이 필드로 넘어가지 않는다.
+    // The embedded type also declares a field of the same name (F). The outer type's F hides it. Even when the outer F has a type in a form that is not read, the walk does not fall through to this field.
     bench.write("p/base.go", "package p\n\ntype Base struct {\n\tF *U\n}\n\nfunc (b *Base) Own() {}\n");
     bench.write("p/other.go", "package p\n\ntype Other struct{}\n\nfunc (o *Other) Own() {}\n");
     bench.write("p/use.go", "package p\n\nfunc use(s *S) {\n\ts.F.M()\n\ts.Own()\n\ts.Base.Own()\n\tx := s.F\n\tx.M()\n}\n");
     bench.write("q/q.go", "package q\n\nimport \"example.com/m/p\"\n\nfunc Q(s *p.S) {\n\ts.F.M()\n\ts.Own()\n\tp.Held.M()\n}\n");
     let held = bench.write("p/vars.go", HELD);
     bench.write("p/call.go", "package p\n\nfunc call() {\n\tHeld.M()\n}\n");
-    // 변수의 이름을 이 파일이 묶었다. 매개변수나 지역 변수면 거기 적힌 타입을 따르고, import 에 붙인 이름이면 가져온 패키지의 것이라 같은 패키지의 변수로 찾지 않는다.
+    // This file binds the variable's name. A parameter or local variable follows the type written there, and a name given to an import belongs to the imported package, so it is not looked up as a variable of the same package.
     bench.write("p/bound.go", "package p\n\nfunc bound(Held *U) {\n\tHeld.M()\n}\n\nfunc inner() {\n\tHeld := &U{}\n\tHeld.M()\n}\n");
     bench.write("p/imp.go", "package p\n\nimport Held \"example.com/m/q\"\n\nfunc imp() {\n\tHeld.M()\n}\n");
-    // 같이 끼워 넣은 타입이 저장소 밖의 것이면 올라가지 않는다. 그 타입이 같은 깊이에서 같은 이름을 가졌는지 모른다. 끼워 넣은 타입의 이름을 적어 거친 호출은 잇는다.
+    // When a type embedded alongside is from outside the repository, the walk does not go up. It is unknown whether that type has the same name at the same depth. A call through the embedded type's name links.
     bench.write("p/w.go", "package p\n\nimport \"io\"\n\ntype W struct {\n\t*io.Reader\n\tBase\n}\n\nfunc useW(w *W) {\n\tw.Own()\n\tw.Base.Own()\n}\n");
-    // 인터페이스에 끼워 넣은 인터페이스의 메서드.
+    // A method of an interface embedded in an interface.
     bench.write("p/i.go", "package p\n\ntype I interface {\n\tDo()\n}\n\ntype J interface {\n\tI\n}\n\nfunc useJ(j J) {\n\tj.Do()\n}\n");
-    // 타입 매개변수 T 는 패키지의 T 가 아니다. 그 이름을 적은 필드와 끼워 넣은 것으로는 T 의 메서드에 닿지 않는다.
+    // The type parameter T is not the package's T. Fields and embeddings written with that name do not reach T's methods.
     bench.write("p/box.go", "package p\n\ntype Box[T any] struct {\n\tv T\n\tT\n}\n\nfunc useBox(b *Box[int]) {\n\tb.v.M()\n\tb.T.M()\n\tb.M()\n}\n");
-    // 함수 안에서 선언한 구조체는 패키지의 같은 이름 구조체가 아니다. 그 타입의 값을 거친 호출은 잇지 않는다.
+    // A struct declared inside a function is not the package's struct of the same name. Calls through values of that type do not link.
     bench.write("p/local.go", "package p\n\nfunc local() {\n\ttype S struct{ F *U }\n\tvar s S\n\ts.F.M()\n}\n");
-    // 끼워 넣은 타입의 메서드 가운데 빌드에서 빠지는 파일에만 적은 것(Only)을 부른다. 그 파일이 생겨도 올라가 잇지 않는다.
+    // Call a method of the embedded type that only a file excluded from the build declares (Only). Even when that file appears, the walk does not go up to link it.
     bench.write("p/only.go", "package p\n\nfunc only(s *S) {\n\ts.Only()\n}\n");
     let mut index = bench.open();
-    // 필드 F 를 거친 M 을 정의한 파일이 m, S 의 값에서 부른 Own 을 정의한 파일이 own, 끼워 넣은 Base 의 이름을 거쳐 부른 Own 을 정의한 파일이 named, 변수 Held 를 거친 M 을 정의한 파일이 held 일 때의 확정 연결.
+    // The confirmed links when the file defining M through field F is m, the file defining Own called on S's value is own, the file defining Own called through the embedded Base's name is named, and the file defining M through the variable Held is held.
     let linked = |m: Option<&str>, own: Option<&str>, named: Option<&str>, held: Option<&str>| -> Vec<Edge> {
         let through = |sites: &[(&str, u64)], to: Option<&str>, name: &str| -> Vec<Edge> { to.into_iter().flat_map(|to| sites.iter().map(move |&(file, line)| edge(file, line, to, name))).collect() };
         let mut edges = vec![edge("p/bound.go", 4, "p/u.go", "M"), edge("p/bound.go", 9, "p/u.go", "M"), edge("p/w.go", 12, "p/base.go", "Own"), edge("p/i.go", 12, "p/i.go", "Do")];
@@ -2133,104 +2133,104 @@ fn go_의_필드와_끼워_넣은_타입과_패키지_변수를_거친_호출은
     let (t, u, base, other) = (Some("p/t.go"), Some("p/u.go"), Some("p/base.go"), Some("p/other.go"));
     let first = linked(t, base, base, t);
     assert_eq!(confirmed_edges(&index), first);
-    // 저장소 밖의 타입을 같이 끼워 넣은 구조체의 값에서 부른 호출(w.go 의 11줄)은 확정하지 않는다.
+    // A call on a value of a struct that also embeds a type from outside the repository (line 11 of w.go) is not confirmed.
     assert_eq!(callers_of(&index, "Own", "p/base.go"), ["p/use.go:5 confirmed", "p/use.go:6 confirmed", "p/w.go:12 confirmed", "q/q.go:7 confirmed", "p/w.go:11 unconfirmed"]);
 
-    // 필드에 적힌 타입을 바꾼다. 고친 것은 구조체를 정의한 파일뿐이다.
+    // Change the field's declared type. Only the file defining the struct is edited.
     fs::write(&kind, KIND.replace("F *T", "F *U")).unwrap();
-    bench.check(&mut index, &[kind.clone()], "필드의 타입을 바꿈");
+    bench.check(&mut index, &[kind.clone()], "field type changed");
     assert_eq!(confirmed_edges(&index), linked(u, base, base, t));
-    // 타입을 읽지 못하는 필드에서는 멈춘다. 끼워 넣은 타입의 같은 이름 필드(Base.F)로 넘어가 U 의 메서드로 잇지 않는다.
+    // The walk stops at a field whose type cannot be read. It does not fall through to the embedded type's field of the same name (Base.F) and link to U's method.
     fs::write(&kind, KIND.replace("F *T", "F []T")).unwrap();
-    bench.check(&mut index, &[kind.clone()], "필드를 타입을 읽지 못하는 꼴로 바꿈");
+    bench.check(&mut index, &[kind.clone()], "field changed to a form whose type cannot be read");
     assert_eq!(confirmed_edges(&index), linked(None, base, base, t));
-    // 바깥 타입에 그 필드가 없으면 끼워 넣은 타입의 필드다.
+    // When the outer type lacks the field, it is the embedded type's field.
     fs::write(&kind, KIND.replace("\tF *T\n", "")).unwrap();
-    bench.check(&mut index, &[kind.clone()], "필드를 지움");
+    bench.check(&mut index, &[kind.clone()], "field removed");
     assert_eq!(confirmed_edges(&index), linked(u, base, base, t));
     fs::write(&kind, KIND).unwrap();
-    bench.check(&mut index, &[kind.clone()], "필드를 되돌림");
+    bench.check(&mut index, &[kind.clone()], "field restored");
     assert_eq!(confirmed_edges(&index), first);
 
-    // 끼워 넣은 타입을 바꾼다. Base 라는 이름의 필드는 없어진다.
+    // Change the embedded type. The field named Base goes away.
     fs::write(&kind, KIND.replace("\tBase\n", "\t*Other\n")).unwrap();
-    bench.check(&mut index, &[kind.clone()], "끼워 넣은 타입을 바꿈");
+    bench.check(&mut index, &[kind.clone()], "embedded type changed");
     assert_eq!(confirmed_edges(&index), linked(t, other, None, t));
-    // 둘을 끼워 넣었고 둘 다 Own 을 가졌다. 깊이가 같아 어느 쪽도 아니다. 이름을 적어 거친 호출은 그대로 잇는다.
+    // Two types are embedded and both have Own. At the same depth, neither wins. A call through a written name still links.
     fs::write(&kind, KIND.replace("\tBase\n", "\tBase\n\tOther\n")).unwrap();
-    bench.check(&mut index, &[kind.clone()], "타입을 하나 더 끼워 넣음");
+    bench.check(&mut index, &[kind.clone()], "another type embedded");
     assert_eq!(confirmed_edges(&index), linked(t, None, base, t));
-    // 둘 가운데 Own 을 가진 쪽이 하나뿐이면 그쪽이다.
+    // If only one of the two has Own, it wins.
     fs::write(&kind, KIND.replace("\tBase\n", "\tBase\n\tT\n")).unwrap();
-    bench.check(&mut index, &[kind.clone()], "그 메서드가 없는 타입을 하나 더 끼워 넣음");
+    bench.check(&mut index, &[kind.clone()], "another type without that method embedded");
     assert_eq!(confirmed_edges(&index), first);
-    // 같은 이름의 필드가 있으면 그 이름은 메서드가 아니라 함수를 담은 필드다. 끼워 넣은 타입의 메서드로 올라가지 않는다.
+    // If there is a field of the same name, that name is a field holding a function, not a method. The walk does not go up to the embedded type's method.
     fs::write(&kind, KIND.replace("\tBase\n", "\tBase\n\tOwn func()\n")).unwrap();
-    bench.check(&mut index, &[kind.clone()], "메서드와 같은 이름의 함수 타입 필드를 적음");
+    bench.check(&mut index, &[kind.clone()], "function-typed field named like the method written");
     assert_eq!(confirmed_edges(&index), linked(t, None, base, t));
     fs::write(&kind, KIND).unwrap();
-    bench.check(&mut index, &[kind.clone()], "구조체를 되돌림");
+    bench.check(&mut index, &[kind.clone()], "struct restored");
     assert_eq!(confirmed_edges(&index), first);
 
-    // 바깥 타입에 같은 이름의 메서드를 다른 파일에 단다. 그 메서드가 끼워 넣은 타입의 메서드를 가린다. 호출한 파일도 구조체를 정의한 파일도 고치지 않았다.
+    // Attach a method of the same name to the outer type in another file. That method hides the embedded type's method. Neither the calling file nor the file defining the struct was edited.
     let outer = bench.write("p/outer.go", OUTER);
-    bench.check(&mut index, &[outer.clone()], "바깥 타입의 메서드를 다른 파일에 적음");
+    bench.check(&mut index, &[outer.clone()], "outer type's method written in another file");
     assert_eq!(confirmed_edges(&index), linked(t, Some("p/outer.go"), base, t));
-    // 그 메서드를 두 파일이 적었으면 어느 쪽으로도 잇지 않는다. 끼워 넣은 타입으로 올라가지도 않는다.
+    // When two files declare that method, neither is linked. The walk does not go up to the embedded type either.
     let twin = bench.write("p/outer_too.go", &format!("//go:build !tiny\n\n{OUTER}"));
-    bench.check(&mut index, &[twin.clone()], "같은 메서드를 적은 파일을 더함");
+    bench.check(&mut index, &[twin.clone()], "file declaring the same method added");
     assert_eq!(confirmed_edges(&index), linked(t, None, base, t));
     fs::remove_file(&twin).unwrap();
     fs::remove_file(&outer).unwrap();
-    bench.check(&mut index, &[twin, outer.clone()], "바깥 타입의 메서드를 지움");
+    bench.check(&mut index, &[twin, outer.clone()], "outer type's method removed");
     assert_eq!(confirmed_edges(&index), first);
-    // 빌드에서 빠지는 파일이 적은 메서드는 가리지 않는다. 연결이 움직이지 않는다. 그 파일이 끼워 넣은 타입에 단 메서드(Only)로 올라가 잇지도 않는다.
+    // A method declared by a file excluded from the build hides nothing. The link does not move. Nor does the walk go up to link the method that file attached to the embedded type (Only).
     let aside = bench.write("p/outer_windows.go", &format!("{OUTER}\nfunc (b *Base) Only() {{}}\n"));
-    bench.check(&mut index, &[aside.clone()], "바깥 타입의 메서드를 빌드에서 빠지는 파일에 적음");
+    bench.check(&mut index, &[aside.clone()], "outer type's method written in a file excluded from the build");
     assert_eq!(confirmed_edges(&index), first);
     assert_eq!(callers_of(&index, "Only", "p/outer_windows.go"), ["p/only.go:4 unconfirmed"]);
     fs::write(&aside, format!("//go:build ignore\n\n{OUTER}\nfunc (b *Base) Only() {{}}\n")).unwrap();
-    bench.check(&mut index, &[aside.clone()], "그 파일에 빌드 줄도 적음");
+    bench.check(&mut index, &[aside.clone()], "build line written in that file too");
     assert_eq!(confirmed_edges(&index), first);
     fs::remove_file(&aside).unwrap();
-    bench.check(&mut index, &[aside], "그 파일을 지움");
+    bench.check(&mut index, &[aside], "that file deleted");
     assert_eq!(confirmed_edges(&index), first);
 
-    // 변수에 적힌 타입을 바꾼다. 고친 것은 변수를 선언한 파일뿐이다. 값에 적힌 타입도 읽는다.
+    // Change the variable's declared type. Only the file declaring the variable is edited. The type written on the value is read too.
     for (written, to) in [("var Held U", u), ("var Held = &U{}", u), ("var Held = new(T)", t), ("var Held = U{}", u), ("var Held []T", None), ("var Held = make()", None)] {
         fs::write(&held, HELD.replace("var Held T", written)).unwrap();
-        bench.check(&mut index, &[held.clone()], &format!("변수를 {written} 로 선언함"));
+        bench.check(&mut index, &[held.clone()], &format!("variable declared as {written}"));
         assert_eq!(confirmed_edges(&index), linked(t, base, base, to), "{written}");
     }
-    // 변수를 같은 패키지의 다른 파일로 옮긴다.
+    // Move the variable to another file of the same package.
     let moved = bench.repo.join("p/vars_moved.go");
     fs::write(&held, "package p\n").unwrap();
     fs::write(&moved, HELD).unwrap();
-    bench.check(&mut index, &[held.clone(), moved.clone()], "변수를 같은 패키지의 다른 파일로 옮김");
+    bench.check(&mut index, &[held.clone(), moved.clone()], "variable moved to another file of the same package");
     assert_eq!(confirmed_edges(&index), first);
-    // 두 파일이 선언한 변수는 어느 쪽으로도 찾지 않는다. 한쪽을 지우면 남은 쪽의 타입을 따른다.
+    // A variable declared by two files is looked up in neither. Deleting one follows the remaining one's type.
     fs::write(&held, HELD.replace("var Held T", "var Held U")).unwrap();
-    bench.check(&mut index, &[held.clone()], "같은 변수를 다른 타입으로 한 번 더 선언함");
+    bench.check(&mut index, &[held.clone()], "same variable declared again with another type");
     assert_eq!(confirmed_edges(&index), linked(t, base, base, None));
     assert_eq!(callers_of(&index, "M", "p/u.go"), ["p/bound.go:4 confirmed", "p/bound.go:9 confirmed", "p/box.go:9 unconfirmed", "p/box.go:10 unconfirmed", "p/box.go:11 unconfirmed", "p/call.go:4 unconfirmed", "p/imp.go:6 unconfirmed", "p/local.go:6 unconfirmed", "q/q.go:8 unconfirmed"]);
     fs::remove_file(&moved).unwrap();
-    bench.check(&mut index, &[moved.clone()], "먼저 선언한 쪽을 지움");
+    bench.check(&mut index, &[moved.clone()], "first declaration removed");
     assert_eq!(confirmed_edges(&index), linked(t, base, base, u));
-    // 빌드에서 빠지는 파일이 선언한 변수는 다른 파일에 보이지 않는다.
+    // A variable declared by a file excluded from the build is not visible to other files.
     let named = bench.repo.join("p/vars_windows.go");
     fs::rename(&held, &named).unwrap();
-    bench.check(&mut index, &[held.clone(), named.clone()], "변수를 선언한 파일 이름의 끝에 다른 운영체제를 적음");
+    bench.check(&mut index, &[held.clone(), named.clone()], "another operating system written at the end of the variable file's name");
     assert_eq!(confirmed_edges(&index), linked(t, base, base, None));
     fs::remove_file(&named).unwrap();
     fs::write(&held, HELD).unwrap();
-    bench.check(&mut index, &[named, held], "변수를 되돌림");
+    bench.check(&mut index, &[named, held], "variable restored");
     assert_eq!(confirmed_edges(&index), first);
 }
 
-/// 끼워 넣은 타입이 둘 이상인 구조체의 값에서 부른 메서드는 깊이가 가장 얕은 곳에 꼭 하나 있을 때만 잇는다(Go 의 선택 식 규칙).
-/// 답을 바꾸는 닮은 꼴마다 그 타입을 적은 파일만 고치고, 반영한 색인이 다시 색인한 것과 같은지와 확정 연결이 그 하나이거나 없는지를 본다. 호출한 파일은 한 번도 고치지 않는다.
+/// A method called on a value of a struct with two or more embedded types links only when exactly one exists at the shallowest depth (Go's selector rule).
+/// For each similar form that changes the answer, only the file declaring that type is edited, and the refreshed index is checked to equal the re-indexed one and the confirmed link to be that one or none. The calling file is never edited.
 #[test]
-fn go_의_끼워_넣은_타입이_여럿이면_깊이가_가장_얕은_곳에_하나뿐인_메서드로_잇는다() {
+fn go_with_several_embedded_types_a_call_links_to_the_only_method_at_the_shallowest_depth() {
     const S: &str = "package p\n\nimport \"example.com/m/r\"\n\ntype S struct {\n\tA\n\tr.B\n}\n";
     const A: &str = "package p\n\ntype A struct {\n\tF *T\n}\n\nfunc (a *A) M() {}\n\nfunc (a *A) Get() *T { return nil }\n";
     const B: &str = "package r\n\ntype B struct{}\n";
@@ -2243,10 +2243,10 @@ fn go_의_끼워_넣은_타입이_여럿이면_깊이가_가장_얕은_곳에_�
     bench.write("p/c.go", "package p\n\ntype C struct {\n\t*Deep\n}\n");
     bench.write("r/u.go", "package r\n\ntype U struct{}\n\nfunc (u *U) Do() {}\n");
     bench.write("q/use.go", "package q\n\nimport \"example.com/m/p\"\n\nfunc Use(s *p.S) {\n\ts.M()\n\ts.Get().Do()\n\ts.F.Do()\n\ts.Only()\n}\n");
-    // B 의 메서드를 적는 파일. 어느 파일도 이 파일에서 이름을 찾지 않는다. 호출한 파일이 가져온 것은 p 고, p 가 r 에서 찾은 B 는 r/b.go 의 것이다.
+    // A file declaring B's methods. No file looks up names in it. The calling file imported p, and the B that p found in r is the one in r/b.go.
     let (more, aside) = (bench.repo.join("r/b_more.go"), bench.repo.join("r/b_windows.go"));
     let mut index = bench.open();
-    // 호출한 파일의 다섯 호출이 닿는 정의의 파일: s.M(), s.Get(), 그 값의 Do(), 필드 F 를 거친 Do(), s.Only().
+    // The files of the definitions the calling file's five calls reach: s.M(), s.Get(), Do() on its value, Do() through field F, s.Only().
     let linked = |m: Option<&str>, get: Option<&str>, after: Option<&str>, field: Option<&str>, only: Option<&str>| -> Vec<Edge> {
         let mut edges: Vec<Edge> = [(6, m, "M"), (7, get, "Get"), (7, after, "Do"), (8, field, "Do"), (9, only, "Only")].into_iter().filter_map(|(line, to, name)| Some(edge("q/use.go", line, to?, name))).collect();
         edges.sort();
@@ -2254,7 +2254,7 @@ fn go_의_끼워_넣은_타입이_여럿이면_깊이가_가장_얕은_곳에_�
     };
     let (pa, deep, t, u, rb, pi) = (Some("p/a.go"), Some("p/deep.go"), Some("p/t.go"), Some("r/u.go"), Some("r/b_more.go"), Some("p/i.go"));
     let (first, none) = (linked(pa, pa, t, t, None), linked(None, None, None, None, None));
-    // M, Get, F 는 A 에만 있다. 끼워 넣은 것이 둘이어도 깊이 1 에 하나뿐이다.
+    // M, Get and F are only in A. Even with two embedded types, there is only one at depth 1.
     assert_eq!(confirmed_edges(&index), first);
     let only_a = "package p\n\ntype S struct {\n\tA\n}\n";
     let nested = "package p\n\ntype A struct {\n\tDeep\n}\n";
@@ -2262,43 +2262,43 @@ fn go_의_끼워_넣은_타입이_여럿이면_깊이가_가장_얕은_곳에_�
     let held = "package r\n\ntype B struct {\n\tF *U\n}\n";
     let (twice, also) = (FACES.replace("\tJ\n", "\tJ\n\tK\n"), format!("{A}\nfunc (a *A) Only() {{}}\n"));
     let outside = "package p\n\nimport (\n\t\"io\"\n\n\t\"example.com/m/r\"\n)\n\ntype S struct {\n\tA\n\tr.B\n\tio.Reader\n}\n";
-    // (고칠 파일과 내용. 내용이 없으면 지운다, 무엇을 했나, 그 뒤의 확정 연결)
+    // (file to edit and its content, deleted if there is no content; what was done; the confirmed links after it)
     let turns: Vec<(Vec<(&PathBuf, Option<&str>)>, &str, Vec<Edge>)> = vec![
-        // 같은 깊이의 두 타입이 같은 이름을 가지면 어느 쪽도 아니다.
-        (vec![(&more, Some("package r\n\nfunc (b *B) M() {}\n"))], "다른 끼워 넣은 타입에 같은 메서드를, 아무도 이름을 찾지 않는 파일에 적음", linked(None, pa, t, t, None)),
-        (vec![(&kind, Some(only_a))], "끼워 넣은 타입을 하나로 줄임", first.clone()),
-        (vec![(&kind, Some(S))], "다시 둘을 끼워 넣음", linked(None, pa, t, t, None)),
-        // 타입을 정의한 파일에 적어도 같다. 다른 파일에 적은 메서드가 끼어 정의 둘에 닿은 호출을 빼는 규칙과 따로 걸린다.
-        (vec![(&more, None), (&b, Some("package r\n\ntype B struct{}\n\nfunc (b *B) M() {}\n"))], "그 메서드를 타입을 정의한 파일로 옮김", linked(None, pa, t, t, None)),
-        // 값을 돌려주는 메서드가 둘이면 그 값의 메서드도 잇지 않는다. 한쪽이 돌려준 타입을 따라가면 안 된다.
-        (vec![(&b, Some(B)), (&more, Some("package r\n\nfunc (b *B) Get() *U { return nil }\n"))], "값을 돌려주는 메서드를 다른 끼워 넣은 타입에도 적음", linked(pa, None, None, t, None)),
-        (vec![(&more, None), (&b, Some(held))], "같은 이름의 필드를 다른 끼워 넣은 타입에도 적음", linked(pa, pa, t, None, None)),
-        (vec![(&b, Some(B))], "그 필드를 지움", first.clone()),
-        // 한 겹 더 깊은 곳에만 있으면 거기다. 더 얕은 곳에 같은 이름이 생기면 그쪽이다.
-        (vec![(&a, Some(nested))], "메서드와 필드를 끼워 넣은 타입이 끼워 넣은 타입으로 옮김", linked(deep, deep, t, t, None)),
-        (vec![(&more, Some(both))], "더 얕은 타입에 같은 메서드를 적음", linked(rb, rb, u, t, None)),
-        (vec![(&b, Some(held))], "더 얕은 타입에 같은 필드를 적음", linked(rb, rb, u, u, None)),
-        // 더 얕은 곳의 같은 이름이 함수 타입 필드면 그 이름은 메서드가 아니다.
-        (vec![(&more, None), (&b, Some("package r\n\ntype B struct {\n\tM   func()\n\tGet func() *U\n}\n"))], "더 얕은 타입에 같은 이름의 함수 타입 필드를 적음", linked(None, None, None, t, None)),
-        (vec![(&b, Some(B)), (&kind, Some("package p\n\nimport \"example.com/m/r\"\n\ntype S struct {\n\tA\n\tr.B\n\tM func()\n}\n"))], "바깥 구조체에 같은 이름의 함수 타입 필드를 적음", linked(None, deep, t, t, None)),
-        // 읽지 못한 타입이 더 얕은 곳이나 같은 깊이에 있으면 어느 것도 아니다. 그 타입이 그 이름을 가졌는지 모른다. 더 깊은 곳에 있으면 상관없다.
-        (vec![(&kind, Some(outside))], "저장소 밖의 타입을 더 얕은 깊이에 끼워 넣음", none.clone()),
-        (vec![(&a, Some(A))], "메서드를 저장소 밖의 타입과 같은 깊이로 올림", none.clone()),
-        (vec![(&kind, Some(S)), (&b, Some("package r\n\nimport \"io\"\n\ntype B struct {\n\tio.Reader\n}\n"))], "저장소 밖의 타입을 더 깊은 곳으로 옮김", first.clone()),
-        // 구조체에 붙인 이름과 별칭은 밑 타입의 필드와 끼워 넣은 타입을 그대로 가진다. 그것은 읽지 않으므로 읽지 못한 타입이다. 메서드밖에 가질 수 없는 꼴은 읽은 것이다.
-        (vec![(&b, Some("package r\n\ntype B Hidden\n\ntype Hidden struct {\n\tM func()\n}\n"))], "끼워 넣은 타입을 다른 구조체에 붙인 이름으로 바꿈", none.clone()),
-        (vec![(&b, Some("package r\n\ntype B = Hidden\n\ntype Hidden struct {\n\tM func()\n}\n"))], "끼워 넣은 타입을 별칭으로 바꿈", none.clone()),
-        (vec![(&b, Some("package r\n\ntype B []int\n"))], "끼워 넣은 타입을 슬라이스에 붙인 이름으로 바꿈", first.clone()),
-        // 한 깊이에서 두 길로 닿은 타입의 것은 둘이다.
-        (vec![(&b, Some(B)), (&a, Some("package p\n\ntype A struct {\n\t*Deep\n}\n")), (&kind, Some("package p\n\ntype S struct {\n\tA\n\tC\n}\n"))], "두 타입이 같은 타입을 끼워 넣음", none.clone()),
-        // 서로 끼워 넣은 타입에서도 끝난다. 더 얕은 곳에서 이미 본 타입은 다시 보지 않는다.
-        (vec![(&kind, Some(S)), (&a, Some("package p\n\ntype A struct {\n\t*S\n\tDeep\n}\n"))], "끼워 넣은 타입이 바깥 구조체를 끼워 넣음", linked(deep, deep, t, t, None)),
-        // 끼워 넣은 인터페이스의 메서드는 그 인터페이스가 끼워 넣은 인터페이스의 것까지 같은 깊이다. 그 안에서 둘이 가졌거나 다른 끼워 넣은 타입도 가졌으면 어느 것도 아니다.
-        (vec![(&a, Some(A)), (&kind, Some("package p\n\nimport \"example.com/m/r\"\n\ntype S struct {\n\tA\n\tr.B\n\tI\n}\n"))], "인터페이스를 같이 끼워 넣음", linked(pa, pa, t, t, pi)),
-        (vec![(&faces, Some(&twice))], "그 인터페이스가 같은 메서드를 가진 인터페이스를 하나 더 끼워 넣음", first.clone()),
-        (vec![(&faces, Some(FACES)), (&a, Some(&also))], "인터페이스의 메서드를 다른 끼워 넣은 타입에도 적음", first.clone()),
-        // 빌드에서 빠지는 파일이 적은 메서드는 세지 않는다.
-        (vec![(&a, Some(A)), (&kind, Some(S)), (&aside, Some("package r\n\nfunc (b *B) M() {}\n"))], "다른 끼워 넣은 타입의 같은 메서드를 빌드에서 빠지는 파일에 적음", first.clone()),
+        // When two types at the same depth have the same name, neither wins.
+        (vec![(&more, Some("package r\n\nfunc (b *B) M() {}\n"))], "same method written on another embedded type, in a file no one looks up names in", linked(None, pa, t, t, None)),
+        (vec![(&kind, Some(only_a))], "embedded types reduced to one", first.clone()),
+        (vec![(&kind, Some(S))], "two embedded again", linked(None, pa, t, t, None)),
+        // The same holds when declared in the file defining the type. This is caught separately from the rule that drops calls reaching two definitions because a method declared in another file got in.
+        (vec![(&more, None), (&b, Some("package r\n\ntype B struct{}\n\nfunc (b *B) M() {}\n"))], "that method moved to the file defining the type", linked(None, pa, t, t, None)),
+        // When two methods return a value, methods on that value do not link either. The type one of them returns must not be followed.
+        (vec![(&b, Some(B)), (&more, Some("package r\n\nfunc (b *B) Get() *U { return nil }\n"))], "value-returning method written on the other embedded type too", linked(pa, None, None, t, None)),
+        (vec![(&more, None), (&b, Some(held))], "same-named field written on the other embedded type too", linked(pa, pa, t, None, None)),
+        (vec![(&b, Some(B))], "that field removed", first.clone()),
+        // If it exists only one layer deeper, that one wins. Once the same name appears shallower, that one wins.
+        (vec![(&a, Some(nested))], "method and field moved to a type the embedded type embeds", linked(deep, deep, t, t, None)),
+        (vec![(&more, Some(both))], "same method written on a shallower type", linked(rb, rb, u, t, None)),
+        (vec![(&b, Some(held))], "same field written on a shallower type", linked(rb, rb, u, u, None)),
+        // If the same name shallower is a function-typed field, the name is not a method.
+        (vec![(&more, None), (&b, Some("package r\n\ntype B struct {\n\tM   func()\n\tGet func() *U\n}\n"))], "same-named function-typed field written on a shallower type", linked(None, None, None, t, None)),
+        (vec![(&b, Some(B)), (&kind, Some("package p\n\nimport \"example.com/m/r\"\n\ntype S struct {\n\tA\n\tr.B\n\tM func()\n}\n"))], "same-named function-typed field written on the outer struct", linked(None, deep, t, t, None)),
+        // If an unread type is shallower or at the same depth, nothing wins. It is unknown whether that type has the name. Deeper, it does not matter.
+        (vec![(&kind, Some(outside))], "type from outside the repository embedded at a shallower depth", none.clone()),
+        (vec![(&a, Some(A))], "method raised to the depth of the outside type", none.clone()),
+        (vec![(&kind, Some(S)), (&b, Some("package r\n\nimport \"io\"\n\ntype B struct {\n\tio.Reader\n}\n"))], "outside type moved deeper", first.clone()),
+        // A name given to a struct and an alias keep the underlying type's fields and embedded types as they are. Those are not read, so it is an unread type. A form that can only have methods counts as read.
+        (vec![(&b, Some("package r\n\ntype B Hidden\n\ntype Hidden struct {\n\tM func()\n}\n"))], "embedded type changed to a name given to another struct", none.clone()),
+        (vec![(&b, Some("package r\n\ntype B = Hidden\n\ntype Hidden struct {\n\tM func()\n}\n"))], "embedded type changed to an alias", none.clone()),
+        (vec![(&b, Some("package r\n\ntype B []int\n"))], "embedded type changed to a name given to a slice", first.clone()),
+        // A type reached by two paths at one depth gives two.
+        (vec![(&b, Some(B)), (&a, Some("package p\n\ntype A struct {\n\t*Deep\n}\n")), (&kind, Some("package p\n\ntype S struct {\n\tA\n\tC\n}\n"))], "two types embed the same type", none.clone()),
+        // It ends even with types embedding each other. A type already seen shallower is not seen again.
+        (vec![(&kind, Some(S)), (&a, Some("package p\n\ntype A struct {\n\t*S\n\tDeep\n}\n"))], "embedded type embeds the outer struct", linked(deep, deep, t, t, None)),
+        // The methods of an embedded interface, including those of interfaces it embeds, are at the same depth. If two of them have it there, or another embedded type has it too, nothing wins.
+        (vec![(&a, Some(A)), (&kind, Some("package p\n\nimport \"example.com/m/r\"\n\ntype S struct {\n\tA\n\tr.B\n\tI\n}\n"))], "interface embedded too", linked(pa, pa, t, t, pi)),
+        (vec![(&faces, Some(&twice))], "that interface embeds another interface with the same method", first.clone()),
+        (vec![(&faces, Some(FACES)), (&a, Some(&also))], "interface's method written on another embedded type too", first.clone()),
+        // Methods declared by files excluded from the build are not counted.
+        (vec![(&a, Some(A)), (&kind, Some(S)), (&aside, Some("package r\n\nfunc (b *B) M() {}\n"))], "same method of another embedded type written in a file excluded from the build", first.clone()),
     ];
     for (edits, what, expected) in turns {
         for (path, text) in &edits {
@@ -2312,11 +2312,11 @@ fn go_의_끼워_넣은_타입이_여럿이면_깊이가_가장_얕은_곳에_�
     }
 }
 
-/// Go 에서 별칭 이름으로 적은 메서드(`type TA = U` 뒤의 `func (TA) M()`)는 별칭이 가리키는 타입의 메서드다. U 의 값에서 부른 M 은 U 가 끼워 넣은 타입의 M 이 아니라 그 메서드다.
-/// 타입(t.go, v.go), 별칭(alias.go), 메서드(meth.go)가 저마다 다른 파일에 있다. 호출한 파일(cu.go, cv.go, q.go)은 별칭도 메서드를 적은 파일도 이름으로 찾지 않는다.
-/// 별칭을 적은 파일만 고쳐도 그 호출들을 다시 가린다.
+/// In Go, a method written on an alias name (`func (TA) M()` after `type TA = U`) is a method of the type the alias points to. M called on a value of U is that method, not M of a type U embeds.
+/// The types (t.go, v.go), the alias (alias.go) and the method (meth.go) are each in a different file. The calling files (cu.go, cv.go, q.go) look up neither the alias nor the file declaring the method by name.
+/// Editing only the file declaring the alias judges those calls again.
 #[test]
-fn go_의_별칭_이름으로_적은_메서드는_별칭이_가리키는_타입의_메서드다() {
+fn go_a_method_written_on_an_alias_name_is_a_method_of_the_type_the_alias_points_to() {
     const KIND: &str = "package p\n\ntype Base struct{}\n\nfunc (Base) M() {}\n\nfunc (Base) Own() {}\n\ntype U struct {\n\tBase\n}\n";
     const ALIAS: &str = "package p\n\ntype TA = U\n";
     const METH: &str = "package p\n\nfunc (TA) M() {}\n";
@@ -2325,14 +2325,14 @@ fn go_의_별칭_이름으로_적은_메서드는_별칭이_가리키는_타입�
     bench.write("go.mod", "module example.com/m\n");
     let (kind, alias, meth) = (bench.write("p/t.go", KIND), bench.write("p/alias.go", ALIAS), bench.write("p/meth.go", METH));
     bench.write("p/v.go", "package p\n\ntype V struct {\n\tBase\n}\n\ntype X struct{}\n");
-    // W 는 U 하나를, W2 는 둘을 끼워 넣는다. 둘을 끼워 넣은 타입에서는 깊이가 가장 얕은 것을 따로 고른다(`query.rs` 의 `shallowest`).
+    // W embeds one U and W2 embeds two. For a type embedding two, the shallowest is picked separately (`shallowest` in `query.rs`).
     bench.write("p/cu.go", "package p\n\ntype W struct {\n\tU\n}\n\ntype W2 struct {\n\tU\n\tX\n}\n\nfunc cu(u U, w W, w2 W2) {\n\tu.M()\n\tw.M()\n\tu.Own()\n\tw2.M()\n\tw2.Own()\n}\n");
     bench.write("p/cv.go", "package p\n\nfunc cv(v V) {\n\tv.M()\n}\n");
     bench.write("p/ca.go", "package p\n\nfunc ca(a TA) {\n\ta.M()\n\ta.Own()\n}\n");
     bench.write("q/q.go", "package q\n\nimport \"example.com/m/p\"\n\nfunc Q(u p.U, v *p.V) {\n\tu.M()\n\tv.M()\n}\n");
     let aside = bench.repo.join("p/alias_windows.go");
     let mut index = bench.open();
-    // U 의 값(과 U 를 끼워 넣은 W, W2 의 값), V 의 값, 별칭 TA 의 값에서 부른 M 을 정의한 파일과, U 의 값(과 W2 의 값)과 TA 의 값에서 부른 Own 을 정의한 파일.
+    // The file defining M called on values of U (and of W and W2, which embed U), of V and of alias TA, and the file defining Own called on values of U (and W2) and TA.
     let linked = |u: Option<&str>, v: Option<&str>, a: Option<&str>, own: (Option<&str>, Option<&str>)| -> Vec<Edge> {
         let m = [("p/cu.go", 13, u), ("p/cu.go", 14, u), ("p/cu.go", 16, u), ("q/q.go", 6, u), ("p/cv.go", 4, v), ("q/q.go", 7, v), ("p/ca.go", 4, a)];
         let mut edges: Vec<Edge> = m.into_iter().filter_map(|(file, line, to)| Some(edge(file, line, to?, "M"))).collect();
@@ -2342,34 +2342,34 @@ fn go_의_별칭_이름으로_적은_메서드는_별칭이_가리키는_타입�
     };
     let (t, by, at) = (Some("p/t.go"), Some("p/meth.go"), Some("p/alias.go"));
     let first = linked(by, t, by, (t, t));
-    // 별칭이 없을 때다. 별칭 이름으로 적은 메서드는 어느 타입의 것도 아니다.
+    // With no alias. A method written on an alias name belongs to no type.
     let gone = linked(t, t, None, (t, None));
     assert_eq!(confirmed_edges(&index), first);
     let on_kind = "package p\n\nfunc (U) M() {}\n";
     let (held, held_on_kind) = (format!("{ALIAS}\nfunc (TA) M() {{}}\n"), format!("{ALIAS}\nfunc (U) M() {{}}\n"));
     let with_alias = format!("{KIND}\ntype TA = U\n");
-    // (고칠 파일과 내용. 내용이 없으면 지운다, 무엇을 했나, 그 뒤의 확정 연결)
+    // (file to edit and its content, deleted if there is no content; what was done; the confirmed links after it)
     let turns: Vec<(Vec<(&PathBuf, Option<&str>)>, &str, Vec<Edge>)> = vec![
-        (vec![(&alias, Some(EMPTY))], "별칭을 지움", gone.clone()),
-        (vec![(&alias, Some(ALIAS))], "별칭을 다시 적음", first.clone()),
-        (vec![(&alias, Some("package p\n\ntype TA = V\n"))], "별칭이 다른 파일의 타입을 가리킴", linked(t, by, by, (t, t))),
-        (vec![(&alias, Some("package p\n\ntype (\n\tTA = *U\n)\n"))], "별칭이 포인터를 가리킴", first.clone()),
-        // 별칭에 붙인 별칭으로 적은 메서드는 별칭을 적은 파일의 것만 찾는다. 그 밖의 파일에 적은 것(meth.go)은 찾지 않으므로 그 타입에는 모르는 메서드가 있다. 끼워 넣은 타입으로도 올라가지 않는다.
-        (vec![(&alias, Some("package p\n\ntype TA = TB\n\ntype TB = U\n"))], "별칭에 별칭을 붙임", linked(None, t, by, (None, None))),
-        (vec![(&alias, Some("package p\n\ntype TA = TB\n\ntype TB = U\n\nfunc (TA) Own() {}\n")), (&meth, Some(EMPTY))], "별칭에 붙인 별칭으로 그 파일에 다른 메서드를 적음", linked(None, t, None, (at, at))),
-        (vec![(&alias, Some(ALIAS)), (&meth, Some(METH))], "별칭 하나로 되돌림", first.clone()),
-        // 메서드를 타입의 이름으로 적어도, 별칭을 적은 파일에 적어도 같은 메서드다.
-        (vec![(&meth, Some(on_kind))], "메서드를 타입의 이름으로 옮겨 적음", first.clone()),
-        (vec![(&meth, Some(EMPTY)), (&alias, Some(&held))], "메서드를 별칭을 적은 파일로 옮김", linked(at, t, at, (t, t))),
-        (vec![(&alias, Some(&held_on_kind))], "그 파일에서 메서드를 타입의 이름으로 옮겨 적음", linked(at, t, at, (t, t))),
-        (vec![(&alias, Some(ALIAS))], "메서드를 지움", linked(t, t, t, (t, t))),
-        (vec![(&meth, Some(METH))], "별칭 이름으로 적은 메서드를 다른 파일에 다시 적음", first.clone()),
-        // 별칭을 타입을 정의한 파일로 옮기거나 파일째 지운다. 빌드에서 빠지는 파일의 별칭은 없는 것이다.
-        (vec![(&alias, None), (&kind, Some(&with_alias))], "별칭을 타입을 정의한 파일로 옮김", first.clone()),
-        (vec![(&kind, Some(KIND)), (&aside, Some(ALIAS))], "별칭을 빌드에서 빠지는 파일로 옮김", gone.clone()),
-        (vec![(&aside, None), (&alias, Some(ALIAS))], "별칭을 빌드에 드는 파일로 되돌림", first.clone()),
-        (vec![(&alias, None)], "별칭을 적은 파일을 지움", gone.clone()),
-        (vec![(&alias, Some(ALIAS)), (&meth, None)], "별칭을 다시 적고 메서드를 적은 파일을 지움", linked(t, t, t, (t, t))),
+        (vec![(&alias, Some(EMPTY))], "alias removed", gone.clone()),
+        (vec![(&alias, Some(ALIAS))], "alias written again", first.clone()),
+        (vec![(&alias, Some("package p\n\ntype TA = V\n"))], "alias points to another file's type", linked(t, by, by, (t, t))),
+        (vec![(&alias, Some("package p\n\ntype (\n\tTA = *U\n)\n"))], "alias points to a pointer", first.clone()),
+        // For a method written on an alias of an alias, only those in the file declaring the alias are found. Those in other files (meth.go) are not, so the type has unknown methods. The walk does not go up to embedded types either.
+        (vec![(&alias, Some("package p\n\ntype TA = TB\n\ntype TB = U\n"))], "alias of an alias", linked(None, t, by, (None, None))),
+        (vec![(&alias, Some("package p\n\ntype TA = TB\n\ntype TB = U\n\nfunc (TA) Own() {}\n")), (&meth, Some(EMPTY))], "another method written in that file on the alias of the alias", linked(None, t, None, (at, at))),
+        (vec![(&alias, Some(ALIAS)), (&meth, Some(METH))], "back to one alias", first.clone()),
+        // Written on the type's name or in the file declaring the alias, it is the same method.
+        (vec![(&meth, Some(on_kind))], "method rewritten on the type's name", first.clone()),
+        (vec![(&meth, Some(EMPTY)), (&alias, Some(&held))], "method moved to the file declaring the alias", linked(at, t, at, (t, t))),
+        (vec![(&alias, Some(&held_on_kind))], "method rewritten on the type's name in that file", linked(at, t, at, (t, t))),
+        (vec![(&alias, Some(ALIAS))], "method removed", linked(t, t, t, (t, t))),
+        (vec![(&meth, Some(METH))], "method on the alias name written again in another file", first.clone()),
+        // Move the alias to the file defining the type, or delete the file. An alias in a file excluded from the build does not exist.
+        (vec![(&alias, None), (&kind, Some(&with_alias))], "alias moved to the file defining the type", first.clone()),
+        (vec![(&kind, Some(KIND)), (&aside, Some(ALIAS))], "alias moved to a file excluded from the build", gone.clone()),
+        (vec![(&aside, None), (&alias, Some(ALIAS))], "alias moved back to a file in the build", first.clone()),
+        (vec![(&alias, None)], "file declaring the alias deleted", gone.clone()),
+        (vec![(&alias, Some(ALIAS)), (&meth, None)], "alias written again and the method file deleted", linked(t, t, t, (t, t))),
     ];
     for (edits, what, expected) in turns {
         for (path, text) in &edits {
@@ -2383,7 +2383,7 @@ fn go_의_별칭_이름으로_적은_메서드는_별칭이_가리키는_타입�
     }
 }
 
-/// 씨앗이 같으면 같은 수를 내는 난수.
+/// A random number generator that gives the same numbers for the same seed.
 struct Dice(u64);
 
 impl Dice {
@@ -2401,41 +2401,41 @@ impl Dice {
 
 const NAMES: [&str; 4] = ["alpha", "beta", "gamma", "delta"];
 const FOLDERS: [&str; 3] = ["a", "b", "c"];
-/// Go 파일에 적는 이름. 대문자로 시작하는 이름만 다른 패키지에서 보인다.
+/// Names written in Go files. Only names starting with an uppercase letter are visible in other packages.
 const GO_NAMES: [&str; 4] = ["Alpha", "Beta", "gamma", "delta"];
-/// Go 파일에서 값의 타입을 거친 호출에 쓰는 타입과 메서드의 이름. 다른 이름과 겹치지 않아서, 이 이름의 타입과 메서드와 호출은 `content_go` 가 한 줄에 하나씩 적는 꼴로만 생긴다.
+/// Type and method names used for calls through a value's type in Go files. They overlap no other name, so types, methods and calls with these names appear only in the one-per-line forms `content_go` writes.
 const GO_TYPES: [&str; 2] = ["T0", "T1"];
 const GO_METHODS: [&str; 2] = ["M0", "M1"];
-/// 첫 결과의 타입을 적는 Go 의 함수와 메서드의 이름. 이것도 `content_go` 가 한 줄에 하나씩 적는 꼴로만 생긴다. 그 값을 받은 변수나 그 값을 바로 거쳐 메서드를 부른다.
+/// Names of Go functions and methods that declare the type of their first result. These too appear only in the one-per-line forms `content_go` writes. A variable receives the value, or a method is called directly on it.
 const GO_FUNCS: [&str; 2] = ["F0", "F1"];
 const GO_GIVERS: [&str; 2] = ["R0", "R1"];
-/// 필드를 적고 타입을 끼워 넣는 구조체와 인터페이스의 이름, 패키지 맨 바깥에 선언하는 변수의 이름. 이것도 `content_go` 가 한 줄에 하나씩 적는 꼴로만 생긴다.
-/// 변수 하나는 소문자로 시작해 다른 패키지에서 보이지 않는다.
+/// Names of structs and interfaces that declare fields and embed types, and names of variables declared at package top level. These too appear only in the one-per-line forms `content_go` writes.
+/// One variable starts in lowercase and is not visible in other packages.
 const GO_STRUCTS: [&str; 2] = ["S0", "S1"];
 const GO_FACES: [&str; 2] = ["J0", "J1"];
 const GO_VARS: [&str; 2] = ["G0", "g1"];
-/// 겨눈 수정이 반환 타입 자리에 바꿔 적는 이름. 어느 파일도 정의하지 않는다.
+/// A name a targeted edit writes in place of a return type. No file defines it.
 const RETURNED: [&str; 4] = ["C", "K", "alpha", "beta"];
-/// 아무렇게나 고치는 시험이 쓰는 파일 이름. 처음에는 앞의 넷만 둔다.
+/// File names used by the random edit tests. Only the first four exist at the start.
 const STEMS: [&str; 6] = ["m0", "m1", "m2", "m3", "m4", "m5"];
-/// Go 는 이름의 끝에 운영체제를 적은 파일을 섞는다. 색인이 읽는 빌드(linux/amd64, cgo 끔)는 `_windows` 를 엮지 않고 `_linux` 를 엮는다.
+/// Go mixes in files whose names end in an operating system. The build the index reads (linux/amd64, cgo off) does not compile `_windows` and does compile `_linux`.
 const GO_STEMS: [&str; 6] = ["m0", "m1", "m2", "m3", "m4_windows", "m5_linux"];
-/// Go 파일 맨 위에 적는 빌드 줄과, 색인이 읽는 빌드가 그 파일을 엮지 않는지. Go 의 규칙으로 손으로 적은 답이다. `set_aside` 가 엔진을 거치지 않고 이 답을 쓴다.
+/// Build lines written at the top of Go files, and whether the build the index reads excludes the file. Answers written by hand from Go's rules. `set_aside` uses these answers without going through the engine.
 const GO_BUILDS: [(&str, bool); 8] = [
     ("//go:build windows\n\n", true),
     ("//go:build linux && !cgo\n\n", false),
     ("//go:build !linux || (darwin && amd64)\n\n", true),
     ("// +build windows darwin\n// +build amd64\n\n", true),
     ("// +build linux,amd64 windows\n\n", false),
-    // 식을 적은 줄이 있으면 옛 줄은 읽지 않는다.
+    // When there is an expression line, old-style lines are not read.
     ("//go:build linux\n// +build windows\n\n", false),
-    // 뒤에 빈 줄이 없는 옛 줄과 블록 주석 안의 줄은 빌드 줄이 아니다.
+    // An old-style line without a blank line after it, and a line inside a block comment, are not build lines.
     ("// +build windows\n", false),
     ("/*\n//go:build windows\n*/\n", false),
 ];
 
-/// 색인이 읽는 빌드가 엮지 않는 Go 파일이면 그 까닭. 엔진이 적은 줄을 믿지 않고 경로와 내용에서 다시 구한다.
-/// 시험이 만드는 꼴만 읽는다: 이름의 끝(`GO_STEMS`), 파일 맨 위의 빌드 줄(`GO_BUILDS`. `tinker_go` 가 그 앞에 주석 줄을 붙일 수 있다), `import "C"` 한 줄.
+/// Why a Go file is excluded from the build the index reads, if it is. Worked out again from the path and content instead of trusting lines the engine wrote.
+/// Reads only the forms the tests make: the name ending (`GO_STEMS`), the build line at the top of the file (`GO_BUILDS`; `tinker_go` may put a comment line before it), and a single `import "C"` line.
 fn set_aside(path: &str, text: &str) -> Option<&'static str> {
     let head = text.trim_start_matches("// moved\n");
     if path.ends_with("_windows.go") {
@@ -2447,7 +2447,7 @@ fn set_aside(path: &str, text: &str) -> Option<&'static str> {
     }
 }
 
-/// 파일 하나의 내용을 아무렇게나 만든다. 다른 파일을 상대 경로와 별칭으로 가져오고, 다시 내보내고, 이름만으로도 통째로 가져온 이름을 거쳐서도 부른다.
+/// Makes one file's content at random. It imports other files by relative path and alias, re-exports, and calls both bare names and through namespace-imported names.
 fn content(dice: &mut Dice) -> String {
     if dice.roll(20) == 0 {
         return "export function broken( {\n".to_string();
@@ -2483,7 +2483,7 @@ fn content(dice: &mut Dice) -> String {
     defined.dedup();
     callable.extend(defined.iter().map(|name| name.to_string()));
     for name in &defined {
-        // 셋에 하나는 메서드와 타입을 적은 속성을 둔 클래스다. 그 타입을 적은 대상을 거쳐 부른 호출이 다른 파일의 멤버로 이어진다.
+        // One in three is a class with a method and a property with a declared type. Calls through a receiver of that type link to another file's member.
         if dice.roll(3) == 0 {
             let (method, other, kind) = (dice.pick(&NAMES), dice.pick(&NAMES), dice.pick(&callable).clone());
             lines.push(format!("export class {name} {{ p: {kind}; {method}(): {kind} {{ return this.p; }} {other}() {{ this.p.{method}(); }} }}"));
@@ -2498,9 +2498,9 @@ fn content(dice: &mut Dice) -> String {
         }
         lines.push(format!("{}function {name}() {{{body} }}", if dice.roll(3) > 0 { "export " } else { "" }));
     }
-    // 타입을 따라가는 걸음이 다른 파일로 넘어가는 꼴을 파일마다 넣는다. 난수로만 맞추면 그런 연결이 거의 생기지 않는다.
-    // 클래스 C, 타입을 적은 변수 k, 반환 타입을 적은 maker, 첫 인자의 타입을 돌려주는 same 을 넷에 셋꼴로 내보내고, 다른 파일의 그것들을 가져와 거쳐 부른다.
-    // 적힌 타입(typed 줄, 호출의 via 와 field), 반환 타입(symbol 의 returns), 함수가 돌려준 값을 거친 호출(call 의 value)이 모두 든다.
+    // Put forms where the type-following walk crosses into another file in every file. Random choice alone rarely makes such links.
+    // Export class C, variable k with a declared type, maker with a declared return type, and same returning its first argument's type three times in four, and import and call through those of other files.
+    // Declared types (typed lines, a call's via and field), return types (a symbol's returns) and calls through a value a function returned (a call's value) are all included.
     lines.push(format!("import {{ C as C9, k as k9, maker as mk9, same as same9 }} from '{}';", module(dice)));
     let kinds = ["C", "C9", "C9", callable.first().map_or("alpha", String::as_str)];
     let name = |dice: &mut Dice| *dice.pick(&NAMES);
@@ -2536,14 +2536,14 @@ fn content(dice: &mut Dice) -> String {
     lines.join("\n") + "\n"
 }
 
-/// 본문만 고친다. 줄을 밀고, 내보내지 않는 함수를 더해 그 안에서 가져온 이름을 거쳐 부른다. 다른 파일이 이 파일에서 읽는 줄은 그대로다.
+/// Edits only bodies. Shifts lines and adds an unexported function that calls through imported names. The lines other files read from this file stay the same.
 fn tinker(dice: &mut Dice, text: &str) -> String {
     let head = if dice.roll(2) == 0 { "// moved\n" } else { "" };
     let extra = dice.roll(1000);
     format!("{head}{text}function extra{extra}() {{ k9.{}(); mk9().{}(); new C9().{}(); }}\n", dice.pick(&NAMES), dice.pick(&NAMES), dice.pick(&NAMES))
 }
 
-/// Python 파일 하나의 내용을 아무렇게나 만든다. 절대 import 와 상대 import, 패키지에서 가져온 하위 모듈, 함수 안 import, 부모가 여럿인 클래스가 든다.
+/// Makes one Python file's content at random. It has absolute and relative imports, submodules imported from a package, imports inside functions, and classes with several parents.
 fn content_py(dice: &mut Dice) -> String {
     if dice.roll(20) == 0 {
         return "def broken(:\n".to_string();
@@ -2551,7 +2551,7 @@ fn content_py(dice: &mut Dice) -> String {
     let mut lines = Vec::new();
     let mut callable = Vec::new();
     let mut spaces = vec!["obj".to_string()];
-    // 점 없이 적은 이름(m3)은 뿌리가 어디냐에 따라 달리 풀린다. pyproject.toml 이 있는 폴더가 뿌리다.
+    // A name written without a dot (m3) resolves differently depending on where the root is. The folder holding pyproject.toml is the root.
     let module = |dice: &mut Dice| match dice.roll(4) {
         0 => format!(".m{}", dice.roll(6)),
         1 => format!("..{}.m{}", dice.pick(&FOLDERS), dice.roll(6)),
@@ -2565,12 +2565,12 @@ fn content_py(dice: &mut Dice) -> String {
             1 => lines.push(format!("from {from} import *")),
             2 => lines.push(format!("from {from} import {name} as {}", dice.pick(&NAMES))),
             3 => {
-                // 패키지에서 가져온 이름이 하위 모듈이다.
+                // The name imported from the package is a submodule.
                 lines.push(format!("from {} import m{} as ns{n}", [".", "..", "a", "b", "c"][dice.roll(5)], dice.roll(6)));
                 spaces.push(format!("ns{n}"));
             }
             4 => {
-                // import a.m0 뒤에는 a.m0.f() 로 부른다.
+                // After import a.m0, it is called as a.m0.f().
                 let dotted = format!("{}.m{}", dice.pick(&FOLDERS), dice.roll(6));
                 lines.push(format!("import {dotted}"));
                 spaces.push(dotted);
@@ -2593,14 +2593,14 @@ fn content_py(dice: &mut Dice) -> String {
         for _ in 0..dice.roll(3) {
             match (callable.is_empty(), dice.roll(4)) {
                 (false, 0 | 1) => body += &format!(" {}();", dice.pick(&callable)),
-                // 함수 안에서 가져온 이름은 그 함수 안에서만 보인다.
+                // A name imported inside a function is visible only in that function.
                 (_, 2) => body += &format!(" from {} import {} as inner; inner();", module(dice), dice.pick(&NAMES)),
                 _ => body += &format!(" {}.{}();", dice.pick(&spaces), dice.pick(&NAMES)),
             }
         }
         lines.push(format!("def {name}():{body}"));
     }
-    // 타입을 따라가는 걸음이 다른 파일로 넘어가는 꼴을 파일마다 넣는다. 부모가 여럿인 클래스, with 로 받은 이름, 처음 담은 값으로 타입을 아는 속성이 든다.
+    // Put forms where the type-following walk crosses into another file in every file: classes with several parents, names received with `with`, and properties whose type is known from the first value assigned.
     lines.push(format!("from {} import C as C9, k as k9, maker as mk9, K as K9", module(dice)));
     let kinds = ["C", "C9", "C9", callable.first().map_or("alpha", String::as_str)];
     let name = |dice: &mut Dice| *dice.pick(&NAMES);
@@ -2641,7 +2641,7 @@ fn content_py(dice: &mut Dice) -> String {
     lines.join("\n") + "\n"
 }
 
-/// 본문만 고친다. 줄을 밀고, 마지막 함수(chain)의 본문에 가져온 이름을 거쳐 부르는 줄을 더한다. Python 은 모듈에 적은 이름이 모두 내보내는 이름이라 함수를 더하지 않는다.
+/// Edits only bodies. Shifts lines and adds a line to the body of the last function (chain) that calls through an imported name. In Python every name in a module is exported, so no function is added.
 fn tinker_py(dice: &mut Dice, text: &str) -> String {
     let head = if dice.roll(2) == 0 { "# moved\n" } else { "" };
     format!("{head}{text}    k9.{}(); mk9().{}(); C9().{}()\n", dice.pick(&NAMES), dice.pick(&NAMES), dice.pick(&NAMES))
@@ -2656,7 +2656,7 @@ fn config_ts(dice: &mut Dice, repo: &Path) -> PathBuf {
     config
 }
 
-/// 패키지 표시(__init__.py)와 프로젝트 표시(pyproject.toml)를 넣었다 뺐다 한다. 폴더가 패키지인지, 어디가 뿌리인지가 달라진다.
+/// Adds and removes package markers (__init__.py) and project markers (pyproject.toml). Whether a folder is a package and where the root is change.
 fn config_py(dice: &mut Dice, repo: &Path) -> PathBuf {
     let folder = repo.join(["", "a", "b", "c"][dice.roll(4)]);
     let path = folder.join(["__init__.py", "pyproject.toml"][dice.roll(2)]);
@@ -2670,27 +2670,27 @@ fn config_py(dice: &mut Dice, repo: &Path) -> PathBuf {
     path
 }
 
-/// Go 파일 하나의 내용을 아무렇게나 만든다. import(그냥, 붙인 이름, 점, 밑줄), 함수, 메서드, 인터페이스, 맨 바깥의 변수와,
-/// 이름만으로 부른 호출, 선택 식을 거친 호출, go 와 defer 뒤의 호출, 타입 인자를 적은 호출이 든다.
-/// 선택 식의 대상은 어느 import 의 이름도 아닌 것(obj), import 에 붙인 이름(ns0), 가져온 폴더의 `package` 문의 이름일 수 있는 것(a, b), 이 파일 맨 바깥의 이름이다.
-/// `package` 문의 이름은 한쪽(a)으로 쏠리게 고른다. 폴더의 파일들이 같은 이름을 적어야 그 폴더를 그 이름으로 가져올 수 있다. 시험 패키지(a_test)도 섞는다.
-/// 이 파일 맨 바깥의 이름과 같은 이름의 매개변수, 짧은 선언, range 변수도 든다. 그 범위에서 그 이름을 부른 호출은 남지 않고, 범위 밖에서 부른 호출은 맨 바깥의 정의로 이어진다.
-/// 빌드 줄(`GO_BUILDS`)과 `import "C"` 도 섞는다. 색인이 읽는 빌드에서 빠지는 파일은 맨 바깥의 이름을 내보내지 않고 다른 파일의 이름을 찾지도 않는다.
-/// 값의 타입을 거친 호출도 든다. 타입(`GO_TYPES`)과 그 메서드(`GO_METHODS`)를 따로 적고, 리시버나 매개변수에 그 타입을 적어 메서드를 부른다. 타입, 메서드, 호출이 저마다 다른 파일에 놓일 수 있다.
-/// 함수 안에서 타입을 적어 선언한 변수와, 첫 결과의 타입을 적은 함수(`GO_FUNCS`)와 메서드(`GO_GIVERS`)가 돌려준 값을 거친 호출도 든다. 값을 낸 정의, 그 타입, 그 타입의 메서드가 저마다 다른 파일에 놓일 수 있다.
-/// 필드를 적고 타입을 끼워 넣은 구조체(`GO_STRUCTS`)와 인터페이스(`GO_FACES`), 패키지 맨 바깥의 변수(`GO_VARS`)를 거친 호출도 든다. 필드의 타입, 끼워 넣은 타입, 변수가 저마다 다른 파일이나 다른 패키지에 놓일 수 있다.
-/// import 경로는 `config_go` 가 적는 모듈 경로와 맞물린다. 모듈 아래의 폴더, 모듈의 맨 위 패키지(저장소 폴더의 모듈이면 저장소 폴더다),
-/// 안쪽 모듈이 된 폴더를 가리킨다. 다른 언어의 길로 풀면 저장소 안의 파일(side.d.ts)에 닿는 것도 섞는다. 그쪽은 풀리면 안 된다.
+/// Makes one Go file's content at random: imports (plain, named, dot, blank), functions, methods, interfaces, top-level variables,
+/// bare calls, calls through selector expressions, calls after go and defer, and calls with type arguments.
+/// A selector's receiver can be a name that is no import's name (obj), a name given to an import (ns0), a name that may be an imported folder's `package` name (a, b), or a top-level name of this file.
+/// `package` names are picked leaning to one side (a). A folder can be imported under a name only when its files write the same name. Test packages (a_test) are mixed in too.
+/// Parameters, short declarations and range variables with the same name as a top-level name of this file are included too. Calls to that name in their scope stay unlinked, and calls outside the scope link to the top-level definition.
+/// Build lines (`GO_BUILDS`) and `import "C"` are mixed in too. A file excluded from the build the index reads exports no top-level names and looks up no names of other files.
+/// Calls through a value's type are included too. Types (`GO_TYPES`) and their methods (`GO_METHODS`) are written separately, and methods are called with that type on a receiver or parameter. Type, method and call can each land in a different file.
+/// Calls through variables declared with a type inside functions, and through values returned by functions (`GO_FUNCS`) and methods (`GO_GIVERS`) that declare the type of their first result, are included too. The definition that produced the value, its type and that type's methods can each land in a different file.
+/// Calls through structs (`GO_STRUCTS`) and interfaces (`GO_FACES`) that declare fields and embed types, and through package top-level variables (`GO_VARS`), are included too. The field's type, the embedded type and the variable can each land in a different file or package.
+/// Import paths mesh with the module paths `config_go` writes. They point at folders under a module, a module's top package (the repository folder for the repository folder's module),
+/// and folders that became inner modules. Paths that would reach a repository file (side.d.ts) if resolved by another language's way are mixed in too. Those must not resolve.
 fn content_go(dice: &mut Dice) -> String {
     if dice.roll(20) == 0 {
         return "package p\n\nfunc broken( {\n".to_string();
     }
-    // 빌드 줄과 C 는 곁가지 난수로 고른다. 여기서 주사위를 더 굴리면 같은 씨앗에서 그 뒤의 수정이 모두 달라진다.
+    // Build lines and C are picked with the side random generator. Rolling more dice here would change every later edit for the same seed.
     let mut side = Dice(dice.0 ^ 0x9E37_79B9_7F4A_7C15);
-    // 여섯에 하나는 빌드 줄을 적는다. 그 가운데 셋은 색인이 읽는 빌드에서 빠지는 줄이다. 더 자주 적으면 정해 둔 씨앗에서 잇는 줄의 종류(`GO_ROWS`)를 다 만나지 못한다.
+    // One in six writes a build line. Three of those are lines the build the index reads excludes. Writing them more often would miss some kinds of linked rows (`GO_ROWS`) for the set seeds.
     let build = if side.roll(6) == 0 { side.pick(&GO_BUILDS).0 } else { "" };
     let mut lines = vec![format!("{build}package {}", dice.pick(&["a", "a", "a", "a", "a", "a", "b", "a_test"]))];
-    // cgo 를 끈 빌드에서는 C 를 가져온 파일이 빠진다.
+    // A build with cgo off excludes files that import C.
     if side.roll(16) == 0 {
         lines.push("import \"C\"".to_string());
     }
@@ -2719,7 +2719,7 @@ fn content_go(dice: &mut Dice) -> String {
     for defining in &defined {
         let mut body = String::new();
         let hidden = |dice: &mut Dice| *dice.pick(&defined);
-        // 넷에 하나는 이 파일 맨 바깥의 이름을 매개변수로 받는다.
+        // One in four takes a top-level name of this file as a parameter.
         let taken = if dice.roll(4) == 0 { format!("{} func()", hidden(dice)) } else { String::new() };
         for _ in 0..dice.roll(6) {
             match dice.roll(9) {
@@ -2728,7 +2728,7 @@ fn content_go(dice: &mut Dice) -> String {
                 2 => body += &format!(" defer {}.{}();", dice.pick(&spaces), name(dice)),
                 3 => body += &format!(" {}[int]({}());", name(dice), name(dice)),
                 4 => body += &format!(" inner := func() {{ {}() }}; inner();", name(dice)),
-                // 블록 안에서만 가린다. 블록 밖에서 같은 이름을 부르면 맨 바깥의 정의다.
+                // Hides it only inside the block. Calling the same name outside the block gives the top-level definition.
                 5 => {
                     let (local, after) = (hidden(dice), name(dice));
                     body += &format!(" {{ {local} := obj.{}; {local}() }}; {after}();", name(dice));
@@ -2737,12 +2737,12 @@ fn content_go(dice: &mut Dice) -> String {
                     let local = hidden(dice);
                     body += &format!(" for _, {local} := range obj.{}() {{ {local}(); {}() }};", name(dice), name(dice));
                 }
-                // 이 파일 맨 바깥의 이름을 거친 호출. 대상이 묶인 이름이라 패키지에서 찾지 않는다.
+                // A call through a top-level name of this file. The receiver is a bound name, so it is not looked up in the package.
                 7 => body += &format!(" {}.{}();", hidden(dice), name(dice)),
                 _ => body += &format!(" {}.{}();", dice.pick(&spaces), name(dice)),
             }
         }
-        // 셋에 하나는 타입과 그 메서드다. 리시버는 값이거나 포인터다.
+        // One in three is a type with its methods. The receiver is a value or a pointer.
         match dice.roll(3) {
             0 => lines.push(format!("type {defining} struct{{}}\nfunc (t {}{defining}) {}({taken}) {{{body} }}", ["", "*"][dice.roll(2)], name(dice))),
             _ => lines.push(format!("func {defining}({taken}) {{{body} }}")),
@@ -2751,9 +2751,9 @@ fn content_go(dice: &mut Dice) -> String {
     if dice.roll(3) == 0 {
         lines.push(format!("type I interface {{\n\t{}()\n\t{}() int\n}}", name(dice), name(dice)));
     }
-    // 값의 타입을 거친 호출. 타입, 그 메서드, 리시버나 매개변수를 거쳐 그 메서드를 부르는 함수를 한 줄에 하나씩 적는다. `typed_go` 가 이 꼴을 소스에서 다시 읽는다.
-    // 메서드는 타입을 정의하지 않은 파일에도 적는다. 같은 패키지의 다른 파일이 정의한 타입의 메서드가 된다. 엔진이 타입을 읽지 않는 꼴(슬라이스, 가변 매개변수, 타입 매개변수에 가린 이름)도 섞는다.
-    // 이것도 곁가지 난수로 고른다.
+    // Calls through a value's type. A type, its methods, and functions calling those methods through a receiver or parameter are written one per line. `typed_go` reads these forms back from the source.
+    // Methods are written in files that do not define the type too, becoming methods of a type another file of the same package defines. Forms whose type the engine does not read (slices, variadic parameters, names hidden by type parameters) are mixed in too.
+    // These too are picked with the side random generator.
     for n in 0..side.roll(7) {
         let (of, method, star) = (*side.pick(&GO_TYPES), *side.pick(&GO_METHODS), ["", "*"][side.roll(2)]);
         let line = match side.roll(12) {
@@ -2761,7 +2761,7 @@ fn content_go(dice: &mut Dice) -> String {
             2..=4 => format!("func (r9 {star}{of}) {method}() {{}}"),
             5 | 6 => format!("func (r9 {star}{of}) U{n}() {{ r9.{method}() }}"),
             7 | 8 => format!("func u{n}(v9 {star}{of}) {{ v9.{method}() }}"),
-            // 다른 패키지의 타입. 둘에 하나는 그 패키지를 이름을 붙여 가져온다. 위에서 고른 import 의 이름만 쓰면 타입까지 닿는 일이 드물다.
+            // A type from another package. Every other time that package is imported with a name. Using only the names of imports picked above rarely reaches the type.
             9 | 10 => {
                 let named = side.roll(2) == 0;
                 if named {
@@ -2773,16 +2773,16 @@ fn content_go(dice: &mut Dice) -> String {
         };
         lines.push(line);
     }
-    // 함수 안에서 선언한 변수와 호출이 돌려준 값을 거친 호출. 첫 결과의 타입을 적은 함수와 메서드, 그 값을 받은 변수나 그 값을 바로 거쳐 메서드를 부르는 함수를 한 줄에 하나씩 적는다. 이 꼴도 `typed_go` 가 다시 읽는다.
-    // 엔진이 값이나 타입을 읽지 않는 꼴(왼쪽의 둘째 이름, 슬라이스, 타입 매개변수에 가린 결과)과 적힌 타입이 값보다 앞서는 꼴(var v9 T = F())도 섞는다. 이것도 곁가지 난수로 고른다.
-    // 이름은 앞의 것으로 쏠리게 고른다. 고르게 고르면 값을 낸 정의, 그 타입, 그 타입의 메서드가 서로 맞물리는 일이 드물다.
+    // Calls through variables declared inside functions and through values calls returned. Functions and methods declaring the type of their first result, and functions where a variable receives that value or a method is called directly on it, are written one per line. `typed_go` reads these forms back too.
+    // Forms whose value or type the engine does not read (the second name on the left, slices, results hidden by type parameters) and forms where the declared type comes before the value (var v9 T = F()) are mixed in too. These too are picked with the side random generator.
+    // Names are picked leaning to the first ones. Picked evenly, the definition producing the value, its type and that type's methods rarely mesh.
     let skewed = |side: &mut Dice, names: &[&'static str; 2]| names[(side.roll(4) == 0) as usize];
     for n in 0..side.roll(12) {
         let (of, to, star) = (skewed(&mut side, &GO_TYPES), skewed(&mut side, &GO_TYPES), ["", "*"][side.roll(2)]);
         let (maker, giver) = (skewed(&mut side, &GO_FUNCS), skewed(&mut side, &GO_GIVERS));
-        // 넷에 하나는 값을 돌려주는 메서드를 부른다.
+        // One in four calls a method that returns a value.
         let method = if side.roll(4) == 0 { skewed(&mut side, &GO_GIVERS) } else { skewed(&mut side, &GO_METHODS) };
-        // 셋에 하나는 다른 패키지의 타입과 함수다. 그 가운데 반은 그 패키지를 이름을 붙여 가져온다.
+        // One in three is a type and function of another package. Half of those import that package with a name.
         let through = match side.roll(6) {
             0 => {
                 lines.insert(1, format!("import s{n} \"example.com/x/{}\"", side.pick(&FOLDERS)));
@@ -2791,10 +2791,10 @@ fn content_go(dice: &mut Dice) -> String {
             1 => format!("{}.", side.pick(&spaces)),
             _ => String::new(),
         };
-        // 결과를 적는 꼴. 하나, 여럿의 첫째, 이름 붙인 것, 다른 패키지의 타입, 읽지 않는 슬라이스다.
+        // Forms of writing the result: one, the first of several, named, a type of another package, and an unread slice.
         let result = [format!("{star}{to}"), format!("{to}"), format!("({star}{to}, error)"), format!("(z9 {star}{to})"), format!("{star}{through}{to}"), format!("[]{to}")][side.roll(6)].clone();
         let line = match side.roll(14) {
-            // 여덟에 하나는 타입 매개변수가 결과의 이름을 가린다.
+            // One in eight has a type parameter hiding the result's name.
             0..=2 => format!("func {maker}{}() {result} {{ return }}", if side.roll(8) == 0 { format!("[{to} any]") } else { String::new() }),
             3..=5 => format!("func (r9 {star}{of}) {giver}() {result} {{ return }}"),
             6 | 7 => {
@@ -2825,35 +2825,35 @@ fn content_go(dice: &mut Dice) -> String {
         };
         lines.push(line);
     }
-    // 필드, 끼워 넣은 타입, 패키지 맨 바깥의 변수를 거친 호출. 구조체와 인터페이스, 거기 단 메서드, 변수, 그것들을 거쳐 메서드를 부르는 함수를 한 줄에 하나씩 적는다. 이 꼴도 `typed_go` 가 다시 읽는다.
-    // 엔진이 타입을 읽지 않는 필드(슬라이스, 함수 타입, 타입 매개변수에 가린 이름), 끼워 넣은 타입이 둘인 구조체, 변수의 이름을 묶는 매개변수와 import 도 섞는다.
-    // 셋째 난수로 고른다. 앞의 두 난수를 더 굴리면 같은 씨앗에서 앞의 줄들이 달라진다.
-    // 섞는 값(8)은 정해 둔 씨앗의 150걸음이 이 줄들에서 나오는 종류(`GO_ROWS`)를 다 만나는 값으로 골랐다. 열여섯 값을 돌려 다 만난 것은 둘이었다.
+    // Calls through fields, embedded types and package top-level variables. Structs and interfaces, methods on them, variables, and functions calling methods through them are written one per line. `typed_go` reads these forms back too.
+    // Fields whose type the engine does not read (slices, function types, names hidden by type parameters), structs with two embedded types, and parameters and imports that bind a variable's name are mixed in too.
+    // Picked with a third random generator. Rolling the first two more would change the earlier lines for the same seed.
+    // The mixing value (8) was chosen so that the 150 steps of the set seeds meet every kind of row these lines produce (`GO_ROWS`). Of sixteen values tried, two met them all.
     let mut more = Dice(dice.0 ^ 8);
     let wide: Vec<&str> = GO_TYPES.into_iter().chain(GO_STRUCTS).collect();
-    // 이 파일이 이미 묶은 변수 이름. 한 파일은 한 이름을 한 번만 선언하거나 import 에 붙인다.
+    // Variable names this file has already bound. A file declares a name once or gives it to an import once.
     let mut bound: Vec<&str> = Vec::new();
-    // 가져오는 폴더는 처음부터 파일을 두는 두 폴더로 쏠리게 고른다.
+    // The imported folder is picked leaning to the two folders that hold files from the start.
     let near = ["a", "a", "b", "b", "c"];
     for n in 0..more.roll(12) {
         let (of, star) = (skewed(&mut more, &GO_STRUCTS), ["", "*"][more.roll(2)]);
-        // 필드와 변수의 타입은 메서드를 단 타입으로 쏠리게 고른다. 구조체를 고르게 섞으면 필드를 거쳐 메서드까지 닿는 일이 드물다.
+        // Field and variable types are picked leaning to types with methods. Mixing structs evenly rarely reaches a method through a field.
         let to = if more.roll(3) == 0 { *more.pick(&wide) } else { skewed(&mut more, &GO_TYPES) };
         let (method, held) = (skewed(&mut more, &GO_METHODS), skewed(&mut more, &GO_VARS));
-        // 여섯에 하나는 다른 패키지의 것이다. 그 패키지를 이름을 붙여 가져온다.
+        // One in six is from another package. That package is imported with a name.
         let through = if more.roll(6) == 0 {
             lines.insert(1, format!("import e{n} \"example.com/x/{}\"", more.pick(&near)));
             format!("e{n}.")
         } else {
             String::new()
         };
-        // 둘에 하나는 방금 적은 타입이나 변수를 거쳐 부르는 함수와, 거기서 닿을 타입과 메서드를 같은 파일에 같이 적는다. 따로 고른 줄끼리는 타입, 필드, 메서드가 맞물리는 일이 드물다.
-        // 닿을 타입은 다른 쪽 구조체(peer)다. 이 파일이 정의한 타입은 다른 파일이 같은 이름을 정의해도 이 파일의 것이다.
+        // Every other time, a function calling through the type or variable just written, and the type and method it reaches, are written together in the same file. Lines picked separately rarely mesh type, field and method.
+        // The type reached is the other struct (peer). A type this file defines is this file's even when another file defines the same name.
         let (paired, peer) = (more.roll(2) == 0, GO_STRUCTS[(of == GO_STRUCTS[0]) as usize]);
         let reached = |lines: &mut Vec<String>, of: &str| lines.extend([format!("type {of} struct {{ g9 []{to} }}"), format!("func (r9 {of}) {method}() {{}}")]);
         let line = match more.roll(23) {
             0..=3 => {
-                // 여덟에 하나는 타입 매개변수가 필드와 끼워 넣은 타입의 이름을 가린다.
+                // One in eight has a type parameter hiding the names of fields and embedded types.
                 let hidden = if more.roll(8) == 0 { format!("[{} any]", more.pick(&GO_TYPES)) } else { String::new() };
                 let mut members: Vec<String> = (0..1 + more.roll(3))
                     .map(|at| {
@@ -2866,8 +2866,8 @@ fn content_go(dice: &mut Dice) -> String {
                         }
                     })
                     .collect();
-                // 첫 멤버가 필드면 그 필드를 거치고, 끼워 넣은 타입이면 그 타입의 메서드를 바로 부르거나 그 타입의 메서드가 돌려준 값을 거친다.
-                // 끼워 넣었을 때 넷에 하나는 같은 이름의 함수 타입 필드를 같이 적는다. 그 필드가 끼워 넣은 타입의 메서드를 가린다.
+                // If the first member is a field, go through that field; if it is an embedded type, call its method directly or go through the value its method returns.
+                // When embedding, one in four also writes a function-typed field of the same name. That field hides the embedded type's method.
                 let giver = skewed(&mut more, &GO_GIVERS);
                 let called = match (members[0].split_once(' '), more.roll(4)) {
                     (Some((field, _)), at) => [format!("v9.{field}.{method}()"), format!("y9 := v9.{field}; y9.{method}()")][at % 2].clone(),
@@ -2888,7 +2888,7 @@ fn content_go(dice: &mut Dice) -> String {
                 format!("type {of}{hidden} struct {{ {} }}", members.join("; "))
             }
             4 | 5 => {
-                // 이름은 앞의 것으로, 끼워 넣는 인터페이스는 뒤의 것으로 쏠리게 고른다. 그래야 끼워 넣은 인터페이스의 메서드까지 올라가는 일이 생긴다.
+                // Names are picked leaning to the first ones and embedded interfaces leaning to the last ones. That way the walk sometimes goes up to an embedded interface's methods.
                 let face = skewed(&mut more, &GO_FACES);
                 let other = GO_FACES[(face == GO_FACES[0]) as usize];
                 let mut members: Vec<String> = (0..1 + more.roll(2))
@@ -2902,7 +2902,7 @@ fn content_go(dice: &mut Dice) -> String {
             }
             6..=8 => [format!("func (r9 {star}{of}) {method}() {{}}"), format!("func (r9 {star}{of}) {}() {star}{to} {{ return }}", skewed(&mut more, &GO_GIVERS))][(more.roll(4) == 0) as usize].clone(),
             9..=12 => {
-                // 여섯에 하나는 매개변수가 변수의 이름을 묶는다. 넷에 하나는 인터페이스 타입이다.
+                // One in six has a parameter binding the variable's name. One in four is an interface type.
                 let by = if more.roll(6) == 0 { held } else { "v9" };
                 let on = if more.roll(4) == 0 { skewed(&mut more, &GO_FACES) } else { of };
                 let body = [
@@ -2930,7 +2930,7 @@ fn content_go(dice: &mut Dice) -> String {
                     format!("var {held} = {through}{}()", skewed(&mut more, &GO_FUNCS)),
                     format!("var {held} = {through}{}()", skewed(&mut more, &GO_FUNCS)),
                 ];
-                // 호출로 선언한 변수는 같은 파일에서만 따라간다. 그 꼴이면 부르는 함수를 늘 같이 적는다.
+                // A variable declared by a call is followed only in the same file. With that form, the calling function is always written too.
                 let at = more.roll(7);
                 if paired {
                     reached(&mut lines, of);
@@ -2938,14 +2938,14 @@ fn content_go(dice: &mut Dice) -> String {
                 lines.extend((paired || at > 4).then(|| format!("func z{n}p() {{ {held}.{method}() }}")));
                 declared[at].clone()
             }
-            // 변수의 이름을 import 에 붙인다. 그 이름을 거친 호출은 가져온 패키지의 것이라 변수로 찾지 않는다.
+            // Give the variable's name to an import. Calls through that name belong to the imported package, so they are not looked up as the variable.
             15 if !bound.contains(&held) => {
                 bound.push(held);
                 lines.insert(1, format!("import {held} \"example.com/x/{}\"", more.pick(&near)));
                 format!("func z{n}() {{ {held}.{method}() }}")
             }
             _ => {
-                // 여덟에 하나는 가져온 적이 없을 수도 있는 이름을 앞에 붙이고, 여덟에 셋은 다른 패키지를 이름을 붙여 가져와 그 패키지의 변수를 거친다.
+                // One in eight prefixes a name that may never have been imported, and three in eight import another package with a name and go through that package's variable.
                 let through = match more.roll(8) {
                     0 => format!("{}.", more.pick(&spaces)),
                     1..=3 if through.is_empty() => {
@@ -2965,8 +2965,8 @@ fn content_go(dice: &mut Dice) -> String {
     lines.join("\n") + "\n"
 }
 
-/// 값이 어디서 왔나. 적힌 타입이거나(엔진이 읽지 않는 꼴이면 None), 함수를 부른 값이거나(부른 그대로: `F0`, `s3.F0`),
-/// 이 함수가 묶지 않은 이름이다(적은 그대로: `G0`, `e3.G0`). 그 이름은 패키지 맨 바깥의 변수일 수 있다.
+/// Where a value came from: a declared type (None for a form the engine does not read), the value of a function call (as called: `F0`, `s3.F0`),
+/// or a name this function does not bind (as written: `G0`, `e3.G0`). That name may be a package top-level variable.
 #[derive(Clone)]
 enum Origin {
     Written(Option<String>),
@@ -2974,37 +2974,37 @@ enum Origin {
     Held(String),
 }
 
-/// 값을 거친 호출 하나: (줄, 대상의 값이 출발한 곳, 거기서부터 차례로 거친 메서드와 필드, 부른 이름, 대상을 적은 꼴). 거친 것이 필드면 앞에 점을 붙여 적는다(`.f9`).
+/// One call through a value: (line, where the receiver's value started, the methods and fields gone through from there in order, the called name, the form the receiver was written in). A field gone through is written with a leading dot (`.f9`).
 type Reached = (usize, Origin, Vec<String>, String, &'static str);
 
-/// `content_go` 가 구조체나 인터페이스 타입의 값에서 메서드를 부른 꼴들. `Reached` 의 마지막 칸에 적는다.
+/// The forms `content_go` uses to call methods on values of struct or interface types. Written in the last slot of `Reached`.
 const WIDE: [&str; 4] = ["on a struct or interface", "through a field", "by a name declared from a field", "after a method of a struct or interface"];
 
-/// `typed_go` 가 파일 하나에서 읽은 것. 정의는 적힌 차례다.
+/// What `typed_go` read from one file. Definitions are in the order written.
 #[derive(Default)]
 struct Typed {
-    /// 맨 바깥에 정의한 타입.
+    /// Types defined at top level.
     types: HashSet<String>,
-    /// 메서드의 (주인, 이름, 첫 결과에 적힌 타입).
+    /// (owner, name, type declared for the first result) of methods.
     methods: Vec<(String, String, Option<String>)>,
-    /// 맨 바깥에 정의한 함수(`GO_FUNCS`)의 (이름, 첫 결과에 적힌 타입).
+    /// (name, type declared for the first result) of top-level functions (`GO_FUNCS`).
     funcs: Vec<(String, Option<String>)>,
     calls: Vec<Reached>,
-    /// 필드의 (주인, 이름, 적힌 타입, 조상인가). 끼워 넣은 타입은 그 타입의 마지막 이름으로 부르는 필드면서 조상이다.
-    /// 인터페이스에 끼워 넣은 인터페이스와, 타입을 읽은 맨 바깥 변수에 적힌 타입은 이름이 빈 조상으로 적는다. 엔진이 변수의 타입을 그 변수의 조상으로 적는다.
+    /// (owner, name, declared type, is ancestor) of fields. An embedded type is a field called by the type's last name and also an ancestor.
+    /// Interfaces embedded in interfaces, and the declared type of a top-level variable whose type was read, are written as ancestors with an empty name. The engine writes a variable's type as that variable's ancestor.
     fields: Vec<(String, String, Option<String>, bool)>,
-    /// 인터페이스로 정의한 타입. 끼워 넣은 것이 여럿이어도 모두 조상이다.
+    /// Types defined as interfaces. Even with several embedded, all are ancestors.
     faces: HashSet<String>,
-    /// 맨 바깥에 선언한 변수(`GO_VARS`)의 (이름, 값이 온 곳).
+    /// (name, where the value came from) of top-level variables (`GO_VARS`).
     vars: Vec<(String, Origin)>,
-    /// 가져온 패키지의 이름으로 보이는 것. import 에 붙인 이름이거나 경로의 마지막 마디다.
+    /// Names that look like an imported package's name: a name given to an import or the last path segment.
     named: HashSet<String>,
 }
 
-/// `content_go` 가 한 줄에 하나씩 적은, 값의 타입을 거친 호출의 재료를 소스에서 다시 읽는다. 엔진이 적은 줄은 읽지 않는다.
-/// 구조체의 필드와 끼워 넣은 타입, 인터페이스에 끼워 넣은 인터페이스, 맨 바깥의 변수에 적힌 타입, import 에 붙인 이름도 읽는다.
-/// 적힌 타입은 엔진이 읽기로 한 꼴만 남긴다. `*` 하나는 벗긴다. 슬라이스, 가변 매개변수, 타입 매개변수에 가린 이름은 타입이 없다.
-/// 결과는 첫 결과만 읽는다. 함수 안의 문은 차례로 읽어 이름마다 그 값이 어디서 왔는지를 적어 둔다. 선언에 타입을 적었으면 값을 같이 적어도 그 타입이고, 왼쪽의 둘째 이름은 값을 받지 않는다.
+/// Reads back from source the parts of calls through a value's type that `content_go` wrote one per line. Lines the engine wrote are not read.
+/// Also reads struct fields and embedded types, interfaces embedded in interfaces, declared types of top-level variables, and names given to imports.
+/// Of declared types, keeps only the forms the engine chose to read. One `*` is stripped. Slices, variadic parameters and names hidden by type parameters have no type.
+/// Only the first result is read. Statements in a function are read in order, recording for each name where its value came from. If a declaration writes a type, that is the type even with a value, and the second name on the left receives no value.
 fn typed_go(text: &str) -> Typed {
     let mut read = Typed::default();
     let called = |body: &str, by: &str| body.split_once(&format!("{{ {by}.")).and_then(|(_, rest)| rest.split_once("()")).map(|(member, _)| member.to_string());
@@ -3012,9 +3012,9 @@ fn typed_go(text: &str) -> Typed {
         let of = written.strip_prefix('*').unwrap_or(written);
         (!of.is_empty() && !of.starts_with(['[', '.', '*'])).then(|| of.to_string())
     };
-    // 다른 파일이 읽는 자리(결과, 필드, 맨 바깥의 변수)에 적은 슬라이스는 적힌 글자 그대로가 타입이다. 그 타입에는 메서드가 없고, 패키지에서 찾는 것은 원소의 이름이다.
+    // A slice written where other files read (results, fields, top-level variables) has the written text itself as its type. That type has no methods, and what is looked up in the package is the element's name.
     let wide = |written: &str| named(written).or_else(|| written.starts_with("[]").then(|| written.to_string()));
-    // 매개변수 목록 뒤에 적힌 첫 결과의 타입.
+    // The type of the first result written after the parameter list.
     let given = |after: &str| after.split_once(" {").and_then(|(written, _)| wide(written.trim_start_matches('(').split([',', ')']).next().unwrap().trim_start_matches("z9 ")));
     for (at, line) in text.lines().enumerate() {
         if let Some(name) = line.strip_prefix("type ").and_then(|rest| rest.strip_suffix(" struct{}")).filter(|name| GO_TYPES.contains(name)) {
@@ -3034,7 +3034,7 @@ fn typed_go(text: &str) -> Typed {
             read.funcs.push((name.to_string(), given(after).filter(|of| hidden != Some(of.trim_start_matches("[]")))));
         } else if let Some((name, members)) = line.strip_prefix("type ").and_then(|rest| rest.strip_suffix(" }")).and_then(|rest| rest.split_once(" struct { ")) {
             let (name, hidden) = name.split_once('[').map_or((name, None), |(name, bound)| (name, Some(bound.trim_end_matches(" any]"))));
-            // 함수 타입은 읽지 않는다. 타입 매개변수에 가린 이름도 읽지 않는다.
+            // Function types are not read. Names hidden by type parameters are not read either.
             let seen = |written: &str| wide(written).filter(|of| !of.contains('(') && hidden != Some(of.trim_start_matches("[]")));
             read.types.insert(name.to_string());
             for member in members.split("; ") {
@@ -3067,7 +3067,7 @@ fn typed_go(text: &str) -> Typed {
             read.named.insert(alias.unwrap_or_else(|| path.trim_matches('"').rsplit('/').next().unwrap()).to_string());
         } else if let Some((taken, body)) = line.strip_prefix("func x").and_then(|rest| rest.split_once('(')).and_then(|(_, rest)| rest.split_once(") { ")) {
             let origin = Origin::Written(named(taken.split_once(' ').unwrap().1));
-            // 필드 하나를 담아 선언한 이름을 거친 호출(y9 := v9.f9; y9.M0())은 그 필드를 거친 호출(v9.f9.M0())과 같다.
+            // A call through a name declared holding one field (y9 := v9.f9; y9.M0()) is the same as a call through that field (v9.f9.M0()).
             let (chain, declared) = match body.trim_end_matches(" }").split_once("; y9.") {
                 Some((declared, called)) => (format!("{}.{called}", declared.trim_start_matches("y9 := ")), true),
                 None => (body.trim_end_matches(" }").to_string(), false),
@@ -3077,7 +3077,7 @@ fn typed_go(text: &str) -> Typed {
             let mut over: Vec<String> = Vec::new();
             for part in parts {
                 match part.strip_suffix("()") {
-                    // 메서드가 돌려준 값을 거친다. 그 메서드를 부른 것도 호출 하나다.
+                    // Go through the value a method returned. Calling that method is a call too.
                     Some(method) => {
                         read.calls.push((at + 1, origin.clone(), over.clone(), method.to_string(), WIDE[0]));
                         over.push(method.to_string());
@@ -3098,7 +3098,7 @@ fn typed_go(text: &str) -> Typed {
             let over = parts[held + 1..parts.len() - 1].iter().map(|part| format!(".{part}")).collect();
             read.calls.push((at + 1, Origin::Held(parts[..=held].join(".")), over, parts[parts.len() - 1].to_string(), "variable"));
         } else if let Some((taken, body)) = line.strip_prefix("func w").and_then(|rest| rest.split_once('(')).and_then(|(_, rest)| rest.split_once(") { ")) {
-            // 이름 → (값이 출발한 곳, 거친 메서드, 그 이름을 거친 호출을 부르는 말)
+            // name → (where the value started, methods gone through, the word that calls through that name)
             let mut held: std::collections::HashMap<&str, (Origin, Vec<String>, &'static str)> = Default::default();
             if let Some(written) = taken.strip_prefix("a9 ") {
                 held.insert("a9", (Origin::Written(named(written)), Vec::new(), "parameter"));
@@ -3108,7 +3108,7 @@ fn typed_go(text: &str) -> Typed {
                     Some(rest) => rest.split_once(" = ").unwrap_or((rest, "")),
                     None => statement.split_once(" := ").unwrap_or(("", statement)),
                 };
-                // 값이 타입을 적은 식(리터럴, new, 타입 단언)이면 그 타입이고, 호출이면 그 호출이 돌려준 값이다. 사슬은 앞에서부터 값을 낸다.
+                // If the value is an expression with a written type (a literal, new, a type assertion), it is that type; if it is a call, it is the value the call returned. A chain produces values from the front.
                 let literal = value.strip_suffix("{}").map(|of| of.trim_start_matches('&')).or_else(|| value.strip_prefix("new(").or_else(|| value.strip_prefix("a9.(")).and_then(|of| of.strip_suffix(')')));
                 let made = match literal {
                     Some(of) => Some((Origin::Written(named(of)), Vec::new(), "local")),
@@ -3116,7 +3116,7 @@ fn typed_go(text: &str) -> Typed {
                     None => {
                         let mut parts = value.trim_end_matches("()").split("().");
                         let first = parts.next().unwrap();
-                        // 사슬의 머리가 이름을 거친 것이면(a9.R0) 그 이름의 값에서 그 메서드를 부른 것이고, 아니면 함수를 부른 것이다(F0, s3.F0).
+                        // If the chain's head went through a name (a9.R0), that method was called on that name's value; otherwise a function was called (F0, s3.F0).
                         let (origin, mut over, mut by) = match first.split_once('.').and_then(|(head, member)| Some((held.get(head)?.clone(), member))) {
                             Some(((origin, mut over, by), member)) => {
                                 read.calls.push((at + 1, origin.clone(), over.clone(), member.to_string(), by));
@@ -3133,7 +3133,7 @@ fn typed_go(text: &str) -> Typed {
                         Some((origin, over, if by.contains("function") { "by a name declared from a function" } else { "by a name declared from a method" }))
                     }
                 };
-                // 타입을 적은 선언은 그 타입이다. 왼쪽의 첫 이름만 값을 받는다.
+                // A declaration with a written type is that type. Only the first name on the left receives the value.
                 let bound = match names.split_once(' ') {
                     Some((name, written)) if !name.ends_with(',') => Some((name, (Origin::Written(named(written)), Vec::new(), "local"))),
                     Some(("_,", name)) => Some((name, (Origin::Written(None), Vec::new(), "second name"))),
@@ -3144,7 +3144,7 @@ fn typed_go(text: &str) -> Typed {
             }
         }
     }
-    // 변수의 이름을 import 에 붙였으면 그 이름은 가져온 패키지다. 그 이름 뒤의 첫 필드까지가 그 패키지에서 찾는 이름이다(G0.T0.M0() 의 G0.T0).
+    // If the variable's name was given to an import, that name is the imported package. Up to the first field after that name is the name looked up in that package (G0.T0 in G0.T0.M0()).
     let Typed { calls, named, vars, .. } = &mut read;
     for (_, origin, over, ..) in calls.iter_mut() {
         if let Origin::Held(written) = origin {
@@ -3156,14 +3156,14 @@ fn typed_go(text: &str) -> Typed {
     read
 }
 
-/// 줄을 밀고, 넷에 셋은 본문만 고친다. 이미 있는 함수 하나의 본문 끝에 호출 셋을 더한다. 맨 바깥의 이름과 멤버가 그대로라 다른 파일이 이 파일에서 읽는 줄은 그대로다.
-/// 본문을 고치는 함수는 `content_go` 가 `GO_NAMES` 의 이름으로 적은 함수와 메서드, 앞선 수정이 더한 함수다. 값의 타입을 거친 호출을 적은 줄은 `typed_go` 가 꼴로 다시 읽으므로 건드리지 않는다.
-/// 넷에 하나는 함수 하나의 이름을 바꾸고 함수를 하나 더한다. 본문을 고칠 함수가 없는 파일에도 함수를 더한다. Go 는 맨 바깥의 함수가 모두 내보내는 이름이라 그때는 파일의 모양이 바뀐다.
-/// 이름을 바꾸면 그 이름을 부르던 이 파일의 호출과, 같은 패키지의 다른 파일이 이름만으로 부른 호출이 끊기거나 새로 이어진다.
+/// Shifts lines and, three times in four, edits only bodies: adds three calls at the end of one existing function's body. Top-level names and members stay, so the lines other files read from this file stay the same.
+/// The functions whose bodies are edited are those `content_go` wrote with `GO_NAMES` names, methods, and functions added by earlier edits. Lines with calls through a value's type are left alone, because `typed_go` reads their forms back.
+/// One time in four, renames one function and adds a function. A function is added even to files with no function to edit. Every top-level Go function is exported, so the file's shape changes then.
+/// A rename breaks or newly links this file's calls to that name and bare calls to it from other files of the same package.
 fn tinker_go(dice: &mut Dice, text: &str) -> String {
     let head = if dice.roll(2) == 0 { "// moved\n" } else { "" };
     let (from, to) = (*dice.pick(&GO_NAMES), *dice.pick(&GO_NAMES));
-    // 이름을 바꾸는 눈(1)은 정해 둔 씨앗의 150걸음에서, 다른 파일이 기대는 파일을 고른 걸음이 본문만 고치는 눈으로 골랐다. 그런 걸음은 하나뿐이고, 눈이 0 이면 그 걸음이 이름을 바꾼다.
+    // The rename roll (1) was chosen so that, over the 150 steps of the set seeds, the step that picks a file other files depend on rolls a body-only edit. There is only one such step, and with a roll of 0 that step renames.
     let (renamed, extra) = (dice.roll(4) == 1, dice.roll(1000));
     let calls = format!("{}(); obj.{}(); defer {}();", dice.pick(&GO_NAMES), dice.pick(&GO_NAMES), dice.pick(&GO_NAMES));
     let plain = |line: &str| line.starts_with("func (t ") || line.starts_with("func extra") || GO_NAMES.iter().any(|name| line.starts_with(&format!("func {name}(")));
@@ -3177,9 +3177,9 @@ fn tinker_go(dice: &mut Dice, text: &str) -> String {
     format!("{head}{}\n", lines.join("\n"))
 }
 
-/// 모듈 파일(go.mod), 워크스페이스 파일(go.work), 저장소 폴더의 패키지 파일(main.go) 가운데 하나를 넣었다 뺐다 한다.
-/// 어느 모듈이 어디 있고 서로 가져올 수 있는지가 달라진다. 저장소 폴더의 모듈은 example.com/x 이고,
-/// 폴더의 모듈은 example.com/y 이거나 저장소 폴더의 모듈 아래 경로(example.com/x/<폴더>)다.
+/// Adds and removes one of a module file (go.mod), a workspace file (go.work) and a package file in the repository folder (main.go).
+/// Which modules are where and which can import each other changes. The repository folder's module is example.com/x,
+/// and a folder's module is example.com/y or a path under the repository folder's module (example.com/x/<folder>).
 fn config_go(dice: &mut Dice, repo: &Path) -> PathBuf {
     let folder = ["", "", "a", "b", "c"][dice.roll(5)];
     let (path, text) = match dice.roll(6) {
@@ -3211,15 +3211,15 @@ fn config_go(dice: &mut Dice, repo: &Path) -> PathBuf {
     path
 }
 
-/// Java 파일 하나의 내용을 아무렇게나 만든다. 클래스, 인터페이스, enum, record, 어노테이션 타입과 static 메서드, 인스턴스 메서드, 생성자,
-/// 이름만으로 부른 호출, 대상을 거친 호출, new(이름 하나, 점을 적은 이름, 타입 인자), this(...) 와 super(...), 람다와 이름 없는 클래스 안의 호출, 메서드 참조가 든다.
-/// package 문은 p, q 가운데 하나거나 없다. 파일이 놓인 폴더(`JAVA_STEMS`)와 맞으면 그 위 폴더(a, b, c)가 소스 뿌리라, 뿌리 여럿이 한 패키지를 나눠 갖는다.
-/// import 는 다섯 꼴(타입, 안쪽 타입, static 멤버, static *, 패키지 *)과 타입 *, 저장소 밖의 것이고, 가리키는 타입은 다른 파일이 맨 바깥에 적을 수 있는 이름(Alpha 들)이다.
+/// Makes one Java file's content at random: classes, interfaces, enums, records, annotation types, static methods, instance methods, constructors,
+/// bare calls, calls through a receiver, new (one name, a dotted name, type arguments), this(...) and super(...), calls inside lambdas and anonymous classes, and method references.
+/// The package statement is p, q or absent. When it matches the folder the file sits in (`JAVA_STEMS`), the folder above (a, b, c) is the source root, so several roots share one package.
+/// Imports take five forms (type, inner type, static member, static *, package *) plus type * and ones outside the repository, and the types they point at are names other files may declare at top level (the Alphas).
 fn content_java(dice: &mut Dice) -> String {
     if dice.roll(20) == 0 {
         return "class Broken {\n    void run( {\n}\n".to_string();
     }
-    let package = ["", "p", "q"][dice.roll(3)];
+    let package = ["", "p", "p", "q"][dice.roll(4)];
     let mut lines: Vec<String> = if package.is_empty() { Vec::new() } else { vec![format!("package {package};\n")] };
     let name = |dice: &mut Dice| *dice.pick(&NAMES);
     let upper = |name: &str| format!("{}{}", name[..1].to_uppercase(), &name[1..]);
@@ -3281,13 +3281,36 @@ fn content_java(dice: &mut Dice) -> String {
                 let (parent, api) = (upper(name(dice)), upper(name(dice)));
                 let ancestors = [String::new(), format!(" extends {parent}"), format!(" implements {api}"), format!(" extends {parent} implements {api}")][dice.roll(4)].clone();
                 let text = format!("class {class}{ancestors} {{\n    {class}() {{ this(1); }}\n    {class}(int n) {{ super(); }}\n{}\n    class Inner {{}}\n}}", method(["", "static "][dice.roll(2)], dice));
-                // 넷에 하나는 다른 클래스 안에 넣는다. 안쪽 타입은 내보내는 이름이 아니다.
+                // One in four is put inside another class. An inner type is not an exported name.
                 lines.push(if dice.roll(4) == 0 { format!("class Wrap {{ static {text}\n}}") } else { text });
             }
         }
     }
     if owned {
         lines.push(format!("class Own{own} {{\n    static void own{own}(T0 v9) {{}}\n}}\nclass User{own} {{\n    void use(T0 v9) {{ own{own}(v9); }}\n}}"));
+    }
+    // Lib0 and Lib1 (with methods lib0 and lib1) are type names of their own: one file of a package and source root often declares one alone, and other files' calls to it link across files.
+    // A file mostly calls each, mostly through an import, else from its own package, half the time with a call on the value it returns.
+    let mut calls = String::new();
+    for lib in 0..2 {
+        if dice.roll(4) > 0 {
+            if dice.roll(4) > 0 {
+                lines.insert((!package.is_empty()) as usize, format!("import {}.Lib{lib};", ["p", "p", "q"][dice.roll(3)]));
+            }
+            let then = if dice.roll(2) == 0 { format!(".{}(v9)", name(dice)) } else { String::new() };
+            calls += &match dice.roll(4) {
+                0 => format!(" Lib{lib}.lib{lib}(v9){then};"),
+                // Through a local of that type: the link is judged and stored, so the declaring file is one other files lean on.
+                _ => format!(" Lib{lib} x{lib} = null; x{lib}.lib{lib}(v9){then};"),
+            };
+        }
+    }
+    if !calls.is_empty() {
+        lines.push(format!("class Call{own} {{\n    void call(T0 v9) {{{calls} }}\n}}"));
+    }
+    if dice.roll(8) > 0 {
+        let lib = dice.roll(2);
+        lines.push(format!("class Lib{lib} {{\n    {}{} lib{lib}(T0 v9) {{}}\n}}", ["", "static "][dice.roll(2)], ["void", "Alpha", "Beta"][dice.roll(3)]));
     }
     if dice.roll(3) == 0 {
         lines.push(format!("enum Kind {{\n    ONE(1),\n    TWO(2) {{ void {}() {{}} }};\n    Kind(int n) {{}}\n}}", name(dice)));
@@ -3298,11 +3321,42 @@ fn content_java(dice: &mut Dice) -> String {
     lines.join("\n") + "\n"
 }
 
-/// 줄을 밀고, 넷에 하나는 메서드 하나의 이름을 바꾸고, 클래스를 하나 더한다.
-/// 그 밖에 제자리에서 다른 파일의 import 가 읽는 줄이나 이 파일의 import 를 고친다. 파일 구성은 그대로다.
-/// package 문(p 를 q 로, q 를 없앰, 없으면 p 를 적음), 맨 바깥 타입의 이름, 맨 바깥 클래스를 다른 클래스 안으로 넣기, import 한 줄의 static, `.*`, 안쪽 타입.
+/// Shifts lines; one time in four, renames one method and adds a class.
+/// Otherwise edits, in place, lines other files' imports read or this file's imports. The set of files stays the same.
+/// The package statement (p to q, q removed, p written when absent), a top-level type's name, moving a top-level class into another class, and an import line's static, `.*` or inner type.
 fn tinker_java(dice: &mut Dice, text: &str) -> String {
     let head = if dice.roll(2) == 0 { "// moved\n" } else { "" };
+    // A third of the time only a method body changes, with no other edit below, so the file's shape stays and only it is re-judged.
+    let pick = dice.roll(12);
+    if pick < 4 && text.contains(" v9) {") {
+        return format!("{head}{}", text.replacen(" v9) {", &format!(" v9) {{ {}(v9);", dice.pick(&NAMES)), 1));
+    }
+    // Most of the rest changes only the members of a type, with no other edit below: a method added, a return type changed, an overload added or a method renamed.
+    // Other files read those rows by the called name only, so the refresh re-judges only the files calling a changed name (`members_moved` in index.rs).
+    let mut lines: Vec<String> = text.lines().map(str::to_string).collect();
+    let methods: Vec<usize> = (0..lines.len()).filter(|&at| lines[at].contains("(T0 v9) {")).collect();
+    if !methods.is_empty() && pick < 11 {
+        // Mostly the method of a Lib class, which other files call.
+        let lib = methods.iter().copied().find(|&at| lines[at].contains(" lib"));
+        let at = lib.filter(|_| dice.roll(4) > 0).unwrap_or_else(|| *dice.pick(&methods));
+        let line = lines[at].clone();
+        let (declared, rest) = line.split_once("(T0 v9)").unwrap();
+        let (front, name) = declared.rsplit_once(' ').unwrap();
+        let (modifiers, returned) = front.rsplit_once(' ').unwrap();
+        let other = *dice.pick(&NAMES);
+        // The kind comes from the roll above: two of the seven rolls left each add a method, change a return type and add an overload, one renames.
+        match pick % 4 {
+            // A method with a name other files may call that this file does not declare yet, if there is one.
+            0 => {
+                let added = NAMES.into_iter().chain(["lib0", "lib1"]).find(|name| !text.contains(&format!(" {name}(T0")) && !text.contains(&format!(" {name}()"))).unwrap_or("added");
+                lines.insert(at + 1, format!("{modifiers} void {added}(T0 v9) {{}}"));
+            }
+            1 => lines[at] = format!("{modifiers} {} {name}(T0 v9){rest}", if returned == "void" { format!("{}{}", other[..1].to_uppercase(), &other[1..]) } else { "void".to_string() }),
+            2 => lines.insert(at + 1, format!("{modifiers} void {name}(T0 v9, int n) {{}}")),
+            _ => lines[at] = format!("{front} {other}(T0 v9){rest}"),
+        }
+        return format!("{head}{}\n", lines.join("\n"));
+    }
     let (from, to) = (*dice.pick(&NAMES), *dice.pick(&NAMES));
     let text = if dice.roll(4) == 0 { text.replacen(&format!(" {from}(T0"), &format!(" {to}(T0"), 1) } else { text.to_string() };
     let upper = |name: &str| format!("{}{}", name[..1].to_uppercase(), &name[1..]);
@@ -3340,7 +3394,7 @@ fn tinker_java(dice: &mut Dice, text: &str) -> String {
     format!("{head}{text}class Extra{} {{ void run() {{ {}(); obj.{}(); new Extra0(); }} }}\n", dice.roll(1000), dice.pick(&NAMES), dice.pick(&NAMES))
 }
 
-/// 빌드 파일(pom.xml)을 넣었다 뺐다 한다. 엔진은 이 파일을 읽지 않는다.
+/// Adds and removes a build file (pom.xml). The engine does not read it.
 fn config_java(dice: &mut Dice, repo: &Path) -> PathBuf {
     let path = repo.join(["", "a", "b", "c"][dice.roll(4)]).join("pom.xml");
     fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -3351,34 +3405,34 @@ fn config_java(dice: &mut Dice, repo: &Path) -> PathBuf {
     path
 }
 
-/// 아무렇게나 고치는 시험이 언어마다 달리 쓰는 것.
+/// What the random edit tests use differently per language.
 struct Flavor {
     name: &'static str,
     ext: &'static str,
     content: fn(&mut Dice) -> String,
     tinker: fn(&mut Dice, &str) -> String,
-    /// 설정을 아무렇게나 바꾸고 바꾼 경로를 돌려준다.
+    /// Changes the config at random and returns the changed path.
     config: fn(&mut Dice, &Path) -> PathBuf,
-    /// 색인하지 않지만 import 가 가리킬 수 있는 파일의 이름.
+    /// Name of a file that is not indexed but that imports may point to.
     other: fn(&mut Dice) -> String,
-    /// 반환 타입 앞에 적는 것.
+    /// What is written before a return type.
     returns: &'static str,
-    /// 맨 바깥에 내보내는 함수 하나의 정의.
+    /// The definition of one exported top-level function.
     define: fn(&str) -> String,
-    /// 파일 맨 위에 꼭 적어야 하는 것(Go 의 package 문).
+    /// What must be written at the top of the file (Go's package statement).
     head: &'static str,
-    /// 파일 이름 여섯. 확장자는 `ext` 다.
+    /// Six file names. The extension is `ext`.
     stems: [&'static str; 6],
-    /// 아무렇게나 고치기 전부터 두는 설정 파일의 (경로, 내용). Go 는 모듈 파일이 있어야 import 가 폴더로 풀린다. 없이 시작하면 걸음의 대부분에서 패키지 이름을 거친 호출이 하나도 이어지지 않는다.
+    /// (path, content) of config files present before random editing. Go needs a module file for imports to resolve to folders. Starting without one, no call through a package name links in most steps.
     planted: &'static [(&'static str, &'static str)],
-    /// 걸음마다 파일을 넘는 연결을 엔진이 적은 답을 믿지 않고 패키지 규칙으로 다시 구해 견주는 언어인가(`linked_by_package`). 그 규칙으로 잇는 언어는 Go 뿐이다.
-    /// 죽은 연결, 겨눈 수정 넷, 다른 파일이 기대는 파일만 다시 가린 걸음을 만났는지는 이 값과 상관없이 모든 언어에서 본다.
+    /// Whether this language checks cross-file links at every step by working them out again from package rules instead of trusting the engine's answer (`linked_by_package`). Go is the only language linked by those rules.
+    /// Whether dead links, the four targeted edits and a step that judged again only the files other files depend on were met is checked in every language regardless of this value.
     by_package: bool,
-    /// 타입을 적은 자리 하나의 글자와, 겨눈 수정이 그 자리에 바꿔 적는 글자들. 그 타입을 거쳐 이어진 호출이 다른 정의로 가거나 끊긴다.
+    /// The text at one place where a type is written, and the texts targeted edits write there instead. Calls linked through that type go to another definition or break.
     retyped: (&'static str, [&'static str; 4]),
 }
 
-/// TypeScript 와 Python 이 첫 인자의 타입을 적는 꼴은 같다.
+/// TypeScript and Python write the type of the first argument the same way.
 const RETYPED: (&str, [&str; 4]) = ("a: C9", ["a: C", "a: K", "a: alpha", "a: beta"]);
 
 fn typescript(name: &'static str) -> Flavor {
@@ -3391,13 +3445,13 @@ fn python(name: &'static str) -> Flavor {
     Flavor { name, ext: "py", content: content_py, tinker: tinker_py, config: config_py, other, returns: "-> ", define, head: "", stems: STEMS, planted: &[], by_package: false, retyped: RETYPED }
 }
 
-/// Go 는 import 를 폴더로 풀고, 이름만으로 부른 호출을 같은 패키지의 다른 파일과 점 import 로 가져온 폴더까지, 패키지 이름을 거쳐 부른 호출을 그 이름으로 가져온 폴더까지 잇는다.
-/// 값의 타입을 거친 호출(메서드)은 리시버, 매개변수, 함수 안에서 선언한 변수에 적힌 타입과 호출이 돌려준 첫 값의 타입으로 잇는다.
-/// 구조체의 필드에 적힌 타입, 끼워 넣은 타입, 패키지 맨 바깥의 변수에 적힌 타입도 따라간다.
-/// 그 연결을 걸음마다 소스에서 다시 구해 견주고(`by_package`), 다른 언어와 같이 죽은 연결, 겨눈 수정 넷, 다른 파일이 기대는 파일만 다시 가린 걸음도 만나야 한다.
+/// Go resolves imports to folders and links bare calls up to other files of the same package and folders imported with a dot import, and calls through a package name up to the folder imported under that name.
+/// Calls through a value's type (methods) link by the types written on receivers, parameters and variables declared inside functions, and by the type of the first value a call returned.
+/// Types written on struct fields, embedded types and types written on package top-level variables are followed too.
+/// Those links are worked out again from source and compared at every step (`by_package`), and as in other languages, dead links, the four targeted edits and a step that judged again only the files other files depend on must be met.
 fn go(name: &'static str) -> Flavor {
     let define = |name: &str| format!("func {name}() {{}}\n");
-    // 바꿔 적을 자리는 포인터로 받는 꼴이다. 정해 둔 씨앗의 150걸음에서 겨눈 수정이 이 자리를 찾을 때 `(v9 T0)` 를 적은 파일은 한 번도 없다.
+    // The place to rewrite is the form taken by pointer. Over the 150 steps of the set seeds, no file writing `(v9 T0)` existed when a targeted edit looked for this place.
     let retyped = ("(v9 *T0)", ["(v9 T1)", "(v9 *T1)", "(v9 T0)", "(v9 a.T0)"]);
     Flavor { name, ext: "go", content: content_go, tinker: tinker_go, config: config_go, other: |_| "side.d.ts".to_string(), returns: ") ", define, head: "package keep\n\n", stems: GO_STEMS, planted: &[("go.mod", "module example.com/x\n")], by_package: true, retyped }
 }
@@ -3411,19 +3465,12 @@ fn java(name: &'static str) -> Flavor {
     Flavor { name, ext: "java", content: content_java, tinker: tinker_java, config: config_java, other: |_| "Side.class".to_string(), returns: " ", define, head: "", stems: JAVA_STEMS, planted: &[], by_package: false, retyped }
 }
 
-/// Java 의 파일 이름. 폴더 p 와 q 는 패키지의 폴더라, 그 package 문을 적은 파일은 그 위 폴더(a, b, c)를 소스 뿌리로 갖는다. m4 는 뿌리 폴더에 바로 놓여 package 문이 없을 때만 뿌리가 있다.
+/// Java file names. Folders p and q are package folders, so files with that package statement have the folder above (a, b, c) as source root. m4 sits directly in the root folder and has a root only when it has no package statement.
 const JAVA_STEMS: [&str; 6] = ["p/m0", "p/m1", "q/m2", "p/m3", "m4", "q/m5"];
-
-/// Whether generated content of this language links across files too rarely for the runs to meet a file other files lean on and a dead link, and the four aimed edits.
-/// Java: type names repeat across the six files (four names), so most cross-file names are ambiguous and links through written types are rare (0 leaning steps and 0 dead links
-/// at seeds 20261211 and 1). Every step still compares the graph with a fresh index.
-fn few_links(flavor: &Flavor) -> bool {
-    flavor.ext == "java"
-}
 
 /// Kinds of rows in a Java index, for the check that the random edits reach every kind once (`JAVA_ROWS`).
 /// A call row's kind is (bare call, linked to a same-file definition); "call free" is a bare call no enclosing type answers, the only kind a static import can supply.
-/// import 줄의 종류는 (static 인가, 끝이 `.*` 인가, 파일로 풀렸나, 패키지로 풀렸나, 정의가 있나)를 0 과 1 로 적은 것이고, 내보내는 이름은 패키지 줄인가다.
+/// An import line's kind is (is static, ends in `.*`, resolved to a file, resolved to a package, has a definition) written as 0 and 1, and an exported name's kind is whether it is the package line.
 /// "link static import" is a confirmed link from a bare call to a file that the calling file imports statically, itself included (STATIC_IMPORTED in query.rs).
 fn java_rows(index: &Index) -> Vec<String> {
     let kinds = "SELECT 'symbol ' || kind || ' ' || COALESCE(binding, '-') FROM symbol UNION SELECT 'call ' || lexical || (target IS NOT NULL) FROM call
@@ -3442,8 +3489,20 @@ fn java_rows(index: &Index) -> Vec<String> {
     rows
 }
 
-/// Java 파일을 아무렇게나 고치는 시험이 한 번은 색인에 넣어야 하는 줄의 종류.
-/// import 는 타입(00101), 안쪽 타입(00100), static 멤버(10100), static *(11101), 타입 *(01101), 패키지 *(01010)로 풀린 것과 풀리지 않은 것(00000, 01000, 10000, 11000)이다.
+/// The distinct method and constructor rows of Java file `rel` that other files read (name; owner, return type, parameter types, argument count), then its other definition rows.
+fn java_members(index: &Index, rel: &str) -> [Vec<(String, String)>; 2] {
+    let rows = |kinds: &str| -> Vec<(String, String)> {
+        let sql = format!(
+            "SELECT DISTINCT s.name, s.kind || '|' || COALESCE(s.container, '') || '|' || COALESCE(s.returns, '') || '|' || COALESCE(s.params, '') || '|' || COALESCE(s.arity, '')
+               FROM symbol s JOIN file f ON f.id = s.file WHERE f.path = ?1 AND s.kind {kinds} ORDER BY 1, 2"
+        );
+        index.db().prepare(&sql).unwrap().query_map([rel], |row| Ok((row.get(0)?, row.get(1)?))).unwrap().collect::<Result<_, _>>().unwrap()
+    };
+    [rows("IN ('method', 'constructor')"), rows("NOT IN ('method', 'constructor')")]
+}
+
+/// Kinds of rows the random Java edit test must put in the index at least once.
+/// Imports resolved as a type (00101), inner type (00100), static member (10100), static * (11101), type * (01101) and package * (01010), and unresolved ones (00000, 01000, 10000, 11000).
 /// Calls: through a target and bare, each both linked to a same-file definition (this.f(1), this(1)) and unlinked; free bare calls, one linked through a static import, one on a returned value.
 const JAVA_ROWS: [&str; 31] = [
     "call 00", "call 01", "call 10", "call 11", "call free", "link static import", "link value", "export 0", "export 1", "import 00000", "import 00001", "import 00100", "import 00101", "import 01000",
@@ -3451,84 +3510,84 @@ const JAVA_ROWS: [&str; 31] = [
     "symbol class static", "symbol constructor static", "symbol enum module", "symbol interface module", "symbol method -", "symbol method member", "symbol method static", "symbol record module",
 ];
 
-/// 엔진이 읽는 언어(`galpi::lang::LANGS`)마다 하나씩 둔다.
+/// One per language the engine reads (`galpi::lang::LANGS`).
 const FLAVORS: [fn(&'static str) -> Flavor; 4] = [typescript, python, go, java];
 
 #[test]
-fn 엔진이_읽는_언어마다_아무렇게나_고치는_시험의_재료가_있다() {
+fn every_language_the_engine_reads_has_material_for_the_random_edit_test() {
     for (row, lang) in galpi::lang::LANGS.iter().enumerate() {
         let covered = FLAVORS.iter().any(|flavor| galpi::lang::of(&format!("m0.{}", flavor("").ext)).is_some_and(|found| std::ptr::eq(found, lang)));
-        assert!(covered, "src/lang.rs 의 {}번째 언어를 쓰는 Flavor 가 없다. Flavor 를 만들어 FLAVORS 에 넣고, 아무렇게나 고치는 시험 둘(random_edits, seeded_like_fresh)을 그 언어로도 돌린다", row + 1);
+        assert!(covered, "no Flavor uses language {} of src/lang.rs. Make a Flavor, add it to FLAVORS, and run the two random edit tests (random_edits, seeded_like_fresh) on that language too", row + 1);
     }
 }
 
 #[test]
-fn 아무렇게나_한_수정을_반영한_그래프는_다시_색인한_그래프와_같다() {
+fn a_graph_that_applied_random_edits_equals_the_reindexed_graph() {
     random_edits(typescript("random"));
 }
 
 #[test]
-fn 파이썬_파일을_아무렇게나_고쳐도_반영한_그래프는_다시_색인한_그래프와_같다() {
+fn random_python_edits_leave_a_graph_equal_to_the_reindexed_graph() {
     random_edits(python("random-py"));
 }
 
 #[test]
-fn go_파일을_아무렇게나_고쳐도_반영한_그래프는_다시_색인한_그래프와_같다() {
+fn random_go_edits_leave_a_graph_equal_to_the_reindexed_graph() {
     random_edits(go("random-go"));
 }
 
 #[test]
-fn java_파일을_아무렇게나_고쳐도_반영한_그래프는_다시_색인한_그래프와_같다() {
+fn random_java_edits_leave_a_graph_equal_to_the_reindexed_graph() {
     random_edits(java("random-java"));
 }
 
-/// Go 의 색인이 지키는 것을 본다. 그 색인에 든 줄의 종류를 돌려준다.
-/// - 정의로 이어진 import 는 경로가 빈 줄뿐이다. 그 줄은 이 파일에서 묶이지 않은 이름을 이름만으로 부른 호출의 이름마다 하나고, 묶이지 않은 이름을 거쳐 부른 호출의 대상과 이름의 짝마다 하나다.
-///   이 파일 맨 바깥에 묶인 이름을 거친 호출에는 그 줄이 없다. 색인이 읽는 빌드가 엮지 않는 파일에는 그 줄이 하나도 없다.
-/// - 그 줄의 답을 엔진이 적어 둔 것을 믿지 않고 내보내는 이름 줄과 통째로 가져온 줄에서 다시 구해 견준다.
-///     - 이름만 적은 줄은 같은 폴더에서 패키지 줄의 이름이 같은 파일 가운데 그 이름을 내보내는 파일이 꼭 하나일 때 그 파일이다. 없으면 점 import 로 가져온 폴더 가운데 그 이름이 있는 폴더가 꼭 하나일 때 그 폴더에서 찾는다.
-///     - `p.X` 줄은 이름을 p 로 붙여 가져온 폴더와, 이름을 붙이지 않고 가져온 폴더 가운데 가져올 수 있는 패키지 이름이 p 인 폴더가 모두 합쳐 꼭 하나일 때 그 폴더에서 찾는다.
-///     - 폴더에서 가져올 수 있는 패키지 이름은 이름을 내보내는 파일들의 패키지 이름 가운데 `_test` 로 끝나지 않는 것이 꼭 하나일 때 그 이름이다. 그 패키지에서 그 이름을 내보내는 파일이 꼭 하나일 때 잇는다.
-///     - 다른 폴더에서 찾는 이름은 대문자로 시작할 때만 보인다.
-/// - 파일을 넘는 확정 연결은 그 줄이 가리키는 정의로 간다. 이름만으로 부른 호출은 이름만 적은 줄, 대상을 거친 호출은 `p.X` 줄이다. 다른 파일의 정의를 가리키는 줄마다 확정 연결이 있다.
-/// - Go 파일마다 패키지 줄(이름이 빈 글자인 내보내는 이름)이 꼭 하나다. 시험이 만드는 Go 파일은 모두 package 문을 적는다. 그 밖의 내보내는 이름은 그 파일 맨 바깥에 묶인 정의의 이름이다.
-/// - 색인이 읽는 빌드가 엮지 않는 파일은 이름을 하나도 내보내지 않고 경로가 빈 줄도 적지 않는다. 그 밖의 파일은 맨 바깥에 묶인 정의를 모두 내보내고, 묶이지 않은 이름을 부르거나 거친 호출마다 그 줄을 적는다.
-///   어느 파일이 빠지는지는 디스크의 경로와 내용에서 다시 구한다(`set_aside`).
-/// - import 가 가리키는 것은 색인한 Go 파일이 바로 든 폴더뿐이다. 다른 언어의 길로 풀어 닿은 파일(side.d.ts)이나 빈 폴더면 실패한다.
-/// - 값의 타입을 거친 호출(`GO_TYPES` 의 타입, `GO_METHODS` 의 메서드)은 엔진이 적은 줄이 아니라 소스에서 다시 구해 견준다(`typed_go`). 타입 정의, 메서드, 호출, 빌드에서 빠지는지가 소스에서 온다.
-///   앞 단계의 줄에서 가져오는 것은 둘뿐이다. import 가 가리키는 폴더와, 폴더를 가져올 수 있는 패키지 이름이다.
-///     - 타입 이름을 패키지에서 찾으라는 줄은 빌드에 남는 파일이 적는다. 대상에 적힌 타입마다 하나, 메서드의 주인마다 하나고, 그 파일이 정의한 타입은 적지 않는다. 답은 함수 이름과 같은 규칙으로 찾는다.
-///     - 호출은 그 타입을 정의한 파일의 메서드와, 그 타입을 같은 파일로 찾은 다른 파일의 메서드로 이어진다. 타입을 찾지 못했으면 호출한 파일에 그 이름의 타입에 단 메서드로 이어진다.
-///     - 타입을 정의한 파일 밖의 메서드가 끼어 정의 둘 이상에 닿으면 어느 쪽으로도 이어지지 않는다.
-///     - 함수 안에서 타입을 적어 선언한 변수는 그 타입에서 출발한다. 호출 하나로 선언한 변수와 호출이 돌려준 값을 바로 거친 호출은 그 호출이 이어진 정의의 첫 결과에 적힌 타입에서 출발한다.
-///       함수는 이름만으로 부른 호출과 패키지 이름을 거친 호출의 규칙으로 찾고, 반환 타입의 이름은 그 함수를 정의한 파일에서 찾는다. 메서드가 돌려준 값이면 그 메서드를 적은 파일에서 찾는다.
-///     - 메서드가 돌려준 값으로 이어 갈 때도 타입을 정의한 파일 밖의 메서드를 본다. 그런 메서드를 거친 값에서 정의 둘 이상에 닿으면 어느 쪽으로도 이어지지 않는다.
-///     - 한 파일에서 이름이 같은 정의들이 서로 다른 타입을 돌려주면 그 값은 따라가지 않는다. 반환 타입 이름도 패키지에서 찾으라는 줄로 적는다.
-///     - 필드를 거친 호출은 대상의 타입에서 필드마다 그 필드에 적힌 타입으로 옮겨 선다. 필드의 타입 이름은 그 구조체를 정의한 파일에서 찾는다. 타입을 읽지 못한 필드에서는 멈춘다.
-///       끼워 넣은 타입은 그 타입의 마지막 이름으로 부르는 필드다. 필드 하나를 담아 선언한 이름을 거친 호출은 그 필드를 거친 호출과 같다.
-///     - 메서드나 필드가 그 타입에 없으면 끼워 넣은 타입으로 올라간다. 구조체는 끼워 넣은 타입이 꼭 하나일 때만 올라가고, 인터페이스는 끼워 넣은 인터페이스마다 올라간다.
-///       그 타입을 정의한 파일이나 같은 패키지의 다른 파일에 그 메서드가 있거나, 그 이름의 필드가 있으면 올라가지 않는다. 빌드에서 빠지는 파일의 메서드는 가리지 않는다.
-///     - 묶이지 않은 대상 이름은 같은 패키지의 변수로 찾는다. 이 파일이 선언한 변수면 그 선언을 따르고(호출로 선언한 변수도 따른다), 다른 파일의 변수는 적힌 타입만 읽는다.
-///       그 이름이 가져온 패키지의 이름으로 보이면(붙인 이름, 경로의 마지막 마디) 찾지 않는다. 그 이름 뒤에 적은 이름(`e3.G0`)은 그 패키지에서 타입 이름처럼 찾고, 찾은 것이 변수면 그 변수에 적힌 타입으로 올라간다.
-///       그 이름들을 찾으라는 줄도 소스에서 구해 견준다. 두 파일이 선언한 변수는 어느 쪽으로도 찾지 않는다.
+/// Checks what the Go index upholds. Returns the kinds of rows in that index.
+/// - The only imports linked to definitions are the empty-path lines. There is one per name of a bare call to a name not bound in this file, and one per receiver and name pair of a call through an unbound name.
+///     Calls through names bound at this file's top level have no such line. Files the build the index reads excludes have none at all.
+/// - The answers of those lines are worked out again from export rows and namespace-import rows and compared, instead of trusting what the engine recorded.
+///         - A name-only line is the file when exactly one file in the same folder with the same package line name exports the name. If none, it is looked up in a folder imported by dot import when exactly one such folder has the name.
+///         - A `p.X` line is looked up in the folder when, among folders imported with the name p and folders imported without a name whose importable package name is p, there is exactly one in total.
+///         - A folder's importable package name is the one name among the exporting files' package names that does not end in `_test`, when there is exactly one. It links when exactly one file in that package exports the name.
+///         - Names looked up in another folder are visible only when they start with an uppercase letter.
+/// - Confirmed cross-file links go to the definition the line points to: a name-only line for bare calls, a `p.X` line for calls through a receiver. Every line pointing to another file's definition has a confirmed link.
+/// - Every Go file has exactly one package line (an export whose name is the empty string). Every Go file the test makes writes a package statement. The other exports are the names of definitions bound at the file's top level.
+/// - A file the build the index reads excludes exports no names and writes no empty-path lines. Other files export every definition bound at top level and write such a line for every call to or through an unbound name.
+///     Which files are excluded is worked out again from the paths and content on disk (`set_aside`).
+/// - Imports point only at folders that directly hold indexed Go files. Reaching a file by another language's way (side.d.ts) or an empty folder fails.
+/// - Calls through a value's type (types in `GO_TYPES`, methods in `GO_METHODS`) are worked out again from source and compared (`typed_go`), not from lines the engine wrote. Type definitions, methods, calls and build exclusion come from source.
+///     Only two things come from the earlier stage's rows: the folder an import points to, and the package name a folder can be imported under.
+///         - Lines asking to look up a type name in the package are written by files that stay in the build: one per type written on a receiver and one per method owner, none for types the file defines. Their answers are found by the same rule as function names.
+///         - The call links to the method of the file defining the type and to methods of other files that found that type in the same file. If the type is not found, it links to a method on a type of that name in the calling file.
+///         - When a method outside the type's defining file gets in and two or more definitions are reached, nothing is linked.
+///         - A variable declared with a type inside a function starts from that type. A variable declared by one call, and a call directly through a value a call returned, start from the type written for the first result of the definition that call linked to.
+///             Functions are found by the rules for bare calls and calls through package names, and the return type name is looked up in the file defining that function. For a value a method returned, it is looked up in the file declaring that method.
+///         - Continuing from a value a method returned also considers methods outside the file defining the type. When a value through such a method reaches two or more definitions, nothing is linked.
+///         - When same-named definitions in one file return different types, the value is not followed. Return type names are also written as lines asking for a lookup in the package.
+///         - A call through fields steps, from the receiver's type, to each field's declared type in turn. A field's type name is looked up in the file defining the struct. The walk stops at a field whose type cannot be read.
+///             An embedded type is a field called by the type's last name. A call through a name declared holding one field is the same as a call through that field.
+///         - When the type lacks the method or field, the walk goes up to embedded types. A struct goes up only when it embeds exactly one type, and an interface goes up through every embedded interface.
+///             It does not go up when the file defining the type or another file of the same package has that method, or a field of that name exists. Methods of files excluded from the build hide nothing.
+///         - An unbound receiver name is looked up as a variable of the same package. A variable this file declares follows its declaration (including one declared by a call), and another file's variable has only its declared type read.
+///             If the name looks like an imported package's name (a given name, the last path segment), it is not looked up. A name written after it (`e3.G0`) is looked up in that package like a type name, and if a variable is found, the walk goes up to its declared type.
+///             The lines asking to look up those names are worked out from source and compared too. A variable two files declare is looked up in neither.
 fn linked_by_package(index: &Index, what: &str) -> Vec<String> {
     use std::collections::{BTreeSet, HashMap};
     let count = |sql: &str| -> i64 { index.db().query_row(sql, [], |row| row.get(0)).unwrap() };
-    assert_eq!(count("SELECT COUNT(*) FROM import WHERE target IS NOT NULL OR (def_file IS NOT NULL AND (spec <> '' OR def_name <> name))"), 0, "{what}: 패키지에서 찾은 이름이 아닌데 파일이나 정의로 이어진 import 가 있음");
+    assert_eq!(count("SELECT COUNT(*) FROM import WHERE target IS NOT NULL OR (def_file IS NOT NULL AND (spec <> '' OR def_name <> name))"), 0, "{what}: an import that is not a name looked up in the package links to a file or definition");
     let unbound = "c.lexical = 1 AND c.target IS NULL";
     let asks = "i.file = c.file AND i.spec = '' AND i.name = c.name";
-    // 묶이지 않은 이름을 부르거나 거쳤는데 패키지에서 찾으라는 줄이 없는 파일. 빌드에서 빠지는 파일만 그럴 수 있다. 어느 파일이 빠지는지 구한 뒤에 본다.
+    // Files that call or go through unbound names yet have no lines asking for a lookup in the package. Only files excluded from the build can. Checked after working out which files are excluded.
     let unasked = format!(
         "SELECT DISTINCT f.path FROM call c JOIN file f ON f.id = c.file WHERE ({unbound} AND NOT EXISTS (SELECT 1 FROM import i WHERE {asks} AND i.local = c.name))
             OR (c.receiver IS NOT NULL AND NOT EXISTS (SELECT 1 FROM import i WHERE {asks} AND i.local = c.receiver || '.' || c.name))"
     );
-    // 타입 이름의 줄은 아래에서 소스에서 다시 구해 견준다. 겨눈 수정이 반환 타입 자리에 적는 이름(`RETURNED`)도 타입 이름이다.
-    // 구조체와 인터페이스의 이름, 패키지 맨 바깥의 변수 이름을 찾으라는 줄도 같다.
+    // Type name lines are worked out again from source below and compared. The name targeted edits write in place of a return type (`RETURNED`) is a type name too.
+    // So are lines asking to look up struct and interface names and package top-level variable names.
     let type_names: Vec<&str> = GO_TYPES.into_iter().chain(RETURNED).chain(GO_STRUCTS).chain(GO_FACES).chain(GO_VARS).collect();
-    // 이 파일이 정의하지 않은 타입에 단 메서드의 주인도 패키지에서 찾는다. 겨눈 수정이 타입 선언만 지우면 `GO_NAMES` 의 이름에도 그런 줄이 생긴다.
+    // The owners of methods on types this file does not define are looked up in the package too. When a targeted edit deletes only a type declaration, `GO_NAMES` names get such lines too.
     let owner = "EXISTS (SELECT 1 FROM symbol s WHERE s.file = i.file AND s.binding = 'member' AND s.container = i.name AND i.local = i.name)";
-    // 묶이지 않은 대상의 이름도 찾는다. 같은 패키지의 다른 파일이 선언한 변수일 수 있다. 필드를 거쳤으면 길의 맨 앞 이름이다.
-    // 가져온 패키지의 이름 뒤에 필드를 거친 호출(p.x.M())은 `p.x` 를 그 패키지의 이름으로 찾는다. 그 줄은 호출이 대상의 타입으로 적은 이름(via)이다.
+    // Unbound receiver names are looked up too. They may be variables another file of the same package declares. If fields were gone through, it is the first name of the path.
+    // A call through a field after an imported package's name (p.x.M()) looks up `p.x` as that package's name. That line is the name the call wrote as the receiver's type (via).
     let named = "i.local = i.name AND EXISTS (SELECT 1 FROM call c WHERE c.file = i.file AND (c.receiver = i.name OR (c.via = '' AND (c.field = i.name OR c.field LIKE i.name || '.%'))))";
     let through = "EXISTS (SELECT 1 FROM call c WHERE c.file = i.file AND c.via = i.local)";
     let uncalled = format!(
@@ -3536,17 +3595,17 @@ fn linked_by_package(index: &Index, what: &str) -> Vec<String> {
             AND NOT EXISTS (SELECT 1 FROM call c WHERE {asks} AND (({unbound} AND i.local = c.name) OR i.local = c.receiver || '.' || c.name))",
         type_names.join("', '")
     );
-    assert_eq!(count(&uncalled), 0, "{what}: 묶이지 않은 채 부르거나 거친 적이 없고 이 파일이 단 메서드의 주인도 아닌 이름을 패키지에서 찾음");
+    assert_eq!(count(&uncalled), 0, "{what}: looks up in the package a name never called or gone through unbound and not the owner of a method this file declares");
     let bound = "SELECT COUNT(*) FROM import i JOIN export e ON e.file = i.file AND e.name <> '' AND i.local = e.name || '.' || i.name WHERE i.spec = ''";
-    assert_eq!(count(bound), 0, "{what}: 이 파일 맨 바깥에 묶인 이름을 거친 호출을 패키지에서 찾음");
+    assert_eq!(count(bound), 0, "{what}: looks up in the package a call through a name bound at this file's top level");
     let folder = |path: &str| path.rsplit_once('/').map_or("", |(folder, _)| folder).to_string();
     type Row = (String, String, Option<String>, Option<String>, Option<String>);
     let rows = |sql: &str| -> Vec<Row> {
         index.db().prepare(sql).unwrap().query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?))).unwrap().collect::<Result<_, _>>().unwrap()
     };
-    // (폴더, 패키지 이름, 이름) → 그 이름을 내보내는 파일들
+    // (folder, package name, name) → files exporting that name
     let mut defined: HashMap<(String, String, String), Vec<String>> = Default::default();
-    // 폴더 → 이름을 내보내는 파일들의 패키지 이름 가운데 `_test` 로 끝나지 않는 것
+    // folder → package names of the files exporting names that do not end in `_test`
     let mut visible: HashMap<String, BTreeSet<String>> = Default::default();
     for (path, name, clause, ..) in rows("SELECT f.path, e.name, p.local, NULL, NULL FROM export e JOIN file f ON f.id = e.file JOIN export p ON p.file = e.file AND p.name = '' WHERE e.name <> ''") {
         let clause = clause.unwrap();
@@ -3555,17 +3614,17 @@ fn linked_by_package(index: &Index, what: &str) -> Vec<String> {
         }
         defined.entry((folder(&path), clause, name)).or_default().push(path);
     }
-    // (폴더, 패키지 이름, 이름) → 그 이름을 맨 바깥에 정의한 파일 수. 빌드에서 빠지는 파일도 센다.
+    // (folder, package name, name) → number of files defining that name at top level. Files excluded from the build count too.
     let mut written: HashMap<(String, String, String), usize> = Default::default();
     for (path, name, clause, ..) in rows("SELECT DISTINCT f.path, s.name, p.local, NULL, NULL FROM symbol s JOIN file f ON f.id = s.file JOIN export p ON p.file = s.file AND p.name = '' WHERE s.binding = 'module'") {
         *written.entry((folder(&path), clause.unwrap(), name)).or_default() += 1;
     }
     let none: &[String] = &[];
     let importable = |folder: &str| visible.get(folder).filter(|clauses| clauses.len() == 1).and_then(|clauses| clauses.first());
-    // 폴더의 가져올 수 있는 패키지에서 그 이름을 내보내는 파일들과, 그 가운데 폴더를 가져온 파일이 보는 것. 소문자로 시작하는 이름은 밖에서 보이지 않는다.
+    // Files exporting that name in the folder's importable package, and those of them a file importing the folder sees. Names starting in lowercase are not visible outside.
     let inside = |folder: &str, name: &str| importable(folder).and_then(|clause| defined.get(&(folder.to_string(), clause.clone(), name.to_string()))).map_or(none, Vec::as_slice);
     let seen = |folder: &str, name: &str| if name.starts_with(char::is_uppercase) { inside(folder, name) } else { none };
-    // 파일 → 통째로 가져온 줄의 (이 파일 안에서 부르는 이름, 가리키는 폴더)
+    // file → (name called in this file, folder pointed to) of namespace-import rows
     let mut whole: HashMap<String, Vec<(String, Option<String>)>> = Default::default();
     for (path, local, other, ..) in rows("SELECT f.path, i.local, i.other, NULL, NULL FROM import i JOIN file f ON f.id = i.file WHERE i.spec <> ''") {
         whole.entry(path).or_default().push((local, other));
@@ -3573,14 +3632,14 @@ fn linked_by_package(index: &Index, what: &str) -> Vec<String> {
     let files = |found: &[String]| ["no file", "one file", "several files"][found.len().min(2)];
     let shown = |folder: &str, name: &str| if seen(folder, name).is_empty() && !inside(folder, name).is_empty() { "a file that does not export it" } else { files(seen(folder, name)) };
     let mut kinds: HashSet<String> = HashSet::new();
-    // 이름 through 로 부르는 import 인가. 붙인 이름이 그것이거나, 이름을 붙이지 않고 가져온 폴더의 패키지 이름이 그것이다.
+    // Whether it is an import called by the name `through`: the given name is that, or the package name of a folder imported without a name is that.
     let carried = |through: &str, (local, other): &(String, Option<String>)| match local.as_str() {
         "" => other.as_ref().is_some_and(|folder| importable(folder).is_some_and(|clause| clause == through)),
         alias => alias == through,
     };
-    // 타입 이름을 패키지에서 찾으라는 줄: (파일, 이 파일 안에서 부르는 이름, 정의한 파일)
+    // Lines asking to look up a type name in the package: (file, name called in this file, defining file)
     let mut typed_rows: BTreeSet<(String, String, Option<String>)> = BTreeSet::new();
-    // (부른 파일, 대상을 거쳤나, 이름, 정의한 파일)
+    // (calling file, through a receiver, name, defining file)
     let mut pointed: HashSet<(String, bool, String, String)> = HashSet::new();
     let asked = "SELECT f.path, i.name, p.local, d.path, i.local FROM import i JOIN file f ON f.id = i.file LEFT JOIN export p ON p.file = i.file AND p.name = '' LEFT JOIN file d ON d.id = i.def_file WHERE i.spec = ''";
     for (path, name, clause, got, local) in rows(asked) {
@@ -3591,7 +3650,7 @@ fn linked_by_package(index: &Index, what: &str) -> Vec<String> {
         }
         let imports = whole.get(&path).map_or(&[][..], Vec::as_slice);
         let through = local.strip_suffix(&name).and_then(|rest| rest.strip_suffix('.'));
-        assert!(through.is_some() || local == name, "{what}: {path} 의 경로가 빈 줄이 {name} 을 {local} 로 부름");
+        assert!(through.is_some() || local == name, "{what}: an empty-path line of {path} calls {name} as {local}");
         let own = (folder(&path), clause, name.clone());
         let (found, kind) = match through {
             None => match defined.get(&own) {
@@ -3624,31 +3683,31 @@ fn linked_by_package(index: &Index, what: &str) -> Vec<String> {
             }
         };
         let want = if let [one] = found { Some(one.clone()) } else { None };
-        assert_eq!(got, want, "{what}: {path} 가 {local} 로 부른 {name} 을 정의한 파일은 {found:?} 다({kind})");
+        assert_eq!(got, want, "{what}: the file defining {name}, called as {local} by {path}, is {found:?} ({kind})");
         kinds.insert(kind);
         pointed.extend(got.map(|to| (path, through.is_some(), name, to)));
     }
     let mut across: HashSet<(String, bool, String, String)> = HashSet::new();
-    // 메서드로 이어진 호출은 아래에서 따로 본다.
+    // Calls linked to methods are checked separately below.
     let member = |name: &str| GO_METHODS.contains(&name) || GO_GIVERS.contains(&name);
     for (file, _, name, lexical, to, defined, _) in confirmed(index.db()).unwrap().into_iter().filter(|link| link.0 != link.4 && !member(&link.2)) {
-        assert!(defined == name && pointed.contains(&(file.clone(), !lexical, name.clone(), to.clone())), "{what}: {file} 의 {name} 이 패키지에서 찾은 정의가 아닌 {to} 의 {defined} 로 이어짐");
+        assert!(defined == name && pointed.contains(&(file.clone(), !lexical, name.clone(), to.clone())), "{what}: {name} in {file} links to {defined} in {to}, not the definition found in the package");
         kinds.insert(format!("call across files {}", if lexical { "by name" } else { "through a package" }));
         across.insert((file, !lexical, name, to));
     }
-    // 거꾸로도 본다. 다른 파일의 정의를 가리키는 줄마다 그 줄을 적게 한 호출이 확정 연결이다.
+    // Check the reverse too. For every line pointing to another file's definition, the call that made that line be written is a confirmed link.
     let unconfirmed: Vec<_> = pointed.iter().filter(|link| link.0 != link.3 && !across.contains(*link)).collect();
-    assert!(unconfirmed.is_empty(), "{what}: 패키지에서 정의를 찾았는데 확정 연결이 없음: {unconfirmed:?}");
+    assert!(unconfirmed.is_empty(), "{what}: definition found in the package but no confirmed link: {unconfirmed:?}");
     let packages = "SELECT COUNT(*) FROM file f WHERE f.path LIKE '%.go' AND (SELECT COUNT(*) FROM export e WHERE e.file = f.id AND e.name = '' AND e.local <> '') <> 1";
-    assert_eq!(count(packages), 0, "{what}: 패키지 줄이 하나가 아닌 Go 파일이 있음");
+    assert_eq!(count(packages), 0, "{what}: a Go file does not have exactly one package line");
     let strange = "SELECT COUNT(*) FROM export e WHERE e.local IS NULL OR e.from_spec IS NOT NULL OR e.from_file IS NOT NULL OR e.from_other IS NOT NULL OR e.from_name IS NOT NULL
                       OR (e.name <> '' AND (e.local <> e.name OR NOT EXISTS (SELECT 1 FROM symbol s WHERE s.file = e.file AND s.name = e.name AND s.binding = 'module')))";
-    assert_eq!(count(strange), 0, "{what}: 이 파일 맨 바깥의 정의가 아닌 것을 내보냄");
+    assert_eq!(count(strange), 0, "{what}: exports something that is not a top-level definition of the file");
     let texts = |sql: &str| -> HashSet<String> { index.db().prepare(sql).unwrap().query_map([], |row| row.get(0)).unwrap().collect::<Result<_, _>>().unwrap() };
     let named = texts("SELECT f.path FROM export e JOIN file f ON f.id = e.file WHERE e.name <> ''");
     let unnamed = texts("SELECT f.path FROM symbol s JOIN file f ON f.id = s.file WHERE s.binding = 'module' AND NOT EXISTS (SELECT 1 FROM export e WHERE e.file = s.file AND e.name = s.name)");
     let mut aside: HashSet<String> = HashSet::new();
-    // 파일 → (`package` 문의 이름, 빌드에 남나, `typed_go` 가 읽은 것)
+    // file → (`package` statement name, stays in the build, what `typed_go` read)
     let mut sources: HashMap<String, (String, bool, Typed)> = Default::default();
     for path in texts("SELECT path FROM file WHERE path LIKE '%.go'") {
         let text = fs::read_to_string(index.root().join(&path)).unwrap();
@@ -3656,23 +3715,23 @@ fn linked_by_package(index: &Index, what: &str) -> Vec<String> {
         sources.insert(path.clone(), (clause, set_aside(&path, &text).is_none(), typed_go(&text)));
         match set_aside(&path, &text) {
             Some(why) => {
-                assert!(!named.contains(&path), "{what}: 빌드에서 빠지는 {path} 가 이름을 내보냄");
+                assert!(!named.contains(&path), "{what}: {path}, excluded from the build, exports names");
                 kinds.insert(format!("set aside by {why}"));
                 aside.insert(path);
             }
             None => {
-                assert!(!unnamed.contains(&path), "{what}: 빌드에 남는 {path} 의 맨 바깥 정의에 내보내는 이름이 없음");
+                assert!(!unnamed.contains(&path), "{what}: a top-level definition of {path}, which stays in the build, has no export");
                 kinds.extend((text.contains("build ") || path.ends_with("_linux.go")).then(|| "kept under a build line or a name".to_string()));
             }
         }
     }
     let (asking, unasked) = (texts("SELECT f.path FROM import i JOIN file f ON f.id = i.file WHERE i.spec = ''"), texts(&unasked));
-    assert!(asking.is_disjoint(&aside), "{what}: 빌드에서 빠지는 파일이 패키지에서 이름을 찾음: {:?}", asking.intersection(&aside).collect::<Vec<_>>());
-    assert!(unasked.is_subset(&aside), "{what}: 빌드에 남는 파일이 묶이지 않은 이름을 부르거나 거쳤는데 패키지에서 찾으라는 줄이 없음: {:?}", unasked.difference(&aside).collect::<Vec<_>>());
+    assert!(asking.is_disjoint(&aside), "{what}: a file excluded from the build looks up names in the package: {:?}", asking.intersection(&aside).collect::<Vec<_>>());
+    assert!(unasked.is_subset(&aside), "{what}: a file that stays in the build calls or goes through unbound names but has no lookup line: {:?}", unasked.difference(&aside).collect::<Vec<_>>());
     kinds.extend((!unasked.is_empty()).then(|| "set aside with an unbound call, no row".to_string()));
-    // 이 파일이 맨 바깥에 정의한 타입이나 함수나 변수인가. 셋의 이름은 겹치지 않는다.
+    // Whether it is a type, function or variable this file defines at top level. The three never share names.
     let defines = |read: &Typed, name: &str| read.types.contains(name) || read.funcs.iter().any(|made| made.0 == name) || read.vars.iter().any(|held| held.0 == name);
-    // (폴더, 패키지 이름, 이름) → 그 타입이나 함수나 변수를 정의한, 빌드에 남는 파일들
+    // (folder, package name, name) → files that define that type, function or variable and stay in the build
     let mut typed_in: HashMap<(String, String, String), Vec<&String>> = Default::default();
     for (path, (clause, _, read)) in sources.iter().filter(|(_, source)| source.1) {
         for name in read.types.iter().chain(read.funcs.iter().map(|made| &made.0)).chain(read.vars.iter().map(|held| &held.0)).collect::<BTreeSet<_>>() {
@@ -3680,7 +3739,7 @@ fn linked_by_package(index: &Index, what: &str) -> Vec<String> {
         }
     }
     let nowhere: &[&String] = &[];
-    // 적힌 이름(T 나 p.T, F 나 p.F)을 파일 path 에서 찾으면 닿는 파일. 그 파일이 정의한 이름이면 그 파일이고, 아니면 패키지에서 찾으라는 줄의 답이다. 빠지는 파일은 그 줄을 적지 않는다.
+    // The file reached by looking up a written name (T or p.T, F or p.F) from file path: that file if it defines the name, otherwise the answer of the line asking for a lookup in the package. Excluded files do not write that line.
     let reach = |path: &str, written: &str| -> Option<String> {
         let (clause, kept, read) = &sources[path];
         let (through, name) = written.split_once('.').map_or((None, written), |(through, name)| (Some(through), name));
@@ -3689,7 +3748,7 @@ fn linked_by_package(index: &Index, what: &str) -> Vec<String> {
         }
         let imports = whole.get(path).filter(|_| *kept).map_or(&[][..], Vec::as_slice);
         let within = |folder: &str, clause: &str| typed_in.get(&(folder.to_string(), clause.to_string(), name.to_string())).map_or(nowhere, Vec::as_slice);
-        // 다른 폴더의 이름은 대문자로 시작할 때만 보인다.
+        // Names in another folder are visible only when they start with an uppercase letter.
         let outside = |folder: &String| importable(folder).filter(|_| name.starts_with(char::is_uppercase)).map_or(nowhere, |clause| within(folder, clause));
         let found = match through {
             _ if !kept => nowhere,
@@ -3710,29 +3769,29 @@ fn linked_by_package(index: &Index, what: &str) -> Vec<String> {
         };
         if let [one] = found { Some(one.to_string()) } else { None }
     };
-    // 한 파일에서 이름이 같은 정의들이 첫 결과에 적은 타입이 꼭 한 가지일 때 그 타입. 엔진은 이름이 같은 정의들이 서로 다른 타입을 돌려주면 어느 쪽도 따라가지 않는다.
+    // The type, when same-named definitions in one file write exactly one type for their first result. When same-named definitions return different types, the engine follows none of them.
     fn one<'a>(given: impl Iterator<Item = &'a Option<String>>) -> Option<&'a String> {
         let of: BTreeSet<&String> = given.flatten().collect();
         if of.len() == 1 { of.into_iter().next() } else { None }
     }
     let declared = |file: &str, name: &str, member: &str| -> Vec<&Option<String>> { sources[file].2.methods.iter().filter(|method| method.0 == name && method.1 == member).map(|method| &method.2).collect() };
-    // 걸음이 서는 자리: (파일, 타입 이름, 타입을 정의한 파일 밖의 메서드가 돌려준 값을 거쳤나). 타입을 찾았으면 정의한 파일의 그 이름이고, 못 찾았으면 적힌 파일의 적힌 그대로다.
+    // Where the walk stands: (file, type name, came through a value returned by a method outside the type's defining file). If the type was found, it is that name in the defining file; if not, it is the written text in the file where it was written.
     type Stand = (String, String, bool);
     let stand = |file: &str, of: &str, far: bool| -> Stand { reach(file, of).map_or((file.to_string(), of.to_string(), far), |found| (found, of.rsplit('.').next().unwrap().to_string(), far)) };
-    // 그 자리의 타입에 메서드를 적는 파일과, 그 파일이 타입을 정의한 파일 밖인지. 밖의 파일은 그 타입 이름을 같은 파일로 찾은, 빌드에 남는 파일이다.
+    // Files declaring methods on the type at that place, and whether each is outside the file defining the type. Outside files are those that found that type name in the same file and stay in the build.
     let holders = |(file, name, _): &Stand| -> Vec<(String, bool)> {
         let beside = sources.iter().filter(|(other, source)| source.1 && !source.2.types.contains(name) && reach(other, name).as_ref() == Some(file));
         std::iter::once((file.clone(), false)).chain(beside.map(|(other, _)| (other.clone(), true))).collect()
     };
-    // 그 자리의 타입에 적힌 그 이름의 필드들에 적힌 타입.
+    // The types written on the fields of that name declared on the type at that place.
     let fields = |at: &Stand, name: &str| -> Vec<&Option<String>> { sources[&at.0].2.fields.iter().filter(|field| field.0 == at.1 && field.1 == name).map(|field| &field.2).collect() };
-    // 그 자리의 타입이 조상으로 적은 타입 이름들과, 구조체에 끼워 넣은 것인지. 구조체에 끼워 넣은 타입은 한 겹 깊고, 인터페이스에 끼워 넣은 인터페이스와 변수에 적힌 타입은 같은 깊이다.
+    // The type names the type at that place declares as ancestors, and whether each is embedded in a struct. A type embedded in a struct is one layer deeper; an interface embedded in an interface and a type written on a variable are at the same depth.
     let embedded = |at: &Stand| -> (BTreeSet<&String>, bool) {
         let read = &sources[&at.0].2;
         (read.fields.iter().filter(|field| field.0 == at.1 && field.3).filter_map(|field| field.2.as_ref()).collect(), !read.faces.contains(&at.1) && !read.vars.iter().any(|held| held.0 == at.1))
     };
-    // Go 의 선택 식 규칙으로 자리 from 의 이름 member 가 가리키는 것을 가진 자리. 깊이가 가장 얕은 곳에 꼭 하나 있을 때만이다. 메서드와 필드를 같이 센다.
-    // 같은 깊이로 이어진 타입들은 한 덩어리다. 한 깊이에서 두 길로 닿은 타입의 것은 둘이다. 패키지에서 찾지 못한 타입이 그 깊이나 더 얕은 곳에 있으면 가리키는 것이 없다.
+    // The place holding what name `member` at place `from` refers to by Go's selector rule. Only when exactly one exists at the shallowest depth. Methods and fields are counted together.
+    // Types linked at the same depth form one group. A type reached by two paths at one depth gives two. When a type not found in the package is at that depth or shallower, it refers to nothing.
     let nearest = |from: &Stand, member: &str| -> Option<(String, String)> {
         let has = |at: &Stand| !fields(at, member).is_empty() || holders(at).iter().any(|(holder, _)| !declared(holder, &at.1, member).is_empty());
         let (mut level, mut seen, mut unread): (Vec<(Stand, bool)>, BTreeSet<Stand>, bool) = (vec![((from.0.clone(), from.1.clone(), false), false)], Default::default(), false);
@@ -3777,9 +3836,9 @@ fn linked_by_package(index: &Index, what: &str) -> Vec<String> {
         }
         None
     };
-    // 멤버를 찾을 자리까지 조상으로 올라간다. 그 타입이나 같은 패키지의 다른 파일에 그 메서드가 있거나 그 이름의 필드가 있으면 거기서 멈춘다. 필드를 찾을 때는 필드만 본다.
-    // 끼워 넣은 타입이 둘 이상인 구조체를 지나 멈춘 자리는 `nearest` 가 가리키는 자리일 때만 남긴다. 출발한 자리마다 따로 올라간다. 같은 자리도 출발한 곳에 따라 답이 다르다.
-    // 멈춘 자리마다 올라오기 시작한 타입이 무엇이었는지(올라오지 않았으면 빈 글자)를 달고, 올라가지 않은 까닭들을 같이 돌려준다.
+    // Go up through ancestors to the place where the member is to be found. Stop there if the type or another file of the same package has that method or a field of that name exists. When looking for a field, only fields count.
+    // A place stopped at after passing a struct with two or more embedded types is kept only when it is the place `nearest` points to. Each starting place goes up separately. The same place can give different answers depending on where it started.
+    // Each place stopped at is tagged with the type it started going up from (the empty string if it did not go up), and the reasons for not going up are returned with it.
     let settle = |from: &BTreeSet<Stand>, member: &str, field: bool| -> (Vec<(Stand, &'static str)>, Vec<&'static str>) {
         let (mut here, mut notes): (Vec<(Stand, &'static str)>, Vec<&'static str>) = Default::default();
         for origin in from {
@@ -3798,7 +3857,7 @@ fn linked_by_package(index: &Index, what: &str) -> Vec<String> {
                             _ => None,
                         });
                     }
-                    // 필드로 옮겨 서려면 그 이름이 가리키는 것이 메서드가 아니라 필드여야 한다.
+                    // To step onto a field, what the name refers to must be a field, not a method.
                     if !wide || (nearest(origin, member).is_some_and(|(file, name)| (file, name) == (at.0.clone(), at.1.clone())) && !(field && !methods.is_empty())) {
                         notes.extend((wide && !field && !methods.is_empty()).then_some("several embedded types, the shallowest one taken"));
                         here.push((at, climbed));
@@ -3820,10 +3879,10 @@ fn linked_by_package(index: &Index, what: &str) -> Vec<String> {
         }
         (here, notes)
     };
-    // 값이 출발하는 자리와, 묶이지 않은 이름이면 그 이름의 변수를 어디서 찾았는지. 함수를 부른 값은 그 함수를 정의한 파일에서 반환 타입을 찾는다.
-    // 이 파일이 정의한 함수를 이름만으로 불렀으면 먼저 적힌 정의로 이어진 것이고, 아니면 패키지에서 찾은 파일의 정의다.
-    // 묶이지 않은 이름은 이 파일이 선언한 변수면 그 선언을 따른다. 아니면 가져온 패키지의 이름으로 보이지 않을 때 같은 패키지에서 찾는다. 다른 파일의 변수는 적힌 타입만 읽는다.
-    // 가져온 패키지의 이름 뒤에 적은 이름(e3.G0)은 타입 이름과 같은 줄로 찾는다. 찾은 것이 변수면 그 변수의 조상으로 적힌 타입으로 올라간다.
+    // Where the value starts and, for an unbound name, where that name's variable was found. For the value of a function call, the return type is looked up in the file defining that function.
+    // A bare call to a function this file defines linked to the definition written first; otherwise it is the definition in the file found in the package.
+    // An unbound name follows the declaration if this file declares the variable. Otherwise it is looked up in the same package when it does not look like an imported package's name. Another file's variable has only its declared type read.
+    // A name written after an imported package's name (e3.G0) is looked up by the same line as a type name. If a variable is found, the walk goes up to the type written as that variable's ancestor.
     let start = |path: &str, origin: &Origin| -> (BTreeSet<Stand>, &'static str) {
         let made = |file: &str, called: &str| -> Vec<&Option<String>> { sources[file].2.funcs.iter().filter(|made| made.0 == called.rsplit('.').next().unwrap()).map(|made| &made.1).collect() };
         let from = |file: &str, origin: &Origin| -> Option<(String, String)> {
@@ -3861,9 +3920,9 @@ fn linked_by_package(index: &Index, what: &str) -> Vec<String> {
     };
     let (mut rows, mut links): (BTreeSet<(String, String, Option<String>)>, BTreeSet<(String, usize, String, String)>) = Default::default();
     for (path, (clause, kept, read)) in &sources {
-        // 패키지에서 찾는 타입 이름: 대상에 적힌 타입, 메서드의 주인, 함수와 메서드가 돌려주는 타입, 필드와 끼워 넣은 타입과 변수에 적힌 타입. 이 파일이 정의한 타입은 적지 않는다.
-        // 묶이지 않은 대상의 이름도 찾는다. 가져온 패키지의 이름으로 보이면 찾지 않고, 그 이름 뒤에 적은 이름(e3.G0)은 그 패키지에서 찾는다.
-        // 메서드가 돌려준 값을 거친 호출은 대상의 타입을 적지 않는다. 필드만 거친 호출은 적는다.
+        // Type names looked up in the package: types written on receivers, method owners, types functions and methods return, and types written on fields, embedded types and variables. Types this file defines are not written.
+        // Unbound receiver names are looked up too. If one looks like an imported package's name it is not looked up, and a name written after it (e3.G0) is looked up in that package.
+        // A call through a value a method returned does not write the receiver's type. A call through fields only does.
         let asks = |written: &String| type_names.contains(&written.rsplit('.').next().unwrap()) && written.rsplit_once('.').map_or(!read.named.contains(written.as_str()), |(through, _)| read.named.contains(through));
         let via = read.calls.iter().filter(|call| call.2.iter().all(|hop| hop.starts_with('.'))).filter_map(|call| match &call.1 {
             Origin::Written(of) => of.as_ref(),
@@ -3879,24 +3938,24 @@ fn linked_by_package(index: &Index, what: &str) -> Vec<String> {
             let mut notes: Vec<&'static str> = Vec::new();
             for hop in over {
                 stands = match hop.strip_prefix('.') {
-                    // 필드를 거친다. 그 이름의 필드가 적힌 타입까지 올라가 거기 적힌 타입으로 옮겨 선다. 타입을 읽지 못한 필드에서는 멈춘다.
+                    // Go through a field. Go up to where a field of that name is declared and step onto the type written there. The walk stops at a field whose type cannot be read.
                     Some(name) => {
                         let (here, _) = settle(&stands, name, true);
                         let next: BTreeSet<Stand> = here.iter().flat_map(|(at, _)| fields(at, name).into_iter().flatten().map(|of| stand(&at.0, of, at.2)).collect::<Vec<_>>()).collect();
                         notes.extend((!here.is_empty() && next.is_empty()).then_some("stopped at a field whose type is not read"));
                         next
                     }
-                    // 거친 메서드마다 그 메서드가 돌려주는 타입으로 옮겨 선다. 타입을 정의한 파일 밖의 메서드를 거치면 그 표시를 달고 간다.
+                    // For each method gone through, step onto the type that method returns. Going through a method outside the type's defining file carries that mark along.
                     None => {
                         let (here, _) = settle(&stands, hop, false);
                         here.iter().flat_map(|(at, _)| holders(at).into_iter().filter_map(|(holder, beside)| one(declared(&holder, &at.1, hop).into_iter()).map(|of| stand(&holder, of, beside || at.2))).collect::<Vec<_>>()).collect()
                     }
                 };
             }
-            // 선 자리마다 그 타입의 메서드를 찾는다. 없으면 조상으로 올라가 찾는다. 타입을 정의한 파일 밖의 메서드나 그런 메서드가 돌려준 값을 거친 것이 끼어 정의 둘 이상에 닿으면 어느 쪽으로도 잇지 않는다.
+            // At each place stood on, find that type's method, going up to ancestors if it is missing. When a method outside the type's defining file, or a value returned by one, gets in and two or more definitions are reached, nothing is linked.
             let (here, stops) = settle(&stands, member, false);
             notes.extend(stops);
-            // 닿은 정의는 (파일, 주인, 그 파일에서 몇째)로 센다. 한 파일에 있어도 주인이 다르면 다른 정의다.
+            // Reached definitions are counted as (file, owner, ordinal in that file). Even in one file, a different owner is a different definition.
             let (mut found, mut beside, mut flagged, mut climbed): (BTreeSet<(String, String, usize)>, bool, bool, Option<&str>) = Default::default();
             for (at, from) in &here {
                 for (holder, outside) in holders(at) {
@@ -3944,15 +4003,15 @@ fn linked_by_package(index: &Index, what: &str) -> Vec<String> {
             kinds.insert(kind);
         }
     }
-    assert_eq!(typed_rows, rows, "{what}: 타입 이름을 패키지에서 찾으라는 줄이 소스에서 구한 것과 다름");
+    assert_eq!(typed_rows, rows, "{what}: lines asking for type name lookups differ from those worked out from source");
     let through_types: BTreeSet<_> = confirmed(index.db()).unwrap().into_iter().filter(|link| member(&link.2)).map(|(file, line, name, _, to, ..)| (file, line, name, to)).collect();
-    // 다르면 그 호출이 적힌 줄을 같이 보인다.
+    // If they differ, show the line the call is written on too.
     let differing: Vec<String> = through_types.symmetric_difference(&links).map(|(file, line, ..)| format!("{file}:{line} {}", fs::read_to_string(index.root().join(file)).unwrap().lines().nth(line - 1).unwrap_or_default())).collect();
-    assert_eq!(through_types, links, "{what}: 값의 타입을 거쳐 이어진 호출이 소스에서 구한 것과 다름: {differing:?}");
+    assert_eq!(through_types, links, "{what}: calls linked through a value's type differ from those worked out from source: {differing:?}");
     let packages: HashSet<String> = texts("SELECT path FROM file WHERE path LIKE '%.go'").iter().map(|path| folder(path)).collect();
     let pointed = texts("SELECT other FROM import WHERE other IS NOT NULL");
     let stray: Vec<&String> = pointed.difference(&packages).collect();
-    assert!(stray.is_empty(), "{what}: import 가 Go 파일이 바로 든 폴더가 아닌 곳을 가리킴: {stray:?}");
+    assert!(stray.is_empty(), "{what}: an import points somewhere other than a folder directly holding Go files: {stray:?}");
     let read = "SELECT 'symbol ' || kind FROM symbol UNION SELECT 'bound ' || binding FROM symbol WHERE binding IS NOT NULL
                 UNION SELECT 'call ' || lexical FROM call UNION SELECT 'call to ' || t.binding FROM call c JOIN symbol t ON t.id = c.target
                 UNION SELECT 'export ' || CASE name WHEN '' THEN 'package' ELSE 'name' END FROM export
@@ -3961,27 +4020,27 @@ fn linked_by_package(index: &Index, what: &str) -> Vec<String> {
     kinds.into_iter().chain(texts(read)).collect()
 }
 
-/// Go 파일을 아무렇게나 고치는 시험이 한 번은 색인에 넣어야 하는 줄의 종류. 폴더로 풀린 import 와 저장소 폴더로 풀린 import 가 든다.
-/// 묶인 곳 셋, 맨 바깥의 정의와 함수 안의 정의로 이어진 호출, 패키지 줄과 이름을 적은 내보내는 이름도 든다.
-/// 패키지에서 찾은 이름은 정의한 파일이 없는 것, 하나인 것, 여럿인 것이 모두 들고, 파일을 넘는 확정 연결이 든다.
-/// 패키지 이름을 거쳐 찾은 이름은 `package` 문의 이름으로 찾은 것과 import 에 붙인 이름으로 찾은 것(정의한 파일이 없는 것, 하나인 것, 여럿인 것)이 든다.
-/// 어느 import 의 이름도 아닌 것, 두 import 의 이름인 것, 저장소 밖의 패키지에 붙인 이름인 것과, 점 import 로 찾은 이름, 대상을 거친 호출의 파일을 넘는 확정 연결도 든다.
-/// 가져온 폴더가 정의했지만 소문자로 시작해 밖에서 보이지 않는 이름은 점 import 로 찾은 것이 든다.
-/// 패키지 이름을 거쳐 찾은 그런 이름은 들지 않는다. 빌드에서 빠지는 파일이 줄을 적지 않게 된 뒤로 정해 둔 씨앗의 150걸음에서는 만나지 못한다(400걸음에서는 만난다).
-/// 색인이 읽는 빌드에서 빠지는 파일은 이름, 빌드 줄, C 를 가져온 것으로 빠지는 것이 모두 들고, 빌드 줄이나 운영체제 이름을 적고도 남는 파일이 든다.
-/// 빠지는 파일과 남는 한 파일이 같이 정의해 남는 파일로 이어진 이름과, 빠지는 파일만 정의해 이어지지 않은 이름도 든다.
-/// 빠지는 파일이 묶이지 않은 이름을 부르거나 거치고도 패키지에서 찾으라는 줄을 적지 않은 것도 든다.
-/// 값의 타입을 거친 호출은 리시버와 매개변수를 거친 것이 저마다 같은 파일의 메서드와 같은 패키지의 다른 파일의 메서드로 이어진 것, 매개변수에 적은 다른 패키지의 타입을 거쳐 이어진 것이 든다.
-/// 이어지지 않은 것도 든다. 메서드를 두 파일이 적어 확정하지 않은 것, 타입을 두 파일이 정의한 것, 메서드가 빌드에서 빠지는 파일에만 있는 것, 메서드가 없는 것, 엔진이 타입을 읽지 않는 꼴이다.
-/// 함수 안에서 타입을 적어 선언한 변수를 거친 호출은 같은 파일의 메서드와 같은 패키지의 다른 파일의 메서드로 이어진 것이 든다.
-/// 호출이 돌려준 값을 거친 호출은 네 꼴이 든다. 함수나 메서드가 돌려준 값을 받은 이름을 거친 것과, 그 값을 바로 거친 것이다. 꼴마다 이어진 것, 메서드가 없는 것, 값의 타입을 모르는 것이 든다.
-/// 다른 패키지의 함수가 돌려준 값을 거쳐 이어진 것, 타입을 정의한 파일 밖의 메서드가 돌려준 값을 거쳐 이어진 것과 그런 메서드가 둘이라 확정하지 않은 것, 선언의 둘째 이름이라 값을 받지 않은 것도 든다.
-/// 구조체나 인터페이스 타입의 값에서 부른 호출은 바로 부른 것, 필드를 거친 것, 필드를 담아 선언한 이름을 거친 것, 메서드가 돌려준 값을 거친 것이 이어진 것으로 든다.
-/// 끼워 넣은 타입으로 올라가 이어진 것(구조체, 인터페이스, 다른 패키지의 변수), 같은 패키지의 다른 파일에 적은 메서드나 같은 이름의 필드가 올라가지 못하게 한 것,
-/// 끼워 넣은 타입이 둘 이상인 구조체에서 올라가 깊이가 가장 얕은 하나로 이어진 것과 그런 하나가 없어 잇지 않은 것, 타입을 읽지 못한 필드에서 멈춘 것도 든다.
-/// 패키지 맨 바깥의 변수를 거친 호출은 그 변수가 같은 파일, 같은 패키지의 다른 파일, 다른 패키지에 있어 이어진 것과 같은 파일에서 호출로 선언해 이어진 것이 든다.
-/// 두 파일이 선언한 것, 어느 파일도 선언하지 않은 것, 그 이름을 import 가 묶은 것, 가져오지 않은 이름 뒤에 적은 것은 이어지지 않은 것으로 든다.
-/// import 를 하나도 풀지 못하거나 이름을 묶지 않거나 다른 파일로 잇지 않는 엔진은 여기서 걸린다.
+/// Kinds of rows the random Go edit test must put in the index at least once. They include imports resolved to a folder and imports resolved to the repository folder.
+/// Three kinds of binding place, calls linked to top-level and in-function definitions, and exports with a package line and with names are included too.
+/// Names looked up in the package include ones with no defining file, one and several, and cross-file confirmed links are included.
+/// Names looked up through a package name include ones found by the `package` statement name and ones found by a name given to an import (with no defining file, one and several).
+/// A name that is no import's name, a name of two imports, a name given to a package outside the repository, names found through a dot import, and cross-file confirmed links of calls through a receiver are included too.
+/// Of names the imported folder defines but that start in lowercase and are not visible outside, those found through a dot import are included.
+/// Such names found through a package name are not included. Since files excluded from the build stopped writing lines, the 150 steps of the set seeds do not meet them (400 steps do).
+/// Files the build the index reads excludes include all three causes (name, build line, importing C), and files that stay despite writing a build line or an operating system name are included.
+/// A name an excluded file and one remaining file both define, linked to the remaining file, and a name only excluded files define, not linked, are included too.
+/// An excluded file that calls or goes through an unbound name yet writes no lookup line is included too.
+/// Calls through a value's type include calls through receivers and parameters linked to a method of the same file and to a method of another file of the same package, and calls linked through a type of another package written on a parameter.
+/// Unlinked ones are included too: a method two files declare so it is not confirmed, a type two files define, a method only in an excluded file, a missing method, and forms whose type the engine does not read.
+/// Calls through a variable declared with a type inside a function include ones linked to a method of the same file and of another file of the same package.
+/// Calls through a value a call returned include four forms: through a name that received the value a function or method returned, and directly through that value. Each form includes linked, missing-method and unknown-value-type cases.
+/// Links through a value another package's function returned, links through a value a method outside the type's defining file returned, cases unconfirmed because two such methods exist, and the second name of a declaration receiving no value are included too.
+/// Calls on values of struct or interface types include linked calls made directly, through a field, through a name declared holding a field, and through a value a method returned.
+/// Also included: links made by going up to embedded types (structs, interfaces, a variable of another package), cases where a method in another file of the same package or a same-named field stopped the walk going up,
+/// links to the one shallowest method after going up from a struct with two or more embedded types and cases with no such one, and walks stopped at a field whose type cannot be read.
+/// Calls through package top-level variables include ones linked with the variable in the same file, in another file of the same package, or in another package, and ones linked to a variable declared by a call in the same file.
+/// Ones two files declare, ones no file declares, ones whose name an import binds, and ones written after a name that was not imported are included as unlinked.
+/// An engine that resolves no imports, binds no names or links nothing across files is caught here.
 const GO_ROWS: [&str; 94] = [
     "asked, a dot import defines it in a file that does not export it", "asked, a dot import defines it in one file", "asked, a dot import defines it in several files",
     "asked, defined in no file", "asked, defined in one file", "asked, defined in several files",
@@ -4012,29 +4071,42 @@ const GO_ROWS: [&str; 94] = [
     "package variable whose name an import binds, not linked", "package variable behind a name no import carries, not linked",
 ];
 
-/// 씨앗과 걸음 수. 환경 변수로 바꿀 수 있다. 실패하면 씨앗과 걸음을 알려 준다.
+/// Seed and step count. Environment variables can change them. A failure reports the seed and step.
 fn seed_and_steps() -> (u64, usize) {
     let seed: u64 = std::env::var("SYNC_SEED").ok().and_then(|text| text.parse().ok()).unwrap_or(20261211);
     let steps: usize = std::env::var("SYNC_STEPS").ok().and_then(|text| text.parse().ok()).unwrap_or(150);
     (seed, steps)
 }
 
-/// 아무렇게나 고치기 전의 파일 여덟 개와 그 언어가 처음부터 두는 설정 파일.
+/// The eight files before random editing, and the config files that language has from the start.
 fn plant(dice: &mut Dice, flavor: &Flavor, repo: &Path) {
     for (path, text) in flavor.planted {
         write(repo, path, text);
     }
     for folder in ["a", "b"] {
         for stem in &flavor.stems[..4] {
-            write(repo, &format!("{folder}/{stem}.{}", flavor.ext), &(flavor.content)(dice));
+            let rel = format!("{folder}/{stem}.{}", flavor.ext);
+            write(repo, &rel, &placed(Path::new(&rel), (flavor.content)(dice)));
         }
     }
 }
 
-/// 수정 하나를 아무렇게나 골라 디스크에 하고, 무엇을 했는지와 알림이 올 경로를 돌려준다. 할 수 없는 수정을 골랐으면 None 이다.
+/// Generated Java content that declares a Lib class gets the package line its folder implies (p or q, none in a source root), so its types are found by
+/// other files' imports. Lib is the type other files call across files (`content_java`); other generated files keep a random package line, often one that
+/// does not match the folder, whose types no import finds. Other languages' content is returned as it is.
+fn placed(path: &Path, text: String) -> String {
+    if path.extension().is_none_or(|ext| ext != "java") || !text.contains("class Lib") {
+        return text;
+    }
+    let folder = path.parent().and_then(Path::file_name).and_then(|name| name.to_str()).filter(|name| ["p", "q"].contains(name));
+    let kept: Vec<&str> = text.lines().filter(|line| !line.starts_with("package ")).collect();
+    folder.map_or(String::new(), |name| format!("package {name};\n")) + &kept.join("\n") + "\n"
+}
+
+/// Picks one edit at random, applies it on disk, and returns what was done and the paths to notify. None if it picked an edit that cannot be made.
 fn random_edit(dice: &mut Dice, flavor: &Flavor, repo: &Path) -> Option<(&'static str, Vec<PathBuf>)> {
     let (ext, content, tinker) = (flavor.ext, flavor.content, flavor.tinker);
-    // 아래 폴더의 파일까지 고른다. Java 는 패키지 폴더(a/p)에 둔다.
+    // Files in folders below are picked too. Java goes in a package folder (a/p).
     let mut existing = Vec::new();
     let mut open: Vec<PathBuf> = FOLDERS.iter().map(|folder| repo.join(folder)).collect();
     while let Some(folder) = open.pop() {
@@ -4052,27 +4124,27 @@ fn random_edit(dice: &mut Dice, flavor: &Flavor, repo: &Path) -> Option<(&'stati
     Some(match dice.roll(15) {
         0..=3 if !existing.is_empty() => {
             let path = dice.pick(&existing).clone();
-            fs::write(&path, content(dice)).unwrap();
-            ("내용 수정", vec![path])
+            fs::write(&path, placed(&path, content(dice))).unwrap();
+            ("content edited", vec![path])
         }
         4 if !existing.is_empty() => {
             let path = dice.pick(&existing).clone();
             fs::remove_file(&path).unwrap();
-            ("파일 삭제", vec![path])
+            ("file deleted", vec![path])
         }
         5 if !existing.is_empty() => {
             let path = dice.pick(&existing).clone();
             fs::create_dir_all(target.parent().unwrap()).unwrap();
             fs::rename(&path, &target).unwrap();
-            ("파일 이름 변경", vec![path, target])
+            ("file renamed", vec![path, target])
         }
-        6 => ("설정 파일 변경", vec![(flavor.config)(dice, repo)]),
+        6 => ("config file changed", vec![(flavor.config)(dice, repo)]),
         7 => {
             let data = repo.join(format!("{}/{}", dice.pick(&FOLDERS), (flavor.other)(dice)));
             if fs::remove_file(&data).is_err() && data.parent().unwrap().is_dir() {
                 fs::write(&data, "{}").unwrap();
             }
-            ("색인하지 않는 파일 생성 또는 삭제", vec![data])
+            ("unindexed file created or deleted", vec![data])
         }
         8 => {
             let (from, to) = (repo.join(dice.pick(&FOLDERS)), repo.join(dice.pick(&FOLDERS)));
@@ -4080,7 +4152,7 @@ fn random_edit(dice: &mut Dice, flavor: &Flavor, repo: &Path) -> Option<(&'stati
                 return None;
             }
             fs::rename(&from, &to).unwrap();
-            ("폴더 이름 변경", vec![from, to])
+            ("folder renamed", vec![from, to])
         }
         9 => {
             let ignore = repo.join(".gitignore");
@@ -4088,25 +4160,25 @@ fn random_edit(dice: &mut Dice, flavor: &Flavor, repo: &Path) -> Option<(&'stati
                 0 => drop(fs::remove_file(&ignore)),
                 _ => fs::write(&ignore, format!("{}/\n", dice.pick(&FOLDERS))).unwrap(),
             }
-            ("무시 목록 변경", vec![ignore])
+            ("ignore list changed", vec![ignore])
         }
         10 | 11 if !existing.is_empty() => {
             let path = dice.pick(&existing).clone();
             let text = fs::read_to_string(&path).unwrap();
             fs::write(&path, tinker(dice, &text)).unwrap();
-            ("본문만 수정", vec![path])
+            ("body-only edit", vec![path])
         }
         12 if !existing.is_empty() => {
-            // 본문만 고친 파일이 가져오는 이름이, 같이 고친 다른 파일 때문에 같은 반영에서 다른 곳으로 이어질 수 있다.
+            // A name a body-only file imports can link elsewhere in the same refresh because of another file edited with it.
             let (one, other) = (dice.pick(&existing).clone(), dice.pick(&existing).clone());
             let text = fs::read_to_string(&one).unwrap();
             fs::write(&one, tinker(dice, &text)).unwrap();
-            fs::write(&other, content(dice)).unwrap();
-            ("본문만 고친 파일과 내용을 고친 파일", vec![one, other])
+            fs::write(&other, placed(&other, content(dice))).unwrap();
+            ("body-only file and content-edited file", vec![one, other])
         }
         _ => {
-            write(repo, target.strip_prefix(repo).unwrap().to_str().unwrap(), &content(dice));
-            ("파일 추가 또는 덮어쓰기", vec![target])
+            write(repo, target.strip_prefix(repo).unwrap().to_str().unwrap(), &placed(&target, content(dice)));
+            ("file added or overwritten", vec![target])
         }
     })
 }
@@ -4118,12 +4190,12 @@ fn random_edits(flavor: Flavor) {
     plant(&mut dice, &flavor, &bench.repo);
     let mut index = bench.open();
     assert_eq!(index.dump().unwrap(), bench.rebuilt());
-    let (mut tinkered, mut narrowed, mut leaned) = (0, 0, 0);
-    let (mut edits, mut rows): (std::collections::BTreeMap<&str, usize>, HashSet<String>) = Default::default();
+    let (mut tinkered, mut narrowed, mut leaned, mut reached) = (0, 0, 0, 0);
+    let (mut edits, mut rows, mut members): (std::collections::BTreeMap<&str, usize>, HashSet<String>, std::collections::BTreeMap<&str, usize>) = Default::default();
 
     for step in 0..steps {
         let Some((what, events)) = random_edit(&mut dice, &flavor, &bench.repo) else { continue };
-        // 넷에 하나는 다 가리지 않은 채로 다음 수정을 얹는다. 파일 하나만 가리거나 하나도 가리지 않는다.
+        // One time in four, the next edit is stacked without judging everything: only one file is judged, or none.
         if dice.roll(4) == 0 {
             index.sync(Scan::Paths(&events)).unwrap();
             if dice.roll(2) == 0 {
@@ -4131,16 +4203,38 @@ fn random_edits(flavor: Flavor) {
             }
             continue;
         }
-        bench.check(&mut index, &events, &format!("씨앗 {seed} 걸음 {step} {what}"));
+        let rel = events[0].strip_prefix(&bench.repo).unwrap().to_str().unwrap().to_string();
+        let before = (flavor.ext == "java" && what == "body-only edit").then(|| java_members(&index, &rel));
+        bench.check(&mut index, &events, &format!("seed {seed} step {step} {what}"));
         *edits.entry(what).or_default() += 1;
+        // A Java edit that changed methods but no type, and marked no file to widen from, took the member-only rule. Count it by what changed and whether it marked another file.
+        if let Some([methods, types]) = before {
+            let [now, types_now] = java_members(&index, &rel);
+            if methods != now && types == types_now && !bench.marked.iter().any(|(_, widen)| *widen) {
+                // How many rows carry each name: a rename lowers one count, even when another type of the file keeps a method of the old name.
+                let names = |rows: &[(String, String)]| rows.iter().fold(std::collections::BTreeMap::<String, usize>::new(), |mut names, row| {
+                    *names.entry(row.0.clone()).or_default() += 1;
+                    names
+                });
+                let (old, new) = (names(&methods), names(&now));
+                let kind = match () {
+                    _ if old.iter().any(|(name, count)| new.get(name).is_none_or(|now| now < count)) => "rename a method",
+                    _ if old.keys().ne(new.keys()) => "add a method",
+                    _ if now.len() > methods.len() => "add an overload",
+                    _ => "change a return type",
+                };
+                *members.entry(kind).or_default() += 1;
+                reached += bench.marked.iter().any(|(path, _)| *path != rel) as usize;
+            }
+        }
         if flavor.by_package {
-            rows.extend(linked_by_package(&index, &format!("씨앗 {seed} 걸음 {step} {what}")));
+            rows.extend(linked_by_package(&index, &format!("seed {seed} step {step} {what}")));
         }
         if flavor.ext == "java" {
             rows.extend(java_rows(&index));
         }
-        // 본문만 고친 걸음에서 그 파일만 다시 가렸는지, 그때 다른 파일의 가려 둔 줄이 그 파일을 가리키고 있었는지 센다.
-        if what == "본문만 수정" {
+        // Count whether a body-only step judged only that file again, and whether other files' judged lines pointed at that file at the time.
+        if what == "body-only edit" {
             let rel = events[0].strip_prefix(&bench.repo).unwrap().to_str().unwrap();
             let leaning: i64 = index
                 .db()
@@ -4153,25 +4247,28 @@ fn random_edits(flavor: Flavor) {
             }
         }
     }
-    eprintln!("씨앗 {seed}: 본문만 고친 걸음 {tinkered}, 그 파일만 다시 가린 걸음 {narrowed}, 그 가운데 다른 파일의 가려 둔 줄이 그 파일을 가리키던 걸음 {leaned}");
-    // 그 파일만 다시 가리는 길이 한 번도 시험되지 않았으면 시험이 낡은 것이다. 정해 둔 씨앗에서만 본다. 다른 씨앗에서는 그런 걸음이 우연히 없을 수 있다.
-    eprintln!("씨앗 {seed}: 대조한 수정 {edits:?}");
-    assert!(few_links(&flavor) || std::env::var("SYNC_SEED").is_ok() || steps < 100 || leaned > 0, "본문만 고친 걸음에서, 다른 파일이 기대는 파일만 다시 가린 적이 없음");
+    eprintln!("seed {seed}: body-only steps {tinkered}, steps that judged only that file again {narrowed}, of which steps where other files' judged lines pointed at that file {leaned}");
+    // If the path that judges only that file again was never tested, the test is stale. Checked only for the set seeds. Other seeds may lack such a step by chance.
+    eprintln!("seed {seed}: edits compared {edits:?}");
+    assert!(std::env::var("SYNC_SEED").is_ok() || steps < 100 || leaned > 0, "no body-only step judged again only a file other files lean on");
+    // Java must reach the member-only rule with each kind of member edit, and at least once re-judge another file through it. Only at the fixed seed, as above.
+    eprintln!("seed {seed}: member-only edits {members:?}, of which re-judged another file {reached}");
+    assert!(flavor.ext != "java" || std::env::var("SYNC_SEED").is_ok() || steps < 100 || (members.len() == 4 && reached > 0), "member-only edits not all met: {members:?}, re-judged another file {reached}");
     // Java checks the kinds of rows it read. If the generated content lacks a shape, the path that updates that row is not tested.
     let unread: Vec<&str> = JAVA_ROWS.into_iter().filter(|kind| !rows.contains(*kind)).collect();
-    assert!(flavor.ext != "java" || std::env::var("SYNC_SEED").is_ok() || steps < 100 || unread.is_empty(), "한 번도 색인에 들지 않은 줄: {unread:?}");
-    // 패키지 규칙으로 다시 구하는 언어는 읽은 줄의 종류를 본다. 만든 내용에 메서드나 import, 이어지는 호출이 빠지면 그 줄을 갱신하는 길이 시험되지 않는다.
+    assert!(flavor.ext != "java" || std::env::var("SYNC_SEED").is_ok() || steps < 100 || unread.is_empty(), "rows never put in the index: {unread:?}");
+    // Languages worked out again by package rules check the kinds of rows read. If the generated content lacks methods, imports or linked calls, the path that refreshes those rows goes untested.
     let unseen: Vec<&str> = GO_ROWS.into_iter().filter(|kind| !rows.contains(*kind)).collect();
     if flavor.by_package {
         let shown = ["asked", "through", "call across", "typed", "value", "call on", "call by", "call through", "call after", "package variable", "climb", "several", "stopped"];
         let mut seen: Vec<&String> = rows.iter().filter(|kind| shown.iter().any(|head| kind.starts_with(head))).collect();
         seen.sort();
-        eprintln!("씨앗 {seed}: 패키지에서 찾은 줄의 종류 {seen:?}");
+        eprintln!("seed {seed}: kinds of rows looked up in the package {seen:?}");
     }
-    assert!(!flavor.by_package || std::env::var("SYNC_SEED").is_ok() || steps < 100 || unseen.is_empty(), "한 번도 색인에 들지 않은 줄: {unseen:?}");
+    assert!(!flavor.by_package || std::env::var("SYNC_SEED").is_ok() || steps < 100 || unseen.is_empty(), "rows never put in the index: {unseen:?}");
 }
 
-/// 사용자의 git 설정을 읽지 않는 git(`tests/mcp.rs` 와 같다). 표준 출력을 돌려준다.
+/// git that does not read the user's git config (same as `tests/mcp.rs`). Returns standard output.
 fn git(dir: &Path, args: &[&str]) -> String {
     let done = std::process::Command::new("git")
         .current_dir(dir)
@@ -4185,7 +4282,7 @@ fn git(dir: &Path, args: &[&str]) -> String {
     String::from_utf8(done.stdout).unwrap()
 }
 
-/// `main` 에 `files` 를 쓰고 커밋한 저장소와, 그 옆에 `git worktree add` 로 만든 worktree 들. 첫째가 `main` 이다.
+/// A repository with `files` written and committed on `main`, and worktrees made next to it with `git worktree add`. The first is `main`.
 fn worktrees(dir: &Path, files: &[(&str, &str)], others: &[&str]) -> Vec<PathBuf> {
     let main = dir.join("main");
     for (rel, text) in files {
@@ -4203,19 +4300,19 @@ fn worktrees(dir: &Path, files: &[(&str, &str)], others: &[&str]) -> Vec<PathBuf
     all
 }
 
-/// 색인 파일과 그 옆의 SQLite 파일을 지운다.
+/// Deletes the index file and the SQLite files next to it.
 fn remove_index(db: &Path) {
     for suffix in ["", "-wal", "-shm"] {
         let _ = fs::remove_file(format!("{}{suffix}", db.display()));
     }
 }
 
-/// 색인 파일의 `meta` 값.
+/// A `meta` value of the index file.
 fn meta_of(db: &Path, key: &str) -> String {
     reader(db).unwrap().query_row("SELECT value FROM meta WHERE key = ?1", [key], |row| row.get(0)).unwrap()
 }
 
-/// 색인을 기본 자리에 처음부터 만들거나 맞추고 다 가린다.
+/// Builds or syncs the index from scratch at the default location and judges everything.
 fn indexed(root: &Path) -> Index {
     let mut index = Index::open(root, &default_db(root).unwrap()).unwrap();
     index.sync(Scan::Everything).unwrap();
@@ -4228,33 +4325,33 @@ const TWO_FILES: [(&str, &str); 2] = [
     ("app.ts", "import { target, keep } from './lib';\nexport function main() { target(); keep(); }\n"),
 ];
 
-/// 옮겨 올 색인이 없거나 쓸 수 없으면 아무것도 놓지 않고, 그 worktree 는 처음부터 색인한다. 쓸 수 없는 것은 건너뛰고 다음 것을 본다.
+/// If there is no index to copy over, or it cannot be used, nothing is placed and that worktree indexes from scratch. An unusable one is skipped and the next one is tried.
 #[test]
-fn 옮겨_올_색인이_없거나_쓸_수_없으면_건너뛰고_없으면_처음부터_색인한다() {
+fn an_unusable_index_to_copy_is_skipped_and_without_one_the_worktree_indexes_from_scratch() {
     let bench = Bench::new("fallback");
     let solo = &worktrees(&bench.dir.join("solo"), &TWO_FILES, &[])[0];
     let db = default_db(solo).unwrap();
-    assert!(!db.exists(), "다른 worktree 가 없으면 놓을 것이 없다");
+    assert!(!db.exists(), "without another worktree there is nothing to place");
     drop(indexed(solo));
 
     let empty = worktrees(&bench.dir.join("empty"), &[("README.md", "nothing to index\n")], &["second"]);
     drop(indexed(&empty[0]));
-    // 다른 프로세스가 지금 옮기는 임시 파일은 수정 시각이 오래됐어도 지우지 않는다. 블록 복제(clonefile)는 원본의 수정 시각을 물려받는다.
+    // A temporary file another process is copying right now is not deleted even when its modification time is old. A block clone (clonefile) inherits the original's modification time.
     let moving = write(&empty[1], ".galpi/index.sqlite.seed-1", "");
     fs::File::options().write(true).open(&moving).unwrap().set_modified(std::time::SystemTime::now() - Duration::from_secs(3600)).unwrap();
-    assert!(!default_db(&empty[1]).unwrap().exists(), "빈 색인은 옮기지 않는다");
-    assert!(moving.exists(), "오래된 수정 시각만으로 남의 임시 파일을 지우지 않는다");
+    assert!(!default_db(&empty[1]).unwrap().exists(), "an empty index is not copied");
+    assert!(moving.exists(), "another process's temporary file is not deleted for an old modification time alone");
 
     let [main, other, third] = <[PathBuf; 3]>::try_from(worktrees(&bench.dir.join("three"), &TWO_FILES, &["other", "third"])).unwrap();
     drop(indexed(&main));
     let (main_db, other_db) = (main.join(".galpi/index.sqlite"), other.join(".galpi/index.sqlite"));
-    let nothing = |why: &str| assert!(!default_db(&other).unwrap().exists(), "{why}: 아무것도 놓지 않는다");
+    let nothing = |why: &str| assert!(!default_db(&other).unwrap().exists(), "{why}: nothing is placed");
 
     let mut holder = Connection::open(&main_db).unwrap();
     let held = holder.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).unwrap();
     let began = std::time::Instant::now();
-    nothing("쓰기 잠금을 오래 쥔 색인");
-    assert!(began.elapsed() >= galpi::index::DONOR_WAIT, "쓰기가 끝나기를 기다렸다가 건너뛴다");
+    nothing("index holding the write lock for long");
+    assert!(began.elapsed() >= galpi::index::DONOR_WAIT, "it waits for the write to finish, then skips");
     drop(held);
     let mut index = Index::open(&other, &other_db).unwrap();
     index.sync(Scan::Everything).unwrap();
@@ -4264,27 +4361,27 @@ fn 옮겨_올_색인이_없거나_쓸_수_없으면_건너뛰고_없으면_처�
     remove_index(&other_db);
 
     let stray = write(&other, ".galpi/index.sqlite-wal", "left behind");
-    nothing("쓰기 기록만 남은 자리");
+    nothing("place with only a write-ahead log left");
     fs::remove_file(stray).unwrap();
 
     let (format, root) = (meta_of(&main_db, "format"), meta_of(&main_db, "root"));
     let set = |key: &str, value: &str| assert_eq!(holder.execute("UPDATE meta SET value = ?2 WHERE key = ?1", [key, value]).unwrap(), 1);
     set("format", "0");
-    nothing("형식이 다른 색인");
+    nothing("index of another format");
     set("format", &format);
     set("root", "/elsewhere");
-    nothing("아직 다른 폴더의 그래프인 색인");
+    nothing("index still holding another folder's graph");
 
-    // 앞의 것을 쓸 수 없으면 다음 worktree 의 색인을 옮긴다.
+    // If the earlier one cannot be used, the next worktree's index is copied.
     drop(indexed(&third));
     let placed = default_db(&other).unwrap();
     assert_eq!(meta_of(&placed, "root"), third.to_str().unwrap());
     remove_index(&placed);
     set("root", &root);
     let placed = default_db(&other).unwrap();
-    assert_eq!(meta_of(&placed, "root"), main.to_str().unwrap(), "체크아웃된 커밋이 같으면 git 이 적은 차례다");
+    assert_eq!(meta_of(&placed, "root"), main.to_str().unwrap(), "with the same checked-out commit, git's listing order decides");
 
-    // 이름이 이미 있으면 먼저 놓인 파일이 그대로 남는다. 다른 프로세스가 열어 둔 색인을 갈아 치우지 않는다.
+    // If the name already exists, the file placed first stays. An index another process has open is not swapped out.
     let first = meta_of(&placed, "instance");
     let again = adopt(snapshot(&main_db, &main, &bench.dir.join("again.sqlite")).unwrap()).unwrap();
     place(again, &placed).unwrap();
@@ -4293,7 +4390,7 @@ fn 옮겨_올_색인이_없거나_쓸_수_없으면_건너뛰고_없으면_처�
 }
 
 #[test]
-fn 다른_sqlite_파일은_색인으로_열어도_그대로_남는다() {
+fn another_sqlite_file_opened_as_an_index_is_left_as_is() {
     let bench = Bench::new("foreign-sqlite");
     let cases = [
         "CREATE TABLE notes (text); INSERT INTO notes VALUES ('keep');",
@@ -4305,7 +4402,7 @@ fn 다른_sqlite_파일은_색인으로_열어도_그대로_남는다() {
         let path = bench.dir.join(format!("foreign-{at}.sqlite"));
         Connection::open(&path).unwrap().execute_batch(sql).unwrap();
         let before = fs::read(&path).unwrap();
-        let error = Index::open(&bench.repo, &path).err().expect("다른 SQLite 파일을 열었다");
+        let error = Index::open(&bench.repo, &path).err().expect("another SQLite file was opened");
         assert!(error.to_string().ends_with("is not an index file"), "{error}");
         assert_eq!(fs::read(&path).unwrap(), before);
         assert!(!path.with_extension("sqlite-wal").exists());
@@ -4313,7 +4410,7 @@ fn 다른_sqlite_파일은_색인으로_열어도_그대로_남는다() {
 }
 
 #[test]
-fn 색인의_형식이_같아도_wal로_열고_이전_형식도_다시_만든다() {
+fn an_index_of_the_same_format_is_opened_in_wal_and_an_older_format_is_rebuilt() {
     let bench = Bench::new("index-journal");
     bench.write("a.ts", "export function f() {}\n");
     let path = bench.dir.join("kept.sqlite");
@@ -4339,7 +4436,7 @@ fn 색인의_형식이_같아도_wal로_열고_이전_형식도_다시_만든다
 }
 
 #[test]
-fn 한_연결에서_색인하고_질의할_때는_메모리_db를_쓸_수_있다() {
+fn indexing_and_querying_on_one_connection_can_use_an_in_memory_db() {
     let bench = Bench::new("memory-db");
     bench.write("a.ts", "export function f() {}\nexport function g() { f(); }\nexport function h() { f(); }\n");
     let mut index = Index::open(&bench.repo, Path::new(":memory:")).unwrap();
@@ -4352,22 +4449,22 @@ fn ask(name: &str) -> Request {
     Request { name: Some(name.to_string()), file: None, limit: 100, cursor: None, source: true, snippets: true }
 }
 
-/// 질의가 그래프를 읽지 않고 "아직 준비 중"으로 거절했는지.
+/// Whether the query refused with "not ready yet" without reading the graph.
 fn refused_not_ready(answer: &serde_json::Value) -> bool {
     let shown = render(answer);
     let lines: Vec<&str> = shown.lines().skip(1).collect();
     answer["error"] == "not_ready" && lines == ["refreshing: all", "error not_ready: This worktree's graph is still being built. Ask again shortly."]
 }
 
-/// `fingerprint` 의 앞부분. 색인 파일마다 다른 값이다.
+/// The first part of `fingerprint`. The value differs per index file.
 fn instance(index: &Index) -> String {
     fingerprint(index.db()).unwrap().split_once('.').unwrap().0.to_string()
 }
 
-/// worktree 폴더를 옮기면 그 안의 색인은 옛 폴더의 그래프다. 옮긴 폴더에서 처음 맞추기 전에는 답하지 않는다.
-/// 처음 맞출 때는 알림이 없어도 모든 파일을 보므로, 옮기는 동안 고친 파일까지 처음부터 색인한 그래프와 같아진다.
+/// When a worktree folder is moved, the index inside it holds the old folder's graph. It does not answer until the first sync in the moved folder.
+/// The first sync looks at every file even without notifications, so it ends equal to the graph indexed from scratch, including files edited during the move.
 #[test]
-fn 폴더째_옮긴_worktree_의_색인은_처음_맞출_때_새로_색인한_그래프와_같아진다() {
+fn the_index_of_a_moved_worktree_folder_equals_a_fresh_index_after_the_first_sync() {
     let (seed, _) = seed_and_steps();
     let (flavor, mut dice) = (typescript("moved"), Dice(seed));
     let bench = Bench::new(flavor.name);
@@ -4381,27 +4478,27 @@ fn 폴더째_옮긴_worktree_의_색인은_처음_맞출_때_새로_색인한_�
 
     let moved = bench.dir.join("moved");
     fs::rename(&bench.repo, &moved).unwrap();
-    // 지켜보는 서버가 없는 동안 고친 파일이다. 알림이 오지 않는다.
+    // A file edited while no server is watching. No notification comes.
     write(&moved, "a/m0.ts", "export function alpha() { beta(); }\nexport function beta() {}\n");
     write(&moved, "c/m9.ts", "import { alpha } from '../a/m0';\nexport function arrived() { alpha(); }\n");
     let mut index = Index::open(&moved, &moved.join(".galpi/index.sqlite")).unwrap();
     let answer = find(index.db(), index.root(), &ask("alpha"), &Pending::default(), || {}).unwrap();
-    assert!(refused_not_ready(&answer), "옛 폴더의 그래프로 답하지 않는다: {answer}");
+    assert!(refused_not_ready(&answer), "it does not answer from the old folder's graph: {answer}");
 
     let report = index.sync(Scan::Paths(&[])).unwrap();
     assert!(report.changed, "{report:?}");
     settle(&mut index);
-    assert_ne!(instance(&index), before, "맞춘 뒤의 시점은 옮기기 전의 표식을 받지 않는다");
+    assert_ne!(instance(&index), before, "the snapshot after syncing does not accept a marker from before the move");
     let fresh = rebuilt_at(&moved, &bench.dir.join("fresh.sqlite"));
     assert_eq!(index.dump().unwrap(), fresh);
-    both_ways(&index, "옮긴 폴더");
+    both_ways(&index, "moved folder");
     let answer = find(index.db(), index.root(), &ask("arrived"), &Pending::default(), || {}).unwrap();
     assert!(answer.get("error").is_none() && answer["symbol"]["file"] == "c/m9.ts", "{answer}");
 }
 
-/// 처음 색인이 커밋되기 전의 빈 그래프로 "그런 정의는 없다"고 답하면 틀린 답이다. 아직 준비 중이라고 답한다.
+/// Answering "no such definition" from the empty graph before the first index is committed would be wrong. The answer is that it is not ready yet.
 #[test]
-fn 처음_색인이_끝나기_전에는_없다고_하지_않고_준비_중이라고_답한다() {
+fn before_the_first_index_finishes_it_answers_not_ready_instead_of_none() {
     let bench = Bench::new("first");
     bench.write("lib.ts", "export function target() {}\n");
     bench.write("app.ts", "import { target } from './lib';\nexport function main() { target(); }\n");
@@ -4409,18 +4506,18 @@ fn 처음_색인이_끝나기_전에는_없다고_하지_않고_준비_중이라
     let starting = Pending { all: true, ..Pending::default() };
     let answer = find(index.db(), index.root(), &ask("target"), &starting, || {}).unwrap();
     assert!(refused_not_ready(&answer), "{answer}");
-    // 처음 점검 중이 아니면 빈 그래프는 정말 비어 있는 것이다.
+    // Outside the first check, an empty graph really is empty.
     let idle = find(index.db(), index.root(), &ask("target"), &Pending::default(), || {}).unwrap();
     assert!(idle.get("error").is_none() && idle["similar"].is_array(), "{idle}");
-    // 처음 색인이 커밋되면 처음 점검이 끝나지 않았어도 답한다.
+    // Once the first index is committed, it answers even if the first check has not finished.
     index.sync(Scan::Everything).unwrap();
     let answer = find(index.db(), index.root(), &ask("target"), &starting, || {}).unwrap();
     assert!(answer.get("error").is_none() && answer["refreshing"]["scope"] == "all", "{answer}");
     assert_eq!(answer["total"]["confirmed_callers"], 1, "{answer}");
 }
 
-/// 겨눈 수정 하나를 디스크에 한다. 다른 파일이 부르는 정의 삭제, 반환 타입이나 첫 인자의 타입 변경, 다른 파일이 부르는 이름의 정의를 또 다른 파일에 더하기다.
-/// 고를 곳은 `index` 의 그래프에서 찾는다. 겨눌 곳이 없으면 None 이다.
+/// Applies one targeted edit on disk: deleting a definition other files call, changing a return type or the first argument's type, or adding a definition of a name other files call to yet another file.
+/// The places to pick are found in the graph of `index`. None if there is nothing to target.
 fn targeted_edit(dice: &mut Dice, flavor: &Flavor, index: &Index) -> Option<(&'static str, Vec<PathBuf>)> {
     let (db, root) = (index.db(), index.root());
     let mut across: Vec<_> = confirmed(db).unwrap().into_iter().filter(|edge| edge.0 != edge.4).collect();
@@ -4448,16 +4545,16 @@ fn targeted_edit(dice: &mut Dice, flavor: &Flavor, index: &Index) -> Option<(&'s
                     .ok()?,
             };
             let kept = |text: &str| Some(text.lines().enumerate().filter(|(at, _)| !(span.0..=span.1).contains(&(at + 1))).map(|(_, line)| format!("{line}\n")).collect());
-            Some(("다른 파일이 부르는 정의 삭제", vec![edit(&file, &kept)?]))
+            Some(("definition other files call deleted", vec![edit(&file, &kept)?]))
         }
         1 => {
-            // Go 의 타입 정의도 자기 이름을 돌려준다고 적힌다(변환). 그 줄에는 고칠 반환 타입이 없어 고르지 않는다.
+            // Go type definitions are also written as returning their own name (conversion). Such a line has no return type to edit, so it is not picked.
             let returning = rows("SELECT f.path, s.line, s.returns FROM symbol s JOIN file f ON f.id = s.file WHERE s.returns IS NOT NULL AND s.kind NOT IN ('type', 'interface') ORDER BY 1, 2, 3");
             if returning.is_empty() || dice.roll(2) == 0 {
                 let typed = rows("SELECT path, 0, '' FROM file ORDER BY 1");
                 let (from, to) = (flavor.retyped.0, *dice.pick(&flavor.retyped.1));
                 let path = typed.iter().find_map(|(file, ..)| edit(file, &|text| text.contains(from).then(|| text.replacen(from, to, 1))))?;
-                return Some(("첫 인자의 타입 변경", vec![path]));
+                return Some(("first argument type changed", vec![path]));
             }
             let (file, line, returns) = dice.pick(&returning).clone();
             let (from, to) = (format!("{}{returns}", flavor.returns), format!("{}{}", flavor.returns, dice.pick(&RETURNED)));
@@ -4467,7 +4564,7 @@ fn targeted_edit(dice: &mut Dice, flavor: &Flavor, index: &Index) -> Option<(&'s
                 *at = at.replacen(&from, &to, 1);
                 Some(lines.join("\n") + "\n")
             };
-            Some(("반환 타입 변경", vec![edit(&file, &retyped)?]))
+            Some(("return type changed", vec![edit(&file, &retyped)?]))
         }
         2 if !across.is_empty() => {
             let (.., file, name, _) = dice.pick(&across).clone();
@@ -4476,49 +4573,49 @@ fn targeted_edit(dice: &mut Dice, flavor: &Flavor, index: &Index) -> Option<(&'s
                 return None;
             }
             let added = |text: &str| Some(format!("{text}{}", (flavor.define)(&name)));
-            Some(("다른 파일이 부르는 이름의 정의를 또 다른 파일에 더함", vec![edit(dice.pick(&others), &added)?]))
+            Some(("definition of a name other files call added to yet another file", vec![edit(dice.pick(&others), &added)?]))
         }
         _ => None,
     }
 }
 
-/// 두 그래프가 같은지 보고, 다르면 다른 줄을 보이며 실패한다. 끊긴 연결도 실패다.
+/// Checks that two graphs are equal and fails showing the differing lines if not. A broken link is a failure too.
 fn assert_same(got: &[String], want: &[String], what: &str) {
     if got != want {
         let only = |a: &[String], b: &[String]| a.iter().filter(|line| !b.contains(line)).cloned().collect::<Vec<_>>().join("\n  ");
-        panic!("{what}: 그래프가 다름\n갱신한 쪽에만:\n  {}\n다시 색인한 쪽에만:\n  {}", only(got, want), only(want, got));
+        panic!("{what}: graphs differ\nonly in the refreshed one:\n  {}\nonly in the re-indexed one:\n  {}", only(got, want), only(want, got));
     }
-    assert!(!got.iter().any(|line| line.contains("!끊김")), "{what}: 끊긴 연결");
+    assert!(!got.iter().any(|line| line.contains("!broken")), "{what}: broken link");
 }
 
-/// 반영한 직후(다시 가리기 전)에 부른다. 그 worktree 를 처음부터 색인한 그래프 `want` 와 같은지 본다.
-/// `touched` 면 질의의 답 셋(가리기 전, 가린 뒤, 그 자리에서 가린 답)이 같은지도 본다. 색인도 디스크도 그대로인 쪽은 앞 걸음에서 본 답과 같다.
+/// Called right after applying (before judging again). Checks that it equals `want`, the graph of that worktree indexed from scratch.
+/// With `touched`, also checks that the three query answers (before judging, after judging, judged on the spot) are equal. A side whose index and disk did not change equals the answer seen in the previous step.
 fn agree(index: &mut Index, want: &[String], what: &str, touched: bool) {
     let unsettled = touched.then(|| answers(index));
     settle(index);
     if let Some(unsettled) = unsettled {
-        assert_eq!(unsettled, both_ways(index, what), "{what}: 다시 가리기 전의 답이 가린 뒤의 답과 다름");
+        assert_eq!(unsettled, both_ways(index, what), "{what}: answers before judging again differ from answers after");
     }
     assert_same(&index.dump().unwrap(), want, what);
 }
 
-/// B 의 색인 파일을 지우고 `default_db` 로 다시 놓는다. 놓인 것은 A 의 색인이고, 맞추기 전에는 그것으로 답하지 않는다.
+/// Deletes B's index file and places it again with `default_db`. What is placed is A's index, and it does not answer from it before syncing.
 fn reseed(b: &Path, a: &Path) -> Index {
     remove_index(&b.join(".galpi/index.sqlite"));
     let placed = default_db(b).unwrap();
-    assert_eq!(meta_of(&placed, "root"), a.to_str().unwrap(), "처음부터 색인하는 쪽으로 빠지지 않고 A 의 색인을 놓았다");
+    assert_eq!(meta_of(&placed, "root"), a.to_str().unwrap(), "A's index was placed instead of falling back to indexing from scratch");
     let index = Index::open(b, &placed).unwrap();
     let theirs = format!("{}.", meta_of(&a.join(".galpi/index.sqlite"), "instance"));
     for name in ["keep", "alpha"] {
         let answer = find(index.db(), index.root(), &ask(name), &Pending::default(), || {}).unwrap();
-        assert!(refused_not_ready(&answer), "옮겨 온 그래프로 답하지 않는다: {answer}");
-        assert!(!answer["revision"]["index"].as_str().unwrap().starts_with(&theirs), "거절에 실린 시점도 A 의 것이 아니다: {answer}");
+        assert!(refused_not_ready(&answer), "it does not answer from the copied graph: {answer}");
+        assert!(!answer["revision"]["index"].as_str().unwrap().starts_with(&theirs), "the snapshot in the refusal is not A's either: {answer}");
     }
     index
 }
 
-/// 옮겨 온 색인(A 의 그래프)의 확정 연결 가운데, 부르는 파일은 A 와 B 에서 바이트까지 같은데 부르는 정의가 B 를 처음부터 색인한 그래프에 없는 것의 수.
-/// `design.md` 4절이 말하는 죽은 연결이 남을 자리다. 옮겨 온 뒤의 첫 `sync` 가 그 연결을 모두 지워야 한다.
+/// The number of confirmed links in the copied index (A's graph) whose calling file is byte-identical in A and B but whose called definition is not in the graph of B indexed from scratch.
+/// This is where dead links would remain. The first `sync` after copying must remove them all.
 fn dead_links(copied: &Index, a: &Path, b: &Path, fresh: &Path) -> usize {
     let mut index = Index::open(b, fresh).unwrap();
     index.sync(Scan::Everything).unwrap();
@@ -4537,34 +4634,34 @@ fn dead_links(copied: &Index, a: &Path, b: &Path, fresh: &Path) -> usize {
 }
 
 #[test]
-fn 새_worktree_는_다른_worktree_의_색인에서_시작해도_처음부터_색인한_그래프와_같다() {
+fn a_new_worktree_starting_from_another_worktrees_index_equals_the_graph_indexed_from_scratch() {
     seeded_like_fresh(typescript("seeded"));
 }
 
 #[test]
-fn 파이썬_worktree_도_다른_worktree_의_색인에서_시작해도_처음부터_색인한_그래프와_같다() {
+fn a_python_worktree_starting_from_another_worktrees_index_equals_the_graph_indexed_from_scratch() {
     seeded_like_fresh(python("seeded-py"));
 }
 
 #[test]
-fn go_worktree_도_다른_worktree_의_색인에서_시작해도_처음부터_색인한_그래프와_같다() {
+fn a_go_worktree_starting_from_another_worktrees_index_equals_the_graph_indexed_from_scratch() {
     seeded_like_fresh(go("seeded-go"));
 }
 
 #[test]
-fn java_worktree_도_다른_worktree_의_색인에서_시작해도_처음부터_색인한_그래프와_같다() {
+fn a_java_worktree_starting_from_another_worktrees_index_equals_the_graph_indexed_from_scratch() {
     seeded_like_fresh(java("seeded-java"));
 }
 
-/// `design.md` 4절의 대조 시험. 한 저장소의 worktree 둘(A, B)을 고치고, B 의 브랜치를 바꾸고, B 의 색인을 A 의 것에서 다시 옮겨 온다.
-/// 걸음마다 두 색인 모두 그 worktree 를 처음부터 색인한 그래프와 같다.
+/// The comparison test for copied indexes. Edits two worktrees (A, B) of one repository, switches B's branch, and copies B's index again from A's.
+/// At every step both indexes equal the graph of their worktree indexed from scratch.
 fn seeded_like_fresh(flavor: Flavor) {
     let (seed, steps) = seed_and_steps();
     let mut dice = Dice(seed);
     let bench = Bench::new(flavor.name);
     let pair = bench.dir.join("pair");
     plant(&mut dice, &flavor, &pair.join("main"));
-    // 아무렇게나 고치는 수정은 a, b, c 폴더만 건드린다. 이 파일이 있어 A 의 색인이 비지 않는다. 빈 색인은 옮기지 않는다.
+    // Random edits touch only folders a, b and c. This file keeps A's index from being empty. An empty index is not copied.
     write(&pair.join("main"), &format!("keep.{}", flavor.ext), &format!("{}{}", flavor.head, (flavor.define)("keep")));
     let roots = worktrees(&pair, &[], &["other"]);
     let dbs: Vec<PathBuf> = roots.iter().map(|root| root.join(".galpi/index.sqlite")).collect();
@@ -4572,10 +4669,10 @@ fn seeded_like_fresh(flavor: Flavor) {
     let mut a = indexed(&roots[0]);
     let mut b = reseed(&roots[1], &roots[0]);
     assert!(b.sync(Scan::Everything).unwrap().changed);
-    // 그 worktree 를 처음부터 색인한 그래프. 파일이 달라진 걸음에서만 다시 만든다. 파일이 그대로면 처음부터 색인한 그래프도 그대로다.
+    // The graph of that worktree indexed from scratch. Rebuilt only at steps where files changed. If the files are the same, so is the graph indexed from scratch.
     let mut wants = [rebuilt_at(&roots[0], &fresh[0]), rebuilt_at(&roots[1], &fresh[1])];
-    agree(&mut a, &wants[0], "처음 색인한 A", true);
-    agree(&mut b, &wants[1], "처음 옮겨 온 B", true);
+    agree(&mut a, &wants[0], "A indexed first", true);
+    agree(&mut b, &wants[1], "B copied first", true);
     let (mut hazards, mut reseeds, mut overlapped) = (0, 0, 0);
     let mut aimed: std::collections::BTreeMap<&str, usize> = Default::default();
     let done = AtomicBool::new(false);
@@ -4615,15 +4712,15 @@ fn seeded_like_fresh(flavor: Flavor) {
                     _ => git(&roots[1], &["checkout", "-q", "-f", "other"]),
                 };
                 b.sync(Scan::Everything).unwrap();
-                "B 브랜치 전환".to_string()
+                "B switched branch".to_string()
             }
             _ if dice.roll(2) == 0 => {
                 (once, reseeds) = (false, reseeds + 1);
                 drop(b);
                 b = reseed(&roots[1], &roots[0]);
                 hazards += dead_links(&b, &roots[0], &roots[1], &fresh[1]);
-                assert!(b.sync(Scan::Everything).unwrap().changed, "옮겨 온 뒤의 첫 sync 는 그래프 시점을 올린다");
-                "B 다시 옮겨 옴".to_string()
+                assert!(b.sync(Scan::Everything).unwrap().changed, "the first sync after copying advances the graph snapshot");
+                "B copied again".to_string()
             }
             _ => {
                 (once, reseeds, overlapped, touched) = (false, reseeds + 1, overlapped + 1, [true, true]);
@@ -4674,15 +4771,15 @@ fn seeded_like_fresh(flavor: Flavor) {
                     assert!(!answers.is_empty());
                     for answer in answers {
                         assert_eq!(answer["worktree"], roots[side].to_str().unwrap());
-                        // B 는 맞추기 전에는 거절하고, 답했으면 맞춘 뒤의 시점이다. 옮겨 온 A 의 그래프로 답한 것이면 옮긴 것의 instance 를 단다.
+                        // B refuses before syncing, and once it answers, the snapshot is after the sync. If it answered from the copied graph of A, it carries the copy's instance.
                         let ready = answer.get("error").is_none() && answer["revision"]["index"].as_str().unwrap().starts_with(&format!("{}.", mine[side]));
                         assert!(ready || (side == 1 && refused_not_ready(answer)), "{}: {answer}", ["A", "B"][side]);
                     }
                 }
-                "B 다시 옮겨 옴, 그동안 A 를 고치고 두 worktree 에 물음".to_string()
+                "B copied again while A was edited and both worktrees were queried".to_string()
             }
         };
-        let what = format!("씨앗 {seed} 걸음 {step} {what}");
+        let what = format!("seed {seed} step {step} {what}");
         for side in (0..2).filter(|&side| touched[side]) {
             wants[side] = rebuilt_at(&roots[side], &fresh[side]);
         }
@@ -4690,28 +4787,28 @@ fn seeded_like_fresh(flavor: Flavor) {
         agree(&mut b, &wants[1], &format!("{what}: B"), touched[1]);
         if once {
             for (index, (print, dump)) in [&a, &b].into_iter().zip(&before) {
-                assert_eq!(fingerprint(index.db()).unwrap() != *print, index.dump().unwrap() != *dump, "{what}: 지문과 그래프가 따로 바뀜");
+                assert_eq!(fingerprint(index.db()).unwrap() != *print, index.dump().unwrap() != *dump, "{what}: fingerprint and graph changed separately");
             }
         }
     }
-    eprintln!("씨앗 {seed}: 다시 옮겨 온 걸음 {reseeds}(그동안 A 를 고친 걸음 {overlapped}), 죽은 연결이 남을 자리 {hazards}, 겨눈 수정 {aimed:?}");
-    // 죽은 연결이 남을 자리를 한 번도 만나지 않았으면 시험이 그 경우를 보지 못한 것이다. 정해 둔 씨앗에서만 본다.
-    assert!(few_links(&flavor) || std::env::var("SYNC_SEED").is_ok() || steps < 100 || hazards > 0, "옮겨 온 색인에서 죽은 연결이 남을 자리를 만나지 못함");
-    assert!(few_links(&flavor) || std::env::var("SYNC_SEED").is_ok() || steps < 100 || aimed.len() == 4, "겨눈 수정 가운데 한 번도 하지 못한 것이 있음: {aimed:?}");
+    eprintln!("seed {seed}: copy-again steps {reseeds} (steps editing A meanwhile {overlapped}), places where dead links would remain {hazards}, targeted edits {aimed:?}");
+    // If the place where dead links would remain was never met, the test did not see that case. Checked only for the set seeds.
+    assert!(std::env::var("SYNC_SEED").is_ok() || steps < 100 || hazards > 0, "never met a place where dead links would remain in a copied index");
+    assert!(std::env::var("SYNC_SEED").is_ok() || steps < 100 || aimed.len() == 4, "some targeted edit was never made: {aimed:?}");
     if flavor.by_package {
-        linked_by_package(&a, &format!("씨앗 {seed} A"));
-        linked_by_package(&b, &format!("씨앗 {seed} B"));
+        linked_by_package(&a, &format!("seed {seed} A"));
+        linked_by_package(&b, &format!("seed {seed} B"));
     }
 }
 
-/// 그래프 전체의 지문. 시점마다 줄을 다 들고 있지 않으려고 줄 목록을 해시로 줄인다.
+/// A fingerprint of the whole graph. The line list is reduced to a hash so every snapshot need not keep all lines.
 fn graph_hash(index: &Index) -> u64 {
     let mut hasher = DefaultHasher::new();
     index.dump().unwrap().hash(&mut hasher);
     hasher.finish()
 }
 
-/// 놓일 때 멈춤 표시를 켠다. 단언이 실패해 풀려도 함께 도는 스레드가 끝나게 한다.
+/// Turns on the stop flag when dropped. Even when an assertion fails and unwinds, threads running alongside end.
 struct Stop<'a>(&'a AtomicBool);
 
 impl Drop for Stop<'_> {
@@ -4720,19 +4817,19 @@ impl Drop for Stop<'_> {
     }
 }
 
-/// 다른 worktree 의 색인을 옮기는 길(`snapshot` 뒤 `adopt`)은, 그 색인이 쉬지 않고 고쳐지고 가려지고 체크포인트되는 동안에도
-/// 온전한 파일을 만들고, 그 파일의 그래프는 그 색인이 커밋한 시점 가운데 하나와 같다.
+/// Copying another worktree's index (`adopt` after `snapshot`) makes a whole file even while that index is constantly edited, judged and checkpointed,
+/// and that file's graph equals one of the snapshots that index committed.
 #[test]
-fn 쓰는_중인_색인을_옮겨도_옮긴_것은_그_색인이_커밋한_한_시점이다() {
+fn copying_an_index_being_written_yields_one_snapshot_that_index_committed() {
     let (seed, _) = seed_and_steps();
     let (flavor, mut dice) = (typescript("snapshot"), Dice(seed));
     let bench = Bench::new(flavor.name);
     plant(&mut dice, &flavor, &bench.repo);
-    // 아무렇게나 고치는 수정은 a, b, c 폴더만 건드린다. 이 파일이 있어 색인이 비지 않는다. 빈 색인은 옮기지 않는다.
+    // Random edits touch only folders a, b and c. This file keeps the index from being empty. An empty index is not copied.
     bench.write("keep.ts", "export function keep() {}\n");
     let mut index = bench.open();
     let donor = bench.dir.join("kept.sqlite");
-    // 커밋마다 자동 체크포인트가 쓰기 기록을 본 파일에 옮겨 적는다. 옮기는 일과 겹치게 하려는 것이다.
+    // On every commit an automatic checkpoint copies the write-ahead log into the main file, so that it overlaps the copying.
     index.db().execute_batch("PRAGMA wal_autocheckpoint = 1;").unwrap();
     let committed = Mutex::new(HashSet::from([graph_hash(&index)]));
     let done = AtomicBool::new(false);
@@ -4749,7 +4846,7 @@ fn 쓰는_중인_색인을_옮겨도_옮긴_것은_그_색인이_커밋한_한_�
                 committed.lock().unwrap().insert(graph_hash(&index));
             }
         });
-        // 쓰기 잠금 없이 체크포인트를 하는 다른 연결. 옮기는 동안 본 파일에 페이지를 옮겨 적을 수 있다.
+        // Another connection that checkpoints without the write lock. It can copy pages into the main file during the copy.
         scope.spawn(|| {
             let db = Connection::open(&donor).unwrap();
             while !done.load(Ordering::Relaxed) {
@@ -4761,21 +4858,21 @@ fn 쓰는_중인_색인을_옮겨도_옮긴_것은_그_색인이_커밋한_한_�
             let adopted = adopt(snapshot(&donor, &bench.repo, &bench.dir.join("staged.sqlite")).unwrap()).unwrap();
             let copy = bench.dir.join(format!("copy-{n}.sqlite"));
             place(adopted, &copy).unwrap();
-            assert!(!bench.dir.join("staged.sqlite").exists(), "놓은 뒤에는 임시 이름이 남지 않는다");
+            assert!(!bench.dir.join("staged.sqlite").exists(), "no temporary name is left after placing");
             let checked: String = reader(&copy).unwrap().query_row("PRAGMA integrity_check", [], |row| row.get(0)).unwrap();
-            assert_eq!(checked, "ok", "옮긴 것 {n}");
+            assert_eq!(checked, "ok", "copy {n}");
         }
         drop(stop);
     });
     let committed = committed.into_inner().unwrap();
     for n in 0..copies {
         let copy = Index::open(&bench.repo, &bench.dir.join(format!("copy-{n}.sqlite"))).unwrap();
-        assert!(committed.contains(&graph_hash(&copy)), "옮긴 것 {n} 이 그 색인이 커밋한 어느 시점과도 다름 (커밋한 시점 {} 개)", committed.len());
+        assert!(committed.contains(&graph_hash(&copy)), "copy {n} differs from every snapshot that index committed ({} snapshots committed)", committed.len());
     }
 }
 
 #[test]
-fn 시점을_확인한_뒤에_끝난_갱신은_그_읽기에_보이지_않는다() {
+fn an_update_finished_after_the_snapshot_check_is_not_visible_to_that_read() {
     let bench = Bench::new("between");
     let lib = bench.write("lib.ts", "export function target() {\n  return 1;\n}\n");
     let calls: String = (0..6).map(|n| format!("export function use{n}() {{ return target(); }}\n")).collect();
@@ -4798,36 +4895,36 @@ fn 시점을_확인한_뒤에_끝난_갱신은_그_읽기에_보이지_않는다
     let first = find(&db, &root, &ask(5, None), &idle, || {}).unwrap();
     assert_eq!((callers(&whole).len(), callers(&first).len()), (6, 2));
 
-    // 둘째 페이지가 시점을 확인한 직후에, 호출하는 곳을 모두 없애는 갱신을 끼워 넣는다.
+    // Right after the second page checks the snapshot, slip in an update that removes every call site.
     let second = find(&db, &root, &ask(100, Some(&first["cursor"])), &idle, || {
         fs::write(&app, "export const nothing = 1;\n").unwrap();
         assert!(index.sync(Scan::Paths(std::slice::from_ref(&app))).unwrap().changed);
     })
     .unwrap();
     assert_eq!(second["revision"], first["revision"]);
-    assert_eq!([callers(&first), callers(&second)].concat(), callers(&whole), "둘째 페이지는 확인한 시점의 내용이다");
+    assert_eq!([callers(&first), callers(&second)].concat(), callers(&whole), "the second page is the content of the checked snapshot");
 
-    // 그 읽기가 끝난 뒤에는 새 시점이다. 옛 표식은 거절된다.
+    // After that read ends, it is a new snapshot. The old marker is refused.
     let after = find(&db, &root, &ask(100, None), &idle, || {}).unwrap();
     assert_ne!(after["revision"], first["revision"]);
     assert_eq!(callers(&after).len(), 0);
     let refused = find(&db, &root, &ask(100, Some(&first["cursor"])), &idle, || {}).unwrap();
     assert_eq!(refused["error"], "revision_changed");
     assert!(refused.get("callers").is_none());
-    assert_eq!(render(&refused).lines().count(), 2, "거절은 시점 줄과 거절 줄뿐이다");
-    // 무엇을 냈는지가 빠진 옛 꼴의 표식은 이 서버가 준 것이 아니다.
+    assert_eq!(render(&refused).lines().count(), 2, "a refusal is only the snapshot line and the refusal line");
+    // An old-style marker lacking what it produced was not issued by this server.
     let old = json!(format!("5.{}.{}", after["revision"]["commit"].as_str().unwrap(), after["revision"]["index"].as_str().unwrap()));
     assert_eq!(find(&db, &root, &ask(100, Some(&old)), &idle, || {}).unwrap()["error"], "bad_cursor");
 
-    // 색인한 뒤에 바뀐 파일의 내용을 지금 시점의 소스처럼 보여 주지 않는다.
+    // File content that changed after indexing is not shown as the current snapshot's source.
     fs::write(&lib, "export function target() {\n  return 2;\n}\n").unwrap();
     let stale = find(&db, &root, &ask(100, None), &idle, || {}).unwrap();
     assert!(stale["source"][0].get("text").is_none() && stale["source"][0].get("unavailable").is_some(), "{stale}");
     let shown = render(&stale);
     assert_eq!(shown.lines().skip(1).collect::<Vec<_>>(), ["lib.ts:1-3 function target", "1-3 unavailable: the file changed after it was indexed", "callers: 0 confirmed, 0 unconfirmed"]);
-    assert!(shown.ends_with("unconfirmed\n"), "줄마다 줄바꿈으로 끝나고 빈 줄은 없다: {shown:?}");
+    assert!(shown.ends_with("unconfirmed\n"), "every line ends with a newline and there are no blank lines: {shown:?}");
 
-    // 갱신이 끝나지 않은 범위를 밝힌다.
+    // The range where the update has not finished is stated.
     let refreshing = |pending: &Pending| {
         let answer = find(&db, &root, &ask(100, None), pending, || {}).unwrap();
         (answer["refreshing"].clone(), render(&answer).lines().nth(1).unwrap().to_string())
@@ -4841,12 +4938,12 @@ fn 시점을_확인한_뒤에_끝난_갱신은_그_읽기에_보이지_않는다
 }
 
 #[test]
-fn 같은_이름이_몇_파일에_있으면_파일마다_답하고_많은_파일에_있으면_고르게_한다() {
+fn a_name_in_a_few_files_is_answered_per_file_and_in_many_files_asks_to_pick() {
     let bench = Bench::new("matches");
     bench.write("a.ts", "export function run() {}\n");
     bench.write("b.ts", "export function run() {}\nexport class Job { run() { return run(); } }\n");
     bench.write("c.ts", "import { run } from './a';\nimport { Job } from './b';\nexport const go = (job: Job, loose: any) => { run(); job.run(); loose.run(); };\n");
-    // hop 은 네 파일에, skip 은 다섯 파일에 있다.
+    // hop is in four files and skip in five.
     for n in 1..=5 {
         bench.write(&format!("many/{n}.ts"), if n < 5 { "export function hop() {}\nexport function skip() {}\n" } else { "export function skip() {}\n" });
     }
@@ -4861,10 +4958,10 @@ fn 같은_이름이_몇_파일에_있으면_파일마다_답하고_많은_파일
         callers.map(|caller| format!("{}:{} {}", caller["file"].as_str().unwrap(), caller["line"], caller["certainty"].as_str().unwrap())).collect()
     };
 
-    // 두 파일에 있으면 파일마다 한 갈래다. 갈래는 제 정의로 확정된 곳만 싣는다. 미확정(loose.run())은 어느 갈래에도 싣지 않고 수만 갈래마다 적는다.
+    // In two files there is one branch per file. A branch lists only sites confirmed to its own definition. Unconfirmed ones (loose.run()) are listed in no branch, and only their count is written per branch.
     let call = "3 go | export const go = (job: Job, loose: any) => { run(); job.run(); loose.run(); };";
     let several = render(&ask(None));
-    // 표식의 글자는 정해진 것이 아니다. 표식 앞까지만 견준다.
+    // A marker's text is not fixed. Only the part before the marker is compared.
     assert_eq!(
         several.lines().skip(1).map(|line| line.split_once(" cursor ").map_or(line, |(before, _)| before)).collect::<Vec<_>>(),
         [
@@ -4887,13 +4984,13 @@ fn 같은_이름이_몇_파일에_있으면_파일마다_답하고_많은_파일
             "more: 1 omitted; file b.ts",
         ]
     );
-    // 갈래의 표식을 그 파일과 함께 보내면 갈래가 싣지 않은 것이 이어진다. 파일 없이 보내면 그 표식은 쓸 수 없다.
+    // Sending a branch's marker with its file continues what the branch did not list. Sent without the file, that marker cannot be used.
     let cursor = several.lines().find_map(|line| line.strip_prefix("more: 1 omitted; file a.ts cursor ")).unwrap();
     assert_eq!(places(&query("run", Some("a.ts"), Some(cursor))), ["c.ts:3 unconfirmed"]);
     let refused = query("run", None, Some(cursor));
     assert_eq!(refused["error"], "bad_cursor", "{refused}");
 
-    // 네 파일까지는 파일마다 답하고, 그보다 많으면 정의 목록만 주고 고르게 한다.
+    // Up to four files it answers per file; beyond that it gives only the list of definitions to pick from.
     let four = render(&query("hop", None, None));
     assert_eq!(four.lines().nth(1), Some("\"hop\" is defined in 4 files"));
     assert_eq!(four.lines().filter(|line| line.starts_with("callers: ")).count(), 4, "{four}");
@@ -4902,12 +4999,12 @@ fn 같은_이름이_몇_파일에_있으면_파일마다_답하고_많은_파일
         ["\"skip\" is defined in 5 files; pass `file` to choose one", "many/1.ts:2-2 function", "many/2.ts:2-2 function", "many/3.ts:2-2 function", "many/4.ts:2-2 function", "many/5.ts:1-1 function"]
     );
 
-    // a.ts 의 run: 가져와서 이름만으로 부른 곳은 확정이고, 타입을 모르는 대상을 거쳐 부른 곳(loose.run())은 어느 run 인지 모르니 미확정이다.
-    // 타입을 적은 대상을 거쳐 부른 곳(job.run())은 Job 의 run 으로 정해졌으므로 여기 나오지 않는다.
+    // run in a.ts: a site imported and called bare is confirmed, and a site called through a receiver of unknown type (loose.run()) is unconfirmed because which run is unknown.
+    // A site called through a receiver with a declared type (job.run()) resolved to Job's run, so it does not appear here.
     let a = ask(Some("a.ts"));
     assert_eq!(places(&a), ["c.ts:3 confirmed", "c.ts:3 unconfirmed"]);
     assert_eq!(a["unconfirmed_candidates"]["count"], 3);
-    // 글로는 미확정을 확정 뒤에 따로 묶고, 그 앞에 이름이 같은 정의를 후보로 적는다.
+    // In text, unconfirmed sites are grouped after confirmed ones, with same-named definitions listed as candidates before them.
     assert_eq!(
         render(&a).lines().skip(3).collect::<Vec<_>>(),
         [
@@ -4922,12 +5019,12 @@ fn 같은_이름이_몇_파일에_있으면_파일마다_답하고_많은_파일
             &format!("  {call}"),
         ]
     );
-    // b.ts 의 run 은 함수와 메서드 둘이다. 같은 파일 안에서 이름만으로 부른 곳은 함수로, job.run() 은 메서드로 확정된다.
+    // run in b.ts is two things, a function and a method. A bare call in the same file confirms to the function, and job.run() to the method.
     let b = ask(Some("b.ts"));
     assert_eq!(places(&b), ["b.ts:2 confirmed", "c.ts:3 confirmed", "c.ts:3 unconfirmed"]);
     assert_eq!(b["symbol"]["definitions"].as_array().unwrap().len(), 2);
 
-    // 그 파일에 없으면 이름이 비슷한 정의를 어느 파일의 것이든 준다.
+    // If it is not in that file, definitions with similar names are given from any file.
     let nowhere = ask(Some("nowhere.ts"));
     assert!(nowhere.get("symbol").is_none() && nowhere.get("matches").is_none(), "{nowhere}");
     assert_eq!(nowhere["total"]["similar"], 3);
@@ -4935,16 +5032,16 @@ fn 같은_이름이_몇_파일에_있으면_파일마다_답하고_많은_파일
 }
 
 #[test]
-fn 색인한_뒤에_바뀐_파일의_줄은_호출하는_곳에_싣지_않는다() {
+fn lines_of_files_changed_after_indexing_are_not_listed_in_call_sites() {
     let bench = Bench::new("snippets");
     bench.write("lib.ts", "export function target() {\n  return 1;\n}\n");
     bench.write("kept.ts", "import { target } from './lib';\nexport function kept() {\n    return target();  \n}\n");
-    // 길이를 글자로 세는지 보려고 한 글자가 여러 바이트인 글을 넣는다.
+    // Text whose characters take several bytes is included to check that length is counted in characters.
     let long = format!("export function long() {{ return [target(), \"{}\"]; }}", "가".repeat(200));
     bench.write("long.ts", &format!("import {{ target }} from './lib';\n{long}\n"));
     let edited = bench.write("edited.ts", "import { target } from './lib';\nexport function edited() { return target(); }\n");
     let index = bench.open();
-    // 색인에 반영하지 않고 디스크의 파일만 고친다. 호출이 한 줄 밀렸다.
+    // Edit only the file on disk without applying it to the index. A call shifted down one line.
     fs::write(&edited, "// moved\nimport { target } from './lib';\nexport function edited() { return target(); }\n").unwrap();
     let ask = |snippets: bool| {
         let request = Request { name: Some("target".to_string()), file: None, limit: 100, cursor: None, source: false, snippets };
@@ -4964,16 +5061,16 @@ fn 색인한_뒤에_바뀐_파일의_줄은_호출하는_곳에_싣지_않는다
         ["callers: 3 confirmed, 0 unconfirmed", "edited.ts (changed since indexed)", "  2 edited", "kept.ts", "  3 kept | return target();", "long.ts", &format!("  2 long | {cut}")]
     );
 
-    // 줄의 소스를 빼면 호출한 파일을 읽지 않는다. 바뀌었는지도 말하지 않는다.
+    // Without line source, the calling file is not read. Whether it changed is not stated either.
     let bare = ask(false);
     assert!(bare.get("changed").is_none(), "{bare}");
     assert_eq!(texts(&bare), [("edited.ts:2".to_string(), None), ("kept.ts:3".to_string(), None), ("long.ts:2".to_string(), None)]);
 }
 
 #[test]
-fn 긴_소스_줄은_글자_수로_자르고_잘라_낸_글자_수를_적는다() {
+fn long_source_lines_are_cut_by_character_count_and_the_cut_count_is_written() {
     let bench = Bench::new("wide");
-    // 줄의 틀(들여쓰기, 이름, 따옴표)이 15자다. 길이를 글자로 세는지 보려고 한 줄은 한 글자가 여러 바이트인 글로 채운다.
+    // A line's frame (indentation, name, quotes) is 15 characters. One line is filled with text whose characters take several bytes, to check that length is counted in characters.
     let line = |name: char, width: usize, fill: &str| format!("  const {name} = \"{}\";", fill.repeat(width - 15));
     let lines = [line('a', 400, "x"), line('b', 401, "x"), line('c', 1000, "x"), line('d', 515, "가")];
     bench.write("a.ts", &format!("export function wide() {{\n{}\n}}\n", lines.join("\n")));
@@ -4983,18 +5080,18 @@ fn 긴_소스_줄은_글자_수로_자르고_잘라_낸_글자_수를_적는다(
         let request = Request { name: Some("wide".to_string()), file: file.map(str::to_string), limit, cursor: cursor.map(str::to_string), source: true, snippets: true };
         render(&find(index.db(), index.root(), &request, &Pending::default(), || {}).unwrap())
     };
-    // 답에 실린 a.ts 의 2~5줄.
+    // Lines 2 to 5 of a.ts carried in the answer.
     let shown = |answer: &str| -> Vec<String> { answer.lines().filter(|line| ('2'..='5').any(|number| line.starts_with(&format!("{number}| ")))).map(str::to_string).collect() };
-    // 400자인 줄은 그대로고, 넘는 줄은 앞 400자 뒤에 잘라 낸 글자 수가 온다. 들여쓰기는 남는다.
+    // A line of 400 characters stays as is; a longer line gets the cut count after its first 400 characters. Indentation stays.
     let kept = |line: &str, left: usize| format!("{}…[+{left} chars]", line.chars().take(400).collect::<String>());
     let expected = [format!("2| {}", lines[0]), format!("3| {}", kept(&lines[1], 1)), format!("4| {}", kept(&lines[2], 600)), format!("5| {}", kept(&lines[3], 115))];
 
-    // 한 파일의 답, 파일마다 나눠 답한 갈래, 이어받은 페이지가 같은 줄을 같게 자른다.
+    // A one-file answer, a per-file branch and a continued page cut the same line the same way.
     assert_eq!(shown(&query(Some("a.ts"), 100, None)), expected);
     let several = query(None, 100, None);
     assert_eq!(several.lines().nth(1), Some("\"wide\" is defined in 2 files"));
     assert_eq!(shown(&several), expected);
-    // 첫 페이지가 정의의 첫 줄에서 멈추면 긴 줄은 모두 이어받은 페이지에 온다.
+    // If the first page stops at the definition's first line, all long lines come in the continued page.
     let first = query(Some("a.ts"), 1, None);
     assert!(shown(&first).is_empty(), "{first}");
     let cursor = first.lines().last().and_then(|line| line.split_once(" cursor ")).unwrap().1;
@@ -5002,7 +5099,7 @@ fn 긴_소스_줄은_글자_수로_자르고_잘라_낸_글자_수를_적는다(
 }
 
 #[test]
-fn 주인을_붙여_물으면_같은_파일의_이름이_같은_정의_가운데_그_주인의_것만_답한다() {
+fn asking_with_an_owner_answers_only_that_owners_definition_among_same_named_ones_in_a_file() {
     let bench = Bench::new("owner");
     bench.write("lib.ts", "export class A {\n  run() {}\n}\nexport class B {\n  run() {}\n}\n");
     bench.write("app.ts", "import { A, B } from './lib';\nexport function go(a: A, b: B, loose: any) {\n  a.run();\n  b.run();\n  loose.run();\n}\n");
@@ -5015,17 +5112,17 @@ fn 주인을_붙여_물으면_같은_파일의_이름이_같은_정의_가운데
         let callers = answer["callers"].as_array().unwrap().iter();
         callers.map(|caller| format!("{}:{} {}", caller["file"].as_str().unwrap(), caller["line"], caller["certainty"].as_str().unwrap())).collect()
     };
-    // 가려 둔 것을 읽을 때와 그 자리에서 가릴 때의 답이 같아야 한다. 가려 둔 것은 정의가 있는 파일까지만 적혀 있어 주인을 나누지 못한다.
+    // Answers reading what was judged ahead and answers judged on the spot must be equal. What was judged ahead records only the file of the definition, so it cannot tell owners apart.
     for judged in [false, true] {
         if judged {
             index.db().execute("INSERT INTO stale (file, seed) VALUES (0, 0)", []).unwrap();
         }
-        assert_eq!(places(&ask("run")), ["app.ts:3 confirmed", "app.ts:4 confirmed", "app.ts:5 unconfirmed"], "그 자리에서 가렸나: {judged}");
+        assert_eq!(places(&ask("run")), ["app.ts:3 confirmed", "app.ts:4 confirmed", "app.ts:5 unconfirmed"], "judged on the spot: {judged}");
         let a = ask("A.run");
-        assert_eq!(places(&a), ["app.ts:3 confirmed", "app.ts:5 unconfirmed"], "그 자리에서 가렸나: {judged}");
+        assert_eq!(places(&a), ["app.ts:3 confirmed", "app.ts:5 unconfirmed"], "judged on the spot: {judged}");
         assert_eq!(a["symbol"], json!({ "name": "run", "file": "lib.ts", "definitions": [{ "file": "lib.ts", "line": 2, "end_line": 2, "kind": "method", "in": "A" }] }));
         assert_eq!(a["total"], json!({ "source_lines": 1, "confirmed_callers": 1, "unconfirmed_callers": 1 }));
-        assert_eq!(places(&ask("B.run")), ["app.ts:4 confirmed", "app.ts:5 unconfirmed"], "그 자리에서 가렸나: {judged}");
+        assert_eq!(places(&ask("B.run")), ["app.ts:4 confirmed", "app.ts:5 unconfirmed"], "judged on the spot: {judged}");
         let none = ask("C.run");
         assert!(none.get("symbol").is_none(), "{none}");
         assert_eq!((&none["name"], &none["total"]["similar"]), (&json!("C.run"), &json!(2)));
@@ -5035,7 +5132,7 @@ fn 주인을_붙여_물으면_같은_파일의_이름이_같은_정의_가운데
 
 type Edge = (String, u64, String, String);
 
-/// 확정으로 이어진 호출 전부: (호출한 파일, 줄, 정의가 있는 파일, 정의의 이름). 정의마다 물어 모은 것과 한꺼번에 뽑은 것이 같은지도 본다.
+/// Every call linked as confirmed: (calling file, line, file of the definition, definition name). Also checks that collecting per definition equals extracting all at once.
 fn confirmed_edges(index: &Index) -> Vec<Edge> {
     let db = index.db();
     let definitions: Vec<(String, String)> = db
@@ -5071,7 +5168,7 @@ fn edge(file: &str, line: u64, to: &str, name: &str) -> Edge {
     (file.to_string(), line, to.to_string(), name.to_string())
 }
 
-/// 정의 하나를 부르는 곳: "파일:줄 확정인가"
+/// Sites calling one definition: "file:line confirmed"
 fn callers_of(index: &Index, name: &str, file: &str) -> Vec<String> {
     let request = Request { name: Some(name.to_string()), file: Some(file.to_string()), limit: 100, cursor: None, source: true, snippets: false };
     let answer = find(index.db(), index.root(), &request, &Pending::default(), || {}).unwrap();
@@ -5079,9 +5176,9 @@ fn callers_of(index: &Index, name: &str, file: &str) -> Vec<String> {
     callers.map(|caller| format!("{}:{} {}", caller["file"].as_str().unwrap(), caller["line"], caller["certainty"].as_str().unwrap())).collect()
 }
 
-/// 측정(`measure/calls.sh`)은 확정 호출을 한꺼번에 뽑아 컴파일러의 답과 대조한다. 뽑은 것이 질의의 답과 다르면 측정이 엉뚱한 것을 잰다.
+/// The measurement (`measure/calls.sh`) extracts confirmed calls all at once and compares them with the compiler's answer. If the extract differs from the query's answer, the measurement measures the wrong thing.
 #[test]
-fn 한꺼번에_뽑은_확정_호출은_질의가_답하는_확정_호출과_같다() {
+fn confirmed_calls_extracted_at_once_equal_the_confirmed_calls_the_query_answers() {
     let bench = Bench::new("confirmed");
     bench.write(
         "lib/util.ts",
@@ -5106,16 +5203,16 @@ fn 한꺼번에_뽑은_확정_호출은_질의가_답하는_확정_호출과_같
     assert_eq!(
         dumped,
         [
-            // 가져온 이름, 다른 이름으로 다시 내보낸 이름, default 로 가져온 이름, 값을 담은 변수 made.
-            // 내보내지 않는 helper, 매개변수 work 는 잇지 않는다. 바로 만든 인스턴스의 멤버(new Box().run())는 잇는다.
+            // An imported name, a name re-exported under another name, a name imported as default, and the variable made holding a value.
+            // The unexported helper and the parameter work are not linked. A member of an instance made on the spot (new Box().run()) is linked.
             edge("app/main.ts", 4, "lib/util.ts", "Box"),
             edge("app/main.ts", 4, "lib/util.ts", "made"),
             edge("app/main.ts", 4, "lib/util.ts", "main"),
             edge("app/main.ts", 4, "lib/util.ts", "run"),
             edge("app/main.ts", 4, "lib/util.ts", "work"),
-            // 통째로 가져온 이름을 거친 호출, 가져온 클래스와 객체의 멤버.
-            // 타입을 적은 매개변수 box 를 거친 호출(box.stop())은 그 타입의 멤버로 잇는다.
-            // 없는 이름 lib.rest, 클래스 이름으로 부른 인스턴스 메서드 Box.run, 타입이 any 인 매개변수 lib 을 거친 호출은 잇지 않는다.
+            // Calls through a namespace-imported name, and members of an imported class and object.
+            // A call through the parameter box with a declared type (box.stop()) links to that type's member.
+            // The missing name lib.rest, the instance method Box.run called by class name, and calls through the parameter lib of type any are not linked.
             edge("app/main.ts", 5, "lib/util.ts", "Box"),
             edge("app/main.ts", 5, "lib/util.ts", "cut"),
             edge("app/main.ts", 5, "lib/util.ts", "make"),
@@ -5125,7 +5222,7 @@ fn 한꺼번에_뽑은_확정_호출은_질의가_답하는_확정_호출과_같
             edge("app/main.ts", 7, "app/main.ts", "shadow"),
             edge("lib/util.ts", 1, "lib/util.ts", "helper"),
             edge("lib/util.ts", 3, "lib/util.ts", "work"),
-            // this 를 거친 호출은 그 클래스의 멤버로 잇는다.
+            // Calls through this link to that class's members.
             edge("lib/util.ts", 4, "lib/util.ts", "Box"),
             edge("lib/util.ts", 4, "lib/util.ts", "stop"),
             edge("lib/util.ts", 4, "lib/util.ts", "work"),
@@ -5133,20 +5230,20 @@ fn 한꺼번에_뽑은_확정_호출은_질의가_답하는_확정_호출과_같
         ]
     );
 
-    // 대상이 무엇인지 정한 호출은 이름만 같은 다른 정의의 미확정 호출로 답하지 않는다.
+    // A call whose receiver was decided is not answered as an unconfirmed call of another definition that only shares the name.
     bench.write("app/other.ts", "export const tools = { cut() {} };\nexport function job() {}\nexport class Box { stop() {} }\n");
     let mut index = bench.open();
     index.sync(Scan::Everything).unwrap();
-    // kit.cut() 은 lib/util.ts 의 cut 으로, lib.job() 은 work 로, box.stop() 은 lib/util.ts 의 Box 의 stop 으로 정해졌다.
-    // 타입이 any 인 매개변수를 거친 lib.job() 만 미확정이다.
+    // kit.cut() resolved to cut in lib/util.ts, lib.job() to work, and box.stop() to stop of Box in lib/util.ts.
+    // Only lib.job() through the parameter of type any is unconfirmed.
     assert_eq!(callers_of(&index, "cut", "app/other.ts"), Vec::<String>::new());
     assert_eq!(callers_of(&index, "job", "app/other.ts"), ["app/main.ts:6 unconfirmed"]);
     assert_eq!(callers_of(&index, "stop", "app/other.ts"), Vec::<String>::new());
 }
 
-/// `docs/design.md` 2절: 대상의 타입이 소스에 적혀 있으면 그 타입과 조상에서 멤버를 찾아 확정한다.
+/// When the receiver's type is written in the source, the member is looked up in that type and its ancestors and confirmed.
 #[test]
-fn 적힌_타입을_따라가_멤버까지_잇는다() {
+fn following_declared_types_links_through_to_members() {
     let bench = Bench::new("typed");
     bench.write(
         "lib/base.ts",
@@ -5176,7 +5273,7 @@ fn 적힌_타입을_따라가_멤버까지_잇는다() {
            find() {}\n\
          }\n",
     );
-    // 조상이 다른 파일에 있다. 속성 repo 의 타입 이름(Store)은 속성을 선언한 파일에서 푼다.
+    // The ancestor is in another file. The type name of property repo (Store) is resolved in the file declaring the property.
     bench.write(
         "app/child.ts",
         "import { Service } from './service';\n\
@@ -5186,26 +5283,26 @@ fn 적힌_타입을_따라가_멤버까지_잇는다() {
     assert_eq!(
         confirmed_edges(&index),
         [
-            // 조상(Service)이 선언한 속성과 메서드, 조상의 조상(Base)의 메서드.
+            // Properties and methods the ancestor (Service) declares, and a method of the ancestor's ancestor (Base).
             edge("app/child.ts", 2, "app/service.ts", "run"),
             edge("app/child.ts", 2, "lib/base.ts", "shared"),
             edge("app/child.ts", 2, "lib/repo.ts", "find"),
-            // 생성자 안에서 부른 super() 는 호출이 아니다. 타입을 적은 매개변수 plain 은 그 타입의 멤버로 잇는다.
+            // super() called in a constructor is not a call. The parameter plain with a declared type links to that type's member.
             edge("app/service.ts", 5, "lib/repo.ts", "find"),
-            // this 의 멤버가 이 클래스에 없으면 조상에서 찾는다. super 도 조상이다.
-            // this.repo 는 생성자 매개변수 속성이고 타입은 다른 이름으로 다시 내보낸 Repo 다. Repo 에 없는 shared 는 Repo 의 조상에서 찾는다.
-            // this.repo.find() 는 이 클래스의 find 가 아니라 속성의 타입(Repo)의 find 다.
+            // A member of this missing from this class is looked up in ancestors. super is an ancestor too.
+            // this.repo is a constructor parameter property whose type is Repo, re-exported under another name. shared, missing from Repo, is looked up in Repo's ancestors.
+            // this.repo.find() is find of the property's type (Repo), not this class's find.
             edge("app/service.ts", 7, "lib/base.ts", "shared"),
             edge("app/service.ts", 7, "lib/repo.ts", "find"),
-            // 인터페이스의 메서드와 그 조상 인터페이스의 메서드, 가져온 변수(new 로 담은 값, export default new), 바로 만든 인스턴스.
+            // Methods of an interface and of its ancestor interface, imported variables (a value assigned with new, export default new), and an instance made on the spot.
             edge("app/service.ts", 8, "lib/base.ts", "open"),
             edge("app/service.ts", 8, "lib/base.ts", "send"),
             edge("app/service.ts", 8, "lib/base.ts", "shared"),
             edge("app/service.ts", 8, "lib/repo.ts", "Repo"),
             edge("app/service.ts", 8, "lib/repo.ts", "find"),
-            // 9줄은 잇지 않는다. Repo 가 같은 이름의 속성(hidden)을 선언했으면 조상의 메서드로 올라가지 않는다.
-            // static 속성(pool), 타입이 any 인 매개변수(loose), 매개변수에 든 클래스(new Made())도 잇지 않는다.
-            // 함수 안의 변수는 new 로 담은 값의 타입이다. 안쪽에서 다시 묶은 이름은 안쪽의 타입을 따른다. Port 에 없는 find 는 잇지 않는다.
+            // Line 9 is not linked. When Repo declares a property of the same name (hidden), the walk does not go up to the ancestor's method.
+            // A static property (pool), a parameter of type any (loose), and a class held in a parameter (new Made()) are not linked either.
+            // A variable in a function has the type of the value assigned with new. A name bound again in an inner scope follows the inner type. find, missing from Port, is not linked.
             edge("app/service.ts", 10, "lib/base.ts", "send"),
             edge("app/service.ts", 10, "lib/repo.ts", "Repo"),
             edge("app/service.ts", 10, "lib/repo.ts", "find"),
@@ -5214,7 +5311,7 @@ fn 적힌_타입을_따라가_멤버까지_잇는다() {
         ]
     );
 
-    // 타입을 따라가 정해진 호출은 이름만 같은 다른 정의의 미확정 호출로 답하지 않는다. 정하지 못한 호출만 미확정이다.
+    // A call resolved by following types is not answered as an unconfirmed call of another definition that only shares the name. Only unresolved calls are unconfirmed.
     bench.write("app/other.ts", "export class Other { find() {} hidden() {} shared() {} }\n");
     let mut index = bench.open();
     index.sync(Scan::Everything).unwrap();
@@ -5223,9 +5320,9 @@ fn 적힌_타입을_따라가_멤버까지_잇는다() {
     assert_eq!(callers_of(&index, "hidden", "app/other.ts"), ["app/service.ts:9 unconfirmed"]);
 }
 
-/// `docs/design.md` 2절: 대상이 함수가 돌려준 값이면 그 값을 낸 호출이 이어진 정의의 반환 타입에서 멤버를 찾아 확정한다.
+/// When the receiver is a value a function returned, the member is looked up in the return type of the definition the producing call linked to, and confirmed.
 #[test]
-fn 파이썬의_import_와_타입을_따라가_멤버까지_잇는다() {
+fn python_imports_and_types_are_followed_through_to_members() {
     let bench = Bench::new("python");
     bench.write("pkg/__init__.py", "from .core import Engine\n");
     bench.write(
@@ -5236,7 +5333,7 @@ fn 파이썬의_import_와_타입을_따라가_멤버까지_잇는다() {
     bench.write("pkg/root.py", "class Root:\n    def both(self): ...\n    def root(self): ...\n");
     bench.write("pkg/left.py", "from .root import Root\nclass A(Root): ...\n");
     bench.write("pkg/right.py", "from .root import Root\nclass B(Root):\n    def both(self): ...\n");
-    // ns 에는 __init__.py 가 없다. 그래도 패키지다.
+    // ns has no __init__.py. It is still a package.
     bench.write("ns/tools.py", "def helper(): ...\n");
     bench.write("app/__init__.py", "");
     bench.write("app/util.py", "def lazy():\n    from pkg.core import Engine\n    Engine().connect()\n");
@@ -5248,7 +5345,7 @@ fn 파이썬의_import_와_타입을_따라가_멤버까지_잇는다() {
          \x20       with self.engine.connect() as conn:\n            conn.execute()\n\
          def run(engine: Engine, conn: pkg.core.Conn):\n    engine.connect().execute()\n    conn.execute()\n    tools.helper()\n    util.lazy()\n    Both().go()\n",
     );
-    // 이름이 같은 클래스를 함수마다 정의했다. 클래스를 부른 호출은 범위로 가려 잇고, 그 값의 멤버는 어느 클래스의 것인지 가리지 못해 잇지 않는다.
+    // Each function defines a class of the same name. Calls to the class are told apart by scope and linked, but members of its values are not linked because which class they belong to cannot be told.
     bench.write(
         "app/local.py",
         "def one():\n    class Box:\n        def open(self): ...\n    Box().open()\n\
@@ -5260,24 +5357,24 @@ fn 파이썬의_import_와_타입을_따라가_멤버까지_잇는다() {
         [
             edge("app/local.py", 4, "app/local.py", "Box"),
             edge("app/local.py", 8, "app/local.py", "Box"),
-            // both 는 Root 와 B 에 있다. 부모를 따라가는 차례는 Both, A, B, Root 라서 B 의 것이다. 적힌 차례대로 깊이 먼저 가면 Root 가 되어 틀린다.
+            // both is in Root and B. The parent order followed is Both, A, B, Root, so it is B's. Going depth first in written order would give Root, which is wrong.
             edge("app/main.py", 12, "pkg/right.py", "both"),
             edge("app/main.py", 12, "pkg/root.py", "root"),
-            // 속성 engine 은 클래스를 담은 속성(client_class)을 부른 값이다. Engine 은 패키지의 __init__.py 가 다시 내보낸 이름이다.
+            // The property engine is the value of calling a property holding a class (client_class). Engine is a name the package's __init__.py re-exports.
             edge("app/main.py", 13, "pkg/core.py", "connect"),
             edge("app/main.py", 14, "pkg/core.py", "connect"),
-            // with 로 받은 이름은 __enter__ 가 돌려준 값이다.
+            // A name received with `with` is the value __enter__ returned.
             edge("app/main.py", 15, "pkg/core.py", "execute"),
             edge("app/main.py", 17, "pkg/core.py", "connect"),
             edge("app/main.py", 17, "pkg/core.py", "execute"),
-            // 점으로 적은 타입(pkg.core.Conn).
+            // A dotted type (pkg.core.Conn).
             edge("app/main.py", 18, "pkg/core.py", "execute"),
-            // 패키지에서 가져온 이름이 하위 모듈이다. __init__.py 가 없는 폴더(ns)와 있는 폴더(app).
+            // The name imported from a package is a submodule: a folder without __init__.py (ns) and one with it (app).
             edge("app/main.py", 19, "ns/tools.py", "helper"),
             edge("app/main.py", 20, "app/util.py", "lazy"),
             edge("app/main.py", 21, "app/main.py", "Both"),
             edge("app/main.py", 21, "app/main.py", "go"),
-            // 함수 안에서 가져온 이름.
+            // A name imported inside a function.
             edge("app/util.py", 3, "pkg/core.py", "Engine"),
             edge("app/util.py", 3, "pkg/core.py", "connect"),
         ]
@@ -5285,10 +5382,10 @@ fn 파이썬의_import_와_타입을_따라가_멤버까지_잇는다() {
 }
 
 #[test]
-fn 같은_import_문자열도_적은_파일의_위_폴더에_따라_다르게_푼다() {
+fn the_same_import_string_resolves_differently_by_the_folder_above_the_writing_file() {
     let bench = Bench::new("python-script-folder");
-    // 뿌리에서 찾지 못한 이름은 적은 파일의 위 폴더에서 찾는다. 뿌리에서 찾은 결과는 프로젝트에서 한 번만 구하지만, 이 갈래는 파일마다 본다.
-    // 찾지 못하는 파일이 앞뒤에 있다. 먼저 푼 파일의 답을 다음 파일이 그대로 받으면 어느 한쪽이 틀린다.
+    // A name not found from the root is looked up in the folder above the writing file. Results found from the root are worked out once per project, but this branch is checked per file.
+    // Files that cannot find it come before and after. If the next file took the answer of the file resolved first as is, one of them would be wrong.
     bench.write("tools/0/run.py", "import helper\nhelper.aid()\n");
     bench.write("tools/a/helper.py", "def aid(): ...\n");
     bench.write("tools/a/run.py", "import helper\nhelper.aid()\n");
@@ -5298,7 +5395,7 @@ fn 같은_import_문자열도_적은_파일의_위_폴더에_따라_다르게_�
 }
 
 #[test]
-fn 다른_연결이_쓴_import도_간접_설정을_다시_읽는다() {
+fn an_import_written_by_another_connection_reads_indirect_config_again() {
     let mut bench = Bench::new("shared-ts-inputs");
     bench.write("sub/tsconfig.json", r#"{ "extends": "./options.json", "include": ["*.ts"] }"#);
     bench.write("sub/a.ts", "export function target() {}\n");
@@ -5312,18 +5409,18 @@ fn 다른_연결이_쓴_import도_간접_설정을_다시_읽는다() {
     let mut writer = Index::open(&bench.repo, &bench.dir.join("kept.sqlite")).unwrap();
     assert!(!writer.sync(Scan::Paths(std::slice::from_ref(&changed))).unwrap().structural);
     assert_eq!(callers_of(&watching, "target", "sub/a.ts"), ["sub/use.ts:2 confirmed"]);
-    // 감시 쪽에도 알림은 오지만, 다른 연결이 이미 이 파일의 새 해시와 연결을 커밋했다.
+    // The watcher gets a notification too, but another connection already committed this file's new hash and links.
     assert_eq!(watching.sync(Scan::Paths(&[changed])).unwrap().modified, 0);
     drop(writer);
 
     let config = bench.write("sub/options.json", r#"{ "compilerOptions": { "paths": { "@impl": ["./b.ts"] } } }"#);
-    assert!(bench.check(&mut watching, &[config], "다른 연결이 읽은 간접 설정").structural);
+    assert!(bench.check(&mut watching, &[config], "indirect config read by another connection").structural);
     assert!(callers_of(&watching, "target", "sub/a.ts").is_empty());
     assert_eq!(callers_of(&watching, "target", "sub/b.ts"), ["sub/use.ts:2 confirmed"]);
 }
 
 #[test]
-fn 읽으려다_없던_설정은_이름으로_알아보는_것이면_적어_두지_않는다() {
+fn config_missing_when_read_is_not_recorded_if_it_is_recognized_by_name() {
     let bench = Bench::new("ts-inputs-kept");
     bench.write("sub/tsconfig.json", r#"{ "extends": "./options.json", "include": ["*.ts"] }"#);
     bench.write("sub/options.json", r#"{ "compilerOptions": { "paths": { "@impl": ["./a.ts"] } } }"#);
@@ -5332,14 +5429,14 @@ fn 읽으려다_없던_설정은_이름으로_알아보는_것이면_적어_두�
     let index = bench.open();
     let kept: Vec<String> =
         index.db().prepare("SELECT path FROM typescript_input ORDER BY path").unwrap().query_map([], |row| row.get(0)).unwrap().collect::<Result<_, _>>().unwrap();
-    // 해석기는 폴더마다 package.json 을 읽어 본다. 없는 것은 생길 때 이름으로 알아보므로 적지 않는다.
+    // The resolver tries reading package.json in every folder. Missing ones are recognized by name when they appear, so they are not recorded.
     assert!(kept.iter().all(|path| bench.repo.join(path).exists()), "{kept:?}");
-    // 다른 이름으로 끌어 쓴 설정은 경로로만 알아볼 수 있다.
+    // Config pulled in under another name can be recognized only by path.
     assert!(kept.iter().any(|path| path == "sub/options.json"), "{kept:?}");
 }
 
 #[test]
-fn 함수가_돌려준_값을_거쳐_멤버까지_잇는다() {
+fn following_a_value_a_function_returned_links_through_to_members() {
     let bench = Bench::new("returns");
     bench.write("lib/base.ts", "export class Base { save() {} }\n");
     bench.write(
@@ -5367,24 +5464,24 @@ fn 함수가_돌려준_값을_거쳐_멤버까지_잇는다() {
     assert_eq!(
         confirmed_edges(&index),
         [
-            // 가져온 함수(다른 이름으로 다시 내보낸 것), 통째로 가져온 모듈의 함수가 돌려준 값. 그 값을 담은 변수.
-            // Repo 가 다시 정의한 save 는 조상(Base)의 save 가 아니다. 메서드가 돌려준 값을 거쳐 한 번 더 부른 호출(r.find().id()).
+            // Values returned by an imported function (re-exported under another name) and by a function of a namespace-imported module, and variables holding those values.
+            // save that Repo redefines is not the ancestor's (Base) save. A call made once more through a value a method returned (r.find().id()).
             edge("app/main.ts", 5, "lib/repo.ts", "find"),
             edge("app/main.ts", 5, "lib/repo.ts", "id"),
             edge("app/main.ts", 5, "lib/repo.ts", "open"),
             edge("app/main.ts", 5, "lib/repo.ts", "save"),
-            // 가져온 클래스의 static 메서드가 돌려준 값(반환 타입을 적지 않고 new 로 만든 값). Promise<T> 를 await 한 값은 T 다.
-            // 반환 타입을 조상(Base)으로 적었으면 그 조상의 멤버로 잇는다.
+            // A value returned by an imported class's static method (made with new without a written return type). A value from awaiting Promise<T> is T.
+            // When the return type is written as an ancestor (Base), it links to that ancestor's member.
             edge("app/main.ts", 6, "lib/base.ts", "save"),
             edge("app/main.ts", 6, "lib/repo.ts", "build"),
             edge("app/main.ts", 6, "lib/repo.ts", "find"),
             edge("app/main.ts", 6, "lib/repo.ts", "make"),
             edge("app/main.ts", 6, "lib/repo.ts", "wide"),
-            // 첫 인자와 같은 타입을 돌려주는 함수(same)를 부른 값은 첫 인자의 타입이다. 정의를 모르는 함수(missing)가 돌려준 값은 따라가지 않는다.
+            // The value of calling a function returning its first argument's type (same) has the first argument's type. A value returned by a function with an unknown definition (missing) is not followed.
             edge("app/main.ts", 7, "lib/repo.ts", "find"),
             edge("app/main.ts", 7, "lib/repo.ts", "id"),
             edge("app/main.ts", 7, "lib/repo.ts", "same"),
-            // 이름을 물은 질의는 그 이름으로 이어지는 걸음만 걷는다. 사이에 낀 호출(again)을 건너뛰면 id 를 물었을 때 이 줄이 빠진다.
+            // A query asking for a name walks only the steps leading to that name. Skipping the call in between (again) would drop this line when asking for id.
             edge("app/main.ts", 8, "lib/repo.ts", "again"),
             edge("app/main.ts", 8, "lib/repo.ts", "find"),
             edge("app/main.ts", 8, "lib/repo.ts", "id"),
@@ -5395,7 +5492,7 @@ fn 함수가_돌려준_값을_거쳐_멤버까지_잇는다() {
         ]
     );
 
-    // 반환 타입을 따라가 정해진 호출은 이름만 같은 다른 정의의 미확정 호출로 답하지 않는다. 정하지 못한 호출만 미확정이다.
+    // A call resolved by following return types is not answered as an unconfirmed call of another definition that only shares the name. Only unresolved calls are unconfirmed.
     bench.write("app/other.ts", "export class Other { find() {} id() {} save() {} build() {} }\n");
     let mut index = bench.open();
     index.sync(Scan::Everything).unwrap();
@@ -5405,10 +5502,10 @@ fn 함수가_돌려준_값을_거쳐_멤버까지_잇는다() {
     }
 }
 
-/// `docs/design.md` 2절: 첫 인자와 같은 타입을 돌려주는 함수를 부른 값은 그 인자의 타입이다.
-/// 함수가 돌려준 값을 담은 속성을 같은 클래스에서 부르면 그 값을 낸 호출을 따라간다.
+/// The value of calling a function that returns the same type as its first argument has that argument's type.
+/// Calling, in the same class, a property holding a value a function returned follows the call that produced the value.
 #[test]
-fn 속성을_여러_번_거친_대상을_멤버까지_잇는다() {
+fn a_receiver_through_several_properties_links_through_to_members() {
     let bench = Bench::new("chain");
     bench.write(
         "lib/model.ts",
@@ -5433,24 +5530,24 @@ fn 속성을_여러_번_거친_대상을_멤버까지_잇는다() {
     assert_eq!(
         confirmed_edges(&index),
         [
-            // 타입을 적은 매개변수에서 속성을 하나, 둘, 원소를 거쳐 셋.
+            // From a parameter with a declared type, through one property, two, and three via an element.
             edge("app/main.ts", 3, "lib/model.ts", "on"),
             edge("app/main.ts", 3, "lib/model.ts", "patch"),
-            // 조상(다른 파일)의 속성에서 시작한 사슬과, 함수가 돌려준 값에서 시작한 사슬.
+            // A chain starting from an ancestor's (another file's) property, and a chain starting from a value a function returned.
             edge("app/main.ts", 4, "lib/model.ts", "current"),
             edge("app/main.ts", 4, "lib/model.ts", "on"),
             edge("app/main.ts", 4, "lib/model.ts", "patch"),
-            // 가져온 변수에서 시작한 사슬.
+            // A chain starting from an imported variable.
             edge("app/main.ts", 5, "lib/model.ts", "on"),
             edge("app/main.ts", 5, "lib/model.ts", "patch"),
-            // 타입을 이름 하나로 적지 않은 속성, 없는 속성을 거친 사슬은 잇지 않는다(6번째 줄).
+            // A chain through a property whose type is not written as one name, or through a missing property, is not linked (line 6).
         ]
     );
     assert_eq!(callers_of(&index, "on", "lib/model.ts"), ["app/main.ts:3 confirmed", "app/main.ts:4 confirmed", "app/main.ts:5 confirmed", "app/main.ts:6 unconfirmed"]);
 }
 
 #[test]
-fn 값을_담은_이름과_배열의_원소를_거쳐_멤버까지_잇는다() {
+fn names_holding_values_and_array_elements_link_through_to_members() {
     let bench = Bench::new("held");
     bench.write(
         "lib/model.ts",
@@ -5469,7 +5566,7 @@ fn 값을_담은_이름과_배열의_원소를_거쳐_멤버까지_잇는다() {
          }\n",
     );
     let index = bench.open();
-    // 배열로 적은 것의 원소만 잇는다. Set 의 원소(7번째 줄)는 잇지 않는다.
+    // Only elements of what is written as an array are linked. Set elements (line 7) are not.
     assert_eq!(
         confirmed_edges(&index),
         [
@@ -5482,7 +5579,7 @@ fn 값을_담은_이름과_배열의_원소를_거쳐_멤버까지_잇는다() {
 }
 
 #[test]
-fn 나눠_담은_이름을_부른_호출과_함수_타입_속성을_부른_값을_잇는다() {
+fn calls_to_destructured_names_and_values_of_calling_function_typed_properties_link() {
     let bench = Bench::new("split");
     bench.write(
         "lib/utils.ts",
@@ -5504,21 +5601,21 @@ fn 나눠_담은_이름을_부른_호출과_함수_타입_속성을_부른_값�
          }\n\
          export function other(u: Utils, { page: p, reset: r }: Utils) { u.page().evaluate(); p(); r(); }\n",
     );
-    // 가져온 이름과 같은 이름을 나눠 담아 부른 호출은 가져온 정의의 호출이 아니다.
+    // A call to a destructured name equal to an imported name is not a call of the imported definition.
     bench.write("app/shadow.ts", "import { page, setup } from '../lib/utils';\nexport function run() { const { page } = setup(); page(); }\nexport function plain() { page(); }\n");
     let index = bench.open();
     assert_eq!(
         confirmed_edges(&index),
         [
             edge("app/main.ts", 2, "lib/utils.ts", "setup"),
-            // 함수 타입으로 적은 속성 page 를 부른 값은 Page 다. page() 자체는 정의로 이어지지 않는다.
+            // The value of calling property page, written with a function type, is Page. page() itself does not link to a definition.
             edge("app/main.ts", 4, "lib/utils.ts", "evaluate"),
-            // 나눠 담은 이름 reset 을 부른 것은 Utils 의 멤버 reset 을 부른 것이다.
+            // Calling the destructured name reset calls the member reset of Utils.
             edge("app/main.ts", 5, "lib/utils.ts", "reset"),
             edge("app/main.ts", 6, "lib/utils.ts", "evaluate"),
             edge("app/main.ts", 7, "lib/utils.ts", "send"),
             edge("app/main.ts", 7, "lib/utils.ts", "session"),
-            // 타입을 적은 이름의 함수 타입 속성. 다른 이름으로 나눠 담은 것(p, r)은 잇지 않는다. Utils 는 이 파일이 가져오지 않아 이어지지 않는다.
+            // A function-typed property of a name with a declared type. Ones destructured under other names (p, r) are not linked. Utils is not imported by this file, so it does not link.
             edge("app/shadow.ts", 2, "lib/utils.ts", "setup"),
             edge("app/shadow.ts", 3, "lib/utils.ts", "page"),
         ]
@@ -5526,7 +5623,7 @@ fn 나눠_담은_이름을_부른_호출과_함수_타입_속성을_부른_값�
 }
 
 #[test]
-fn 함수가_돌려준_객체의_속성을_다른_파일에서도_따라간다() {
+fn properties_of_an_object_a_function_returned_are_followed_from_another_file_too() {
     let bench = Bench::new("handed");
     bench.write(
         "lib/factory.ts",
@@ -5549,14 +5646,14 @@ fn 함수가_돌려준_객체의_속성을_다른_파일에서도_따라간다()
     assert_eq!(
         confirmed_edges(&index),
         [
-            // setup 이 담은 ctx 는 newService() 의 ctx 이고, 그 함수는 new Context() 를 담은 ctx 를 돌려준다.
+            // The ctx setup holds is newService()'s ctx, and that function returns ctx holding new Context().
             edge("app/spec.ts", 2, "lib/factory.ts", "get"),
             edge("app/spec.ts", 2, "lib/factory.ts", "newService"),
             edge("app/spec.ts", 4, "app/spec.ts", "setup"),
             edge("app/spec.ts", 5, "lib/factory.ts", "newUser"),
             edge("app/spec.ts", 6, "lib/factory.ts", "newService"),
             edge("app/spec.ts", 6, "lib/factory.ts", "newUser"),
-            // 다른 파일의 함수가 돌려준 객체에 담은 정의(stop)는 잇지 않는다. 같은 파일일 때만 잇는다.
+            // A definition (stop) held in an object another file's function returned is not linked. Only in the same file is it linked.
             edge("app/spec.ts", 7, "lib/factory.ts", "helpers"),
             edge("lib/factory.ts", 2, "lib/factory.ts", "Context"),
         ]
@@ -5564,7 +5661,7 @@ fn 함수가_돌려준_객체의_속성을_다른_파일에서도_따라간다()
 }
 
 #[test]
-fn 타입을_읽지_못한_속성을_거친_호출은_잇지_않는다() {
+fn calls_through_a_property_whose_type_was_not_read_do_not_link() {
     let bench = Bench::new("loose");
     bench.write(
         "lib/model.ts",
@@ -5586,7 +5683,7 @@ fn 타입을_읽지_못한_속성을_거친_호출은_잇지_않는다() {
          }\n",
     );
     let index = bench.open();
-    // loose, pick, make 의 타입은 읽지 못했다. 그 뒤의 shared 와 logger 를 model.ts 의 맨 바깥 이름으로 읽으면 Scope.on 과 Log.info 로 잘못 이어진다.
+    // The types of loose, pick and make were not read. Reading the following shared and logger as top-level names of model.ts would link them wrongly to Scope.on and Log.info.
     assert_eq!(
         confirmed_edges(&index),
         [edge("app.ts", 7, "lib/model.ts", "on"), edge("lib/log.ts", 2, "lib/log.ts", "Log"), edge("lib/model.ts", 3, "lib/model.ts", "Scope")]
@@ -5594,7 +5691,7 @@ fn 타입을_읽지_못한_속성을_거친_호출은_잇지_않는다() {
 }
 
 #[test]
-fn 첫_인자의_타입을_돌려주는_함수와_속성에_담은_값을_거쳐_잇는다() {
+fn functions_returning_the_first_arguments_type_and_values_held_in_properties_link() {
     let bench = Bench::new("passes");
     bench.write(
         "lib/life.ts",
@@ -5619,19 +5716,19 @@ fn 첫_인자의_타입을_돌려주는_함수와_속성에_담은_값을_거쳐
     assert_eq!(
         confirmed_edges(&index),
         [
-            // 조상(다른 파일)의 _register 가 첫 인자를 돌려주므로 속성 _changed 는 Emitter 다.
+            // _register of the ancestor (another file) returns its first argument, so the property _changed is Emitter.
             edge("app/main.ts", 4, "lib/emitter.ts", "Emitter"),
             edge("app/main.ts", 4, "lib/life.ts", "_register"),
             edge("app/main.ts", 5, "lib/life.ts", "Store"),
-            // 타입을 적은 이름을 넘긴 값도 그 타입이다. 첫 인자가 아닌 인자의 타입을 돌려주는 함수(pick)는 따라가지 않는다.
+            // A value passed a name with a declared type has that type too. A function returning the type of an argument other than the first (pick) is not followed.
             edge("app/main.ts", 6, "lib/emitter.ts", "fire"),
             edge("app/main.ts", 6, "lib/life.ts", "add"),
             edge("app/main.ts", 6, "lib/life.ts", "pick"),
-            // 첫 인자를 돌려주지 않는 함수에 넘긴 인자는 따라가지 않는다. keep 은 첫 인자의 타입을 받지만 다른 타입을 돌려준다.
+            // Arguments passed to a function that does not return its first argument are not followed. keep takes the first argument's type but returns another type.
             edge("app/main.ts", 7, "app/main.ts", "loose"),
             edge("app/main.ts", 7, "lib/life.ts", "keep"),
             edge("app/main.ts", 7, "lib/life.ts", "skip"),
-            // 값을 낸 호출이 그 값을 거친 호출보다 뒤에 있어도 잇는다.
+            // It links even when the call producing the value comes after the call through that value.
             edge("app/main.ts", 8, "app/main.ts", "run"),
             edge("app/main.ts", 8, "lib/emitter.ts", "Emitter"),
             edge("app/main.ts", 8, "lib/emitter.ts", "fire"),
@@ -5644,12 +5741,12 @@ fn 첫_인자의_타입을_돌려주는_함수와_속성에_담은_값을_거쳐
     );
 }
 
-/// 내려받은 저장소에서도 가려 둔 답이 그 자리에서 가린 답과 같은지 본다. 대상을 거쳐 가장 많이 불린 이름부터 묻는다.
-/// `GALPI_REPO=<폴더> [GALPI_NAMES=300] cargo test --release --test sync 내려받은 -- --ignored --nocapture` 로 돌린다.
+/// Checks on a downloaded repository too that judged answers equal answers judged on the spot. Asks names called through receivers most often first.
+/// Run with `GALPI_REPO=<folder> [GALPI_NAMES=300] cargo test --release --test sync downloaded -- --ignored --nocapture`.
 #[test]
 #[ignore]
-fn 내려받은_저장소에서도_가려_둔_답이_그_자리에서_가린_답과_같다() {
-    let repo = PathBuf::from(std::env::var("GALPI_REPO").expect("GALPI_REPO 에 색인할 폴더를 준다"));
+fn downloaded_repository_judged_answers_equal_answers_judged_on_the_spot() {
+    let repo = PathBuf::from(std::env::var("GALPI_REPO").expect("set GALPI_REPO to the folder to index"));
     let names: usize = std::env::var("GALPI_NAMES").ok().and_then(|text| text.parse().ok()).unwrap_or(300);
     let dir = std::env::temp_dir().join(format!("galpi-test-{}-real", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
@@ -5660,7 +5757,7 @@ fn 내려받은_저장소에서도_가려_둔_답이_그_자리에서_가린_답
     settle(&mut index);
     let settling = began.elapsed();
     let db = index.db();
-    // 이름마다 그 이름을 정의한 파일 셋까지.
+    // Up to three files defining each name.
     let asked: Vec<(String, String)> = db
         .prepare(
             "WITH hot AS (SELECT name FROM call WHERE lexical = 0 GROUP BY name ORDER BY COUNT(*) DESC, name LIMIT ?1)
@@ -5671,7 +5768,7 @@ fn 내려받은_저장소에서도_가려_둔_답이_그_자리에서_가린_답
         .unwrap()
         .collect::<Result<_, _>>()
         .unwrap();
-    // 첫 쪽, 가운데, 끝을 묻는다. 서버가 그 질의에 준 표식에서 자리만 바꾼다.
+    // Ask the first page, the middle and the end. Only the position in the marker the server gave for that query is changed.
     let pages = |name: &str, file: &str| -> Vec<String> {
         let ask = |limit: usize, cursor: Option<String>| {
             let request = Request { name: Some(name.to_string()), file: Some(file.to_string()), limit, cursor, source: true, snippets: true };
@@ -5691,19 +5788,40 @@ fn 내려받은_저장소에서도_가려_둔_답이_그_자리에서_가린_답
     let timed = |what: &str| -> (Vec<String>, std::time::Duration) {
         let began = std::time::Instant::now();
         let found: Vec<String> = asked.iter().flat_map(|(name, file)| pages(name, file)).collect();
-        eprintln!("{what}: 답 {}개, {:.2}초", found.len(), began.elapsed().as_secs_f64());
+        eprintln!("{what}: {} answers, {:.2} s", found.len(), began.elapsed().as_secs_f64());
         (found, began.elapsed())
     };
-    let (kept, _) = timed("가려 둔 것을 읽은 답");
+    let (kept, _) = timed("answers reading what was judged ahead");
     db.execute("INSERT INTO stale (file, seed) VALUES (0, 0)", []).unwrap();
-    let (judged, _) = timed("그 자리에서 가린 답");
+    let (judged, _) = timed("answers judged on the spot");
     db.execute("DELETE FROM stale WHERE file = 0", []).unwrap();
     let (rows, loose): (i64, i64) = db.query_row("SELECT (SELECT COUNT(*) FROM tied) + (SELECT COUNT(*) FROM loose), (SELECT COUNT(*) FROM loose)", [], |row| Ok((row.get(0)?, row.get(1)?))).unwrap();
-    eprintln!("{}: 정의 {}개를 물음, 가려 둔 줄 {rows}(미확정 {loose}), 가리는 데 {:.2}초", repo.display(), asked.len(), settling.as_secs_f64());
+    eprintln!("{}: asked {} definitions, judged rows {rows} (unconfirmed {loose}), judging took {:.2} s", repo.display(), asked.len(), settling.as_secs_f64());
     assert_eq!(kept.len(), judged.len());
     for (kept, judged) in kept.iter().zip(&judged) {
-        assert_eq!(kept, judged, "가려 둔 답(왼쪽)이 그 자리에서 가린 답과 다름");
+        assert_eq!(kept, judged, "answers judged ahead (left) differ from answers judged on the spot");
     }
     drop(index);
     let _ = fs::remove_dir_all(&dir);
+}
+
+/// A superclass written with its package (`extends p.A`) has no import row, so widening from A.java never reaches the subclass's file (`NAMING` in index.rs does).
+/// Changing only A's own superclass changes its written types but no export or type name: the inherited call in the subclass moves from X.m to Y.m.
+#[test]
+fn java_qualified_superclass_whose_own_superclass_changes_moves_the_inherited_call() {
+    const BASE: &str = "package p;\n\npublic class A extends X {\n}\n";
+    let mut bench = Bench::new("java-qualified-ancestor-moves");
+    let base = bench.write("lib/src/p/A.java", BASE);
+    bench.write("lib/src/p/X.java", "package p;\n\npublic class X {\n    public void m() {}\n}\n");
+    bench.write("lib/src/p/Y.java", "package p;\n\npublic class Y {\n    public void m() {}\n}\n");
+    bench.write("app/src/q/B.java", "package q;\n\nclass B extends p.A {\n    void go() {\n        m();\n    }\n}\n");
+    let mut index = bench.open();
+    let first = vec![edge("app/src/q/B.java", 5, "lib/src/p/X.java", "m")];
+    assert_eq!(confirmed_edges(&index), first);
+    fs::write(&base, BASE.replace("extends X", "extends Y")).unwrap();
+    bench.check(&mut index, &[base.clone()], "change the superclass's superclass");
+    assert_eq!(confirmed_edges(&index), [edge("app/src/q/B.java", 5, "lib/src/p/Y.java", "m")]);
+    fs::write(&base, BASE).unwrap();
+    bench.check(&mut index, &[base], "change it back");
+    assert_eq!(confirmed_edges(&index), first);
 }

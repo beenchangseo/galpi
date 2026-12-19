@@ -1,13 +1,13 @@
-// 저장소의 빌드 파일에 적힌 라이브러리 좌표를 글로 읽어 그 jar 를 Maven Central 에서 받는다. 받은 폴더를 TRUTH_JAVA_JARS 로 truth-java.sh 에 준다.
-// 사용: node measure/truth-java/jars.mjs <저장소 폴더> <jar 를 둘 폴더>
-//   쓰는 것: <jar 폴더>/<group>_<artifact>-<version>.jar, <jar 폴더>/coordinates.tsv(좌표마다 받았는지와 받지 못한 까닭), 표준 오류에 요약
-// 빌드 도구를 돌리지 않고 빌드 파일을 실행하지도 않는다. 그래서 읽는 것은 저장소에 글자로 적힌 좌표뿐이다.
-//   - pom.xml: <dependency> 의 groupId, artifactId, version. version 이 ${이름} 이면 저장소의 pom 들이 <properties> 에 적은 값으로 바꾼다.
-//     <build>, <reporting> 안의 것(플러그인의 의존성)은 읽지 않는다.
-//   - build.gradle, build.gradle.kts: 따옴표 안의 "group:artifact:version". 버전이 없는 "group:artifact" 는 group 에 점이 있을 때만 좌표로 본다. $이름 은 같은 저장소의 `이름 = "값"` 줄에서 찾는다. classpath 줄(빌드 플러그인)은 읽지 않는다.
-//   - gradle/*.versions.toml: [libraries] 의 module 과 version, version.ref([versions] 의 이름).
-// 읽지 않는 것: 부모 pom 이나 BOM 이 정한 버전, 범위로 적은 버전, 좌표에 딸린 다른 jar(전이 의존성), classifier 나 type 이 붙은 것, 저장소 자신의 모듈.
-//   ponytail: 직접 의존성이 껍데기 jar 면(junit-jupiter, spring-boot-starter-*) 클래스는 오지 않는다. 그 몫이 크면 좌표를 손으로 적은 목록을 따로 둔다.
+// Reads the library coordinates written in a repository's build files as text and downloads those jars from Maven Central. The download folder is given to truth-java.sh as TRUTH_JAVA_JARS.
+// Usage: node measure/truth-java/jars.mjs <repository folder> <folder for the jars>
+//   Writes: <jar folder>/<group>_<artifact>-<version>.jar, <jar folder>/coordinates.tsv (per coordinate, whether it was downloaded and why not), a summary on standard error
+// Runs no build tool and executes no build file. So it reads only coordinates written as text in the repository.
+//     - pom.xml: groupId, artifactId and version of <dependency>. A version of ${name} is replaced with the value the repository's poms write in <properties>.
+//         Entries inside <build> and <reporting> (plugin dependencies) are not read.
+//     - build.gradle, build.gradle.kts: "group:artifact:version" in quotes. "group:artifact" without a version counts as a coordinate only when group has a dot. $name is looked up in a `name = "value"` line of the same repository. classpath lines (build plugins) are not read.
+//     - gradle/*.versions.toml: module and version, version.ref (a name in [versions]) in [libraries].
+// Not read: versions set by a parent pom or BOM, versions written as ranges, other jars attached to a coordinate (transitive dependencies), entries with a classifier or type, and the repository's own modules.
+//     ponytail: when a direct dependency is an empty aggregate jar (junit-jupiter, spring-boot-starter-*), no classes come. If that share grows large, keep a separate hand-written list of coordinates.
 import fs from 'node:fs';
 import path from 'node:path';
 
@@ -31,9 +31,9 @@ const texts = builds.map((file) => [file, fs.readFileSync(file, 'utf8')]);
 const tag = (block, name) => block.match(new RegExp(`<${name}>\\s*([^<]*?)\\s*</${name}>`))?.[1];
 const strip = (xml) => xml.replace(/<!--[\s\S]*?-->/g, '');
 
-// 이름 → 값. pom 의 <properties>, gradle 의 `이름 = "값"`, 카탈로그의 [versions].
+// name → value. pom <properties>, gradle `name = "value"`, catalog [versions].
 const names = new Map();
-const own = new Set(); // 저장소 자신의 모듈(artifactId)
+const own = new Set(); // the repository's own modules (artifactId)
 for (const [file, text] of texts) {
     if (file.endsWith('pom.xml')) {
         const xml = strip(text);
@@ -52,7 +52,7 @@ const literal = (version) => {
     return filled && /^[\w.+-]+$/.test(filled) ? filled : null;
 };
 
-// 좌표(group:artifact) → 버전들, 또는 받지 않는 까닭.
+// coordinate (group:artifact) → versions, or the reason not to download.
 const found = new Map();
 const add = (group, artifact, version, skip) => {
     if (!group || !artifact || group.includes('$') || artifact.includes('$')) return;

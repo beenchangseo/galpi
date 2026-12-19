@@ -1,4 +1,4 @@
-// 빌드 스크립트다. 돌면 안 된다. 돌았다면 shape/ran-build 가 남는다.
+// A build script. It must not run. If it ran, shape/ran-build is left behind.
 use std::path::Path;
 
 fn main() {

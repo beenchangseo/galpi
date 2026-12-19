@@ -1,4 +1,4 @@
-/** 도형과 그것을 다루는 함수다. */
+/** Shapes and the functions that handle them. */
 package shape;
 
 import app.*;

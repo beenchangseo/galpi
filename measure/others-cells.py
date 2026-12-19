@@ -7,7 +7,7 @@ Only cells with a value on both sides count. If any cell loses, it is printed an
 """
 import sys
 
-SECTIONS = ["bare-name calls", "JSX", "calls through a package name", "calls through an operand", "calls of variables holding values", "all four combined"]
+SECTIONS = ["bare-name calls", "JSX", "calls through a package name", "calls through an operand", "constructor calls", "calls of variables holding values", "all four combined"]
 METRICS = ["missing links", "wrong links", "including undecidable"]
 SKIP = {"galpi", "galpi+candidates"}
 

@@ -1,6 +1,6 @@
 package shape;
 
-/** 도형. */
+/** Shape. */
 public interface Shape {
     double area();
 

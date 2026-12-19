@@ -56,6 +56,15 @@ const REPOS = {
     'go-hugo': { edit: 'tpl/time/time.go', symbols: ['TestE@hugolib/integrationtest_builder.go', 'NewDecoder@resources/images/meta/meta.go', 'lexShortcodeQuotedParamVal@parser/pageparser/pagelexer_shortcode.go'] },
     'go-etcd': { edit: 'server/etcdserver/api/v3alarm/alarms.go', symbols: ['ExitWithError@pkg/cobrautl/error.go', 'NewDoubleBarrier@client/v3/experimental/recipes/double_barrier.go', 'readRaw@tools/etcd-dump-logs/raw.go'] },
     'go-prometheus': { edit: 'tsdb/ooo_head.go', symbols: ['MustNewMatcher@model/labels/matcher.go', 'newPool@storage/remote/intern.go', 'NewEmptyTargetRetriever@web/api/testhelpers/mocks.go'] },
+    // Java repositories (measure/corpus/java.txt). The range is the .java files javac read, excluding test, docs, example and benchmark folders.
+    // Symbols are static methods in that range whose name is unique in the repository, ranked by call sites javac resolved: the first, the one at the top 10%, and the middle one.
+    // petclinic has fewer than three such methods, so non-static methods were counted too. The file to edit is the middle .java with a top-level class in the same range, sorted by size.
+    'java-petclinic': { edit: 'src/main/java/org/springframework/samples/petclinic/owner/PetValidator.java', symbols: ['setName@src/main/java/org/springframework/samples/petclinic/model/NamedEntity.java', 'addPet@src/main/java/org/springframework/samples/petclinic/owner/Owner.java', 'setAddress@src/main/java/org/springframework/samples/petclinic/owner/Owner.java'] },
+    'java-gson': { edit: 'gson/src/main/java/com/google/gson/internal/bind/EnumTypeAdapter.java', symbols: ['parseString@gson/src/main/java/com/google/gson/JsonParser.java', 'constructorToString@gson/src/main/java/com/google/gson/internal/reflect/ReflectionHelper.java', 'requiresOwnerType@gson/src/main/java/com/google/gson/internal/GsonTypes.java'] },
+    'java-commons-lang': { edit: 'src/main/java/org/apache/commons/lang3/CharSetUtils.java', symbols: ['isJavaVersionAtLeast@src/main/java/org/apache/commons/lang3/SystemUtils.java', 'endsWithIgnoreCase@src/main/java/org/apache/commons/lang3/StringUtils.java', 'isValidAnnotationMemberType@src/main/java/org/apache/commons/lang3/AnnotationUtils.java'] },
+    'java-junit': { edit: 'junit-vintage-engine/src/main/java/org/junit/vintage/engine/discovery/UniqueIdFilter.java', symbols: ['event@junit-platform-testkit/src/main/java/org/junit/platform/testkit/engine/EventConditions.java', 'getLocation@junit-platform-commons/src/main/java/org/junit/platform/commons/util/ClassLoaderUtils.java', 'removeExtension@junit-platform-commons/src/main/java/org/junit/platform/commons/util/SearchPathUtils.java'] },
+    'java-rxjava': { edit: 'src/main/java/io/reactivex/rxjava3/internal/operators/completable/CompletableMergeArrayDelayError.java', symbols: ['throwIfFatal@src/main/java/io/reactivex/rxjava3/exceptions/Exceptions.java', 'isError@src/main/java/io/reactivex/rxjava3/internal/util/NotificationLite.java', 'isSubscription@src/main/java/io/reactivex/rxjava3/internal/util/NotificationLite.java'] },
+    'java-netty': { edit: 'codec-compression/src/main/java/io/netty/handler/codec/compression/Bzip2MoveToFrontTable.java', symbols: ['cached@common/src/main/java/io/netty/util/AsciiString.java', 'formatErrorMessage@codec-http2/src/main/java/io/netty/handler/codec/http2/Http2Exception.java', 'SSL_getTask@codec-classes-quic/src/main/java/io/netty/handler/codec/quic/BoringSSL.java'] },
 };
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -319,7 +328,8 @@ const codegraph = {
     callers: (ctx, symbol) => ['codegraph_callers', { symbol: symbol.name, file: symbol.file, limit: LIMIT }],
     read: (answer) => ({ returned: answer.text.split('\n').filter((line) => line.startsWith('- ')).length, total: null, busy: false }),
     lookup: (ctx, probe) => ['codegraph_search', { query: probe, limit: 5 }],
-    sees: (answer, probe) => ({ seen: answer.text.includes(`**${probe}** (function)`), busy: false }),
+    // Java methods are written as (method)
+    sees: (answer, probe) => ({ seen: answer.text.includes(`**${probe}** (function)`) || answer.text.includes(`**${probe}** (method)`), busy: false }),
     sync: (ctx) => [bin('CODEGRAPH'), ['sync', ctx.copy]],
     stored: (ctx, probe) => sqlOne(codegraphDb(ctx), 'SELECT count(*) FROM nodes WHERE name = ?', probe) > 0,
 };
@@ -342,17 +352,19 @@ const madar = {
     serve: (ctx) => [bin('MADAR'), ['serve', '--stdio', '--auto-refresh']],
     callers: (ctx, symbol) => {
         ctx.madarNodes ??= madarGraph(ctx).nodes;
-        const node = ctx.madarNodes.find((n) => n.label === `${symbol.name}()` && n.source_file?.endsWith(`/${symbol.file}`));
+        // Java methods are written with a dot before the name (.name())
+        const node = ctx.madarNodes.find((n) => (n.label === `${symbol.name}()` || n.label === `.${symbol.name}()`) && n.source_file?.endsWith(`/${symbol.file}`));
         return ['impact', { ...(node ? { node_id: node.id } : { label: symbol.name }), depth: 1, edge_types: ['calls'] }];
     },
     read: (answer) => {
         const callers = json(answer.text).direct_dependents?.filter((d) => d.relation === 'calls').length ?? 0;
         return { returned: callers, total: callers, busy: false };
     },
-    lookup: (ctx, probe) => ['impact', { label: probe, depth: 1, edge_types: ['calls'] }],
-    sees: (answer, probe) => ({ seen: json(answer.text).target === `${probe}()`, busy: false }),
+    // Java methods are found only when the label is given as written (.name())
+    lookup: (ctx, probe, file) => ['impact', { label: file.endsWith('.java') ? `.${probe}()` : probe, depth: 1, edge_types: ['calls'] }],
+    sees: (answer, probe) => ({ seen: [`${probe}()`, `.${probe}()`].includes(json(answer.text).target), busy: false }),
     sync: (ctx) => [bin('MADAR'), ['generate', ctx.copy, '--update', '--no-html']],
-    stored: (ctx, probe) => new RegExp(`"label":\\s*"${probe}\\(\\)"`).test(fs.readFileSync(path.join(ctx.copy, 'out/graph.json'), 'utf8')),
+    stored: (ctx, probe) => new RegExp(`"label":\\s*"\\.?${probe}\\(\\)"`).test(fs.readFileSync(path.join(ctx.copy, 'out/graph.json'), 'utf8')),
 };
 
 // In Gortex the daemon holds the index. Each run starts a new daemon in an empty home folder so the store (~/.gortex/store) is empty.
@@ -444,7 +456,12 @@ const gortex = (lsp) => ({
     },
     down: gortexDown,
     serve: () => [bin('GORTEX'), ['mcp']],
-    callers: (ctx, symbol) => ['relations', { operation: 'callers', target: { symbol: `${ctx.repo}/${symbol.file}::${symbol.name}` }, options: { depth: 1, limit: LIMIT } }],
+    // A Java method's node id sometimes carries the class name (Owner.addPet) and sometimes not (enum methods). Look the id up in the store (store.sqlite) before measuring
+    callers: (ctx, symbol) => {
+        const id = `${ctx.repo}/${symbol.file}`;
+        const found = symbol.file.endsWith('.java') && sqlOne(gortexHome(ctx, 'store/store.sqlite'), "SELECT id FROM nodes WHERE file_path = ? AND name = ? AND kind = 'method' ORDER BY start_line LIMIT 1", id, symbol.name);
+        return ['relations', { operation: 'callers', target: { symbol: found || `${id}::${symbol.name}` }, options: { depth: 1, limit: LIMIT } }];
+    },
     read: (answer) => {
         const a = json(answer.text);
         const returned = a.edges?.filter((edge) => edge.kind === 'calls').length ?? 0;
@@ -558,6 +575,9 @@ const askAll = async (tool, ctx, client, symbols, capMs) => {
 
 const probeText = (probe, file) =>
     file.endsWith('.py') ? `\ndef ${probe}():\n    return 1\n` : file.endsWith('.go') ? `\nfunc ${probe}() int {\n\treturn 1\n}\n` : `\nfunction ${probe}() {\n  return 1\n}\n`;
+// Java has no top-level functions. A static method goes before the file's last closing brace (the end of the top-level class)
+const withProbe = (original, probe, file) =>
+    file.endsWith('.java') ? original.replace(/\}\s*$/, () => `\n    static int ${probe}() {\n        return 1;\n    }\n}\n`) : original + probeText(probe, file);
 
 // Measures edit reflection EDITS times. If the limit runs out first, returns only what was measured and says so in note
 const edits = async (ctx, file, capMs, once) => {
@@ -567,7 +587,7 @@ const edits = async (ctx, file, capMs, once) => {
     const times = [];
     let note = null;
     try {
-        for (let i = 1; i <= EDITS && !note; i++) note = await once(i, times, left, (probe) => fs.writeFileSync(target, probe ? original + probeText(probe, file) : original));
+        for (let i = 1; i <= EDITS && !note; i++) note = await once(i, times, left, (probe) => fs.writeFileSync(target, probe ? withProbe(original, probe, file) : original));
     } catch (error) {
         note = error.message;
     } finally {
@@ -579,7 +599,7 @@ const edits = async (ctx, file, capMs, once) => {
 const editServed = (tool, ctx, client, file, capMs) => edits(ctx, file, capMs, async (i, times, left, write) => {
     const probe = `__perf_probe_s${i}`;
     const look = async () => {
-        const answer = await client.call(tool.lookup(ctx, probe), left());
+        const answer = await client.call(tool.lookup(ctx, probe, file), left());
         return answer.failed ? { seen: false, busy: false } : tool.sees(answer, probe);
     };
     if ((await look()).seen) return 'the name exists before the edit';

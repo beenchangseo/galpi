@@ -1,16 +1,16 @@
-// 엔진이 푼 Java 의 import 를 javac 가 푼 결과와 대조한다(docs/design.md 3절 "측정", docs/decisions.md D8, D26).
-// 사용: node measure/imports-java.mjs <정답 폴더> <색인 폴더> <이름>...
-//   읽는 것: <정답 폴더>/<이름>.imports.jsonl, <이름>.files.jsonl (measure/truth-java.sh 가 쓴 정답), <색인 폴더>/<이름>.sqlite (galpi index)
-//   쓰는 것: <색인 폴더>/<이름>.imports.diff.txt (같지 않은 줄)
-// 정답이 읽은 파일(why 가 "")만 견준다. 엔진은 디스크의 .java 파일을 모두 색인하므로 정답이 읽지 않은 파일은 세기만 한다.
-// 정답은 패키지를 가리킨 import(import a.b.*)를 그 패키지의 파일이 든 폴더마다 한 줄로 적는다. 엔진은 패키지 이름 하나를 적으므로,
-// 그 패키지를 package 문에 적었고 폴더가 그 이름과 맞는 Java 파일들의 폴더로 펴서 견준다. 폴더 하나가 연결 하나다.
-// 정답의 r 이 false 인 import 는 javac 가 찾지 못했거나 찾은 답을 믿을 수 없는 것이다(Truth.java 의 judge). 대상이 없다.
-//   엔진이 그런 import 를 이었으면 잘못된 연결로 세지 않고 따로 센다(D26). 넣어서 센 잘못된 연결도 같이 적는다.
-// 비율의 분모는 measure/imports-go.mjs 와 같다.
-//   잘못된 연결 = (다른 대상 + 정답은 저장소 밖) / 엔진이 이은 연결(같음 + 다른 대상 + 정답은 저장소 밖)
-//   빠진 연결 = 빠짐 / 정답 연결(같음 + 다른 대상 + 빠짐)
-// D8 의 기준은 수치를 내세우는 저장소(CLAIMED)에서만 본다. 그 가운데 기준을 넘는 저장소가 있으면 1 로 끝난다.
+// Compares the Java imports the engine resolved with the result javac resolved.
+// Usage: node measure/imports-java.mjs <truth folder> <index folder> <name>...
+//   Reads: <truth folder>/<name>.imports.jsonl, <name>.files.jsonl (truth written by measure/truth-java.sh), <index folder>/<name>.sqlite (galpi index)
+//   Writes: <index folder>/<name>.imports.diff.txt (lines that differ)
+// Only files the truth read (why is "") are compared. The engine indexes every .java file on disk, so files the truth did not read are only counted.
+// The truth writes an import pointing at a package (import a.b.*) as one line per folder holding files of that package. The engine writes one package name, so
+// it is expanded to the folders of Java files that write that package in their package statement and whose folder matches the name, and compared. One folder is one link.
+// A truth import with r false is one javac did not find or whose answer cannot be trusted (judge in Truth.java). It has no target.
+//     When the engine linked such an import it is counted separately, not as a wrong link. The wrong links counting them are written too.
+// The rate denominators are the same as measure/imports-go.mjs.
+//     wrong links = (other target + truth outside the repository) / links the engine made (same + other target + truth outside the repository)
+//     missing links = missing / truth links (same + other target + missing)
+// The release criteria are checked only on repositories whose numbers are claimed (CLAIMED). If any of them exceeds the criteria, it exits with 1.
 import fs from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -27,7 +27,7 @@ const folderOf = (file) => (file.includes('/') ? file.slice(0, file.lastIndexOf(
 function compare(name) {
     const files = read(name, 'files');
     const truthFiles = new Set(files.filter((f) => f.why === '').map((f) => f.file));
-    const want = new Map(); // 파일 → spec → { targets, r }
+    const want = new Map(); // file → spec → { targets, r }
     for (const t of read(name, 'imports')) {
         if (!want.has(t.file)) want.set(t.file, new Map());
         const specs = want.get(t.file);
@@ -36,7 +36,7 @@ function compare(name) {
     }
     const db = new DatabaseSync(path.join(indexDir, `${name}.sqlite`), { readOnly: true });
     const indexed = new Set(db.prepare("SELECT path FROM file WHERE path LIKE '%.java'").all().map((r) => r.path));
-    // 패키지 이름 → 그 패키지의 파일이 든 폴더. 폴더가 package 문과 맞는 파일만이다(엔진의 JavaTypes 와 같은 규칙).
+    // package name → folders holding files of that package. Only files whose folder matches the package statement (the same rule as the engine's JavaTypes).
     const folders = new Map();
     for (const { path: file, local } of db.prepare("SELECT f.path, e.local FROM export e JOIN file f ON f.id = e.file WHERE e.name = '' AND f.path LIKE '%.java'").all()) {
         const folder = folderOf(file);
@@ -45,7 +45,7 @@ function compare(name) {
         if (!folders.has(local)) folders.set(local, new Set());
         folders.get(local).add(folder);
     }
-    const got = new Map(); // 파일 → spec → 엔진이 가리킨 대상들
+    const got = new Map(); // file → spec → targets the engine pointed at
     for (const r of db.prepare(`SELECT f.path AS file, i.spec, t.path AS target, i.other FROM import i JOIN file f ON f.id = i.file LEFT JOIN file t ON t.id = i.target
                                  WHERE f.path LIKE '%.java' AND i.spec <> ''`).all()) { // rows with an empty spec are not import statements (type names looked up in the same package)
         if (!got.has(r.file)) got.set(r.file, new Map());
@@ -60,17 +60,17 @@ function compare(name) {
         if (!indexed.has(file)) {
             s.truthOnly++;
             s.truthOnlyLinks += [...truths.values()].reduce((n, t) => n + t.targets.size, 0);
-            diffs.push(`file 정답만\t${file}`);
+            diffs.push(`file truth only\t${file}`);
             continue;
         }
         const engine = got.get(file) ?? new Map();
         s.specs += truths.size;
-        for (const spec of truths.keys()) if (!engine.has(spec)) (s.specMissing++, diffs.push(`spec 엔진이 놓침\t${file}\t${spec}`));
-        for (const spec of engine.keys()) if (!truths.has(spec)) (s.specExtra++, diffs.push(`spec 엔진만\t${file}\t${spec}`));
+        for (const spec of truths.keys()) if (!engine.has(spec)) (s.specMissing++, diffs.push(`spec engine missed\t${file}\t${spec}`));
+        for (const spec of engine.keys()) if (!truths.has(spec)) (s.specExtra++, diffs.push(`spec engine only\t${file}\t${spec}`));
         for (const spec of new Set([...truths.keys(), ...engine.keys()])) {
             const t = truths.get(spec) ?? { targets: new Set(), r: true };
             const e = engine.get(spec) ?? new Set();
-            const note = (verdict, n) => n && diffs.push(`edge ${verdict}\t${file}\t${spec}\t정답=${[...t.targets].join(',') || null}${t.r ? '' : '(r=false)'}\t엔진=${[...e].join(',') || null}`);
+            const note = (verdict, n) => n && diffs.push(`edge ${verdict}\t${file}\t${spec}\ttruth=${[...t.targets].join(',') || null}${t.r ? '' : '(r=false)'}\tengine=${[...e].join(',') || null}`);
             if (!t.r) {
                 s.unsure++;
                 if (e.size) s.unsureLinked++;
@@ -96,17 +96,17 @@ function compare(name) {
 }
 
 const results = names.map(compare);
-print('Java: 파일과 import 뽑기',
-    ['저장소', '정답이 읽은 파일', '그 가운데 엔진에 없는 파일', '그 파일의 정답 연결(견주지 않음)', '엔진만 읽은 파일(견주지 않음)', '정답의 import', '엔진이 놓친 것', '엔진만 뽑은 것'],
+print('Java: files and extracted imports',
+    ['repository', 'files the truth read', 'of which missing in the engine', 'their truth links (not compared)', 'files only the engine read (not compared)', 'truth imports', 'missed by the engine', 'extracted only by the engine'],
     results.map((s) => [s.name, s.truthFiles, s.truthOnly, s.truthOnlyLinks, s.engineOnlyFiles, s.specs, s.specMissing, s.specExtra]));
-print('Java: import 연결 (정답이 읽은 파일의 import 문마다, 패키지는 폴더마다 한 줄)',
-    ['저장소', '정답 연결', '엔진이 이은 연결', '같음', '다른 대상', '빠짐', '정답은 저장소 밖', '잘못된 연결', '빠진 연결', '정답이 풀지 못한 import(r=false)', '그 가운데 엔진이 이은 것', '그것까지 넣은 잘못된 연결'],
+print('Java: import links (one row per import statement in files the truth read, one per folder for packages)',
+    ['repository', 'truth links', 'engine links', 'same', 'other target', 'missing', 'truth outside the repository', 'wrong links', 'missed links', 'imports the truth could not resolve (r=false)', 'of which the engine linked', 'wrong links including those'],
     results.map((s) => [s.name, s.real, s.linked, s.same, s.other, s.missing, s.wrong, pct(s.other + s.wrong, s.linked), pct(s.missing, s.real), s.unsure, s.unjudged,
         pct(s.other + s.wrong + s.unjudged, s.linked + s.unjudged)]));
-// 출시 기준(D8): 잘못된 연결 1% 이하, 빠진 연결 2% 이하, 둘 다 풀었는데 다른 곳을 가리킨 연결 0건.
+// Release criteria: wrong links at most 1%, missing links at most 2%, and 0 links where both resolved but pointed to different places.
 const fails = (s) => share(s.other + s.wrong, s.linked) > 1 || share(s.missing, s.real) > 2 || s.other > 0;
 const outside = results.filter((s) => CLAIMED.has(s.name) && fails(s)).map((s) => s.name);
 const unclaimed = results.filter((s) => !CLAIMED.has(s.name) && fails(s)).map((s) => s.name);
-if (unclaimed.length) console.log(`\n수치를 내세우지 않는 저장소 가운데 기준을 넘은 것: ${unclaimed.join(', ')}`);
-console.log(`\n${outside.length ? `D8 의 기준을 넘은 저장소: ${outside.join(', ')}` : '수치를 내세우는 저장소는 D8 의 기준 안이다'}`);
+if (unclaimed.length) console.log(`\nrepositories without claimed numbers that miss the criteria: ${unclaimed.join(', ')}`);
+console.log(`\n${outside.length ? `repositories missing the release criteria (at most 1% wrong, 2% missed, 0 other targets): ${outside.join(', ')}` : 'repositories with claimed numbers are within the release criteria (at most 1% wrong, 2% missed, 0 other targets)'}`);
 process.exit(outside.length ? 1 : 0);

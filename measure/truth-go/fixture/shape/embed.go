@@ -1,12 +1,12 @@
 package shape
 
-// Named 는 Circle 을 끼워 넣어 Area 를 물려받는다.
+// Named embeds Circle and inherits Area.
 type Named struct {
 	Circle
 	Label string
 }
 
-// Hooks 는 함수 타입 필드를 가진다.
+// Hooks has a field of function type.
 type Hooks struct {
 	OnDone func(string)
 }

@@ -1,4 +1,4 @@
-// 계약의 가장자리다: 괄호로 싼 이름, 경로가 아닌 부르는 식, r# 이름, const 에 담은 클로저, 한정 경로.
+// The edges of the contract: a parenthesized name, a calling expression that is not a path, an r# name, a closure held in a const, and a qualified path.
 use shape::{Circle, Shape};
 
 const TWICE: fn(f64) -> f64 = |x| x * 2.0;
@@ -57,8 +57,8 @@ fn seen(c: Option<Circle>) -> bool {
     matches!(c, Some(inner) if inner.radius() > 0.0)
 }
 
-/// 문서 주석이 붙은 함수다.
-/// 선언의 첫 줄은 pub 이 적힌 줄이다.
+/// A function with a doc comment.
+/// The first line of the declaration is the line with pub.
 #[inline]
 pub fn noted() -> f64 {
     tall()

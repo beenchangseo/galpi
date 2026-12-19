@@ -5,6 +5,8 @@
 #   Fetch the tools beforehand. With TSGO, Gortex is measured once more with the TypeScript language server (tsgo) attached.
 #   PYTHON=1 measures the Python repositories (run PYTHON=1 measure/calls.sh first). The language-server configuration is given as PYRIGHT=<folder containing pyright-langserver>.
 #   GO=1 measures the Go repositories (run GO=1 measure/calls.sh first). The language-server configuration is given as GOPLS=<folder containing gopls and go>.
+#   JAVA=1 measures the Java repositories. The truth is target/measure-calls-java/<name>.truth.jsonl (measure/truth-java.sh). There is no language-server configuration.
+#   A repository without galpi's answer (<name>.calls.jsonl) is measured for the three tools only. Add the answer later and rerun with DUMPS=keep to get the galpi column.
 #   GORTEX_WAIT=<seconds> is how long to wait for Gortex's background resolution (default 60). DUMPS=keep reuses tool answers already extracted and only reprints the tables.
 #   Afterwards, reading the tables with measure/others-cells.py counts the cells where the engine does worse than another tool.
 # Nothing is written to the downloaded repositories. Each tool indexes its own copy.
@@ -14,6 +16,7 @@ set -eu
 here=$(cd "$(dirname "$0")" && pwd)
 root=$(cd "$here/.." && pwd)
 if [ -n "${GO:-}" ]; then list=go suffix=-go lsp=${GOPLS:-} server=gopls
+elif [ -n "${JAVA:-}" ]; then list=java suffix=-java lsp= server=
 elif [ -n "${PYTHON:-}" ]; then list=python suffix=-python lsp=${PYRIGHT:-} server=pyright
 else list=typescript suffix= lsp=${TSGO:-} server=tsgo; fi
 calls="$root/target/measure-calls$suffix"
@@ -53,8 +56,10 @@ gortex() { # configuration name, repository names. Each configuration starts its
 }
 
 for name in $names; do
-  node --max-old-space-size=8192 "$here/others-dump.mjs" galpi "$calls/$name.calls.jsonl" "$out/galpi.$name.jsonl"
-  node --max-old-space-size=8192 "$here/others-dump.mjs" galpi-all "$calls/$name.calls.jsonl" "$out/galpi-all.$name.jsonl"
+  if [ -s "$calls/$name.calls.jsonl" ]; then
+    node --max-old-space-size=8192 "$here/others-dump.mjs" galpi "$calls/$name.calls.jsonl" "$out/galpi.$name.jsonl"
+    node --max-old-space-size=8192 "$here/others-dump.mjs" galpi-all "$calls/$name.calls.jsonl" "$out/galpi-all.$name.jsonl"
+  fi
   [ "${DUMPS:-}" != keep ] || continue
   copy codegraph "$name"
   HOME="$out/home" "$CODEGRAPH" init -y "$out/codegraph/$name"
@@ -74,7 +79,8 @@ sure=ast_resolved,lsp_resolved,lsp_dispatch
 for name in $names; do
   mkdir -p "$out/diff-$name"
   # Tools that produced no answer are left out of the tables (unfinished index, or DUMPS=keep with nothing extracted).
-  set -- "galpi=$out/galpi.$name.jsonl" "galpi+candidates=$out/galpi-all.$name.jsonl"
+  set --
+  [ ! -s "$calls/$name.calls.jsonl" ] || set -- "galpi=$out/galpi.$name.jsonl" "galpi+candidates=$out/galpi-all.$name.jsonl"
   for tool in codegraph madar; do
     [ ! -s "$out/$tool.$name.jsonl" ] || set -- "$@" "$tool=$out/$tool.$name.jsonl"
   done
