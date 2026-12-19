@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "galpi": {
+      "command": "galpi",
+      "args": ["serve"]
+    }
+  }
+}

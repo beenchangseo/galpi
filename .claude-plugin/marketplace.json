@@ -1,0 +1,12 @@
+{
+  "name": "galpi",
+  "owner": { "name": "beenchangseo" },
+  "metadata": { "description": "galpi for Claude Code: a local code graph MCP server." },
+  "plugins": [
+    {
+      "name": "galpi",
+      "source": "./plugin",
+      "description": "Ask for a name, get that symbol's source and every call site, from a local code graph. Needs the galpi binary on your PATH."
+    }
+  ]
+}

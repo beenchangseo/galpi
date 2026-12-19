@@ -16,7 +16,7 @@ Each call site comes with the calling line and is marked confirmed or unconfirme
 <p>
 <a href="https://github.com/beenchangseo/galpi/actions/workflows/test.yml"><img src="https://github.com/beenchangseo/galpi/actions/workflows/test.yml/badge.svg" alt="test"></a>
 <a href="#license"><img src="https://img.shields.io/badge/license-MIT_OR_Apache--2.0-blue" alt="license MIT OR Apache-2.0"></a>
-<img src="https://img.shields.io/badge/version-0.0.0-lightgrey" alt="version 0.0.0">
+<a href="https://github.com/beenchangseo/galpi/releases/latest"><img src="https://img.shields.io/github/v/release/beenchangseo/galpi" alt="latest release"></a>
 <br>
 <img src="https://img.shields.io/badge/macOS-arm64_|_x86__64-black" alt="macOS arm64 | x86_64">
 <img src="https://img.shields.io/badge/Linux_musl-arm64_|_x86__64-black" alt="Linux musl arm64 | x86_64">
@@ -30,12 +30,6 @@ Each call site comes with the calling line and is marked confirmed or unconfirme
 </p>
 
 </div>
-
-> **Status: pre-release.**
-> - The version is `0.0.0` and no release has been published.
-> - The one-line install does not work until the first release.
-> - Until then, [build from source](#build-from-source).
-> - The name galpi is provisional. It will be settled before the first public release.
 
 ## Contents
 
@@ -59,9 +53,7 @@ cd <repository to index>   # inside a git worktree, so the install can index it
 curl -fsSL https://raw.githubusercontent.com/beenchangseo/galpi/main/install.sh | sh
 ```
 
-<sub>Works once the first release is published.<br>
-Until then, [build from source](#build-from-source).<br>
-macOS and Linux, arm64 and x86_64. Never uses sudo.<br>
+<sub>macOS and Linux, arm64 and x86_64. Never uses sudo.<br>
 Needs `curl` or `wget`, `tar`, and `shasum` or `sha256sum`.</sub>
 
 The install does three things.
@@ -161,6 +153,22 @@ galpi uninstall --agent codex      # only the agents you name
 
 <sub>`uninstall` does not delete the binary, the index (`.galpi/`) or the kept originals (`*.galpi-backup`).<br>
 A kept original still contains whatever tokens the original had.</sub>
+
+</details>
+
+<details>
+<summary><strong>Claude Code plugin</strong></summary>
+
+The one-line install already registers galpi with Claude Code. The plugin is another way to register it, through a plugin marketplace.
+
+```sh
+claude plugin marketplace add beenchangseo/galpi
+claude plugin install galpi@galpi
+```
+
+- The plugin holds no binary. It starts `galpi serve`, so `galpi` must be on your `PATH`.
+- Use one of the two. If `galpi install` already registered Claude Code, run `galpi uninstall --agent claude` before adding the plugin.
+- Codex, Cursor and Gemini CLI are registered by `galpi install`.
 
 </details>
 
@@ -485,6 +493,7 @@ It is a randomized-edit test.</sub>
 | `galpi uninstall` | Removes that registration. |
 | `galpi edges` | Prints each file's import edges, one JSON object per line. For measurement. |
 | `galpi calls` | Prints each file's definitions and calls, one JSON object per line. For measurement. |
+| `galpi --version` | Prints the version. |
 
 ```sh
 galpi find <name>                     # ask by name

@@ -9,6 +9,5 @@ A local tool that gives AI coding agents the structure of a codebase: a Rust MCP
 - Language-specific rules go in the rule files under `rules/`, not in Rust code
 - Do not copy code from other tools (Madar, CodeGraph, Gortex). Write implementations from scratch
 - This is a public repository. Use only public repositories and public names in docs, code and test data
-- The name galpi is provisional. Use it only for the binary, the config folder and the MCP server name, never in the storage format or in answer fields
 - `.corpus/` holds downloaded third-party code. Read it only as measurement input and never execute code in it (no install, build or scripts)
 - Write code comments in English

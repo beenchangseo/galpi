@@ -32,7 +32,6 @@ cargo test --release
 - A rule that links calls must not link them wrongly. A call that cannot be pinned to one definition is answered as unconfirmed.
 - Do not copy code from other tools. Write implementations from scratch.
 - Use only public repositories and public names in code, docs and test data.
-- The name galpi is provisional. Use it only for the binary, the config folder and the MCP server name, never in the storage format or in answer fields.
 - Write code comments in English.
 - If you change what the index stores, bump `FORMAT` in `src/index.rs`. An index in an older format is rebuilt on first open.
 
