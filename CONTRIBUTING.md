@@ -24,7 +24,7 @@ cargo test --release
 - The measurement scripts download the public repositories listed in `measure/corpus/` into `.corpus/`.
     - That folder is third-party code. Read it as measurement input only, and never install, build or run anything in it.
 - `measure/install.sh` uses a temporary home folder. Never read or write your real agent configs while developing the installer.
-- If a change moves a number the README reports, say so in the pull request and update the README in the same change.
+- If a change moves a published benchmark number, say so in the pull request and update the [benchmark notes](measure/README.md) in the same change.
 
 ## Rules for code
 
