@@ -16,7 +16,7 @@ AI 코딩 에이전트가 파일을 하나씩 열어 보는 대신, 미리 만�
 <p>
 <a href="https://github.com/beenchangseo/galpi/actions/workflows/test.yml"><img src="https://github.com/beenchangseo/galpi/actions/workflows/test.yml/badge.svg" alt="test"></a>
 <a href="#라이선스"><img src="https://img.shields.io/badge/license-MIT_OR_Apache--2.0-blue" alt="license MIT OR Apache-2.0"></a>
-<img src="https://img.shields.io/badge/version-0.0.0-lightgrey" alt="version 0.0.0">
+<a href="https://github.com/beenchangseo/galpi/releases/latest"><img src="https://img.shields.io/github/v/release/beenchangseo/galpi" alt="latest release"></a>
 <br>
 <img src="https://img.shields.io/badge/macOS-arm64_|_x86__64-black" alt="macOS arm64 | x86_64">
 <img src="https://img.shields.io/badge/Linux_musl-arm64_|_x86__64-black" alt="Linux musl arm64 | x86_64">
@@ -30,12 +30,6 @@ AI 코딩 에이전트가 파일을 하나씩 열어 보는 대신, 미리 만�
 </p>
 
 </div>
-
-> **지금 상태: 배포 전이다.**
-> - 버전은 `0.0.0` 이고 릴리스를 올리지 않았다.
-> - 한 줄 설치는 첫 릴리스가 나오기 전에는 돌지 않는다.
-> - 그때까지는 [직접 빌드](#직접-빌드해-쓰기)로 쓴다.
-> - 이름 galpi 는 임시다. 첫 공개 배포 전에 확정한다.
 
 ## 목차
 
@@ -59,9 +53,7 @@ cd <색인할 저장소>   # git worktree 안이어야 색인과 첫 질의까�
 curl -fsSL https://raw.githubusercontent.com/beenchangseo/galpi/main/install.sh | sh
 ```
 
-<sub>첫 릴리스가 나온 뒤에 돈다.<br>
-그때까지는 [직접 빌드](#직접-빌드해-쓰기)로 쓴다.<br>
-macOS 와 Linux, arm64 와 x86_64 다. 관리자 권한을 쓰지 않는다.<br>
+<sub>macOS 와 Linux, arm64 와 x86_64 다. 관리자 권한을 쓰지 않는다.<br>
 `curl` 이나 `wget`, `tar`, `shasum` 이나 `sha256sum` 이 있어야 한다.</sub>
 
 설치가 하는 일은 셋이다.
@@ -161,6 +153,22 @@ galpi uninstall --agent codex      # 고른 에이전트만
 
 <sub>`uninstall` 은 실행 파일, 색인(`.galpi/`), 보관한 원본(`*.galpi-backup`)을 지우지 않는다.<br>
 보관한 원본에는 원본에 있던 토큰도 그대로 들어 있다.</sub>
+
+</details>
+
+<details>
+<summary><strong>Claude Code 플러그인</strong></summary>
+
+한 줄 설치가 이미 Claude Code 에 galpi 를 등록한다. 플러그인은 플러그인 마켓으로 등록하는 다른 길이다.
+
+```sh
+claude plugin marketplace add beenchangseo/galpi
+claude plugin install galpi@galpi
+```
+
+- 플러그인에는 실행 파일이 없다. `galpi serve` 를 띄우므로 `galpi` 가 `PATH` 에 있어야 한다.
+- 둘 가운데 하나만 쓴다. `galpi install` 이 이미 Claude Code 에 등록했으면 플러그인을 더하기 전에 `galpi uninstall --agent claude` 를 돌린다.
+- Codex, Cursor, Gemini CLI 는 `galpi install` 이 등록한다.
 
 </details>
 
@@ -485,6 +493,7 @@ netty 에서 Madar 의 수정 반영은 재지 못했다. 질의가 한도 안�
 | `galpi uninstall` | 그 등록을 뺀다. |
 | `galpi edges` | 파일마다 import 연결을 한 줄에 JSON 하나로 찍는다. 측정에 쓴다. |
 | `galpi calls` | 파일마다 정의와 호출을 한 줄에 JSON 하나로 찍는다. 측정에 쓴다. |
+| `galpi --version` | 버전을 찍는다. |
 
 ```sh
 galpi find <이름>                   # 이름으로 묻는다

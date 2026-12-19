@@ -20,6 +20,7 @@ const USAGE: &str = "usage:
   galpi calls [--root <dir>] [--db <file>]         print each file's definitions and calls, one JSON object per line
   galpi install [--agent <name>[,<name>]]          register this server with the agents found here, then ask it a first query
   galpi uninstall [--agent <name>[,<name>]]        remove that registration
+  galpi --version                                  print the version
 
 install and uninstall change only their own entry in each agent's config and keep the original next to it as <file>.galpi-backup.
 serve --limit fixes the response line limit at <n> and ignores the limit a request asks for.
@@ -47,6 +48,10 @@ fn run() -> Result<(), Error> {
     let root = option(&mut args, "--root")?.map(PathBuf::from).or_else(worktree);
     let db = option(&mut args, "--db")?.map(PathBuf::from);
     let command = if args.is_empty() { String::new() } else { args.remove(0) };
+    if command == "--version" {
+        println!("galpi {}", env!("CARGO_PKG_VERSION"));
+        return Ok(());
+    }
     if command == "serve" {
         let limit = match option(&mut args, "--limit")? {
             Some(lines) => Some(lines.parse::<usize>().ok().filter(|&lines| lines > 0).ok_or("--limit needs a positive number")?),

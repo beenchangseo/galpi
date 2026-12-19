@@ -9,6 +9,8 @@ on:
 
 permissions:
   contents: write
+  id-token: write
+  attestations: write
 
 env:
   GH_TOKEN: ${{ github.token }}
@@ -20,6 +22,13 @@ jobs:
   draft:
     runs-on: ubuntu-24.04
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      # The tag, Cargo.toml and the plugin manifest must name the same version.
+      - run: |
+          version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)
+          [ "v$version" = "$TAG" ] || { echo "tag $TAG does not match Cargo.toml version $version"; exit 1; }
+          grep -q "\"version\": \"$version\"" plugin/.claude-plugin/plugin.json || { echo "plugin.json is not at $version"; exit 1; }
+          grep -q "^## $version\$" CHANGELOG.md || { echo "CHANGELOG.md has no entry for $version"; exit 1; }
       - run: gh release create "$TAG" --draft --verify-tag --title "$TAG" --generate-notes
 
   build:
@@ -43,6 +52,10 @@ jobs:
       - run: |
           tar -czf "galpi-${{ matrix.target }}.tar.gz" -C "target/${{ matrix.target }}/release" galpi
           shasum -a 256 "galpi-${{ matrix.target }}.tar.gz" > "galpi-${{ matrix.target }}.tar.gz.sha256"
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: galpi-${{ matrix.target }}.tar.gz
+      - run: |
           gh release upload "$TAG" "galpi-${{ matrix.target }}.tar.gz" "galpi-${{ matrix.target }}.tar.gz.sha256"
 
   publish:
