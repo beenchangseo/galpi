@@ -719,10 +719,11 @@ sh measure/install.sh                                         # 설치기를 고
 
 ## 기여
 
-이슈와 PR 을 반긴다.
+이슈와 PR 을 반긴다. 변경이 머지되려면 필요한 것은 [CONTRIBUTING.md](CONTRIBUTING.md)(영어)에 있다.
 
 - `cargo test --release` 가 통과해야 한다.
 - 언어 규칙은 Rust 코드가 아니라 `rules/` 에 있다. 고쳤으면 `measure/calls.sh` 로 호출 연결을 다시 잰다.
+- 보안 문제는 [SECURITY.md](SECURITY.md) 대로 비공개로 알린다.
 
 ## 라이선스
 

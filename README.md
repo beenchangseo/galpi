@@ -718,10 +718,11 @@ sh measure/install.sh                                         # after changing t
 
 ## Contributing
 
-Issues and pull requests are welcome.
+Issues and pull requests are welcome. [CONTRIBUTING.md](CONTRIBUTING.md) says what a change needs before it can merge.
 
 - `cargo test --release` must pass.
 - Language rules live in `rules/`, not in Rust code. After changing them, re-measure call links with `measure/calls.sh`.
+- Report security problems privately, as [SECURITY.md](SECURITY.md) describes.
 
 ## License
 
