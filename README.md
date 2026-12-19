@@ -1,11 +1,16 @@
-English | [한국어](README.ko.md)
+<div align="center">
+
+<img src="assets/logo.svg" width="92" height="92" alt="Galpi">
 
 # galpi
 
-Galpi is a local MCP server for finding symbol definitions and call sites by name. It shows the definition's source and the lines that call it. Unresolved calls include candidate definitions.
+Galpi is a local MCP server for finding symbol definitions and callers.
 
-[![Release](https://img.shields.io/github/v/release/beenchangseo/galpi)](https://github.com/beenchangseo/galpi/releases/latest)
-[![Tests](https://github.com/beenchangseo/galpi/actions/workflows/test.yml/badge.svg)](https://github.com/beenchangseo/galpi/actions/workflows/test.yml)
+[Quick start](#quick-start) &nbsp; [Benchmarks](measure/README.md) &nbsp; [한국어](README.ko.md)
+
+<a href="#example"><img src="docs/find-symbol.png" width="780" alt="Galpi looks up Greeter.greet and shows its definition, one confirmed caller, and the candidates for one unresolved call."></a>
+
+</div>
 
 ## Quick start
 
@@ -21,7 +26,10 @@ The installer registers `galpi` with the agents it detects and checks the connec
 
 ## Example
 
-The same lookup works from the terminal. This excerpt shows one confirmed call and one call whose receiver type is unknown. [Try the two-file example](docs/reference.md#try-the-example).
+The typed receiver in `greetUser` links to `Greeter.greet`. The untyped receiver in `greetUnknown` leaves two candidate definitions. [Try the two-file example](docs/reference.md#try-the-example).
+
+<details>
+<summary>Full terminal output</summary>
 
 ```text
 $ ~/.local/bin/galpi find Greeter.greet
@@ -38,6 +46,8 @@ unconfirmed: the receiver's type is unknown; 2 definitions are named greet
 src/main.ts
   8 greetUnknown | return greeter.greet();
 ```
+
+</details>
 
 ## Language support
 

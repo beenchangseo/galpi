@@ -1,11 +1,16 @@
-[English](README.md) | 한국어
+<div align="center">
+
+<img src="assets/logo.svg" width="92" height="92" alt="Galpi">
 
 # galpi
 
-Galpi는 심볼 이름으로 정의와 호출 위치를 찾는 로컬 MCP 서버입니다. 정의 코드와 호출한 줄을 함께 보여 줍니다. 호출 대상을 확정할 수 없으면 후보를 따로 표시합니다.
+Galpi는 심볼 이름으로 정의와 호출 위치를 찾는 로컬 MCP 서버입니다.
 
-[![릴리스](https://img.shields.io/github/v/release/beenchangseo/galpi)](https://github.com/beenchangseo/galpi/releases/latest)
-[![테스트](https://github.com/beenchangseo/galpi/actions/workflows/test.yml/badge.svg)](https://github.com/beenchangseo/galpi/actions/workflows/test.yml)
+[빠른 시작](#빠른-시작) &nbsp; [벤치마크](measure/README.md) &nbsp; [English](README.md)
+
+<a href="#조회-예시"><img src="docs/find-symbol.png" width="780" alt="Greeter.greet의 정의, 확정 호출 1건, 미확정 호출 1건의 후보를 보여 주는 Galpi 조회 결과"></a>
+
+</div>
 
 ## 빠른 시작
 
@@ -21,7 +26,10 @@ curl -fsSL https://raw.githubusercontent.com/beenchangseo/galpi/main/install.sh 
 
 ## 조회 예시
 
-터미널에서도 같은 질의를 할 수 있습니다. 아래 응답에는 확정 호출 1건과 리시버 타입을 알 수 없는 호출 1건이 나옵니다. [파일 두 개로 예시 재현하기](docs/reference.md#try-the-example) (영문)
+`greetUser`의 호출은 `Greeter.greet`로 이어집니다. `greetUnknown`은 리시버 타입을 알 수 없어 정의 후보 두 개를 표시합니다. [파일 두 개로 예시 재현하기](docs/reference.md#try-the-example) (영문)
+
+<details>
+<summary>터미널 출력 전체 보기</summary>
 
 ```text
 $ ~/.local/bin/galpi find Greeter.greet
@@ -38,6 +46,8 @@ unconfirmed: the receiver's type is unknown; 2 definitions are named greet
 src/main.ts
   8 greetUnknown | return greeter.greet();
 ```
+
+</details>
 
 ## 지원 언어와 색인
 
