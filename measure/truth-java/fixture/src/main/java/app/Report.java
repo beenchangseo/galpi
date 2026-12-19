@@ -5,7 +5,7 @@ import java.util.List;
 import shape.Shape;
 import shape.Square;
 
-/** 보고서. */
+/** Report. */
 public class Report {
     private final List<String> lines = new ArrayList<>();
     private final String title;

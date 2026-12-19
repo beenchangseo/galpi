@@ -25,7 +25,7 @@ Each call site comes with the calling line and is marked confirmed or unconfirme
 <img src="https://img.shields.io/badge/TypeScript_|_JavaScript-linked-3178c6" alt="TypeScript | JavaScript linked">
 <img src="https://img.shields.io/badge/Python-linked-3776ab" alt="Python linked">
 <img src="https://img.shields.io/badge/Go-linked-00add8" alt="Go linked">
-<img src="https://img.shields.io/badge/Java-calls_not_linked-lightgrey" alt="Java calls not linked">
+<img src="https://img.shields.io/badge/Java-linked-b07219" alt="Java linked">
 <img src="https://img.shields.io/badge/Rust-not_started-lightgrey" alt="Rust not started">
 </p>
 
@@ -195,16 +195,19 @@ galpi reads that answer from a graph built ahead of time.
 | Public repositories | 6 | 7 | 6 | 4 |
 | Imports, wrong links | at most 0.64% | 0.00 to 0.25% | 0.00% | 0.00% |
 | Imports, missed links | at most 0.11% | 0.00 to 0.50% | 0.00% | 0.00% |
-| Bare calls `f()`, wrong links | at most 0.80% | at most 0.29% | 0.00% | not linked yet |
-| Bare calls `f()`, missed links | at most 1.55% | at most 0.59% | 0.00% | not linked yet |
+| Bare calls `f()`, wrong links | at most 0.80% | at most 0.29% | 0.00% | at most 0.29% |
+| Bare calls `f()`, missed links | at most 1.55% | at most 0.59% | 0.00% | at most 22.84% |
 
-<sub>Measured 2026-12-11 to 18 on the public repositories listed under [Language support](#language-support).<br>
+<sub>Measured 2026-12-11 to 19 on the public repositories listed under [Language support](#language-support).<br>
 The release bar for imports is at most 1% wrong links and 2% missed links.<br>
 Go compares the files both sides read, so 11 symbolic links in etcd are left out.<br>
 Counted as missed, they would make etcd's missed imports 0.76%.<br>
 Java leaves out petclinic and commons-lang, where the ground truth lacks library types.<br>
 Java also leaves out 99 netty imports that the ground truth could not resolve.<br>
-Counted as wrong, they would make netty's wrong imports 0.54%.</sub>
+Counted as wrong, they would make netty's wrong imports 0.54%.<br>
+Java wrong bare calls count 117 confirmed links at sites the ground truth could not resolve.<br>
+Without them, Java's wrong bare calls are 0.00%.<br>
+That 0.00% still holds 2 netty links the ground truth resolves outside the repository, under 0.01%.</sub>
 
 ### Measured: call links against other tools
 
@@ -215,12 +218,14 @@ All call kinds together, as missed links / wrong links, range over the repositor
 | TypeScript (6) | 0.00–10.56%<br>0.00–0.07% | 0.00–16.11%<br>0.00–6.63% | 6.29–29.40%<br>0.60–20.27% | 14.72–84.59%<br>0.34–2.68% |
 | Python (6) | 0.97–16.35%<br>0.00–0.35% | 5.59–29.48%<br>0.53–3.41% | 15.86–57.60%<br>10.67–21.78% | 67.17–83.94%<br>3.81–8.87% |
 | Go (6) | 0.19–2.42%<br>0.00% | 2.99–10.72%<br>0.38–3.10% | 3.55–33.91%<br>7.86–28.16% | 24.67–57.74%<br>1.71–7.50% |
+| Java (4) | 6.03–20.69%<br>0.00–0.07% | 9.41–18.43%<br>3.00–6.71% | 23.17–47.30%<br>23.58–26.75% | 85.48–95.11%<br>11.21–53.26% |
 
 <sub>Upper line: missed links. Lower line: wrong links. One link is "file F calls definition D".<br>
 TypeScript: nest, immich, outline, vue-core, vscode, shadcn-admin, against TypeScript 6.0.3 (2026-12-12).<br>
 Gortex and Madar have no vscode value.<br>
 Python: flask, pytest, fastapi, sqlalchemy, django, langchain, against pyright 1.1.414 (2026-12-13).<br>
 Go: cobra, gin, caddy, hugo, etcd, prometheus, against `go/types` (other tools 2026-12-16, galpi 2026-12-17).<br>
+Java: gson, junit, rxjava, netty, against `javac` from JDK 21 (2026-12-18 to 19).<br>
 galpi counts only confirmed links, so an unconfirmed call counts as missed.<br>
 All tools ran with default settings, and Gortex ran without a language server.<br>
 Dependencies were not installed.<br>
@@ -238,9 +243,16 @@ These are this repository's measurements, not figures confirmed by the tools' au
 | | Peak memory (MB) | 290 | 7,760 | - | - |
 | | Index size (MB) | 406 | 2,577 | - | - |
 | | Edit to answer (ms) | 68.4 | 32,352 | - | - |
+| netty (3,686) | First index (ms) | 6,650 | 11,590 | 117,169 | 9,177 |
+| | Peak memory (MB) | 253 | 2,415 | 4,373 | 2,084 |
+| | Index size (MB) | 53.3 | 345 | 1,880 | 104 |
+| | Edit to answer (ms) | 85.3 | 1,888 | 221 | not measured |
 
-<sub>Medians on the public repositories outline and vscode (TypeScript).<br>
+<sub>Medians on the public repositories outline and vscode (TypeScript) and netty (Java).<br>
 Measured 2026-12-12 to 13 on an Apple M4 with 24 GB of memory, macOS 15.6, with galpi as of 2026-12-13.<br>
+netty: the other tools on 2026-12-18, galpi on 2026-12-19, same machine.<br>
+Madar's edit to answer on netty was not measured: its queries got no answer within the time limit.<br>
+On five more Java repositories, Madar's first index was faster than galpi's on commons-lang (2.1 s against 3.9 s) and junit (3.6 s against 5.2 s).<br>
 All tools ran with default settings, and Gortex ran without a language server.<br>
 Edit to answer was measured on a running server.<br>
 These are this repository's measurements, not figures confirmed by the tools' authors.<br>
@@ -285,18 +297,17 @@ The scripts are in `measure/` (`measure/perf.sh` for this table, `measure/others
 | TypeScript<br>JavaScript | `.ts` `.mts` `.cts` `.tsx`<br>`.js` `.jsx` `.mjs` `.cjs` | Yes | Yes | Yes | Yes | All steps done |
 | Python | `.py` | Yes | Yes | Yes | Yes | All steps done |
 | Go | `.go` | Yes | Yes | Yes | Yes | All steps done |
-| Java | `.java` | Yes | Yes | - | Yes | Calls not linked yet |
+| Java | `.java` | Yes | Yes | Yes | Yes | All steps done |
 | Rust | - | - | - | - | - | Not in the engine |
 
-<sub>Read means definitions and call sites are read. Refresh means edited files are re-read.<br>
-Java is read and its imports are resolved, but its calls are not linked yet.</sub>
+<sub>Read means definitions and call sites are read. Refresh means edited files are re-read.</sub>
 
 | Language | Ground-truth tool | Repositories | Checked |
 | --- | --- | ---: | --- |
 | TypeScript<br>JavaScript | TypeScript compiler | 6 | Import links, call links |
 | Python | pyright | 7 | Import links, call links |
 | Go | `go/types` | 6 | Reading, import links, call links |
-| Java | `javac` | 6 | Reading, import links |
+| Java | `javac` | 6 | Reading, import links, call links |
 | Rust | rust-analyzer | 6 | Nothing yet |
 
 <sub>Repositories are public ones. Checked is what the engine was compared on.<br>
@@ -383,17 +394,32 @@ The repositories and their commits are listed in `measure/corpus/`.</sub>
 </details>
 
 <details>
-<summary><strong>Java (calls not linked yet)</strong></summary>
+<summary><strong>Java</strong></summary>
 
 - **Definitions**: classes, interfaces, enums, records, annotation types, methods, constructors.
 - **Calls**: bare calls (`f()`, `this(...)`, `super(...)`, `new T()`) and calls through a receiver.
 - **Imports**: resolved to the file that declares the type, or to a package name, inside the repository.
     - Source roots are found from each file's `package` statement. Build files are not read.
-- **Not done yet**: calls are not linked, so there are no confirmed call links.
+- **Confirmed calls**
+    - Bare calls, looked up in the enclosing classes, their ancestors and static imports.
+    - `new T()`, `this(...)` and `super(...)`, linked to the constructor.
+    - Calls through a receiver whose type can be read from the source, including a type name (`T.f()`) and the value another call returned.
+    - Overloads are chosen by argument count, then by argument types when those are known.
+    - Inherited methods are looked up along the class chain.
+    - A class in the chain that is not in the repository (a JDK or library class) stops the link.
+    - The exception is a class that declares exactly one method of that name: the call links to it.
+- **Answered as unconfirmed**: calls that cannot be pinned to one method.
 - **Checked against `javac`** on 6 public repositories.
     - Of 590,508 call sites, the engine missed 3, all in one file with NUL bytes.
     - All 40,132 definitions the ground truth points to match in name and line range.
     - All 42,705 in-repository import links match.
+    - On gson, junit, rxjava and netty, 95,372 of 105,424 bare-call links (90.47%) were found.
+    - On the same four, 176,077 of 217,280 links through a receiver (81.04%) were found.
+    - No confirmed link points to a repository definition other than the ground truth's.
+    - All 41,203 links through a receiver answered as unconfirmed list the ground truth's definition among the candidates.
+- **Differs from the ground truth**
+    - 750 confirmed links sit at sites the ground truth could not resolve.
+    - 57 confirmed links in netty sit at sites the ground truth resolves outside the repository.
 - **Measured on**: spring-petclinic, gson, commons-lang, junit, rxjava, netty.
 
 </details>

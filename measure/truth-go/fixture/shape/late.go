@@ -2,5 +2,5 @@ package shape
 
 //go:build windows
 
-// 빌드 줄이 package 문 뒤에 있어 빌드 조건이 아니다. 파일은 빌드에 남는다.
+// The build line comes after the package statement, so it is not a build constraint. The file stays in the build.
 func lateLine() float64 { return 2 }

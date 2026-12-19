@@ -16,6 +16,8 @@
 //   With the Go truth (measure/truth-go), calls through an operand are split in two, since the truth records the declaration kind:
 //     calls through a package name (p.X()): the declaration is a package-level function, type or variable.
 //     calls through an operand (v.M()): the declaration is a method, a method written in an interface, or a field. Sites where the truth gave no in-repository declaration go here too.
+//   With the Java truth (measure/truth-java), constructor calls (new T(), this(), super()) are counted on their own: every declaration at such a site is a constructor or a type.
+//     Sites where the truth gave no in-repository declaration (outside, unresolved) cannot be told apart as new, so they go to bare-name calls or calls through an operand.
 // Tool links that differ from the truth are split in four. The first two are confirmed wrong; the last two cannot be decided by the compiler's answer.
 //   other definition: the compiler resolved to another function or class definition in the repository.
 //   outside: the compiler resolved to a declaration outside the repository (built-ins, installed packages).
@@ -36,8 +38,11 @@ const DEFINED = 8; // the compiler resolved to a function or class definition in
 const OUTSIDE = 16;
 const HELD = 32; // the compiler resolved to a value in the repository (variable, parameter, property)
 const PACKAGE = 64;
+const CONSTRUCTOR = 128;
 const VALUE = 'value';
+// Earlier groups win. In Java, a link whose same-named new appears both at resolved and unresolved sites counts as a constructor call.
 const sides = [
+    [CONSTRUCTOR, 'constructor calls', 'constructor'],
     [LEXICAL, 'bare-name calls', 'name'],
     [JSX, 'JSX', 'jsx'],
     [PACKAGE, 'calls through a package name', 'package'],
@@ -50,6 +55,9 @@ const holders = new Set(['VariableDeclaration', 'PropertyDeclaration', 'Property
 const ambient = (file) => /\.d\.[cm]?ts$/.test(file);
 // Only truth-go uses these kind names.
 const viaPackage = (t) => t.d.length > 0 && t.d.every((d) => d[3] === 'Func' || d[3] === 'Type' || d[3] === 'Var');
+// Kind names of truth-java. For a type that declares no constructor, the type itself is written (item 5 at the top of Truth.java).
+const built = new Set(['Constructor', 'Class', 'Interface', 'Enum', 'Record', 'Annotation']);
+const viaNew = (t) => t.f.endsWith('.java') && t.d.length > 0 && t.d.every((d) => built.has(d[3]));
 
 // Truth: file → { symbols, name → flags }
 const truth = new Map();
@@ -57,7 +65,7 @@ for await (const line of read(truthPath)) {
     const t = JSON.parse(line);
     if (!truth.has(t.f)) truth.set(t.f, { symbols: new Map(), names: new Map() });
     const here = truth.get(t.f);
-    const how = t.x ? (t.j ? JSX : LEXICAL) : viaPackage(t) ? PACKAGE : MEMBER;
+    const how = viaNew(t) ? CONSTRUCTOR : t.x ? (t.j ? JSX : LEXICAL) : viaPackage(t) ? PACKAGE : MEMBER;
     for (const d of t.d) if (ambient(d[0])) d[4] = false;
     here.names.set(t.n, (here.names.get(t.n) ?? 0) | how | (t.d.some((d) => d[4]) ? DEFINED : t.d.length ? HELD : 0) | (t.o ? OUTSIDE : 0));
     if (!t.d.length) continue;
@@ -100,7 +108,7 @@ for (const spec of specs) {
     }
 
     const tally = () => ({ truth: 0, found: 0, agree: 0, wrong: 0, outside: 0, unresolved: 0, held: 0 });
-    const s = { both: 0, [LEXICAL]: tally(), [JSX]: tally(), [PACKAGE]: tally(), [MEMBER]: tally(), [VALUE]: tally(), local: 0, uncounted: 0 };
+    const s = { both: 0, [LEXICAL]: tally(), [JSX]: tally(), [PACKAGE]: tally(), [MEMBER]: tally(), [CONSTRUCTOR]: tally(), [VALUE]: tally(), local: 0, uncounted: 0 };
     const byKind = new Map();
     const diff = fs.createWriteStream(path.join(diffDir, `${label}.diff.txt`));
     for (const [f, here] of truth) {
@@ -171,14 +179,14 @@ const side = (title, which) =>
             return [label, t.truth, t.found, pct(t.truth - t.found, t.truth), t.agree, t.wrong, t.outside, t.unresolved, t.held, pct(bad, t.agree + bad), pct(bad + open, t.agree + bad + open)];
         }),
     );
-// The package-name group is printed only for languages whose truth has such links (Go).
-for (const [bit, title] of sides) if (bit !== PACKAGE || rows.some(({ s }) => s[bit].truth)) side(title, bit);
+// The package-name and constructor groups are printed only for languages whose truth has such links (Go, Java).
+for (const [bit, title] of sides) if ((bit !== PACKAGE && bit !== CONSTRUCTOR) || rows.some(({ s }) => s[bit].truth)) side(title, bit);
 side('calls of variables holding values', VALUE);
 table(
     'all four combined',
     ['tool', 'truth links', 'found', 'missing links', 'tool links matching truth', 'other definition and outside', 'unresolved and resolved to a value', 'wrong links', 'including undecidable'],
     rows.map(({ label, s }) => {
-        const all = [LEXICAL, JSX, PACKAGE, MEMBER, VALUE].map((which) => s[which]);
+        const all = [LEXICAL, JSX, PACKAGE, MEMBER, CONSTRUCTOR, VALUE].map((which) => s[which]);
         const sum = (field) => all.reduce((n, t) => n + t[field], 0);
         const bad = sum('wrong') + sum('outside');
         const open = sum('unresolved') + sum('held');

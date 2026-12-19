@@ -1,4 +1,4 @@
-//! 손으로 답을 적은 자료다. 줄을 옮기면 expected*.jsonl 도 고친다.
+//! Material with hand-written answers. When lines move, fix expected*.jsonl too.
 mod area;
 pub mod solid;
 #[path = "odd/units_impl.rs"]

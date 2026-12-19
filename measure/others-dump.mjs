@@ -97,7 +97,8 @@ if (tool === 'codegraph') {
             skipped.set(why, (skipped.get(why) ?? 0) + 1);
             continue;
         }
-        await emit({ f: strip(f), l, t: owner(classes, [strip(t[0]), t[1], t[2], t[3]]), k: origin || kind });
+        // A Java constructor is named "<class>.<init>". The truth writes constructors by class name (item 5 at the top of Truth.java), so the name becomes that class name.
+        await emit({ f: strip(f), l, t: owner(classes, [strip(t[0]), t[1].replace(/^([^.]+)\.<init>$/, '$1'), t[2], t[3]]), k: origin || kind });
     }
     console.error('gortex: links to targets that are not definitions (left out)', Object.fromEntries(skipped));
 } else if (tool === 'madar') {

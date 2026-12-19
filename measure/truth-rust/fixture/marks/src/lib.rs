@@ -1,4 +1,4 @@
-//! derive 매크로다. 정답 도구는 이 매크로를 돌리지 않는다.
+//! A derive macro. The truth tool does not run this macro.
 use proc_macro::{TokenStream, TokenTree};
 
 #[proc_macro_derive(Label)]

@@ -1,4 +1,4 @@
 #!/bin/sh
-# 불리면 안 되는 프로그램이다. 불렸다는 표시를 남기고 받은 명령을 그대로 돌린다.
+# A program that must not be invoked. It leaves a mark that it was invoked and runs the command it got as is.
 echo "$*" >> "$(dirname "$0")/ran"
 exec "$@"

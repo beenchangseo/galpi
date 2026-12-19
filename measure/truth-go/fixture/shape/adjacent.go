@@ -1,5 +1,5 @@
 // +build windows
 package shape
 
-// 옛 빌드 줄 바로 다음 줄이 package 문이다. 빈 줄이 없어 빌드 조건이 아니고, 파일은 빌드에 남는다.
+// The line right after the old-style build line is the package statement. With no blank line it is not a build constraint, and the file stays in the build.
 func adjacentLine() float64 { return 3 }

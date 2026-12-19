@@ -25,7 +25,7 @@ const ARGS: [&str; 1] = ["serve"];
 const TOOL: &str = "find_symbol";
 /// How many times to start over from the new content if the config file changes while we write.
 const TRIES: usize = 5;
-/// How long the self-check waits for one answer. `draft` value.
+/// How long the self-check waits for one answer.
 const WAIT: Duration = Duration::from_secs(30);
 
 /// The config file's format and the place inside it where server entries are collected.

@@ -1,5 +1,5 @@
-# 정답 도구를 맞춰 보는 작은 워크스페이스다. 손으로 적은 답은 expected*.jsonl 에 있다.
-# 짓거나 돌리지 않는다. shape/build.rs 와 .cargo/trap.sh 는 불리면 이 폴더에 표시를 남기는 덫이다.
+# A small workspace for checking the truth tool. The hand-written answers are in expected*.jsonl.
+# It is never built or run. shape/build.rs and .cargo/trap.sh are traps that leave a mark in this folder if invoked.
 [workspace]
 members = ["app", "marks", "shape"]
 resolver = "3"

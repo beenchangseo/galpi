@@ -2,7 +2,7 @@ package shape
 
 import "strconv"
 
-// Area 는 타입(shape.go)과 다른 파일에 적은 메서드다.
+// Area is a method written in a file other than the type's (shape.go).
 func (c Circle) Area() float64 {
 	return square(c.R) * 3
 }

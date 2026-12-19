@@ -24,11 +24,11 @@ use crate::{
     query::{self, DEFAULT_LIMIT, MIN_REPLY_LINES, Pending, Request, SEVERAL},
 };
 
-/// When change notifications stay quiet this long, apply what has been collected. `draft` value.
+/// When change notifications stay quiet this long, apply what has been collected.
 const QUIET: Duration = Duration::from_millis(30);
-/// Even if notifications keep coming, apply after this long. `draft` value.
+/// Even if notifications keep coming, apply after this long.
 const LONGEST_WAIT: Duration = Duration::from_millis(500);
-/// After applying edits, notifications must stay quiet this long before deferred call settling starts. Edits that arrive while a settling batch runs are applied after that batch ends. `draft` value.
+/// After applying edits, notifications must stay quiet this long before deferred call settling starts. Edits that arrive while a settling batch runs are applied after that batch ends.
 const REST: Duration = Duration::from_millis(100);
 
 const TOOL: &str = "find_symbol";

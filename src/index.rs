@@ -1,6 +1,6 @@
-//! 그래프를 SQLite 에 담고 디스크의 지금 상태와 맞춘다.
+//! Keeps the graph in SQLite and matches it to the current state of the disk.
 //!
-//! 맞추는 일은 `Index::sync` 하나다. 몇 번을 돌려도 "지금 디스크를 처음부터 색인한 그래프"와 같아진다.
+//! Matching is done by `Index::sync` alone. However many times it runs, the result equals "a graph indexed from scratch from the current disk".
 use std::{
     cell::RefCell,
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
@@ -23,110 +23,130 @@ use crate::{
     typescript::TypeScriptImports,
 };
 
-/// 저장 형식이 바뀌면 올린다. 다르면 색인을 버리고 다시 만든다.
-const FORMAT: &str = "20";
-/// 서버가 `settle` 한 번에 가리려는 호출 수. 파일 단위로 끊으므로 호출이 많은 파일 하나가 이 수를 넘길 수 있다. 한 번이 길면 그동안 온 수정의 반영이 늦는다. `초안` 이다.
+/// Raise this when the storage format changes. If it differs, the index is discarded and rebuilt.
+const FORMAT: &str = "23";
+/// Number of calls the server tries to sort out in one `settle`. It cuts at file boundaries, so one file with many calls can exceed it. A long run delays applying edits that arrive meanwhile.
 pub const SETTLE: usize = 4000;
-/// 나눠 가릴 때 한쪽이 맡는 호출 수. 나눈 쪽은 연결을 새로 열고 쓰기가 끝날 때마다 읽어 둔 것을 버려서, 일이 적으면 나누지 않는 쪽이 빠르다. `초안` 이다.
+/// Number of calls one worker takes when sorting in parallel. Workers open new connections and drop what they read after each write, so with little work not splitting is faster.
 pub const SHARE: usize = 20_000;
-/// 연결마다 준비해 두는 SQL 문의 수. 파일 하나를 다시 쓰는 데 문이 열일곱 개 든다.
-/// 라이브러리의 기본값(16)으로는 그 문들이 서로를 밀어내, 파일마다 문을 다시 준비한다(outline 의 처음 색인이 4.5% 길었다).
+/// Number of SQL statements prepared per connection. Rewriting one file takes seventeen statements.
+/// With the library default (16) those statements push each other out and are prepared again for every file (the first index of outline was 4.5% longer).
 const STATEMENTS: usize = 64;
-/// 색인 명령이 호출이 많은 저장소에서 `settle` 한 번에 가리는 호출 수. 기다리는 수정이 없으므로 크게 잡아 여러 코어로 나눈다. `초안` 이다.
+/// Number of calls the index command sorts out in one `settle` on repositories with many calls. No edits are waiting, so it is large and split across cores.
 const SETTLE_LARGE: usize = 100_000;
-/// 호출이 이보다 많은 저장소를 크게 묶어 나눠 가린다. 작은 저장소는 나눠도 줄일 시간이 1초가 안 되고 묶음만큼 메모리가 는다. `초안` 이다.
-/// 처음 색인에서 나눠서 줄어든 시간은 호출 10만~11만 개인 TypeScript 저장소 셋에서 0.3~0.4초, 18만~20만 개인 Python 저장소 둘에서 2.6~3.0초였다(`engine-python.md` 4절).
+/// Repositories with more calls than this are sorted out in large, split batches. On small repositories splitting saves under a second and costs memory for the batch.
+/// On the first index, splitting saved 0.3 to 0.4 seconds on three TypeScript repositories with 100,000 to 110,000 calls, and 2.6 to 3.0 seconds on two Python repositories with 180,000 to 200,000 calls.
 const LARGE: usize = 150_000;
-/// 다른 worktree 의 색인을 옮길 때 그쪽의 쓰기가 끝나기를 기다리는 시간. 넘기면 그 worktree 를 건너뛴다. 서버는 띄우는 길에 기다린다. `초안` 이다.
+/// How long to wait for another worktree's writes to finish when copying its index. Past this, that worktree is skipped. The server waits on its way up.
 pub const DONOR_WAIT: Duration = Duration::from_secs(2);
-/// 이보다 오래된 옮기기 임시 파일은 죽은 프로세스가 남긴 것으로 보고 지운다. 살아 있는 옮기기는 몇 초다. `초안` 이다.
+/// Copy temp files older than this are taken as left by a dead process and removed. A live copy takes seconds.
 const LEFTOVER: Duration = Duration::from_secs(600);
-/// 옮기기 임시 파일의 이름. 뒤에 프로세스 번호가 붙는다.
+/// Name of the copy temp file. The process id is appended.
 const STAGED: &str = "index.sqlite.seed-";
-/// 갱신 잠금과 초기화 경합을 기다리는 최대 시간. `초안` 이다.
+/// Maximum wait for the refresh lock and initialization races.
 const WRITE_WAIT: Duration = Duration::from_secs(600);
 
 const SCHEMA: &str = "
 CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL) WITHOUT ROWID;
--- shape 는 다른 파일의 호출을 가릴 때 이 파일에서 읽는 줄의 지문이다(`shape`). 파일을 고쳐도 이 값이 그대로면 그 파일의 호출만 다시 가린다.
+-- shape is the fingerprint of the rows read from this file when sorting other files' calls (`shape`). If an edit leaves it unchanged, only that file's calls are sorted again.
 CREATE TABLE file (id INTEGER PRIMARY KEY AUTOINCREMENT, path TEXT NOT NULL UNIQUE, hash INTEGER NOT NULL, unreadable INTEGER NOT NULL, shape INTEGER NOT NULL);
--- 정의. binding 은 이름이 묶인 곳이다: module(파일 맨 바깥), local(함수나 블록 안),
--- member(container 의 인스턴스에서 부르는 멤버), static(container 이름에서 바로 부르는 멤버), shared(둘 다. Python 의 메서드). 이름으로 찾아갈 수 없는 정의는 NULL.
--- returns 는 함수와 메서드가 돌려주는 타입의 이름이다. 적힌 그대로이고, 질의할 때 이 파일의 import 를 따라 정의한 파일까지 간다.
--- passes 는 첫 인자와 같은 타입을 돌려주는 함수(add<T>(o: T): T)면 1 이다. 부른 값의 타입은 그 호출의 arg 다.
+-- Definitions. binding is where the name is bound: module (file top level), local (inside a function or block),
+-- member (a member called on instances of container), static (a member called directly on the container name), shared (both; Python methods). NULL for definitions not reachable by name.
+-- returns is the name of the type a function or method returns. As written; at query time it is followed through this file's imports to the defining file.
+-- passes is 1 for a function that returns the same type as its first argument (add<T>(o: T): T). The type of the argument value is that call's arg.
+-- arity is the argument count a method takes, in languages that tell overloads apart by count (Java). With varargs it is the parameter count negated (accepts one fewer and up).
+--   NULL when the parameter list could not be read (accepts any count), and for other languages and definitions.
+-- params holds the parameter types written on a method, for languages that tell overloads apart by parameter types (Java). Joined with commas as written, without whitespace; varargs get a trailing ....
+--   Same-named methods in an ancestor and a descendant override each other only if this text is equal. NULL when the list could not be read, and for other languages and definitions.
+-- accepts holds the parameter types that choosing among overloads by argument type compares (Java, `overload.rs`), joined with ';': type variables erased to their first bound,
+--   type arguments of wildcards and type variables dropped, varargs as T[]..., '-' first for a private method. NULL where params is NULL.
 CREATE TABLE symbol (id INTEGER PRIMARY KEY, file INTEGER NOT NULL, name TEXT NOT NULL, kind TEXT NOT NULL,
-    container TEXT, binding TEXT, line INTEGER NOT NULL, end_line INTEGER NOT NULL, returns TEXT, passes INTEGER NOT NULL);
+    container TEXT, binding TEXT, line INTEGER NOT NULL, end_line INTEGER NOT NULL, returns TEXT, passes INTEGER NOT NULL, arity INTEGER, params TEXT, accepts TEXT);
 CREATE INDEX symbol_by_file ON symbol (file, name);
 CREATE INDEX symbol_by_name ON symbol (name);
--- 호출. caller 는 감싼 정의, target 은 같은 파일 안에서 정해진 정의.
--- target 이 NULL 인 lexical 호출은 가져온 이름이거나 전역 이름이다. 가져온 이름은 질의할 때 import 로 잇는다.
--- receiver 는 대상을 거친 호출의 대상이 이 파일에서 묶이지 않은 이름 하나일 때 그 이름이다. 가져온 이름이면 질의할 때 import 로 잇는다.
--- via 는 대상이 그 이름으로 적힌 타입의 인스턴스일 때 그 이름, field 는 대상이 그 인스턴스의 속성일 때 속성 이름이다(this.x.f() 의 x).
--- 멤버는 질의할 때 그 타입과 조상에서 찾는다(typed).
--- value 는 대상이 같은 파일의 그 호출이 돌려준 값일 때 그 호출이다(f().g() 의 f()). 그 호출이 이어진 정의의 returns 에서 멤버를 찾는다.
--- arg 는 첫 인자의 타입 이름이다(new T() 의 T, 타입을 적은 이름). 적힌 그대로이고, 질의할 때 이 파일의 import 를 따라 간다.
+-- Calls. caller is the enclosing definition, target the definition settled within the same file.
+-- A lexical call with a NULL target is an imported or global name. Imported names are linked through imports at query time.
+-- receiver is, for a call through an object, the name when the object is a single name not bound in this file. If imported, it is linked through imports at query time.
+-- via is the name when the object is an instance of the type written with that name, and field is the property name when the object is a property of that instance (x in this.x.f()).
+-- Members are looked up in that type and its ancestors at query time (typed).
+-- value is the call when the object is the value that call in the same file returned (f() in f().g()). The member is looked up in the returns of the definition that call links to.
+-- arg is the type name of the first argument (T in new T(), a name with a written type). As written; at query time it is followed through this file's imports.
+-- arity is the argument count written in a Java method call. NULL when the argument list could not be read, and for other calls.
+-- Java bare method calls, this.f() and this(...) get a same-file target when exactly one method of that name in the enclosing type fits the argument count.
+-- free is 1 for a Java bare method call when no enclosing or outer type declares that name and none can hold members the engine does not read; otherwise NULL.
+--   Only these calls link to statically imported methods (STATIC_IMPORTED in query.rs).
+-- args holds the argument types of a Java method call, joined with ';' (literal types, written types of new and casts, declared types of names; '' where not read), as `Call::args` in extract.rs.
+--   NULL when the argument list could not be read, and for other calls.
+-- outer: for a Java bare call whose via is the T of the anonymous class (new T() { }) around it, the class whose body holds that anonymous class; otherwise NULL.
 CREATE TABLE call (id INTEGER PRIMARY KEY, file INTEGER NOT NULL, line INTEGER NOT NULL, name TEXT NOT NULL, lexical INTEGER NOT NULL,
-    caller INTEGER, target INTEGER, receiver TEXT, via TEXT, field TEXT, value INTEGER, arg TEXT);
+    caller INTEGER, target INTEGER, receiver TEXT, via TEXT, field TEXT, value INTEGER, arg TEXT, arity INTEGER, free INTEGER, args TEXT, outer TEXT);
 CREATE INDEX call_by_file ON call (file, name);
 CREATE INDEX call_by_name ON call (name);
 CREATE INDEX call_by_target ON call (target);
 CREATE INDEX call_by_value ON call (value) WHERE value IS NOT NULL;
--- 소스에 적힌 타입. 클래스 holder 의 속성 name 에 적힌 타입 이름이 type 이다. 타입을 이름 하나로 적지 않은 속성은 type 이 '' 이다.
--- name 이 '' 이면 holder 가 extends 로 적은 조상이다.
--- 이름은 적힌 그대로다. 질의할 때 이 파일의 import 를 따라 정의한 파일까지 간다.
--- rank 는 조상(name '')을 적은 차례다. 차례대로 멤버를 찾는 언어(Python)에서만 1부터 적고 그 밖에는 0 이다.
+-- Types written in the source. type is the type name written on property name of class holder. A property whose type is not written as one name has type ''.
+-- If name is '', it is an ancestor holder names with extends.
+-- Names are as written. At query time they are followed through this file's imports to the defining file.
+-- rank is the order in which an ancestor (name '') is named. Written from 1 only in languages that look up members in order (Python); otherwise 0.
 CREATE TABLE typed (file INTEGER NOT NULL, holder TEXT NOT NULL, name TEXT NOT NULL, type TEXT NOT NULL, rank INTEGER NOT NULL);
 CREATE INDEX typed_by_holder ON typed (file, holder, name);
--- 내보내는 이름. local 이 있으면 이 파일에서 정의한 것, from_name 이 있으면 다시 내보내는 것. name '*' 는 export * from.
--- from_file 은 색인한 파일, from_other 는 색인하지 않는 저장소 안 파일(선언 파일, json 등)이나 Python 의 이름 공유 패키지(__init__.py 없는 폴더)의 경로.
--- Go 파일은 name 이 '' 인 줄 하나에 그 파일의 패키지 이름을 local 로 적는다. 같은 폴더에서 그 이름이 같은 파일들이 한 패키지다.
--- Java 파일도 name 이 '' 인 줄 하나에 package 문의 이름을 local 로 적는다(package 문이 없으면 그 줄이 없다). 맨 바깥 타입마다 name 과 local 이 그 이름인 줄이다.
---   Java 의 패키지는 폴더가 아니라 이 이름이다. 소스 뿌리가 다른 여러 폴더의 파일이 한 패키지일 수 있다.
+-- Exported names. With local, defined in this file; with from_name, a re-export. name '*' is export * from.
+-- from_file is an indexed file; from_other is the path of a non-indexed file in the repository (declaration files, json, ...) or of a Python namespace package (a folder without __init__.py).
+-- A Go file writes one row with name '' holding its package name as local. Files in the same folder with the same such name form one package.
+-- A Java file also writes one row with name '' holding its package clause's name as local (no row without a package clause). Each top-level type is a row whose name and local are that name.
+--   A Java package is this name, not a folder. Files in several folders with different source roots can be one package.
+--   A member type whose simple name no other type in the file has is a row too: name is its path from the top-level type ('Outer.Inner'), local its simple name.
 CREATE TABLE export (file INTEGER NOT NULL, name TEXT NOT NULL, local TEXT, from_spec TEXT, from_file INTEGER, from_other TEXT, from_name TEXT);
 CREATE INDEX export_by_file ON export (file, name);
 CREATE INDEX export_by_from ON export (from_file);
 CREATE INDEX export_by_other ON export (from_other) WHERE from_other IS NOT NULL;
--- 가져오는 이름. target, other 는 import 문자열이 가리키는 파일이고 def_file, def_name 은 다시 내보내기를 따라간 끝의 정의.
--- 통째로 가져온 이름을 거쳐 부른 멤버(ns.f())도 한 줄이다. name 은 f, local 은 'ns.f' 다.
--- Go 의 import 는 파일이 아니라 패키지 폴더를 가리킨다. 그 폴더를 other 에 적는다. 저장소 폴더는 '' 이고, 풀지 못했으면 NULL 이다.
--- Go 파일은 이름만으로 불렀는데 그 파일에서 묶이지 않은 이름마다 spec 이 '' 인 줄을 적는다. name 과 local 이 그 이름이다.
--- 같은 패키지의 파일 하나만 그 이름을 내보내면 def_file, def_name 이 그 정의다. 가져온 이름을 이름만으로 부른 호출과 같은 길로 확정된다.
--- 묶이지 않은 이름 p 를 거쳐 부른 이름(p.X())마다도 spec 이 '' 인 줄을 적는다. name 은 X, local 은 'p.X' 다.
--- p 가 이 파일이 가져온 패키지 하나의 이름이고 그 패키지의 파일 하나만 X 를 내보내면 그 정의다. 통째로 가져온 이름을 거쳐 부른 멤버와 같은 길로 확정된다.
--- Java 의 import 는 문 하나가 한 줄이다. spec 은 적힌 이름이고 static 이면 앞에 'static ', 끝에 * 를 적었으면 뒤에 '.*' 가 붙는다.
---   import a.b.C;          name 'C', local 'C', target 은 C 를 적은 파일, def 는 그 파일의 C. TypeScript 의 import { C } 와 같은 줄이라 new C() 와 C.m() 이 같은 길로 이어진다.
---   import a.b.C.D;        name 'D', local 'D', target 은 맨 바깥 타입 C 를 적은 파일. 안쪽 타입은 내보내는 이름이 아니라 def 가 비어 있다.
---   import static a.b.C.m; name 'm', local 'm', target 은 C 를 적은 파일. m 은 내보내는 이름이 아니라 def 가 비어 있다. 멤버를 찾을 주인(C)은 spec 의 끝에서 둘째 마디다.
---   import static a.b.C.*; name '*', local '', target 은 C 를 적은 파일, def 는 (그 파일, '*').
---   import a.b.C.*;        a.b.C 가 타입으로 풀리면 static 과 같다. 아니면 패키지다.
---   import a.b.*;          name '*', local '', 패키지 a.b 의 파일이 저장소에 있으면 other 가 패키지 이름 'a.b' 다. 경로가 아니다.
---   풀지 못했거나(저장소 밖, 같은 타입을 적은 파일 가운데 하나를 고르지 못함) 이름 없는 패키지의 타입이면 target 과 other 가 비어 있다.
+-- Imported names. target, other are the file the import string points to; def_file, def_name the definition at the end of the re-export chain.
+-- A member called through a whole-module import name (ns.f()) is one row too. name is f, local is 'ns.f'.
+-- A Go import points to a package folder, not a file. That folder goes in other. The repository folder is ''; NULL if unresolved.
+-- A Go file writes a row with spec '' for each name called bare but not bound in that file. name and local are that name.
+-- If only one file of the same package exports that name, def_file, def_name are that definition. It is settled the same way as a bare call of an imported name.
+-- Each name called through an unbound name p (p.X()) also gets a row with spec ''. name is X, local is 'p.X'.
+-- If p is the name of one package this file imports and only one file of that package exports X, it is that definition. Settled the same way as a member called through a whole-module import name.
+-- A Java import is one row per statement. spec is the written name, prefixed with 'static ' if static and suffixed with '.*' if it ends in *.
+--   import a.b.C;          name 'C', local 'C', target is the file declaring C, def is that file's C. The same row as TypeScript's import { C }, so new C() and C.m() link the same way.
+--   import a.b.C.D;        name 'D', local 'D', target is the file declaring top-level type C. def is that file's export row 'C.D' if it has one (below), else empty.
+--   import static a.b.C.m; name 'm', local 'm', target is the file declaring C. m is not an exported name, so def is empty. The holder to search for members (C) is the second-to-last segment of spec.
+--   import static a.b.C.*; name '*', local '', target is the file declaring C, def is (that file, '*').
+--   import a.b.C.*;        if a.b.C resolves as a type, the same as static. Otherwise a package.
+--   import a.b.*;          name '*', local '', and if files of package a.b are in the repository, other is the package name 'a.b', not a path.
+--   If unresolved (outside the repository, or one of several files declaring the same type cannot be picked) or a type of the unnamed package, target and other are empty.
+--   Some rows are not import statements: spec is '' and name, local are a type name the file uses but does not declare (T in new T(), T.f()). Only files with a package line have them.
+--     def is the top-level type of that name in the same package, else the type from the only star-imported package that has it (`java_scope`). target and other are empty.
+--     So new T() and T.f() link the same way as calls through import {C}. Rows importing a member type are linked separately by MEMBER_TYPE in query.rs.
 CREATE TABLE import (file INTEGER NOT NULL, spec TEXT NOT NULL, name TEXT NOT NULL, local TEXT NOT NULL,
     target INTEGER, other TEXT, def_file INTEGER, def_name TEXT);
 CREATE INDEX import_by_file ON import (file, local);
 CREATE INDEX import_by_target ON import (target);
 CREATE INDEX import_by_def ON import (def_file, def_name);
 CREATE INDEX import_by_other ON import (other) WHERE other IS NOT NULL;
--- TypeScript 와 JavaScript 의 import 나 다시 내보내기를 풀면서 읽은 설정. 알림을 받는 연결이 달라도 같은 설정을 다시 읽는다.
+-- The empty-spec rows alone, with every column the walk reads from them (SIBLING, SIBLINGS, BRIDGE and RENAMED in query.rs). Each judging connection collects them once per chunk;
+-- without this index that read scans the whole table (vscode: 330,194 rows, 16 of them empty-spec, read by every worker of every chunk).
+CREATE INDEX import_by_package ON import (def_file, def_name, file, local, name) WHERE spec = '';
+-- Config read while resolving TypeScript and JavaScript imports and re-exports. Connections that receive notifications differently read the same config again.
 CREATE TABLE typescript_input (path TEXT PRIMARY KEY) WITHOUT ROWID;
--- 대상을 거친 호출을 질의가 어느 쪽으로 답하는지 미리 가려 둔 것. 파일 file 의 호출 call 이 이름 name 을 불렀다.
--- tied 는 적힌 타입을 따라가 파일 def 의 멤버로 확정된 호출이고, loose 는 어디로도 정하지 못한 미확정 호출이다.
--- 같은 파일, 줄, 감싼 정의에서 같은 이름을 여러 번 불렀으면 한 줄만 둔다. 질의의 답이 그렇게 센다.
--- loose_file 은 이름과 파일마다 loose 의 줄 수다. 흔한 이름은 미확정 호출이 많아 질의마다 세지 않고, 답의 순서인 경로 순서로 읽는다.
+-- Calls through an object, sorted ahead by which way the query answers them. Call call of file file called name name.
+-- tied are calls confirmed as members of file def by following written types; loose are unconfirmed calls that could not be settled anywhere.
+-- Calls of the same name on the same file, line and enclosing definition keep one row. That is how the query's answer counts them.
+-- loose_file is the number of loose rows per name and file. Common names have many unconfirmed calls, so they are not counted per query but read in path order, the order of the answer.
 CREATE TABLE tied (def INTEGER NOT NULL, name TEXT NOT NULL, file INTEGER NOT NULL, call INTEGER NOT NULL, PRIMARY KEY (def, name, file, call)) WITHOUT ROWID;
 CREATE INDEX tied_by_file ON tied (file);
 CREATE TABLE loose (name TEXT NOT NULL, file INTEGER NOT NULL, call INTEGER NOT NULL, PRIMARY KEY (name, file, call)) WITHOUT ROWID;
 CREATE TABLE loose_file (name TEXT NOT NULL, path TEXT NOT NULL, file INTEGER NOT NULL, n INTEGER NOT NULL, PRIMARY KEY (name, path)) WITHOUT ROWID;
--- 호출을 다시 가려야 하는 파일. 줄이 하나라도 있으면 질의는 가려 둔 것을 쓰지 않고 그 자리에서 가린다.
--- seed 가 1 이면 다른 파일이 그 파일에서 읽는 줄이나 가져오는 이름이 달라진 것이고, 그 파일을 거쳐 타입을 따라가는 파일까지는 아직 넓히지 않았다.
+-- Files whose calls must be sorted again. If there is any row, the query does not use the sorted results and sorts on the spot.
+-- seed 1 means rows other files read from that file, or its imports, changed, and the widening to files that follow types through that file has not happened yet.
 CREATE TABLE stale (file INTEGER PRIMARY KEY, seed INTEGER NOT NULL);
 ";
 
-/// 무엇을 다시 볼지.
+/// What to look at again.
 pub enum Scan<'a> {
-    /// 폴더를 걸어 모든 파일을 본다. 처음 색인과 서버를 띄울 때 쓴다.
+    /// Walk the folders and look at every file. Used for the first index and when the server starts.
     Everything,
-    /// 바뀌었다고 알림이 온 경로만 본다.
+    /// Look only at paths notified as changed.
     Paths(&'a [PathBuf]),
 }
 
@@ -135,11 +155,11 @@ pub struct Report {
     pub added: usize,
     pub removed: usize,
     pub modified: usize,
-    /// 파일 구성이나 설정이 바뀌었을 수 있어 모든 import 를 다시 풀었다.
+    /// The file set or config may have changed, so every import was resolved again.
     pub structural: bool,
-    /// 고치지 않은 파일에서 다시 맞춘 연결 수.
+    /// Number of links matched again in files that were not edited.
     pub relinked: usize,
-    /// 그래프가 달라져 시점이 올라갔다.
+    /// The graph changed and the snapshot went up.
     pub changed: bool,
 }
 
@@ -147,22 +167,22 @@ pub struct Index {
     root: PathBuf,
     db: Connection,
     typescript: TypeScriptImports,
-    /// Python 의 import 를 푸는 뿌리. 파일 구성이나 설정이 바뀌면 버리고 다시 찾는다.
+    /// Roots for resolving Python imports. Discarded and found again when the file set or config changes.
     python: Option<Python>,
-    /// Go 의 import 를 푸는 모듈 지도. 파일 구성이나 설정이 바뀌면 버리고 다시 만든다.
+    /// Module map for resolving Go imports. Discarded and rebuilt when the file set or config changes.
     go_modules: Option<GoModules>,
     extractor: Extractor,
-    /// 색인하지 않는 파일 가운데 있다는 것을 이미 그래프에 반영한 경로.
-    /// 빌드 결과물처럼 계속 바뀌는 파일 때문에 매번 폴더를 다시 걷지 않으려는 것이다.
+    /// Paths among non-indexed files whose existence is already reflected in the graph.
+    /// So that files that keep changing, such as build output, do not make the folders be walked again every time.
     seen: HashSet<PathBuf>,
-    /// 마지막으로 폴더를 걸을 때 본 폴더와 링크. 저장소 기준 경로다. 없어진 경로가 폴더였는지는 없어진 뒤에는 알 수 없어서 적어 둔다.
+    /// Folders and links seen on the last folder walk. Repository-relative paths. Recorded because once a path is gone, whether it was a folder cannot be known.
     folders: HashSet<String>,
 }
 
 pub type Error = Box<dyn std::error::Error + Send + Sync>;
 
-/// 색인 파일의 기본 자리. worktree 안에 두므로 worktree 마다 따로다.
-/// 파일이 없으면 같은 저장소의 다른 worktree 의 색인을 옮겨 놓는다. 옮기지 못하면 한 줄 알리고 비워 둔다. 그러면 처음부터 색인한다.
+/// Default place of the index file. It is inside the worktree, so each worktree has its own.
+/// If there is no file, copy in the index of another worktree of the same repository. If that fails, say so in one line and leave it empty. Then indexing starts from scratch.
 pub fn default_db(root: &Path) -> io::Result<PathBuf> {
     let dir = root.join(".galpi");
     fs::create_dir_all(&dir)?;
@@ -183,10 +203,10 @@ pub fn default_db(root: &Path) -> io::Result<PathBuf> {
     Ok(db)
 }
 
-/// 색인 자리 `db` 에 같은 저장소의 다른 worktree 의 색인을 옮겨 놓는다. 옮겨 온 worktree 를 돌려준다. 쓸 만한 것이 없으면 None 이다.
-/// 옮긴 그래프는 그 worktree 의 것이다. 첫 `sync` 가 이 worktree 의 파일로 맞추기 전에는 질의가 읽지 않는다(`view`).
+/// Copies the index of another worktree of the same repository into the index place `db`. Returns the worktree copied from. None if nothing usable exists.
+/// The copied graph belongs to that worktree. Queries do not read it until the first `sync` matches it to this worktree's files (`view`).
 fn seed(root: &Path, db: &Path) -> Result<Option<PathBuf>, Error> {
-    // 쓰기 기록만 남은 자리에 놓으면 SQLite 가 그 기록을 놓은 파일에 덧입혀 파일이 깨진다.
+    // Placed where only a write log remains, SQLite would apply that log to the placed file and corrupt it.
     if beside(db, "-wal").exists() {
         return Err(format!("{} is in the way", beside(db, "-wal").display()).into());
     }
@@ -213,7 +233,7 @@ fn seed(root: &Path, db: &Path) -> Result<Option<PathBuf>, Error> {
     if skipped.is_empty() { Ok(None) } else { Err(skipped.join("; ").into()) }
 }
 
-/// `git worktree list --porcelain` 의 (폴더, 체크아웃된 커밋). 저장소만 있는 항목(bare)은 뺀다.
+/// (folder, checked-out commit) from `git worktree list --porcelain`. Repository-only entries (bare) are left out.
 fn worktrees(porcelain: &str) -> Vec<(PathBuf, Option<String>)> {
     let mut found = Vec::new();
     for block in porcelain.split("\n\n") {
@@ -225,8 +245,8 @@ fn worktrees(porcelain: &str) -> Vec<(PathBuf, Option<String>)> {
     found
 }
 
-/// 옮겨 올 worktree 의 차례. 체크아웃된 커밋이 이 worktree 와 같은 것이 먼저고, 그다음은 git 이 적은 차례다. 모두 정규화한 경로다.
-/// 이 worktree 가 목록에 없으면 None 이다. worktree 안의 폴더를 뿌리로 주었으면 다른 worktree 의 색인은 다른 폴더 기준의 경로라 쓸 수 없다.
+/// The order of worktrees to copy from. Those whose checked-out commit equals this worktree's come first, then git's order. All paths are canonical.
+/// None if this worktree is not in the list. If a folder inside a worktree was given as the root, another worktree's index has paths relative to a different folder and cannot be used.
 fn donors(ours: &Path, listed: Vec<(PathBuf, Option<String>)>) -> Option<Vec<PathBuf>> {
     let head = listed.iter().find(|(path, _)| path == ours)?.1.clone();
     let (mut same, other): (Vec<_>, Vec<_>) = listed.into_iter().filter(|(path, _)| path != ours).partition(|(_, found)| *found == head);
@@ -234,19 +254,19 @@ fn donors(ours: &Path, listed: Vec<(PathBuf, Option<String>)>) -> Option<Vec<Pat
     Some(same.into_iter().map(|(path, _)| path).collect())
 }
 
-/// `db` 옆의 SQLite 파일(`-wal`, `-shm`).
+/// SQLite files next to `db` (`-wal`, `-shm`).
 fn beside(db: &Path, suffix: &str) -> PathBuf {
     let mut name = db.as_os_str().to_os_string();
     name.push(suffix);
     PathBuf::from(name)
 }
 
-/// 옮기는 동안의 임시 파일. 놓지 못하고 버려지면 그 이름들을 지운다. 놓은 뒤에 지우면 놓은 이름만 남는다.
+/// Temp files during a copy. If dropped without being placed, those names are removed. Removed after placing, only the placed name remains.
 struct Staged(PathBuf);
 
 impl Staged {
-    /// 같은 이름으로 남은 것을 먼저 지운다. 남의 쓰기 기록이 남아 있으면 옮긴 파일을 열 때 그것이 덧입혀진다.
-    /// 블록 복제(macOS 의 clonefile)는 받는 이름이 없어야 된다.
+    /// Removes leftovers with the same name first. If someone else's write log remains, it is applied when the copied file is opened.
+    /// Block cloning (clonefile on macOS) needs the target name to be free.
     fn new(path: &Path) -> io::Result<Staged> {
         let staged = Staged(path.to_path_buf());
         for name in staged.names() {
@@ -271,26 +291,26 @@ impl Drop for Staged {
     }
 }
 
-/// 다른 worktree 의 색인에서 커밋된 한 시점을 옮긴 것. 아직 그 색인의 `instance` 를 달고 있어 자리에 놓을 수 없다.
+/// A committed snapshot copied from another worktree's index. It still carries that index's `instance`, so it cannot be placed.
 pub struct Taken(Staged);
 
-/// 새 `instance` 를 달고 쓰기 기록을 접어, 파일 하나로 온전한 것. `place` 는 이것만 받는다.
+/// Carries a new `instance` and has its write log folded in, whole as one file. `place` takes only this.
 pub struct Adopted(Staged);
 
-/// 다른 worktree(`donor`)의 색인 `from` 에서 커밋된 한 시점을 `staged` 와 그 `-wal` 로 옮긴다.
-/// 그쪽의 쓰기 잠금을 쥔 채 옮긴다. 그동안 쓰기 기록에는 커밋이 붙지 않고 기록이 처음부터 다시 쓰이지도 않는다.
-/// 다른 연결이 그사이 체크포인트로 본 파일에 옮겨 적는 페이지는 모두 옮긴 쓰기 기록에 있어, 옮긴 것을 열 때 기록이 덮는다.
+/// Copies a committed snapshot of another worktree's (`donor`) index `from` into `staged` and its `-wal`.
+/// Copies while holding that index's write lock. Meanwhile no commit is appended to the write log and the log is not rewritten from the start.
+/// Pages other connections copy into the main file by checkpoint meanwhile are all in the copied write log, so the log covers them when the copy is opened.
 pub fn snapshot(from: &Path, donor: &Path, staged: &Path) -> Result<Taken, Error> {
     let taken = Taken(Staged::new(staged)?);
     let mut db = Connection::open_with_flags(from, OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX)?;
-    // 이 연결을 닫을 때 그쪽의 쓰기 기록을 본 파일에 옮겨 적지 않는다. 남의 색인에는 쓰지 않는다.
+    // Closing this connection must not copy that index's write log into its main file. Never write to another index.
     db.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)?;
     db.busy_timeout(DONOR_WAIT)?;
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     if meta(&tx, "format")?.as_deref() != Some(FORMAT) {
         return Err("its index has another format".into());
     }
-    // 그 색인도 아직 다른 worktree 의 그래프다. 옮기면 그 그래프가 둘째 다리를 건너온다.
+    // That index is still another worktree's graph too. Copying it would bring that graph across a second hop.
     if meta(&tx, "root")?.as_deref() != Some(&*fs::canonicalize(donor)?.to_string_lossy()) {
         return Err("its index holds another folder's graph".into());
     }
@@ -298,7 +318,7 @@ pub fn snapshot(from: &Path, donor: &Path, staged: &Path) -> Result<Taken, Error
         return Err("its index is empty".into());
     }
     for (path, copy) in [(from.to_path_buf(), staged.to_path_buf()), (beside(from, "-wal"), beside(staged, "-wal"))] {
-        // 블록을 복제하기 전에 아직 디스크에 내리지 않은 쓰기를 내린다.
+        // Flush writes not yet on disk before cloning blocks.
         match fs::File::open(&path) {
             Ok(file) => file.sync_all()?,
             Err(error) if error.kind() == io::ErrorKind::NotFound && path != from => continue,
@@ -310,22 +330,22 @@ pub fn snapshot(from: &Path, donor: &Path, staged: &Path) -> Result<Taken, Error
     Ok(taken)
 }
 
-/// 옮긴 것에 새 `instance` 를 적고 쓰기 기록을 본 파일에 접는다. 그래프와 `root` 는 옮겨 온 그대로다. `root` 가 이 worktree 와 달라 첫 `sync` 전에는 답에 쓰이지 않는다.
+/// Writes a new `instance` into the copy and folds the write log into the main file. The graph and `root` stay as copied. `root` differs from this worktree, so the copy is not used in answers before the first `sync`.
 pub fn adopt(taken: Taken) -> Result<Adopted, Error> {
     let Taken(staged) = taken;
     let db = Connection::open_with_flags(&staged.0, OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX)?;
     db.execute("UPDATE meta SET value = ?1 WHERE key = 'instance'", [instance(&staged.0)])?;
     let busy: bool = db.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| row.get(0))?;
     db.close().map_err(|(_, error)| error)?;
-    // 쓰기 기록과 떨어진 파일을 놓으면 기록에만 있던 커밋을 잃는다.
+    // Placing a file apart from its write log loses commits that were only in the log.
     if busy || beside(&staged.0, "-wal").exists() {
         return Err("the copy kept its write-ahead log".into());
     }
     Ok(Adopted(staged))
 }
 
-/// 옮긴 것을 색인 자리 `db` 에 놓는다. 이름이 이미 있으면 다른 프로세스가 먼저 놓았거나 만든 것이고, 그 파일을 쓴다.
-/// 이름을 바꿔 놓지 않는다. 바꾸기는 있는 이름을 덮어, 다른 프로세스가 열어 둔 색인을 갈아 치운다.
+/// Places the copy at the index place `db`. If the name already exists, another process placed or created it first, and that file is used.
+/// Does not place by renaming. Renaming overwrites an existing name and swaps out an index another process has open.
 pub fn place(adopted: Adopted, db: &Path) -> io::Result<()> {
     match fs::hard_link(&adopted.0.0, db) {
         Err(error) if error.kind() != io::ErrorKind::AlreadyExists => Err(error),
@@ -333,7 +353,7 @@ pub fn place(adopted: Adopted, db: &Path) -> io::Result<()> {
     }
 }
 
-/// 죽은 프로세스가 남긴 옮기기 임시 파일을 지운다. 이름 대신 나이로 가린다. 다른 프로세스가 지금 옮기는 파일을 지우지 않으려는 것이다.
+/// Removes copy temp files left by dead processes. Chosen by age, not name, so a file another process is copying now is not removed.
 fn sweep(dir: &Path) {
     let Ok(entries) = fs::read_dir(dir) else { return };
     for entry in entries.flatten() {
@@ -344,7 +364,7 @@ fn sweep(dir: &Path) {
     }
 }
 
-/// 파일의 inode 가 마지막으로 바뀐 뒤 지난 시간. 수정 시각은 쓰지 않는다. 블록을 복제한 파일은 원본의 수정 시각을 물려받는다(macOS 의 clonefile).
+/// Time since the file's inode last changed. Modification time is not used: a block-cloned file inherits the original's modification time (clonefile on macOS).
 fn age(found: &fs::Metadata) -> Option<Duration> {
     #[cfg(unix)]
     let changed = UNIX_EPOCH + Duration::from_secs(u64::try_from(std::os::unix::fs::MetadataExt::ctime(found)).ok()?);
@@ -353,14 +373,14 @@ fn age(found: &fs::Metadata) -> Option<Duration> {
     SystemTime::now().duration_since(changed).ok()
 }
 
-/// 색인 파일마다 다른 값. 그래프 시점에 들어가, 다른 색인 파일에서 받은 이어받기 표식이 통하지 않게 한다.
+/// A value unique to each index file. It goes into the graph snapshot so a cursor from another index file does not work.
 fn instance(salt: &Path) -> String {
     let mut seed = DefaultHasher::new();
     (SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |t| t.as_nanos()), std::process::id(), salt).hash(&mut seed);
     format!("{:x}", seed.finish())
 }
 
-/// 읽기만 하는 연결. 쓰는 쪽을 기다리지 않는다.
+/// A read-only connection. It does not wait for the writer.
 pub fn reader(db_path: &Path) -> rusqlite::Result<Connection> {
     let db = Connection::open_with_flags(db_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
     db.busy_timeout(std::time::Duration::from_secs(5))?;
@@ -372,7 +392,7 @@ fn meta(db: &Connection, key: &str) -> rusqlite::Result<Option<String>> {
     db.query_row("SELECT value FROM meta WHERE key = ?1", [key], |row| row.get(0)).optional()
 }
 
-/// 빈 파일이나 우리가 만든 색인만 다시 쓸 수 있다. 첫 저장 형식부터 있던 표와 메타데이터로 확인한다.
+/// Only an empty file or an index we made may be rewritten. Checked by tables and metadata present since the first storage format.
 fn current_format(db: &Connection, path: &Path) -> Result<bool, Error> {
     let (objects, tables): (i64, i64) = db.query_row(
         "SELECT COUNT(*), COALESCE(SUM(type = 'table' AND name IN ('meta', 'file', 'symbol', 'call', 'export', 'import')), 0) FROM sqlite_master",
@@ -398,7 +418,7 @@ fn current_format(db: &Connection, path: &Path) -> Result<bool, Error> {
 }
 
 fn initialize(db: &mut Connection, root: &Path, path: &Path) -> Result<(), Error> {
-    // 앞선 서버가 표를 만들고 처음 갱신의 쓰기를 잡을 수 있다. 쓰기를 오래 기다리면 맞는 표를 읽을 기회가 없다.
+    // An earlier server may have created the tables and taken the write for its first refresh. Waiting long for the write would leave no chance to read tables that already fit.
     db.busy_timeout(Duration::ZERO)?;
     let began = Instant::now();
     loop {
@@ -414,12 +434,12 @@ fn initialize(db: &mut Connection, root: &Path, path: &Path) -> Result<(), Error
 }
 
 fn try_initialize(db: &mut Connection, root: &Path, path: &Path) -> Result<(), Error> {
-    // 사용자 DB 인지는 저널 모드를 바꾸기 전에 읽기로 확인한다. 이미 맞는 색인은 갱신 중이어도 읽을 수 있다.
+    // Whether it is a user DB is checked by reading before changing the journal mode. An index that already fits can be read even while it refreshes.
     let (current, mode) = {
         let read = db.transaction()?;
         (current_format(&read, path)?, read.query_row("PRAGMA journal_mode", [], |row| row.get::<_, String>(0))?)
     };
-    // WAL 전환은 트랜잭션 밖에서만 할 수 있다. 파일 없는 SQLite 연결은 한 연결 안에서만 쓴다.
+    // Switching to WAL is possible only outside a transaction. A SQLite connection without a file is used only within one connection.
     if mode != "wal" && db.path() != Some("") {
         let mode: String = db.query_row("PRAGMA journal_mode = WAL", [], |row| row.get(0))?;
         if mode != "wal" {
@@ -430,7 +450,7 @@ fn try_initialize(db: &mut Connection, root: &Path, path: &Path) -> Result<(), E
         return Ok(());
     }
 
-    // 먼저 열린 연결이 그사이 스키마를 만들었을 수 있다. 쓰기 잠금 아래서 다시 확인한다.
+    // A connection opened earlier may have created the schema meanwhile. Check again under the write lock.
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     if current_format(&tx, path)? {
         return Ok(());
@@ -447,20 +467,20 @@ fn try_initialize(db: &mut Connection, root: &Path, path: &Path) -> Result<(), E
     Ok(())
 }
 
-/// 색인 상태의 지문. 색인을 만들 때 정한 값과, 그래프가 달라질 때마다 오르는 번호다.
+/// Fingerprint of the index state: a value fixed when the index was made, and a number that goes up whenever the graph changes.
 pub fn fingerprint(db: &Connection) -> rusqlite::Result<String> {
     Ok(format!("{}.{}", meta(db, "instance")?.unwrap_or_default(), meta(db, "counter")?.unwrap_or_default()))
 }
 
-/// 질의가 그래프를 읽는 하나뿐인 문.
+/// The only door through which queries read the graph.
 pub enum View<'a> {
-    /// 이 worktree 의 파일로 맞춘 그래프를 읽는 시점.
+    /// A snapshot for reading a graph matched to this worktree's files.
     Mine(Transaction<'a>),
-    /// 다른 폴더의 파일로 맞춘 그래프다. 옮겨 온 색인이 첫 `sync` 를 마치지 않았거나 worktree 폴더가 옮겨졌다. 색인 상태의 지문만 준다.
+    /// A graph matched to files in another folder. A copied index has not finished its first `sync`, or the worktree folder was moved. Gives only the index state fingerprint.
     Foreign(String),
 }
 
-/// 그래프가 `root` 의 것인지를 읽기 시점 하나 안에서 본다. 지문도 그 시점에서 읽으므로, 본 뒤에 끝난 `sync` 가 답에 섞이지 않는다.
+/// Checks within one read snapshot whether the graph is `root`'s. The fingerprint is read in the same snapshot, so a `sync` that ends after the check does not mix into the answer.
 pub fn view<'a>(db: &'a Connection, root: &Path) -> rusqlite::Result<View<'a>> {
     let tx = db.unchecked_transaction()?;
     if meta(&tx, "root")?.as_deref() == Some(&*root.to_string_lossy()) {
@@ -470,17 +490,17 @@ pub fn view<'a>(db: &'a Connection, root: &Path) -> rusqlite::Result<View<'a>> {
 }
 
 impl Index {
-    /// `root` 는 worktree 의 가장 위 폴더다. 색인 파일이 없거나 형식이 다르면 새로 만든다.
-    /// 다른 폴더의 그래프가 든 파일(옮겨 온 색인, 폴더째 옮긴 worktree)은 그대로 두고, 첫 `sync` 가 이 폴더로 맞춘다.
+    /// `root` is the top folder of the worktree. If the index file is missing or its format differs, a new one is made.
+    /// A file holding another folder's graph (a copied index, a worktree moved as a folder) is left as is, and the first `sync` matches it to this folder.
     pub fn open(root: &Path, db_path: &Path) -> Result<Index, Error> {
         let root = fs::canonicalize(root)?;
         let mut db = Connection::open(db_path)?;
         db.set_prepared_statement_cache_capacity(STATEMENTS);
         initialize(&mut db, &root, db_path)?;
-        // 같은 worktree 에 서버가 둘이면 갱신 쓰기를 번갈아 한다.
+        // Two servers on the same worktree take turns writing refreshes.
         db.busy_timeout(WRITE_WAIT)?;
-        // 커밋마다 디스크 동기화를 기다리지 않는다. 전원이 끊기면 마지막 커밋을 잃을 수 있지만 색인은 소스에서 다시 만든다.
-        // 처음 색인은 쓰기 기록(WAL)을 색인만큼 키운다. 색인에 옮겨 적은 뒤에는 이 크기로 줄인다.
+        // Do not wait for a disk sync on every commit. A power cut may lose the last commit, but the index is rebuilt from source.
+        // The first index grows the write log (WAL) as large as the index. After it is copied into the index, it is shrunk to this size.
         db.execute_batch("PRAGMA synchronous = NORMAL; PRAGMA journal_size_limit = 67108864;")?;
         let typescript = TypeScriptImports::new(&root);
         Ok(Index { root, db, typescript, python: None, go_modules: None, extractor: Extractor::default(), seen: HashSet::new(), folders: HashSet::new() })
@@ -494,7 +514,7 @@ impl Index {
         &self.db
     }
 
-    /// 규칙을 미리 엮어 둔다. 띄운 서버가 첫 수정을 읽을 때 엮는 시간을 내지 않게 한다.
+    /// Compiles the rules ahead of time, so a started server does not spend compile time when it reads the first edit.
     pub fn warm(&mut self) {
         let has = |lang: &&Lang| {
             let like: Vec<String> = lang.grammars.iter().flat_map(|grammar| grammar.extensions).map(|extension| format!("path LIKE '%.{extension}'")).collect();
@@ -503,13 +523,13 @@ impl Index {
         self.extractor.warm(lang::LANGS.iter().filter(has));
     }
 
-    /// 그래프를 디스크의 지금 상태와 맞춘다. 한 트랜잭션으로 쓴다.
+    /// Matches the graph to the current state of the disk. Writes in one transaction.
     pub fn sync(&mut self, scan: Scan) -> rusqlite::Result<Report> {
         let root = &self.root;
         self.typescript.begin();
         let tx = self.db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        // 다른 폴더의 파일로 맞춘 그래프다. 어느 파일이 다른지 알림으로는 알 수 없으므로 모든 파일을 본다.
-        // 쓰기 잠금 안에서 보므로, 같은 파일을 연 두 프로세스 가운데 먼저 쓴 쪽만 맞춘다.
+        // A graph matched to files in another folder. Notifications cannot say which files differ, so every file is checked.
+        // Checking happens inside the write lock, so of two processes that opened the same file only the one that writes first matches it.
         let foreign = meta(&tx, "root")?.as_deref() != Some(&*root.to_string_lossy());
         let scan = if foreign { Scan::Everything } else { scan };
         let stored: BTreeMap<String, (i64, i64)> = tx
@@ -517,7 +537,7 @@ impl Index {
             .query_map([], |row| Ok((row.get(0)?, (row.get(1)?, row.get(2)?))))?
             .collect::<Result<_, _>>()?;
 
-        // 1. 무엇을 다시 볼지 정한다. structural 은 "파일 구성이나 설정이 달라졌을 수 있다"는 뜻이고, 그러면 폴더를 다시 걷는다.
+        // 1. Decide what to look at again. structural means "the file set or config may have changed", and then the folders are walked again.
         let mut structural = matches!(scan, Scan::Everything);
         let mut look: BTreeSet<String> = BTreeSet::new();
         let mut appeared: Vec<&PathBuf> = Vec::new();
@@ -527,16 +547,16 @@ impl Index {
                 if rel.split('/').any(|part| matches!(part, ".git" | ".galpi")) {
                     continue;
                 }
-                // 설치된 패키지가 달라지면 같은 import 문자열이 다른 곳으로 풀릴 수 있다. workspace 링크가 그렇다.
+                // When installed packages change, the same import string can resolve elsewhere. Workspace links do.
                 if rel.split('/').any(lang::skips) {
                     structural = true;
                     continue;
                 }
-                // 다른 연결이 읽은 설정과 그 설정이 든 폴더도 같은 쓰기 시점에서 본다.
+                // The config other connections read, and the folders holding it, are also seen at the same write snapshot.
                 let (below, after) = (format!("{rel}/"), format!("{rel}0"));
                 let resolver_input: bool = tx.prepare_cached("SELECT EXISTS (SELECT 1 FROM typescript_input WHERE path = ?1 OR (path >= ?2 AND path < ?3))")?
                     .query_row(params![rel, below, after], |row| row.get(0))?;
-                // 설정 파일이면서 코드인 파일(setup.py)은 내용도 다시 읽는다.
+                // A file that is both config and code (setup.py) has its content read again too.
                 if is_config(rel) || resolver_input {
                     structural = true;
                     if lang::of(rel).is_none() {
@@ -556,17 +576,17 @@ impl Index {
                 } else if kind.is_some_and(|kind| kind.is_dir()) {
                     structural = true;
                 } else if kind.is_some() {
-                    // 색인하지 않는 파일이 새로 생겼을 수 있다. 새 코드 파일이거나, import 가 가리킬 수 있는 다른 파일이다.
+                    // A file not indexed may have appeared. A new code file, or another file an import can point to.
                     if !self.seen.contains(path) {
                         appeared.push(path);
                         structural = true;
                     }
                 } else {
-                    // 없어졌다. 색인한 파일이 든 폴더였거나, import 가 가리키던 파일이나 그런 파일이 든 폴더였으면 다시 본다.
-                    // Python 의 모듈 파일은 가리키는 import 가 없어도 다시 본다. 같은 모듈이 다른 프로젝트 둘에 있으면 잇지 않으므로(`Python::rooted`),
-                    // 색인하지 않는 쪽(스텁, 무시 목록에 든 .py)이 없어지면 그 import 가 남은 쪽으로 이어진다.
-                    // 폴더나 링크였으면 그 아래를 보던 import 가 있을 수 있다. 알림은 그 경로 하나에만 온다.
-                    // ponytail: 색인에 적지 않은 것은 이름과 지난번에 걸은 목록으로만 가린다. 무시 목록에 든 폴더가 통째로 없어지면 보지 못한다. 그때는 import 를 풀며 본 경로를 색인에 적어 둔다.
+                    // Gone. Look again if it was a folder holding indexed files, a file an import pointed to, or a folder holding such a file.
+                    // Python module files are looked at again even if no import points to them. The same module in two different projects is not linked (`Python::rooted`),
+                    // so when the non-indexed one (a stub, a .py in the ignore list) disappears, that import links to the one left.
+                    // If it was a folder or link, an import may have looked below it. The notification comes only for that one path.
+                    // ponytail: what the index does not record is judged only by name and the list from the last walk. A whole ignored folder disappearing goes unseen. If that matters, record in the index the paths seen while resolving imports.
                     let probed = lang::is_module(rel) || self.folders.contains(rel);
                     let (below, after) = (format!("{rel}/"), format!("{rel}0"));
                     let pointed: bool = tx
@@ -584,12 +604,12 @@ impl Index {
         let mut report = Report { structural, ..Report::default() };
         let mut removed: Vec<i64> = Vec::new();
         let mut added: HashSet<String> = HashSet::new();
-        // 패키지 파일에 없는 이름을 하위 모듈로 보는 언어(Python)의 파일이 생기거나 없어졌다. 패키지에서 가져온 이름이 하위 모듈인지가 달라질 수 있다.
+        // A file of a language that takes names missing from the package file as submodules (Python) appeared or disappeared. Whether a name imported from a package is a submodule may change.
         let packaged = |path: &String| lang::of(path).is_some_and(|lang| !lang.package_init.is_empty());
         let mut submodules_moved = false;
-        // 표지 파일로 프로젝트를 찾아 import 를 푸는 언어. 그 언어의 파일이 있을 때만 뿌리를 찾는다.
+        // Languages that find projects by marker files to resolve imports. Roots are found only when files of that language exist.
         let rooted = |path: &String| lang::of(path).filter(|lang| !lang.markers.is_empty());
-        // 모듈 파일로 import 를 푸는 언어. 언어 표에 모듈 파일을 설정 파일로 적은 줄이다. 그 언어의 파일이 있을 때만 모듈 지도를 만든다.
+        // Languages that resolve imports by module files: rows in the language table that list module files as config files. The module map is built only when files of that language exist.
         let moduled = |path: &String| lang::of(path).filter(|lang| lang.config.contains(&GoModules::MODULE));
         if structural {
             let (disk, markers, configs, folders) = walk(root);
@@ -599,7 +619,7 @@ impl Index {
             submodules_moved = added.iter().any(packaged) || stored.keys().any(|path| packaged(path) && !disk.contains(path));
             self.python = disk.iter().find_map(rooted).map(|lang| Python::new(lang, root, &disk, &markers));
             self.go_modules = disk.iter().find_map(moduled).map(|lang| GoModules::new(lang, root, &disk, &configs));
-            // 폴더가 통째로 없어지면 그 안의 파일은 알림이 따로 오지 않을 수 있다. 지금 없는 경로는 잊는다.
+            // When a whole folder disappears, the files in it may not get their own notifications. Forget paths that are gone now.
             self.seen.retain(|path| fs::symlink_metadata(path).is_ok());
             let unindexed = |path: &&PathBuf| !path.strip_prefix(root).ok().and_then(Path::to_str).is_some_and(|rel| disk.contains(rel));
             self.seen.extend(appeared.into_iter().filter(unindexed).cloned());
@@ -611,14 +631,16 @@ impl Index {
             }
         }
 
-        // 2. 없어진 파일을 지우고, 새 파일의 자리를 먼저 만든다. 새 파일끼리 서로 가리킬 수 있어서다.
-        // 패키지 줄이 있는 파일이 없어지면 같은 폴더의 파일들이 이름만으로 찾던 정의가 달라질 수 있다. 줄을 지우기 전에 그 폴더를 적어 둔다.
+        // 2. Delete files that are gone, and create rows for new files first, because new files may point at each other.
+        // When a file with a package row disappears, the definitions files in the same folder found by bare name may change. Record that folder before deleting the rows.
         let mut rescope: BTreeSet<String> = BTreeSet::new();
+        let java_file = |path: &str| lang::of(path).is_some_and(|lang| matches!(lang.resolver, lang::Resolver::Java));
+        let mut java_names_moved = stored.iter().any(|(path, &(id, _))| removed.contains(&id) && java_file(path));
         for id in &removed {
             let packaged: Option<String> =
                 tx.prepare_cached("SELECT f.path FROM file f JOIN export e ON e.file = f.id AND e.name = '' WHERE f.id = ?1")?.query_row([id], |row| row.get(0)).optional()?;
             rescope.extend(packaged.map(|path| parent(&path).to_string()));
-            // 이 파일이 다른 파일의 타입에 단 멤버를 읽던 호출은 그 타입의 파일을 거쳐 왔다. 줄을 지우기 전에 그 파일에서 넓히게 적어 둔다.
+            // Calls that read members this file attached to another file's type came through that type's file. Record it before deleting the rows so the widening starts from that file.
             for host in hosts(&tx, *id)? {
                 tx.prepare_cached(MARK)?.execute(params![host, true])?;
             }
@@ -635,9 +657,9 @@ impl Index {
         report.removed = removed.len();
         report.added = added.len();
 
-        // 3. 내용이 달라진 파일을 다시 읽어 정의, 호출, 내보내기를 쓴다.
-        // ponytail: 파일을 하나씩 읽는다. 처음 색인이 느리면 파일별 추출을 여러 스레드로 나눈다. 추출은 파일끼리 독립이다.
-        // Python 의 뿌리와 Go 의 모듈 지도는 파일 구성이 그대로면 앞서 찾은 것을 쓴다. 이 프로세스에서 처음이면 폴더를 걸어 찾는다.
+        // 3. Read files whose content changed again and write definitions, calls and exports.
+        // ponytail: files are read one at a time. If the first index is slow, split per-file extraction across threads. Extraction is independent per file.
+        // Python roots and the Go module map are reused if the file set is unchanged. The first time in this process, the folders are walked to find them.
         let python = stored.keys().find_map(rooted).filter(|_| self.python.is_none());
         let go = stored.keys().find_map(moduled).filter(|_| self.go_modules.is_none());
         if python.is_some() || go.is_some() {
@@ -653,7 +675,7 @@ impl Index {
         let python = self.python.as_ref().unwrap_or(&no_python);
         let no_modules = GoModules::default();
         let go_modules = self.go_modules.as_ref().unwrap_or(&no_modules);
-        // 경로가 파일인지 폴더인지 본 것은 갱신 한 번 안에서만 쓴다.
+        // What was seen about whether a path is a file or a folder is used only within one refresh.
         python.seen.borrow_mut().clear();
         python.solved.borrow_mut().iter_mut().for_each(HashMap::clear);
         let work = Work {
@@ -669,7 +691,7 @@ impl Index {
             java_types: RefCell::default(),
         };
         let mut rewritten: Vec<Rewritten> = Vec::new();
-        // 처음 색인은 모든 파일을 읽는다. 규칙을 미리 한꺼번에 엮어 둔다.
+        // The first index reads every file. Compile all the rules ahead of time.
         if stored.is_empty() && !look.is_empty() {
             self.extractor.warm(look.iter().filter_map(|path| lang::of(path)));
         }
@@ -690,27 +712,35 @@ impl Index {
                 }
                 Err(_) => (0, Facts { unreadable: true, ..Facts::default() }),
             };
-            let id = work.file_id(rel)?.expect("앞에서 자리를 만든 파일");
+            let id = work.file_id(rel)?.expect("file whose row was created above");
+            let types_before = if java_file(rel) { declared_types(&tx, id)? } else { Vec::new() };
+            let read = if java_file(rel) && !added.contains(rel) { Some(read_rows(&tx, id)?) } else { None };
             let (exports_changed, kept, hosts) = work.rewrite(id, &path, hash, &facts)?;
-            rewritten.push(Rewritten { id, path, calls: facts.calls.len(), imports: facts.imports, exports_changed, kept, hosts });
+            let types_moved = java_file(rel) && declared_types(&tx, id)? != types_before;
+            rewritten.push(Rewritten { id, path, calls: facts.calls.len(), imports: facts.imports, exports_changed, types_moved, kept, hosts, read });
         }
         report.modified = rewritten.len() - report.added.min(rewritten.len());
 
-        // 패키지 줄이나 내보내는 이름이 달라진 폴더마다, 고치지 않은 파일이 패키지에서 찾아 둔 이름을 다시 찾는다.
-        // 가져오는 이름을 쓰기(4) 전에 한다. 다시 쓴 파일의 줄은 위에서 지워 아직 없으므로 고치지 않은 파일의 줄만 본다. 처음 색인에서는 볼 줄이 없다.
-        // 다시 쓴 파일의 줄은 4 가 내보내기를 모두 쓴 뒤에 적으므로 처음부터 맞다. 4 뒤에 하면 그 줄을 그 파일이 가져온 폴더 수만큼 다시 본다.
+        // For each folder whose package row or exported names changed, look up again the names unedited files found in the package.
+        // Done before writing imports (4). Rows of rewritten files were deleted above and are not there yet, so only unedited files' rows are seen. The first index has no rows to look at.
+        // Rows of rewritten files are written after 4 has written every export, so they are right from the start. Done after 4, those rows would be looked at again once per folder that file imports.
         let mut memo = Memo::new();
-        for folder in work.rescope.take() {
-            report.relinked += work.relink_folder(&mut memo, &folder)?;
+        let folders = work.rescope.take();
+        for folder in &folders {
+            report.relinked += work.relink_folder(&mut memo, folder)?;
+        }
+        // A Java package is a name, not a folder: when a package line or a top-level type changes, every Java file's empty-spec rows are looked up again.
+        if !folders.is_empty() {
+            report.relinked += work.relink_java(&mut memo)?;
         }
 
-        // 4. 가져오는 이름을 쓴다. 내보내기를 모두 쓴 뒤라야 정의를 찾을 수 있다.
+        // 4. Write imports. Definitions can be found only after every export is written.
         for file in &rewritten {
             work.put_imports(&mut memo, file)?;
         }
 
-        // 5. 고치지 않은 파일의 연결을 다시 맞춘다.
-        // Java 의 import 는 다른 파일이 적은 package 문과 맨 바깥 타입으로 풀린다. 그것이 달라진 Java 파일이 있으면 파일 구성이 그대로여도 Java 의 import 를 모두 다시 푼다.
+        // 5. Match links of unedited files again.
+        // Java imports resolve by the package clauses and top-level types other files declare. If any Java file changed those, every Java import is resolved again even if the file set is unchanged.
         let java = |path: &Path| path.to_str().and_then(lang::of).is_some_and(|lang| matches!(lang.resolver, lang::Resolver::Java));
         let moved = match structural {
             true => work.resolve_again(false)?,
@@ -719,30 +749,43 @@ impl Index {
         };
         report.relinked += moved;
         if moved > 0 || submodules_moved {
-            // import 나 다시 내보내기가 가리키는 파일이 달라졌다. 그 전에 찾아 둔 정의는 버리고 모든 연결을 다시 맞춘다.
+            // A file an import or re-export points to has changed. Drop the definitions found before and match every link again.
             memo.clear();
             report.relinked += work.relink_all(&mut memo)?;
         } else {
-            // 가리키는 파일이 그대로면, 정의가 달라질 수 있는 곳은 내보내는 이름이 바뀐 파일을 거치는 연결뿐이다.
+            // If the files pointed to are unchanged, the only links whose definition can change are those through files whose exported names changed.
             for file in rewritten.iter().filter(|file| file.exports_changed) {
                 report.relinked += work.relink_through(&mut memo, file.id)?;
             }
         }
 
-        // 6. 내용이 달라진 파일과 가져오는 이름이 다시 맞춰진 파일은 호출을 다시 가려야 한다. 가리는 일은 아래 7 이나 `settle` 이 한다.
-        // 다른 파일이 읽는 줄과 그 줄이 따라가는 가져온 이름이 그대로인 파일은 그 파일의 호출만 다시 가린다(seed 0).
-        // 본문만 고친 수정이 그렇다. 나머지는 그 파일을 거쳐 타입을 따라가는 파일까지 넓힌다(seed 1).
+        // 6. Files whose content changed and files whose imports were matched again must have their calls sorted out again. The sorting is done by 7 below or by `settle`.
+        // A file whose rows other files read, and the imports those rows follow, are unchanged sorts out again only its own calls (seed 0).
+        // Edits to bodies only are like that. Others widen to files that follow types through that file (seed 1).
         {
             let mut mark = tx.prepare_cached(MARK)?;
+            let mut reshaped: Vec<i64> = Vec::new();
+            let mut narrowed: Vec<(i64, BTreeSet<String>)> = Vec::new();
             for file in &rewritten {
                 let same = match &file.kept {
                     Some((names, before)) => *before == work.links(file.id, names)?,
                     None => false,
                 };
-                // 이 파일이 멤버를 단 타입의 파일이 달라졌으면 고치기 전의 그 파일에서도 넓힌다. 그 파일을 거쳐 이 파일의 멤버를 읽던 호출이 있다.
-                // 지금의 그 파일로는 이 파일에서 넓혀 간다(`settle_some`). 빌드에서 빠지게 된 파일은 지문이 그대로여도 여기서 걸린다.
+                // If the file of the type this file attached members to changed, also widen from that file as it was before the edit. Calls through that file read this file's members.
+                // From that file as it is now, widening goes through this file (`settle_some`). A file that dropped out of the build is caught here even if its fingerprint is unchanged.
                 let moved = hosts(&tx, file.id)? != file.hosts;
-                mark.execute(params![file.id, !same || moved])?;
+                // A Java file whose rows changed only in members (`members_moved`) is widened below to the calls of those names only.
+                let members = match &file.read {
+                    Some(before) if !same && !moved && !file.exports_changed && !file.types_moved => members_moved(&tx, file.id, before)?,
+                    _ => None,
+                };
+                // Only a change to the names `inherited` looks up across the repository (exports, declared types) moves an unresolved ancestor. A new method does not.
+                java_names_moved |= (file.exports_changed || file.types_moved || moved) && java(&file.path);
+                if !same && java(&file.path) && members.is_none() {
+                    reshaped.push(file.id);
+                }
+                mark.execute(params![file.id, (!same || moved) && members.is_none()])?;
+                narrowed.extend(members.map(|names| (file.id, names)));
                 for host in file.hosts.iter().filter(|_| moved) {
                     mark.execute(params![host, true])?;
                 }
@@ -750,16 +793,56 @@ impl Index {
             for id in work.touched.take() {
                 mark.execute(params![id, true])?;
             }
+            // Java's walk looks up ancestor names that no import resolves (outside the repository when no repo type has that name) and package-qualified ancestor names across all types and packages of the repository (`inherited` in query.rs).
+            // That path has no import row, so widening (`settle_some`) never reaches it. When a Java file appears, disappears or changes the rows other files read, widen from every file naming such an ancestor.
+            // A file whose rows changed but whose names did not still matters to files naming one of its types package-qualified (a.b.C): their walk lands in it without an import row.
+            // ponytail: re-judges all such files whichever type names changed. If structural edits that rename types get slow on large repos, collect the changed names and packages and pick only the files naming them.
+            if java_names_moved {
+                let unresolved: Vec<(i64, String)> = tx
+                    .prepare_cached(
+                        "SELECT DISTINCT f.id, f.path FROM typed t JOIN file f ON f.id = t.file
+                          WHERE t.name = '' AND NOT EXISTS (SELECT 1 FROM import i WHERE i.file = t.file AND i.def_file IS NOT NULL
+                                AND i.local = CASE instr(t.type, '.') WHEN 0 THEN t.type ELSE substr(t.type, 1, instr(t.type, '.') - 1) END)",
+                    )?
+                    .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+                    .collect::<Result<_, _>>()?;
+                for (id, _) in unresolved.iter().filter(|(_, path)| java_file(path)) {
+                    mark.execute(params![id, true])?;
+                }
+            } else {
+                let mut naming = tx.prepare_cached(NAMING)?;
+                for file in reshaped {
+                    let ids: Vec<i64> = naming.query_map([file], |row| row.get(0))?.collect::<Result<_, _>>()?;
+                    for id in ids {
+                        mark.execute(params![id, true])?;
+                    }
+                }
+            }
+            // The files widening would reach from such a file (and from the files naming its types package-qualified, as above) re-judge their calls only when they call a changed name.
+            // Every lookup of a member or constructor in another file is by the called name or by the name of a call on whose value it was made, and that call is in the same file.
+            for (id, names) in narrowed {
+                let hit: HashSet<i64> = tx
+                    .prepare_cached(&format!("WITH RECURSIVE hit(file) AS (SELECT ?1 UNION {} {WIDEN}) SELECT file FROM hit", NAMING.replacen("DISTINCT ", "", 1)))?
+                    .query_map([id], |row| row.get(0))?
+                    .collect::<Result<_, _>>()?;
+                let mut calling = tx.prepare_cached("SELECT DISTINCT file FROM call WHERE name = ?1")?;
+                for name in &names {
+                    let files: Vec<i64> = calling.query_map([name], |row| row.get(0))?.collect::<Result<_, _>>()?;
+                    for file in files.into_iter().filter(|file| hit.contains(file)) {
+                        mark.execute(params![file, false])?;
+                    }
+                }
+            }
         }
-        // 7. 다시 가릴 것이 이번에 고친 파일의 호출뿐이고 적으면 여기서 가린다. 본문만 고친 수정이 그렇다.
-        // 그러면 반영이 끝난 때 다시 가릴 파일이 남지 않아, 바로 다음 질의도 가려 둔 것을 읽는다.
-        // 넓힐 파일이 있거나 앞서 미뤄 둔 것이 남아 있으면 `settle` 에 맡긴다. 그 일은 반영의 시간에 들지 않아야 한다.
+        // 7. If only this edit's files need sorting again and they are few, sort them here. Edits to bodies only are like that.
+        // Then no file is left to sort when applying ends, and the very next query reads the sorted results too.
+        // If there are files to widen to or earlier deferred work remains, leave it to `settle`. That work must not count toward the time to apply.
         let (waiting, widening): (usize, usize) = tx.query_row("SELECT COUNT(*), COALESCE(SUM(seed), 0) FROM stale", [], |row| Ok((row.get(0)?, row.get(1)?)))?;
         if waiting > 0 && widening == 0 && waiting == rewritten.len() && rewritten.iter().map(|file| file.calls).sum::<usize>() <= SETTLE {
             settle_some(&tx, usize::MAX, usize::MAX)?;
         }
 
-        // 이제 이 폴더의 그래프다. 시점도 새로 정해, 맞추기 전의 파일에서 받은 이어받기 표식이 통하지 않게 한다.
+        // This is now this folder's graph. The snapshot is set anew too, so cursors from files before the match do not work.
         if foreign {
             tx.execute("UPDATE meta SET value = ?1 WHERE key = 'root'", [&*root.to_string_lossy()])?;
             tx.execute("UPDATE meta SET value = ?1 WHERE key = 'instance'", [instance(root)])?;
@@ -768,7 +851,7 @@ impl Index {
         if report.changed {
             tx.execute("UPDATE meta SET value = CAST(value AS INTEGER) + 1 WHERE key = 'counter'", [])?;
         }
-        // 모든 import 와 다시 내보내기를 풀었을 때만 이전 입력 목록을 버린다. 연결과 목록은 함께 커밋한다.
+        // The previous input list is dropped only when every import and re-export was resolved. Links and list are committed together.
         if structural {
             tx.execute("DELETE FROM typescript_input", [])?;
         }
@@ -783,7 +866,7 @@ impl Index {
         Ok(report)
     }
 
-    /// 미뤄 둔 호출 가리기를 끝까지 한다. 색인 명령이 쓴다.
+    /// Runs deferred call sorting to the end. Used by the index command.
     pub fn settle_all(&mut self) -> rusqlite::Result<()> {
         let calls: usize = self.db.query_row("SELECT COUNT(*) FROM call", [], |row| row.get(0))?;
         let chunk = if calls > LARGE { SETTLE_LARGE } else { SETTLE };
@@ -791,15 +874,15 @@ impl Index {
         Ok(())
     }
 
-    /// 미뤄 둔 호출 가리기를 한 묶음 한다. 파일을 하나씩 더해 호출이 `calls` 개를 채우면 거기까지만 한다. 남은 것이 없으면 true 다.
-    /// 묶음의 호출이 `share` 의 두 배 이상이면 `share` 개마다 한쪽씩, 코어 수까지 나눠 가린다.
-    /// 가려 둔 것은 그래프에서 나오는 값이라 질의의 답을 바꾸지 않는다. 그래서 그래프 시점은 올리지 않는다.
+    /// Runs one batch of deferred call sorting. Files are added one by one until the calls reach `calls`, and only that much is done. true if nothing is left.
+    /// If the batch has more calls than `share`, it is split across up to the number of cores so that no worker takes more than `share`.
+    /// Sorted results are values derived from the graph and do not change query answers. So the graph snapshot is not raised.
     pub fn settle(&mut self, calls: usize, share: usize) -> rusqlite::Result<bool> {
-        // 서버는 알림을 반영할 때마다 여기를 부른다. 가릴 것이 없으면 쓰기를 쥐지 않고 돌아간다.
+        // The server calls this every time it applies notifications. With nothing to sort, it returns without taking the write.
         if !self.db.query_row("SELECT EXISTS (SELECT 1 FROM stale)", [], |row| row.get::<_, bool>(0))? {
             return Ok(true);
         }
-        // 파일 없는 SQLite 연결의 그래프는 다른 연결에서 읽을 수 없다.
+        // The graph of a SQLite connection without a file cannot be read from another connection.
         let share = if self.db.path() == Some("") { usize::MAX } else { share };
         let tx = self.db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let done = settle_some(&tx, calls, share)?;
@@ -807,17 +890,17 @@ impl Index {
         Ok(done)
     }
 
-    /// 그래프 전체를 정해진 순서의 글자로 늘어놓는다. 두 그래프가 같은지 견주는 데 쓴다. 번호 대신 경로와 이름으로 적는다.
+    /// Lays out the whole graph as text in a fixed order. Used to compare two graphs. Written with paths and names instead of ids.
     pub fn dump(&self) -> rusqlite::Result<Vec<String>> {
-        // 가리키는 번호가 있는데 그 줄이 없으면 끊긴 연결이다. NULL 과 구별해 적는다.
-        let path = |table: &str, id: &str| format!("CASE WHEN {id} IS NOT NULL AND {table}.id IS NULL THEN '!끊김' ELSE {table}.path END");
+        // An id that points to a missing row is a broken link. Written distinct from NULL.
+        let path = |table: &str, id: &str| format!("CASE WHEN {id} IS NOT NULL AND {table}.id IS NULL THEN '!broken' ELSE {table}.path END");
         let queries = [
             "SELECT 'file', path, hash, unreadable, shape FROM file".to_string(),
-            "SELECT 'symbol', f.path, s.name, s.kind, s.container, s.binding, s.line, s.end_line, s.returns, s.passes
+            "SELECT 'symbol', f.path, s.name, s.kind, s.container, s.binding, s.line, s.end_line, s.returns, s.passes, s.arity, s.params, s.accepts
                FROM symbol s JOIN file f ON f.id = s.file"
                 .to_string(),
             "SELECT 'call', f.path, c.line, c.name, c.lexical, c.caller IS NOT NULL, k.name, k.line, c.target IS NOT NULL, t.name, t.line,
-                    c.receiver, c.via, c.field, c.value IS NOT NULL, v.line, v.name, c.arg
+                    c.receiver, c.via, c.field, c.value IS NOT NULL, v.line, v.name, c.arg, c.arity, c.free, c.args, c.outer
                FROM call c JOIN file f ON f.id = c.file LEFT JOIN symbol k ON k.id = c.caller LEFT JOIN symbol t ON t.id = c.target
                LEFT JOIN call v ON v.id = c.value"
                 .to_string(),
@@ -833,16 +916,16 @@ impl Index {
                 path("t", "i.target"),
                 path("d", "i.def_file")
             ),
-            // 가려 둔 호출. 어느 호출이 대표로 남았는지는 적지 않는다. 줄과 감싼 정의가 같으면 같은 줄이다.
-            "SELECT 'tied', h.name, f.path, CASE WHEN f.id IS NULL OR c.id IS NULL OR d.id IS NULL THEN '!끊김' END, c.line, k.container, k.name, d.path
+            // Sorted calls. Which call remained as the representative is not written. Same line and same enclosing definition mean the same row.
+            "SELECT 'tied', h.name, f.path, CASE WHEN f.id IS NULL OR c.id IS NULL OR d.id IS NULL THEN '!broken' END, c.line, k.container, k.name, d.path
                FROM tied h LEFT JOIN file f ON f.id = h.file LEFT JOIN call c ON c.id = h.call AND c.file = h.file AND c.name = h.name
                LEFT JOIN symbol k ON k.id = c.caller LEFT JOIN file d ON d.id = h.def"
                 .to_string(),
-            "SELECT 'loose', h.name, f.path, CASE WHEN f.id IS NULL OR c.id IS NULL THEN '!끊김' END, c.line, k.container, k.name
+            "SELECT 'loose', h.name, f.path, CASE WHEN f.id IS NULL OR c.id IS NULL THEN '!broken' END, c.line, k.container, k.name
                FROM loose h LEFT JOIN file f ON f.id = h.file LEFT JOIN call c ON c.id = h.call AND c.file = h.file AND c.name = h.name
                LEFT JOIN symbol k ON k.id = c.caller"
                 .to_string(),
-            "SELECT 'loose_file', l.name, l.path, l.n, CASE WHEN f.path IS NOT l.path THEN '!끊김' END FROM loose_file l LEFT JOIN file f ON f.id = l.file".to_string(),
+            "SELECT 'loose_file', l.name, l.path, l.n, CASE WHEN f.path IS NOT l.path THEN '!broken' END FROM loose_file l LEFT JOIN file f ON f.id = l.file".to_string(),
         ];
         let mut lines = Vec::new();
         for sql in queries {
@@ -867,32 +950,32 @@ impl Index {
     }
 }
 
-/// 무시 목록과, 언어마다 정한 설정 파일과 프로젝트의 표지(`lang::LANGS`). 바뀌면 import 가 풀리는 곳이나 색인 대상이 달라질 수 있다.
+/// The ignore list, plus each language's config files and project markers (`lang::LANGS`). When these change, where imports resolve or what is indexed may change.
 fn is_config(rel: &str) -> bool {
     let name = rel.rsplit('/').next().unwrap_or(rel);
     matches!(name, ".gitignore" | ".ignore") || lang::is_config(name)
 }
 
-/// Python 의 import 를 푸는 뿌리(design.md 3절).
-/// 프로젝트는 표지 파일이 있고 `__init__.py` 가 없는 폴더다. 저장소 폴더는 언제나 프로젝트다.
-/// 프로젝트의 뿌리는 그 폴더, 그 아래 `src`, `pyproject.toml` 이 선언한 소스 폴더다.
+/// Roots for resolving Python imports.
+/// A project is a folder with a marker file and no `__init__.py`. The repository folder is always a project.
+/// A project's roots are that folder, `src` under it, and the source folders `pyproject.toml` declares.
 #[derive(Default)]
 struct Python {
-    /// (프로젝트 폴더, 그 뿌리들). 깊은 폴더가 앞이다. 모두 절대 경로다.
+    /// (project folder, its roots). Deeper folders first. All absolute paths.
     projects: Vec<(PathBuf, Vec<PathBuf>)>,
-    /// 경로가 파일인지(true) 폴더인지(false). 없으면 None 이다. 갱신 한 번 안에서만 쓴다.
-    /// 경로의 글자 그대로를 열쇠로 쓴다. `Path` 를 열쇠로 쓰면 찾을 때마다 경로를 마디로 쪼개 읽는다.
+    /// Whether a path is a file (true) or a folder (false). None if missing. Used only within one refresh.
+    /// The path's text as is is the key. With `Path` as the key, every lookup splits the path into components.
     seen: RefCell<HashMap<OsString, Option<bool>>>,
-    /// 프로젝트마다, 점으로 시작하지 않는 import 문자열을 뿌리들에서 찾은 결과(`rooted`). 갱신 한 번 안에서만 쓴다.
-    /// 바깥 패키지를 가져오는 문자열은 모든 프로젝트의 뿌리를 다 뒤져야 없다는 것을 안다. 파일마다 다시 뒤지면 프로젝트가 많은 저장소에서 갱신의 대부분이 이 일이다.
+    /// Per project, the result of looking up import strings not starting with a dot in its roots (`rooted`). Used only within one refresh.
+    /// A string importing an outside package is known missing only after searching every project's roots. Searching again per file makes this most of a refresh in repositories with many projects.
     solved: RefCell<Vec<HashMap<String, Rooted>>>,
 }
 
-/// 뿌리들에서 찾은 결과. 앞이 true 면 뒤가 답이다. false 면 뒤는 이름 공유 패키지로만 찾은 것이고, 파일의 위 폴더를 더 본다.
+/// Result of looking up in the roots. If the first is true, the second is the answer. If false, the second was found only as a namespace package, and folders above the file are looked at too.
 type Rooted = (bool, Option<(PathBuf, bool)>);
 
 impl Python {
-    /// `code` 는 색인할 파일, `markers` 는 표지 파일의 저장소 기준 경로다.
+    /// `code` are the files to index, `markers` the repository-relative paths of marker files.
     fn new(lang: &Lang, root: &Path, code: &BTreeSet<String>, markers: &[String]) -> Python {
         let mut folders: BTreeSet<&str> = markers.iter().map(|path| path.rsplit_once('/').map_or("", |(folder, _)| folder)).collect();
         folders.retain(|folder| !lang.package_init.first().is_some_and(|init| code.contains(&format!("{folder}/{init}"))));
@@ -924,7 +1007,7 @@ impl Python {
         kind
     }
 
-    /// 폴더 `dir` 이 패키지일 때 그것을 가리키는 것. `__init__.py` 가 있으면 그 파일이고, 없으면 폴더다(이름 공유 패키지).
+    /// What points to folder `dir` when it is a package. The `__init__.py` file if there is one, otherwise the folder (namespace package).
     fn package(&self, lang: &Lang, dir: &Path) -> Option<(PathBuf, bool)> {
         for init in lang.package_init {
             if self.kind(&dir.join(init)) == Some(true) {
@@ -934,7 +1017,7 @@ impl Python {
         (self.kind(dir) == Some(false)).then(|| (dir.to_path_buf(), false))
     }
 
-    /// 뿌리 `root` 아래에서 모듈 `parts` 를 찾는다. 돌려주는 것은 (경로, 파일인가)다. 패키지가 모듈 파일보다, 모듈 파일이 이름 공유 패키지보다 먼저다.
+    /// Looks up module `parts` under root `root`. Returns (path, whether a file). A package comes before a module file, a module file before a namespace package.
     fn find(&self, lang: &Lang, root: &Path, parts: &[&str]) -> Option<(PathBuf, bool)> {
         let mut dir = root.to_path_buf();
         for (index, part) in parts.iter().enumerate() {
@@ -960,13 +1043,13 @@ impl Python {
         None
     }
 
-    /// `from` 파일이 적은 import 문자열이 가리키는 것. (경로, 파일인가)다. `lang` 은 그 파일의 언어이고, 패키지 파일과 모듈 파일의 이름을 준다.
+    /// What an import string written by file `from` points to, as (path, whether a file). `lang` is that file's language and gives the names of package and module files.
     fn resolve(&self, lang: &Lang, repo: &Path, from: &Path, spec: &str) -> Option<(PathBuf, bool)> {
         let level = spec.bytes().take_while(|&byte| byte == b'.').count();
         let parts: Vec<&str> = spec[level..].split('.').filter(|part| !part.is_empty()).collect();
         let here = from.parent()?;
         if level > 0 {
-            // 상대 import 는 파일 위치로 푼다.
+            // Relative imports resolve by file location.
             let mut base = here;
             for _ in 1..level {
                 base = base.parent().filter(|dir| dir.starts_with(repo))?;
@@ -986,8 +1069,8 @@ impl Python {
         if settled {
             return found;
         }
-        // 패키지가 아닌 위 폴더. 그 폴더에서 스크립트를 돌릴 때 탐색 경로가 되는 자리다.
-        // 패키지 폴더에서는 찾지 않는다. 바깥 패키지와 이름이 같은 저장소 폴더로 잘못 이어진다.
+        // A folder above that is not a package. It becomes the search path when a script runs from that folder.
+        // Not looked up in package folders. That would wrongly link to a repository folder named like an outside package.
         for dir in here.ancestors().take_while(|dir| dir.starts_with(repo)) {
             if !lang.package_init.first().is_some_and(|init| self.kind(&dir.join(init)) == Some(true)) {
                 if let Some(found @ (_, true)) = self.find(lang, dir, &parts) {
@@ -998,9 +1081,9 @@ impl Python {
         found
     }
 
-    /// 프로젝트 `own` 의 파일이 적은 모듈 `parts` 를 프로젝트들의 뿌리에서 찾는다. 적은 파일이 어디 있는지는 읽지 않는다.
+    /// Looks up module `parts` written by a file of project `own` in the projects' roots. Where the writing file is does not matter.
     fn rooted(&self, lang: &Lang, own: usize, parts: &[&str]) -> Rooted {
-        // 자기 프로젝트의 뿌리가 먼저다. 이름 공유 패키지로만 찾은 것은 다른 뿌리에 진짜 모듈이 없을 때 쓴다.
+        // The own project's roots come first. Something found only as a namespace package is used when no other root has a real module.
         let mut spare = None;
         for root in &self.projects[own].1 {
             match self.find(lang, root, parts) {
@@ -1008,7 +1091,7 @@ impl Python {
                 folder => spare = spare.or(folder),
             }
         }
-        // 다른 프로젝트의 뿌리에서는 하나로만 풀릴 때 잇는다. 둘 이상이면 어느 것인지 알 수 없다.
+        // In other projects' roots, link only if it resolves to exactly one. With two or more, which one is unknown.
         let mut others: Vec<PathBuf> = Vec::new();
         for (_, roots) in self.projects.iter().enumerate().filter(|(index, _)| *index != own).map(|(_, project)| project) {
             for root in roots {
@@ -1027,8 +1110,8 @@ impl Python {
     }
 }
 
-/// `pyproject.toml` 이 선언한 소스 폴더. 읽는 자리는 다섯이다(prototype-python.md 2절):
-/// setuptools 의 `packages.find.where` 와 `package-dir`, pytest 의 `pythonpath`, mypy 의 `mypy_path`, pyright 의 `extraPaths`.
+/// Source folders `pyproject.toml` declares. Read from five places:
+/// setuptools `packages.find.where` and `package-dir`, pytest `pythonpath`, mypy `mypy_path`, pyright `extraPaths`.
 fn declared(project: &Path) -> Vec<PathBuf> {
     declared_in(project).unwrap_or_default()
 }
@@ -1044,7 +1127,7 @@ fn declared_in(project: &Path) -> Option<Vec<PathBuf>> {
         &["pyright", "extraPaths"],
     ] {
         let Some(item) = keys.iter().try_fold(document.as_item().get("tool")?, |item, key| item.get(key)) else { continue };
-        // 글자 하나에 여럿을 적는 자리가 있다. 빈칸, 쌍점, 쉼표로 나눈다.
+        // Some places write several in one string. Split on spaces, colons and commas.
         match (item.as_str(), item.as_array(), item.as_table_like()) {
             (Some(text), ..) => found.extend(text.split([' ', ':', ',']).filter(|part| !part.is_empty()).map(str::to_string)),
             (_, Some(list), _) => found.extend(list.iter().filter_map(|value| value.as_str()).map(str::to_string)),
@@ -1052,19 +1135,19 @@ fn declared_in(project: &Path) -> Option<Vec<PathBuf>> {
             _ => {}
         }
     }
-    // 폴더 이름을 정리한다(./src, src/). 프로젝트 밖을 가리키는 것은 그대로 둔다. 뿌리는 어디든 될 수 있다.
+    // Tidies folder names (./src, src/). Ones pointing outside the project are kept as is. A root can be anywhere.
     Some(found.iter().map(|path| project.join(path).components().collect()).collect())
 }
 
-/// Go 의 import 경로를 푸는 모듈 지도. 폴더를 걸으며 본 모듈 파일(`go.mod`)과 워크스페이스 파일(`go.work`)로 만든다.
-/// 폴더는 저장소 기준 경로이고 저장소 폴더는 "" 다. `vendor` 폴더에서는 찾지 않고, `require` 에 적힌 판은 읽지 않는다.
+/// Module map that resolves Go import paths. Built from module files (`go.mod`) and workspace files (`go.work`) seen while walking folders.
+/// Folders are repository-relative paths and the repository folder is "". `vendor` folders are not searched, and versions in `require` are not read.
 #[derive(Default)]
 struct GoModules {
-    /// 모듈 폴더 → 그 모듈의 파일이 가져올 수 있는 모듈의 (경로, 폴더). 경로가 긴 것이 앞이고, 경로가 같으면 자기 모듈이 앞이다.
-    /// 가져올 수 있는 모듈은 자기 모듈, 그 모듈을 `use` 로 적은 워크스페이스의 모듈들, 상대 경로로 바꿔 끼운(`replace`) 모듈이다.
-    /// 같은 저장소의 다른 모듈이라도 여기 없으면 잇지 않는다. 빌드는 그 모듈을 저장소 밖(모듈 캐시)에서 읽는다.
+    /// Module folder -> (path, folder) of modules that module's files can import. Longer paths first; with equal paths, the own module first.
+    /// Importable modules are the own module, modules of a workspace that lists that module in `use`, and modules swapped in by relative path (`replace`).
+    /// Another module in the same repository is not linked unless listed here. The build reads that module from outside the repository (the module cache).
     modules: HashMap<String, Vec<(String, String)>>,
-    /// 색인하는 파일이 바로 든 폴더.
+    /// Folders that directly hold indexed files.
     packages: HashSet<String>,
 }
 
@@ -1072,23 +1155,23 @@ impl GoModules {
     const MODULE: &'static str = "go.mod";
     const WORKSPACE: &'static str = "go.work";
 
-    /// `code` 는 색인할 파일, `configs` 는 걸으며 본 설정 파일의 저장소 기준 경로다.
+    /// `code` are the files to index, `configs` the repository-relative paths of config files seen while walking.
     fn new(lang: &Lang, root: &Path, code: &BTreeSet<String>, configs: &[String]) -> GoModules {
         let named = |path: &&String| [Self::MODULE, Self::WORKSPACE].contains(&path.rsplit('/').next().unwrap_or(path));
         let files: Vec<(&str, String)> = configs.iter().filter(named).map(|path| (path.as_str(), fs::read_to_string(root.join(path)).unwrap_or_default())).collect();
         GoModules::of(lang, code, &files)
     }
 
-    /// `files` 는 모듈 파일과 워크스페이스 파일의 (저장소 기준 경로, 내용)이다.
+    /// `files` are (repository-relative path, content) of module files and workspace files.
     fn of(lang: &Lang, code: &BTreeSet<String>, files: &[(&str, String)]) -> GoModules {
-        // 모듈 폴더 → (모듈 경로, 바꿔 끼운 폴더들). 워크스페이스 폴더 → (use 로 적은 폴더들, 바꿔 끼운 폴더들).
+        // Module folder -> (module path, swapped-in folders). Workspace folder -> (folders listed in use, swapped-in folders).
         let mut declared: HashMap<&str, (Option<String>, Vec<String>)> = HashMap::new();
         let mut workspaces: HashMap<&str, (Vec<String>, Vec<String>)> = HashMap::new();
         for (path, text) in files {
             let (folder, name) = path.rsplit_once('/').unwrap_or(("", path));
             let lines = directives(text);
             let first = |verb: &'static str| lines.iter().filter(move |(found, _)| found == verb).filter_map(|(_, words)| words.first());
-            // `replace 경로 [판] => 대상`. 대상이 상대 경로일 때만 저장소 안의 폴더다. 다른 모듈 경로나 절대 경로면 저장소 밖이다.
+            // `replace path [version] => target`. The target is a folder in the repository only when it is a relative path. Another module path or an absolute path is outside the repository.
             let swapped = || lines.iter().filter(|(verb, _)| verb == "replace").filter_map(|(_, words)| words.iter().skip_while(|word| *word != "=>").nth(1));
             let replaced: Vec<String> = swapped().filter(|to| to.starts_with('.')).filter_map(|to| within(folder, to)).collect();
             if name == Self::MODULE {
@@ -1099,7 +1182,7 @@ impl GoModules {
         }
         let mut modules = HashMap::new();
         for (&own, (_, replaced)) in &declared {
-            // 워크스페이스는 모듈 폴더에서 위로 올라가며 처음 만나는 것 하나다. 그 워크스페이스가 이 모듈을 적지 않았으면 쓰지 않는다.
+            // A module's workspace is the first one met going up from the module folder. If that workspace does not list this module, it is not used.
             let workspace = above(own).find_map(|folder| workspaces.get(folder)).filter(|(uses, _)| uses.iter().any(|used| used == own));
             let usable = [own].into_iter().chain(workspace.into_iter().flat_map(|(uses, replaced)| uses.iter().chain(replaced)).map(String::as_str)).chain(replaced.iter().map(String::as_str));
             let mut usable: Vec<(String, String)> = usable.filter_map(|folder| Some((declared.get(folder)?.0.clone()?, folder.to_string()))).collect();
@@ -1110,10 +1193,10 @@ impl GoModules {
         GoModules { modules, packages }
     }
 
-    /// 파일 `from` 이 적은 import 경로 `spec` 이 가리키는 폴더. 표준 라이브러리, 저장소 밖의 모듈, 모듈에 들지 않은 파일이면 None 이다.
+    /// The folder that import path `spec` written by file `from` points to. None for the standard library, modules outside the repository, and files in no module.
     fn folder(&self, from: &str, spec: &str) -> Option<String> {
         let own = self.module_of(parent(from))?;
-        // 경로가 spec 의 앞머리인 모듈 가운데 가장 긴 것 하나만 본다. 앞머리는 `/` 에서 끝나야 한다. m/ab 는 m/a 의 아래가 아니다.
+        // Only the longest module whose path is a prefix of spec counts. The prefix must end at `/`. m/ab is not under m/a.
         let (module, rest) = self.modules[own].iter().find_map(|(path, module)| {
             let rest = spec.strip_prefix(path.as_str())?;
             (rest.is_empty() || rest.starts_with('/')).then_some((module, rest))
@@ -1123,41 +1206,41 @@ impl GoModules {
             (true, false) => rest[1..].to_string(),
             (false, false) => format!("{module}{rest}"),
         };
-        // 패키지는 그 언어의 파일이 바로 든 폴더다. 그 폴더가 더 안쪽 모듈에 들면 다른 모듈의 패키지다.
+        // A package is a folder that directly holds files of the language. If that folder lies in a deeper module, it is a package of that other module.
         (self.packages.contains(&folder) && self.module_of(&folder) == Some(module)).then_some(folder)
     }
 
-    /// 폴더가 속한 모듈의 폴더. 위로 올라가며 처음 만나는 모듈 파일의 폴더다.
+    /// The folder of the module a folder belongs to: the folder of the first module file met going up.
     fn module_of<'a>(&self, folder: &'a str) -> Option<&'a str> {
         above(folder).find(|folder| self.modules.contains_key(*folder))
     }
 }
 
-/// Java 의 import 를 푸는 표. 색인한 Java 파일들의 패키지 줄과 맨 바깥 타입(내보내는 이름)으로 만든다. 빌드 파일은 읽지 않는다.
-/// 소스 뿌리는 파일마다 package 문으로 찾는다. `package a.b` 인 `x/a/b/C.java` 의 뿌리는 `x` 고, package 문이 없으면 그 파일의 폴더다.
-/// 폴더가 package 문과 맞지 않는 파일(시험 자료, 틀 파일)은 뿌리가 없고, 그 파일의 타입과 패키지는 다른 파일의 import 가 찾지 않는다. javac 도 그 경로로는 찾지 못한다.
+/// Table that resolves Java imports. Built from the package rows and top-level types (exported names) of indexed Java files. Build files are not read.
+/// Source roots are found per file from its package clause. The root of `x/a/b/C.java` with `package a.b` is `x`; without a package clause it is the file's folder.
+/// A file whose folder does not match its package clause (test data, template files) has no root, and other files' imports do not find its types and package. javac cannot find them by that path either.
 #[derive(Default)]
 struct JavaTypes {
-    /// 패키지까지 적은 맨 바깥 타입의 이름(`a.b.C`) → 그 타입을 적은 (파일, 소스 뿌리)들.
+    /// Name of a top-level type with its package (`a.b.C`) -> (file, source root) of the files that declare it.
     types: HashMap<String, Vec<(i64, String)>>,
-    /// 뿌리가 있는 파일이 하나라도 든 패키지의 이름.
+    /// Names of packages that contain at least one file with a root.
     packages: HashSet<String>,
-    /// 파일의 저장소 기준 경로 → 소스 뿌리.
+    /// Repository-relative path of a file -> source root.
     roots: HashMap<String, String>,
 }
 
-/// Java 의 import 하나가 가리키는 것.
+/// What one Java import points to.
 #[derive(Debug, PartialEq)]
 enum JavaTarget {
-    /// 그 타입을 적은 파일. 안쪽 타입(`a.b.C.D`)과 static 멤버(`static a.b.C.m`)는 맨 바깥 타입의 파일이다.
+    /// The file that declares the type. Inner types (`a.b.C.D`) and static members (`static a.b.C.m`) are in the top-level type's file.
     Type(i64),
-    /// 패키지. 끝에 `*` 를 적은 import 가 가리킨 패키지가 저장소에 있다.
+    /// A package. The package an import ending in `*` points to exists in the repository.
     Package(String),
     Unresolved,
 }
 
 impl JavaTypes {
-    /// `files` 는 Java 파일마다 (번호, 저장소 기준 경로, 패키지 이름, 맨 바깥 타입들)이다. package 문이 없으면 패키지 이름이 빈 글자다.
+    /// `files` are, per Java file, (id, repository-relative path, package name, top-level types). Without a package clause the package name is empty.
     fn of(files: impl IntoIterator<Item = (i64, String, String, Vec<String>)>) -> JavaTypes {
         let mut table = JavaTypes::default();
         for (file, path, package, types) in files {
@@ -1179,10 +1262,10 @@ impl JavaTypes {
         table
     }
 
-    /// 파일 `from` 이 적은 import 의 경로(`type_facts` 가 적은 꼴)가 가리키는 것.
-    /// - 끝에 `*` 가 없으면 적은 이름이 타입이다. static 이면 마지막 마디(멤버)를 뗀 이름이 타입이다.
-    /// - 끝에 `*` 가 있으면 그 앞의 이름이 타입이거나(static 이면 반드시 타입) 패키지다. 타입으로 풀리면 타입이다.
-    /// - 패키지인 이름(`java.util.*`)이 저장소에 없으면 풀지 않는다. 저장소 밖(JDK, 라이브러리)이다.
+    /// What the import path (in the form `type_facts` writes) written by file `from` points to.
+    /// - Without a trailing `*`, the written name is a type. If static, the name minus its last segment (the member) is the type.
+    /// - With a trailing `*`, the name before it is a type (always, if static) or a package. If it resolves as a type, it is a type.
+    /// - A package name (`java.util.*`) not in the repository is not resolved. It is outside the repository (JDK, libraries).
     fn resolve(&self, from: &str, spec: &str) -> JavaTarget {
         let (fixed, name) = spec.strip_prefix("static ").map_or((false, spec), |rest| (true, rest));
         let (name, star) = name.strip_suffix(".*").map_or((name, false), |rest| (rest, true));
@@ -1196,12 +1279,17 @@ impl JavaTypes {
         }
     }
 
-    /// 마디로 나눈 이름이 가리키는 맨 바깥 타입의 파일. 없으면 None, 여러 파일이 적었는데 하나를 고르지 못하면 Some(None) 이다.
-    /// 앞에서부터 패키지 이름을 늘려 가며 그 패키지의 맨 바깥 타입인지 본다. 처음 맞는 것이 그 타입이고 뒤의 마디는 안쪽 타입이다(JLS 6.5.4).
-    /// 이름 없는 패키지의 타입은 import 로 가져올 수 없어 보지 않는다.
-    /// 같은 타입을 여러 파일이 적었으면 가져온 파일과 소스 뿌리가 같은 파일이 꼭 하나일 때 그 파일이다. 다른 뿌리의 것을 고르면 잘못된 연결이 된다.
+    /// The file of the top-level type a segmented name points to. None if there is none, Some(None) if several files declare it and one cannot be picked.
+    /// Grows the package name from the front and checks whether the next segment is a top-level type of that package. The first match is the type and later segments are inner types (JLS 6.5.4).
+    /// Types of the unnamed package cannot be imported, so they are not looked at.
+    /// If several files declare the same type, it is the file with the same source root as the importing file, when exactly one exists. Picking one from another root would be a wrong link.
     fn type_of(&self, from: &str, parts: &[&str]) -> Option<Option<i64>> {
-        let found = (1..parts.len()).find_map(|end| self.types.get(&parts[..=end].join(".")))?;
+        (1..parts.len()).find_map(|end| self.named(from, &parts[..=end].join(".")))
+    }
+
+    /// The file declaring the top-level type with the qualified name `a.b.C`. None if there is none, Some(None) if several files declare it and none can be picked.
+    fn named(&self, from: &str, name: &str) -> Option<Option<i64>> {
+        let found = self.types.get(name)?;
         if let [(only, _)] = found[..] {
             return Some(Some(only));
         }
@@ -1214,8 +1302,8 @@ impl JavaTypes {
     }
 }
 
-/// `go.mod` 와 `go.work` 의 지시문. (낱말, 그 뒤의 낱말들)이다. 괄호로 묶은 꼴은 줄마다 하나로 편다.
-// ponytail: gofmt 가 쓰는 꼴만 읽는다. 지시문은 한 줄에 하나이고 괄호는 띄어 적은 것이다. 다른 꼴이 나오면 문법대로 토큰을 나눈다.
+/// Directives of `go.mod` and `go.work`: (word, the words after it). Parenthesized forms are flattened to one per line.
+// ponytail: only the form gofmt writes is read: one directive per line, parentheses spaced apart. If another form shows up, split tokens by the grammar.
 fn directives(text: &str) -> Vec<(String, Vec<String>)> {
     let mut found = Vec::new();
     let mut block: Option<String> = None;
@@ -1237,7 +1325,7 @@ fn directives(text: &str) -> Vec<(String, Vec<String>)> {
     found
 }
 
-/// 폴더 `folder` 에서 본 상대 경로 `path` 가 가리키는 저장소 안 폴더. 저장소 밖이면 None 이다.
+/// The folder in the repository that relative path `path` seen from folder `folder` points to. None if outside the repository.
 fn within(folder: &str, path: &str) -> Option<String> {
     if path.starts_with('/') {
         return None;
@@ -1253,12 +1341,12 @@ fn within(folder: &str, path: &str) -> Option<String> {
     Some(parts.join("/"))
 }
 
-/// 경로가 든 폴더. 저장소 폴더에 바로 든 것이면 "" 다.
+/// The folder holding a path. "" if it is directly in the repository folder.
 fn parent(path: &str) -> &str {
     path.rsplit_once('/').map_or("", |(folder, _)| folder)
 }
 
-/// 폴더에 바로 든 파일(별칭 f)을 고르는 SQL 조건과 그 인자. 저장소 폴더("")에 바로 든 파일은 경로에 `/` 가 없는 파일이다.
+/// SQL condition and arguments that pick files directly in a folder (alias f). Files directly in the repository folder ("") are files whose path has no `/`.
 fn directly(folder: &str) -> (&'static str, Vec<String>) {
     match folder {
         "" => ("instr(f.path, '/') = 0", Vec::new()),
@@ -1266,12 +1354,12 @@ fn directly(folder: &str) -> (&'static str, Vec<String>) {
     }
 }
 
-/// 폴더와 그 위의 폴더들. 가까운 것이 앞이고 저장소 폴더("")가 맨 뒤다.
+/// A folder and the folders above it. Nearest first, repository folder ("") last.
 fn above(folder: &str) -> impl Iterator<Item = &str> {
     std::iter::successors(Some(folder), |folder| (!folder.is_empty()).then(|| parent(folder)))
 }
 
-/// 색인할 코드 파일, 프로젝트의 표지 파일, 설정 파일, 폴더와 링크. 저장소 기준 경로다. .gitignore 를 따르고 링크는 따라가지 않는다.
+/// Code files to index, project marker files, config files, folders and links. Repository-relative paths. Follows .gitignore and does not follow links.
 fn walk(root: &Path) -> (BTreeSet<String>, Vec<String>, Vec<String>, HashSet<String>) {
     let walker = WalkBuilder::new(root)
         .hidden(false)
@@ -1304,31 +1392,28 @@ fn walk(root: &Path) -> (BTreeSet<String>, Vec<String>, Vec<String>, HashSet<Str
     (found, markers, configs, folders)
 }
 
-/// `Index::settle` 이 트랜잭션 하나 안에서 하는 일. `sync` 도 가릴 것이 적으면 반영하는 트랜잭션 안에서 부른다.
-/// 나눠 가리는 쪽은 다른 연결이라 이 트랜잭션이 쓴 것을 보지 못한다. 그래서 `sync` 는 `share` 를 가장 크게 주어 나누지 않게 한다.
+/// The work `Index::settle` does inside one transaction. `sync` also calls it inside the applying transaction when there is little to sort.
+/// Parallel workers use other connections and do not see what this transaction wrote. So `sync` passes the largest `share` so nothing is split.
 fn settle_some(tx: &Connection, calls: usize, share: usize) -> rusqlite::Result<bool> {
-    let path = PathBuf::from(tx.path().expect("색인은 파일에 있다"));
-    // 달라진 파일을 거쳐 타입을 따라가는 파일까지 넓힌다. 걸음은 가져온 이름이 정의된 파일(def_file)로만 옮겨 가므로, 그 길을 거슬러 닿는 파일이 전부다.
-    // 길이 없어졌으면 그 길을 적은 파일을 다시 쓴 것이다. 타입 이름의 길이면 그 파일이 넓히는 표시로 여기 있다(지문이나 그 이름의 연결이 달라졌다). 본문에서만 쓰던 이름의 길은 다른 파일의 걸음이 지나지 않는다.
-    // 멤버를 타입과 다른 파일에 적는 언어에서는 걸음이 한 군데 더 간다. 타입을 정의한 파일에서, 그 타입에 멤버를 단 파일로다(`query.rs` 의 SIBLING).
-    // 그래서 멤버를 단 파일에서는 그 타입을 정의한 파일로도 넓힌다. 패키지 줄이 없는 파일(그런 줄을 적지 않는 언어)에서는 파일마다 한 번 찾아보고 끝난다.
-    // 타입에 붙인 다른 이름(별칭)을 적은 파일에서도 그 타입을 정의한 파일로 넓힌다. 걸음은 그 타입에서 별칭을 거쳐, 별칭 이름으로 멤버를 단 파일로 간다(`query.rs` 의 RENAMED).
-    // 다른 파일이 읽는 줄이 그대로인 파일(seed 0)에서는 넓히지 않는다.
+    let path = PathBuf::from(tx.path().expect("the index is in a file"));
+    // Widen to files that follow types through the changed files. A walk moves only to the file where an imported name is defined (def_file), so the files reached by walking that path backward are all of them.
+    // If a path is gone, the file that wrote it was rewritten. If it was the path of a type name, that file is here with a widening mark (its fingerprint or that name's link changed). Paths of names used only in bodies are not walked by other files.
+    // In languages that write members in a different file from the type, the walk goes one place further: from the file defining the type to the file that attached members to it (SIBLING in `query.rs`).
+    // So from a file that attached members, widen to the file defining that type too. Files without a package row (languages that do not write one) look once per file and end.
+    // From a file that gives a type another name (an alias), also widen to the file defining that type. The walk goes from that type through the alias to the file that attached members under the alias name (RENAMED in `query.rs`).
+    // Files whose rows other files read are unchanged (seed 0) do not widen.
+    // Java static imports (their rows have a target but no def_file) are followed too: a bare call's overload choice among statically imported methods is judged here (`imported_typed` in query.rs),
+    // a walk can start from the method a static import supplies (`made().go()`), and a bare call no enclosing class answers links to a statically imported method (`outward` in query.rs).
     if tx.query_row("SELECT EXISTS (SELECT 1 FROM stale WHERE seed = 1)", [], |row| row.get(0))? {
-        tx.execute_batch(
+        tx.execute_batch(&format!(
             "WITH RECURSIVE hit(file) AS (
                  SELECT file FROM stale WHERE seed = 1
-                 UNION SELECT i.file FROM hit CROSS JOIN import i ON i.def_file = hit.file
-                 UNION SELECT j.def_file FROM hit CROSS JOIN export p ON p.file = hit.file AND p.name = ''
-                        CROSS JOIN symbol s ON s.file = p.file AND s.binding = 'member'
-                        CROSS JOIN import j ON j.file = s.file AND j.local = s.container AND j.spec = '' AND j.def_file IS NOT NULL
-                 UNION SELECT j.def_file FROM hit CROSS JOIN export p ON p.file = hit.file AND p.name = ''
-                        CROSS JOIN import j ON j.file = p.file AND j.spec = '' AND j.local <> j.name AND instr(j.local, '.') = 0 AND j.def_file IS NOT NULL)
+                 {WIDEN})
              INSERT OR IGNORE INTO stale (file, seed) SELECT file, 0 FROM hit;
              UPDATE stale SET seed = 0 WHERE seed = 1;",
-        )?;
+        ))?;
     }
-    // 이번에 가릴 파일. 호출 수가 calls 를 넘을 때까지 고른다.
+    // Files to sort this time. Picked until the call count exceeds calls.
     let (mut files, mut picked): (Vec<i64>, usize) = (Vec::new(), 0);
     {
         let mut pick = tx.prepare_cached("SELECT s.file, (SELECT COUNT(*) FROM call c WHERE c.file = s.file) FROM stale s ORDER BY s.file")?;
@@ -1342,15 +1427,37 @@ fn settle_some(tx: &Connection, calls: usize, share: usize) -> rusqlite::Result<
     for file in &files {
         forget(tx, *file)?;
     }
-    // 타입을 따라가는 계산이 가리는 시간의 대부분이고, 파일마다 따로 할 수 있다. 일이 많으면 코어 수까지 나눠 읽기만 하는 연결에서 돌린다.
-    // 이 연결이 쓰기를 쥐고 있어 그동안 다른 쓰기가 끼어들지 못한다. 여기까지 고친 표(stale, tied, loose, loose_file)는 가릴 때 읽지 않으므로 읽는 쪽이 보는 그래프는 지금 것과 같다.
-    let parts = (picked / share).clamp(1, std::thread::available_parallelism().map_or(1, |cores| cores.get()));
+    // Following types is most of the sorting time and can run per file. With much work, it is split up to the number of cores and run on read-only connections.
+    // This connection holds the write, so no other write can slip in meanwhile. The tables changed so far (stale, tied, loose, loose_file) are not read while sorting, so readers see the same graph as now.
+    // A chunk of up to `share` calls stays on this connection. A larger one is split so no part takes more: the last, smaller chunk of a large first index
+    // (java-netty: 26,046 of 226,046 calls) ran alone on this connection, without the workers' page cache, while every other core waited.
+    let parts = picked.div_ceil(share).clamp(1, std::thread::available_parallelism().map_or(1, |cores| cores.get()));
+    // The larger worker cache (below) pays off only for Java's walk, and costs up to its size per worker.
+    // vscode (TypeScript, two Java fixture files) peaked at 515-610 MB with a 64 MB cache against 390 MB without, so only chunks whose files are mostly Java get it.
+    let java = {
+        let mut path = tx.prepare_cached("SELECT path FROM file WHERE id = ?1")?;
+        let mut java = 0;
+        for file in &files {
+            let at: String = path.query_row([file], |row| row.get(0))?;
+            java += usize::from(lang::of(&at).is_some_and(|lang| matches!(lang.resolver, lang::Resolver::Java)));
+        }
+        java * 2 > files.len()
+    };
     let (path, files) = (&path, &files);
     let judged: Vec<rusqlite::Result<Vec<_>>> = match parts {
         1 => vec![judge_some(tx, files.iter())],
         _ => std::thread::scope(|scope| {
-            let running: Vec<_> = (0..parts).map(|part| scope.spawn(move || judge_some(&reader(path)?, files.iter().skip(part).step_by(parts)))).collect();
-            running.into_iter().map(|worker| worker.join().expect("가리는 쪽이 죽지 않았다")).collect()
+            // The walk reads the same type, import and symbol pages over and over. SQLite's default page cache (2 MB) misses on most of them on a large Java index
+            // (java-netty: about 40% of first-index time in page reads), so each worker gets a larger one. It lives only as long as this chunk.
+            let worker = |path: &Path| -> rusqlite::Result<Connection> {
+                let db = reader(path)?;
+                if java {
+                    db.execute_batch(JUDGE_CACHE)?;
+                }
+                Ok(db)
+            };
+            let running: Vec<_> = (0..parts).map(|part| scope.spawn(move || judge_some(&worker(path)?, files.iter().skip(part).step_by(parts)))).collect();
+            running.into_iter().map(|worker| worker.join().expect("a sorting worker died")).collect()
         }),
     };
     {
@@ -1379,7 +1486,90 @@ fn settle_some(tx: &Connection, calls: usize, share: usize) -> rusqlite::Result<
     Ok(done)
 }
 
-/// 파일 몇 개의 호출을 가린다.
+/// The recursive part of widening (`settle_some`): from the files in `hit`, the files whose walk goes through them.
+const WIDEN: &str = "UNION SELECT i.file FROM hit CROSS JOIN import i ON i.def_file = hit.file
+                 UNION SELECT i.file FROM hit CROSS JOIN import i ON i.target = hit.file AND i.spec LIKE 'static %'
+                 UNION SELECT j.def_file FROM hit CROSS JOIN export p ON p.file = hit.file AND p.name = ''
+                        CROSS JOIN symbol s ON s.file = p.file AND s.binding = 'member'
+                        CROSS JOIN import j ON j.file = s.file AND j.local = s.container AND j.spec = '' AND j.def_file IS NOT NULL
+                 UNION SELECT j.def_file FROM hit CROSS JOIN export p ON p.file = hit.file AND p.name = ''
+                        CROSS JOIN import j ON j.file = p.file AND j.spec = '' AND j.local <> j.name AND instr(j.local, '.') = 0 AND j.def_file IS NOT NULL";
+
+/// The files whose ancestor rows name a type of Java file ?1 package-qualified (a.b.C). Their walk lands in that file without an import row (`sync` 6).
+const NAMING: &str = "SELECT DISTINCT t.file FROM export p CROSS JOIN export e ON e.file = p.file AND e.from_name IS NULL AND e.name <> ''
+                       CROSS JOIN typed t ON t.name = '' AND (t.type = p.local || '.' || e.name OR substr(t.type, 1, length(p.local || '.' || e.name) + 1) = p.local || '.' || e.name || '.')
+                      WHERE p.file = ?1 AND p.name = ''";
+
+/// What other files' calls can read from a Java file, apart from its exports and `hosts`: its definitions without lines, its written types, its import rows. Each sorted.
+type Read = [Vec<Vec<rusqlite::types::Value>>; 3];
+
+fn read_rows(tx: &Connection, file: i64) -> rusqlite::Result<Read> {
+    let rows = |sql: &str, columns: usize| -> rusqlite::Result<Vec<Vec<rusqlite::types::Value>>> {
+        tx.prepare_cached(sql)?.query_map([file], |row| (0..columns).map(|at| row.get(at)).collect())?.collect()
+    };
+    Ok([
+        rows("SELECT name, kind, container, binding, returns, passes, arity, params, accepts FROM symbol WHERE file = ?1 ORDER BY 1, 2, 3, 4, 5, 6, 7, 8, 9", 9)?,
+        rows("SELECT holder, name, type, rank FROM typed WHERE file = ?1 ORDER BY 1, 2, 3, 4", 4)?,
+        rows("SELECT spec, name, local, target, other, def_file, def_name FROM import WHERE file = ?1 ORDER BY 1, 2, 3, 4, 5, 6, 7", 7)?,
+    ])
+}
+
+/// The member names another file's calls must be judged again for after Java file `file` was rewritten from `before`, when nothing else they read from it changed. None otherwise.
+/// - Types and top-level definitions are read without the called name (APART, kinds, ancestors, `made`): they must be equal, as must the written types.
+/// - `through_type` builds Java's walk when any definition has parameter types: that must stay so.
+/// - Other files resolve the names written in this file (ancestors, return and parameter types) through its import rows (`links`). An import row that changed adds the members naming it.
+fn members_moved(tx: &Connection, file: i64, before: &Read) -> rusqlite::Result<Option<BTreeSet<String>>> {
+    use rusqlite::types::Value;
+    fn text(value: &Value) -> &str {
+        match value {
+            Value::Text(text) => text,
+            _ => "",
+        }
+    }
+    fn words(rows: &[&Vec<Value>]) -> HashSet<String> {
+        rows.iter().flat_map(|row| row.iter()).flat_map(|value| text(value).split(|c: char| !(c.is_alphanumeric() || c == '_' || c == '$'))).filter(|word| !word.is_empty()).map(str::to_string).collect()
+    }
+    let after = read_rows(tx, file)?;
+    let typeish = |row: &&Vec<Value>| matches!(text(&row[1]), "class" | "interface" | "enum" | "record" | "annotation") || text(&row[3]) == "module";
+    let types = |read: &Read| read[0].iter().filter(typeish).cloned().collect::<Vec<_>>();
+    if before[1] != after[1] || types(before) != types(&after) {
+        return Ok(None);
+    }
+    let params = |read: &Read| read[0].iter().any(|row| row[7] != Value::Null);
+    if params(before) != params(&after) && !tx.prepare_cached("SELECT EXISTS (SELECT 1 FROM symbol WHERE params IS NOT NULL AND file <> ?1)")?.query_row([file], |row| row.get::<_, bool>(0))? {
+        return Ok(None);
+    }
+    // Rows grouped by a column, in their sorted order.
+    fn by<'a>(rows: &'a [Vec<Value>], column: usize, keep: impl Fn(&&Vec<Value>) -> bool) -> BTreeMap<String, Vec<&'a Vec<Value>>> {
+        let mut by: BTreeMap<String, Vec<&Vec<Value>>> = BTreeMap::new();
+        for row in rows.iter().filter(keep) {
+            by.entry(text(&row[column]).to_string()).or_default().push(row);
+        }
+        by
+    }
+    let moved = |old: &BTreeMap<String, Vec<&Vec<Value>>>, new: &BTreeMap<String, Vec<&Vec<Value>>>| -> BTreeSet<String> {
+        old.keys().chain(new.keys()).filter(|key| old.get(*key) != new.get(*key)).cloned().collect()
+    };
+    let (old, new) = (by(&before[0], 0, |row| !typeish(row)), by(&after[0], 0, |row| !typeish(row)));
+    let mut names = moved(&old, &new);
+    let fixed = words(&before[1].iter().chain(before[0].iter().filter(typeish)).collect::<Vec<_>>());
+    for local in moved(&by(&before[2], 2, |_| true), &by(&after[2], 2, |_| true)).into_iter().filter(|local| !local.is_empty()) {
+        if fixed.contains(&local) {
+            return Ok(None);
+        }
+        for (name, rows) in old.iter().chain(&new) {
+            if words(rows).contains(&local) {
+                names.insert(name.clone());
+            }
+        }
+    }
+    Ok(Some(names))
+}
+
+/// Sorts out the calls of a few files.
+/// Page cache of a worker connection that judges calls, in KiB (negative cache_size). 16 MB, measured on java-netty only (16, 32, 64 and 256 MB took the same time there).
+const JUDGE_CACHE: &str = "PRAGMA cache_size = -16384;";
+
 fn judge_some<'a>(db: &Connection, files: impl Iterator<Item = &'a i64>) -> rusqlite::Result<Vec<(String, i64, i64, Option<i64>)>> {
     db.execute_batch("CREATE TEMP TABLE IF NOT EXISTS chunk (file INTEGER PRIMARY KEY); DELETE FROM chunk;")?;
     {
@@ -1391,7 +1581,7 @@ fn judge_some<'a>(db: &Connection, files: impl Iterator<Item = &'a i64>) -> rusq
     judge(db)
 }
 
-/// 파일 하나의 호출을 가려 둔 줄을 지운다. 그 파일의 호출을 지우기 전에 부른다. 미확정으로 적어 둔 줄은 그 파일이 부른 이름으로 찾는다.
+/// Deletes the sorted rows of one file's calls. Called before that file's calls are deleted. Rows recorded as unconfirmed are found by the names that file called.
 fn forget(tx: &Connection, file: i64) -> rusqlite::Result<()> {
     const NAMES: &str = "name IN (SELECT DISTINCT name FROM call WHERE file = ?1)";
     tx.prepare_cached(&format!("DELETE FROM loose WHERE file = ?1 AND {NAMES}"))?.execute([file])?;
@@ -1400,13 +1590,13 @@ fn forget(tx: &Connection, file: i64) -> rusqlite::Result<()> {
     Ok(())
 }
 
-/// 다시 가릴 파일을 적는다. 이미 지운 파일은 적지 않는다. 넓히는 표시(seed 1)는 한 번 적히면 남는다.
+/// Records files to sort again. Files already deleted are not recorded. A widening mark (seed 1), once recorded, stays.
 const MARK: &str = "INSERT INTO stale (file, seed) SELECT id, ?2 FROM file WHERE id = ?1 ON CONFLICT (file) DO UPDATE SET seed = MAX(seed, excluded.seed)";
 
-/// 파일 `file` 이 다른 파일의 타입에 멤버를 달았을 때, 그 타입을 정의한 파일들. 걸음은 그 파일에서 이 파일의 멤버로 온다(`query.rs` 의 SIBLING).
-/// 그 길이 없어지면(멤버를 지움, 파일을 지움, 빌드에서 빠짐, 타입을 찾던 줄이 다른 곳을 가리킴) 그 파일을 거쳐 온 호출을 다시 가려야 하는데, 없어진 뒤에는 어느 파일이었는지 알 수 없다.
-/// 가려 둔 줄(tied)의 def 로도 다 찾지 못한다. 정의 둘 이상에 닿아 확정하지 않은 호출은 거기 없다. 그래서 길을 지우거나 고치기 전에 이것을 읽어 둔다.
-/// 파일이 다른 파일의 타입에 다른 이름을 붙였을 때(별칭)의 그 타입의 파일도 든다. 걸음은 그 파일에서 별칭을 거쳐, 별칭 이름으로 멤버를 단 파일로 간다(`query.rs` 의 RENAMED).
+/// When file `file` attached members to another file's type, the files defining that type. A walk comes from those files to this file's members (SIBLING in `query.rs`).
+/// When that path disappears (member deleted, file deleted, dropped from the build, the row that found the type points elsewhere), calls that came through that file must be sorted again, but once it is gone which file it was is unknown.
+/// The def of sorted rows (tied) does not find them all either: calls that reached two or more definitions and were not confirmed are not there. So this is read before deleting or changing the path.
+/// Also includes the file of a type when the file gave that type another name (an alias). A walk goes from that file through the alias to the file that attached members under the alias name (RENAMED in `query.rs`).
 fn hosts(tx: &Connection, file: i64) -> rusqlite::Result<Vec<i64>> {
     tx.prepare_cached(
         "SELECT j.def_file FROM export p CROSS JOIN symbol s ON s.file = p.file AND s.binding = 'member'
@@ -1420,16 +1610,16 @@ fn hosts(tx: &Connection, file: i64) -> rusqlite::Result<Vec<i64>> {
     .collect()
 }
 
-/// 다른 파일의 호출을 가릴 때 이 파일에서 읽는 줄의 지문. 타입을 따라가는 걸음(`query.rs` 의 THROUGH_TYPE, RECEIVER_SETTLED)이 다른 파일에서 읽는 것만 든다.
-/// - 내보내는 이름. 가져온 이름을 이 파일 안의 이름으로 바꿀 때 읽는다.
-/// - 멤버(member, static)의 주인, 이름, 반환 타입, 첫 인자의 타입을 돌려주는지.
-/// - 내보낸 맨 바깥 정의의 반환 타입과 첫 인자의 타입을 돌려주는지. 다른 파일이 그 함수를 불러 받은 값의 타입이다.
-/// - 적힌 타입(속성, 조상, 맨 바깥 변수).
+/// Fingerprint of the rows read from this file when sorting other files' calls. Holds only what walks that follow types (THROUGH_TYPE, RECEIVER_SETTLED in `query.rs`) read from other files.
+/// - Exported names. Read when turning an imported name into a name inside this file.
+/// - Holder, name and return type of members (member, static), and whether they return their first argument's type.
+/// - Return types of exported top-level definitions, and whether they return their first argument's type. It is the type of the value another file gets by calling that function.
+/// - Written types (properties, ancestors, top-level variables).
 ///
-/// 멤버를 단 파일이 그 타입을 패키지에서 찾으라고 적은 줄(`query.rs` 의 SIBLING 이 거슬러 가는 줄)은 여기 없다. 그 줄이 있는지는 이 파일의 멤버와 내보내는 이름으로 정해지는데,
-/// 빌드에서 빠지는 파일은 멤버가 그대로인 채 그 줄만 적지 않는다. 그 줄이 가리키는 곳도 다른 파일이 정한다. 그래서 그 줄의 끝(`hosts`)을 고치기 전과 뒤로 따로 견준다(`sync` 의 6).
+/// The row a member-attaching file writes to find the type in its package (the row SIBLING in `query.rs` walks back) is not here. Whether that row exists is decided by this file's members and exported names,
+/// but a file dropped from the build leaves its members as they were and just does not write that row. Where that row points is decided by other files too. So the row's end (`hosts`) is compared separately before and after the edit (6 in `sync`).
 ///
-/// 줄 번호, 호출, 안쪽 정의, 내보내지 않은 맨 바깥 정의는 들지 않는다. 걸음이 다른 파일에서 그 줄을 읽지 않는다. 걸음이 읽는 것을 늘리면 여기도 늘린다. 빠뜨리면 본문만 고친 것으로 보고 넘어가, 고치지 않은 파일의 가려 둔 줄이 낡는다.
+/// Line numbers, calls, inner definitions and top-level definitions that are not exported are not included. Walks do not read them from other files. If walks read more, add it here too. If something is left out, an edit is taken as body-only and passed over, and unedited files' sorted rows go stale.
 fn shape(facts: &Facts) -> i64 {
     let exported: HashSet<&str> = facts.exports.iter().filter_map(|export| export.local.as_deref()).collect();
     let mut seen: Vec<(u8, Option<&str>, &str, Option<&str>, Option<&str>, u32)> = Vec::new();
@@ -1437,9 +1627,11 @@ fn shape(facts: &Facts) -> i64 {
         let (spec, there) = export.from.as_ref().map_or((None, None), |(spec, there)| (Some(spec.as_str()), Some(there.as_str())));
         seen.push((0, export.local.as_deref(), &export.name, spec, there, 0));
     }
-    // 이름이 같은 클래스가 둘 이상이고 그 가운데 하나라도 맨 바깥의 것이 아니면 걸음은 그 이름을 거쳐 가지 않는다(`query.rs` 의 APART).
+    // If there are two or more classes of the same name and any of them is not at the top level, walks do not go through that name (APART in `query.rs`).
     let mut classes: HashMap<&str, (usize, bool)> = HashMap::new();
-    for symbol in facts.symbols.iter().filter(|symbol| matches!(symbol.kind.as_str(), "class" | "interface")) {
+    // Java's enum counts too: only in a file with a package row, as in APART.
+    let packaged = facts.exports.iter().any(|export| export.name.is_empty());
+    for symbol in facts.symbols.iter().filter(|symbol| matches!(symbol.kind.as_str(), "class" | "interface" | "record" | "annotation") || packaged && symbol.kind == "enum") {
         let known = classes.entry(&symbol.name).or_default();
         *known = (known.0 + 1, known.1 || symbol.binding != Some(Binding::Module));
     }
@@ -1453,12 +1645,20 @@ fn shape(facts: &Facts) -> i64 {
             _ => continue,
         };
         seen.push((kind, symbol.container.as_deref(), &symbol.name, symbol.returns.as_deref(), None, u32::from(symbol.passes)));
+        // Java's overload gate and walk also read the argument count and parameter types of same-named methods, and the kind of a type (enum, record) (`inherited` in query.rs). Only Java files have such rows.
+        if symbol.params.is_some() || symbol.arity.is_some() {
+            seen.push((7, symbol.container.as_deref(), &symbol.name, symbol.params.as_deref(), symbol.accepts.as_deref(), symbol.arity.map_or(u32::MAX, |arity| arity as i32 as u32)));
+        }
+    }
+    // class, enum and annotation in a file with a package row are Java's. Their presence tells them from interfaces.
+    for symbol in facts.symbols.iter().filter(|symbol| symbol.kind == "record" || (packaged && matches!(symbol.kind.as_str(), "enum" | "class" | "annotation"))) {
+        seen.push((8, symbol.container.as_deref(), &symbol.name, Some(symbol.kind.as_str()), None, 0));
     }
     for typed in &facts.typed {
-        // 조상은 적은 차례도 읽는다. 차례가 바뀌면 멤버를 고르는 클래스가 달라진다.
+        // Ancestors also record their written order. A changed order changes which class's member is picked.
         seen.push((4, Some(&typed.holder), &typed.name, Some(&typed.of), None, typed.rank));
     }
-    // 걸음은 줄이 있는지만 본다. 같은 줄이 몇 번 있는지, 어떤 순서인지는 답에 들지 않는다.
+    // Walks only check whether a row exists. How many times or in what order does not affect the answer.
     seen.sort_unstable();
     seen.dedup();
     let mut hasher = DefaultHasher::new();
@@ -1466,59 +1666,70 @@ fn shape(facts: &Facts) -> i64 {
     hasher.finish() as i64
 }
 
-/// 가져온 이름 하나가 이어진 곳: (이 파일 안의 이름, 정의한 파일, 정의의 이름).
+/// The types a file declares as (name, kind), sorted: what `inherited` (query.rs) finds across the repository for an ancestor name no import resolves (ANYWHERE).
+fn declared_types(tx: &Connection, file: i64) -> rusqlite::Result<Vec<(String, String)>> {
+    tx.prepare_cached("SELECT name, kind FROM symbol WHERE file = ?1 AND kind IN ('class', 'interface', 'enum', 'record', 'annotation') ORDER BY name, kind")?
+        .query_map([file], |row| Ok((row.get(0)?, row.get(1)?)))?
+        .collect()
+}
+
+/// Where one imported name links: (name inside this file, defining file, definition name).
 type Links = Vec<(String, Option<i64>, Option<String>)>;
 
-/// 이번에 다시 쓴 파일.
+/// A file rewritten this time.
 struct Rewritten {
     id: i64,
     path: PathBuf,
-    /// 이 파일의 호출 수.
+    /// Number of calls in this file.
     calls: usize,
     imports: Vec<Import>,
     exports_changed: bool,
-    /// 다른 파일이 읽는 줄(`shape`)이 고치기 전과 같으면, 그 줄에 적힌 타입 이름들과 고치기 전에 그 이름들이 이어져 있던 곳.
+    /// A Java file whose declared types (name, kind) differ from before the rewrite (`declared_types`).
+    types_moved: bool,
+    /// If the rows other files read (`shape`) are the same as before the edit, the type names in those rows and where those names linked before the edit.
     kept: Option<(HashSet<String>, Links)>,
-    /// 고치기 전에 이 파일이 멤버를 달아 둔 타입의 파일들(`hosts`).
+    /// Files of the types this file attached members to before the edit (`hosts`).
     hosts: Vec<i64>,
+    /// A Java file that was indexed before: its rows before the rewrite (`read_rows`).
+    read: Option<Read>,
 }
 
-/// (파일, 내보내는 이름) → 그 이름이 실제로 정의된 (파일, 이름)
+/// (file, exported name) -> the (file, name) where that name is actually defined
 type Memo = HashMap<(i64, String), Option<(i64, String)>>;
 
-/// 트랜잭션 하나 안에서 하는 일.
+/// The work done inside one transaction.
 struct Work<'a> {
     tx: &'a Transaction<'a>,
     root: &'a Path,
     typescript: &'a TypeScriptImports,
     python: &'a Python,
     go_modules: &'a GoModules,
-    /// 다시 쓰지 않았는데 가져오는 이름이 가리키는 정의가 달라진 파일. 그 파일의 호출을 다시 가려야 한다.
+    /// Files not rewritten whose imports now point to a different definition. Their calls must be sorted again.
     touched: RefCell<HashSet<i64>>,
-    /// 패키지 줄이 있는 파일의 내보내는 이름이 달라졌거나 그런 파일이 없어진 폴더. 그 폴더의 파일들이 이름만으로 찾는 정의가 달라질 수 있다(`relink_folder`).
+    /// Folders where a file with a package row changed its exported names, or where such a file disappeared. The definitions those folders' files find by bare name may change (`relink_folder`).
     rescope: RefCell<BTreeSet<String>>,
-    /// 폴더 → 그 폴더의 파일들이 이루는 패키지.
-    /// 이것과 `names` 는 갱신 한 번 안에서만 쓰고, 파일을 다 다시 쓴 뒤(3 뒤)부터 채운다. 그 뒤로는 파일과 내보내는 이름이 달라지지 않는다.
+    /// Folder -> the packages its files form.
+    /// This and `names` are used only within one refresh and are filled once every file has been rewritten (after 3). From then on files and exported names do not change.
     packages: RefCell<HashMap<String, Rc<Package>>>,
-    /// (폴더, 패키지 이름) → 그 패키지의 파일들이 내보내는 이름 → 정의한 파일. 여러 파일이 정의한 이름은 None 이다.
+    /// (folder, package name) -> names exported by that package's files -> defining file. None for names several files define.
     names: RefCell<HashMap<(String, String), Rc<Scope>>>,
-    /// Java 의 import 를 푸는 표. `packages` 처럼 파일을 다 다시 쓴 뒤 처음 Java 의 import 를 풀 때 만든다.
+    /// Table that resolves Java imports. Like `packages`, built the first time Java imports are resolved after every file has been rewritten.
     java_types: RefCell<Option<Rc<JavaTypes>>>,
 }
 
-/// 패키지 하나에서 이름만으로 보이는 이름과 그 이름을 정의한 파일. 여러 파일이 정의한 이름은 None 이다.
+/// Names visible by bare name in one package and the files defining them. None for names several files define.
 type Scope = HashMap<String, Option<i64>>;
 
-/// 폴더 하나에 바로 든 파일들의 패키지 줄에서 읽은 것.
+/// What was read from the package rows of the files directly in one folder.
 struct Package {
-    /// 파일 → 그 파일의 패키지 이름. 패키지 줄이 없는 파일은 들지 않는다.
+    /// File -> its package name. Files without a package row are not included.
     clauses: HashMap<i64, String>,
-    /// 이 폴더를 가져온 파일이 보는 패키지의 이름. 이름을 내보내는 파일들의 패키지 이름 가운데 `_test` 로 끝나지 않는 것이 꼭 하나일 때 그 이름이다.
-    /// import 경로의 마지막 마디가 아니다(폴더 `client/v3` 의 `package clientv3`). 둘 이상이면 빌드가 어느 것을 쓰는지 읽지 않으므로 None 이다.
+    /// The package name a file importing this folder sees: the one package name, among those of files exporting names, that does not end in `_test`, if there is exactly one.
+    /// Not the last segment of the import path (`package clientv3` in folder `client/v3`). With two or more, None, since which one the build uses is not read.
     importable: Option<String>,
 }
 
-/// 해석기가 찾은 import 의 목적지다. 저장 형식에서 쓰는 두 칸으로 바꾸는 곳은 쓰기 쪽이다.
+/// The destination of an import the resolver found. The writing side turns it into the two columns of the storage format.
 enum ImportTarget {
     Indexed(i64),
     Unindexed(String),
@@ -1540,9 +1751,9 @@ impl Work<'_> {
         self.tx.prepare_cached("SELECT id FROM file WHERE path = ?1")?.query_row([rel], |row| row.get(0)).optional()
     }
 
-    /// import 문자열이 가리키는 곳. (색인한 파일, 색인하지 않는 저장소 안 파일의 경로) 가운데 하나이거나 둘 다 없다.
-    /// Python 의 이름 공유 패키지(`__init__.py` 없는 폴더)는 색인하지 않는 경로로 돌려준다. 그 폴더에서 가져온 이름은 하위 모듈이다(`define`).
-    /// Go 의 import 는 패키지 폴더를 가리킨다. 그 폴더도 색인하지 않는 경로로 돌려준다. 저장소 폴더는 빈 글자다.
+    /// Where an import string points: one of (indexed file, path of a non-indexed file in the repository), or neither.
+    /// A Python namespace package (folder without `__init__.py`) is returned as a non-indexed path. Names imported from that folder are submodules (`define`).
+    /// A Go import points to a package folder. That folder is also returned as a non-indexed path. The repository folder is the empty string.
     fn resolve(&self, from: &Path, spec: &str) -> rusqlite::Result<ImportTarget> {
         let found = match from.to_str().and_then(lang::of).map(|lang| (lang, &lang.resolver)) {
             Some((lang, lang::Resolver::Python)) => self.python.resolve(lang, self.root, from, spec).map(|(path, _)| path),
@@ -1570,7 +1781,7 @@ impl Work<'_> {
         })
     }
 
-    /// Java 의 import 를 푸는 표. 색인한 Java 파일의 패키지 줄과 내보내는 이름에서 읽는다.
+    /// Table that resolves Java imports. Read from the package rows and exported names of indexed Java files.
     fn java_types(&self) -> rusqlite::Result<Rc<JavaTypes>> {
         if let Some(known) = self.java_types.borrow().as_ref() {
             return Ok(known.clone());
@@ -1585,8 +1796,10 @@ impl Work<'_> {
             }
             let (name, local): (String, Option<String>) = (row.get(2)?, row.get(3)?);
             let file = files.entry(row.get(0)?).or_insert_with(|| (path, String::new(), Vec::new()));
+            // Member types (`Outer.Inner`) are found through their top-level type (`type_of`).
             match name.is_empty() {
                 true => file.1 = local.unwrap_or_default(),
+                false if name.contains('.') => {}
                 false => file.2.push(name),
             }
         }
@@ -1602,18 +1815,19 @@ impl Work<'_> {
             .collect()
     }
 
-    /// 타입 이름 `names` 를 이 파일의 import 가 어디로 잇는지. 걸음은 다른 파일에 적힌 타입 이름을 그 파일의 import 로 푼다.
-    /// 그 밖의 import 는 그 파일의 호출만 쓰므로 달라져도 다른 파일의 호출을 다시 가릴 일이 아니다.
+    /// Where this file's imports link the type names `names`. A walk resolves type names written in another file through that file's imports.
+    /// Other imports are used only by that file's own calls, so a change in them does not require sorting other files' calls again.
+    /// An import that no repository file answers is compared by its spec: Java's overload choice reads a type outside the repository by its qualified name (`overload.rs`).
     fn links(&self, id: i64, names: &HashSet<String>) -> rusqlite::Result<Links> {
         let mut links: Links =
-            self.tx.prepare_cached("SELECT local, def_file, def_name FROM import WHERE file = ?1")?.query_map([id], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?.collect::<Result<_, _>>()?;
+            self.tx.prepare_cached("SELECT local, def_file, COALESCE(def_name, spec) FROM import WHERE file = ?1")?.query_map([id], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?.collect::<Result<_, _>>()?;
         links.retain(|(local, ..)| names.contains(local));
         links.sort_unstable();
         links.dedup();
         Ok(links)
     }
 
-    /// 파일 하나의 줄을 지우고 새로 쓴다. 가져오는 이름은 `put_imports` 가 쓴다. 내보내는 이름이 달라졌는지와 `Rewritten::kept`, `Rewritten::hosts` 를 돌려준다.
+    /// Deletes one file's rows and writes them anew. Imports are written by `put_imports`. Returns whether exported names changed, plus `Rewritten::kept` and `Rewritten::hosts`.
     fn rewrite(&self, id: i64, path: &Path, hash: i64, facts: &Facts) -> rusqlite::Result<(bool, Option<(HashSet<String>, Links)>, Vec<i64>)> {
         let tx = self.tx;
         let before = self.exports_of(id)?;
@@ -1621,10 +1835,12 @@ impl Work<'_> {
         let shape = shape(facts);
         let kept = match tx.prepare_cached("SELECT shape FROM file WHERE id = ?1")?.query_row([id], |row| row.get::<_, i64>(0))? == shape {
             true => {
-                // 걸음이 이 파일의 import 로 푸는 이름은 적힌 타입과 반환 타입이다.
-                // 가져온 이름을 그대로 내보낸 것은 다시 내보내기로 적히므로(`extract.rs`), 그 이름이 달라지면 가져간 파일의 연결이 다시 맞춰져 그 파일이 표시된다. 그렇게 적는지는 `extract.rs` 의 시험이 본다.
+                // The names a walk resolves through this file's imports are written types and return types.
+                // An imported name exported as is is recorded as a re-export (`extract.rs`), so if that name changes, links of importing files are matched again and those files are marked. A test in `extract.rs` checks that it is recorded that way.
                 let returns = facts.symbols.iter().filter_map(|symbol| symbol.returns.clone());
-                let names: HashSet<String> = facts.typed.iter().map(|typed| typed.of.clone()).chain(returns).collect();
+                // Java: choosing overloads by argument type also reads parameter types (`Symbol::accepts`) through this file's imports (`overload.rs`).
+                let accepts = facts.symbols.iter().filter_map(|symbol| symbol.accepts.as_deref()).flat_map(|list| list.split(|c: char| !(c.is_alphanumeric() || c == '_' || c == '$')));
+                let names: HashSet<String> = facts.typed.iter().map(|typed| typed.of.clone()).chain(returns).chain(accepts.filter(|name| !name.is_empty()).map(str::to_string)).collect();
                 let links = self.links(id, &names)?;
                 Some((names, links))
             }
@@ -1638,7 +1854,7 @@ impl Work<'_> {
 
         let mut ids = Vec::with_capacity(facts.symbols.len());
         let mut insert = tx.prepare_cached(
-            "INSERT INTO symbol (file, name, kind, container, binding, line, end_line, returns, passes) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            "INSERT INTO symbol (file, name, kind, container, binding, line, end_line, returns, passes, arity, params, accepts) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
         )?;
         for symbol in &facts.symbols {
             let binding = symbol.binding.map(|binding| match binding {
@@ -1648,19 +1864,19 @@ impl Work<'_> {
                 Binding::Static => "static",
                 Binding::Shared => "shared",
             });
-            insert.execute(params![id, symbol.name, symbol.kind, symbol.container, binding, symbol.line, symbol.end_line, symbol.returns, symbol.passes])?;
+            insert.execute(params![id, symbol.name, symbol.kind, symbol.container, binding, symbol.line, symbol.end_line, symbol.returns, symbol.passes, symbol.arity, symbol.params, symbol.accepts])?;
             ids.push(tx.last_insert_rowid());
         }
         let mut insert = tx.prepare_cached(
-            "INSERT INTO call (file, line, name, lexical, caller, target, receiver, via, field, value, arg) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+            "INSERT INTO call (file, line, name, lexical, caller, target, receiver, via, field, value, arg, arity, free, args, outer) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
         )?;
         let mut calls = Vec::with_capacity(facts.calls.len());
         for call in &facts.calls {
             let (caller, target) = (call.caller.map(|i| ids[i]), call.target.map(|i| ids[i]));
-            insert.execute(params![id, call.line, call.name, call.lexical, caller, target, call.receiver, call.via, call.field, None::<i64>, call.arg])?;
+            insert.execute(params![id, call.line, call.name, call.lexical, caller, target, call.receiver, call.via, call.field, None::<i64>, call.arg, call.arity, call.free.then_some(1), call.args, call.outer])?;
             calls.push(tx.last_insert_rowid());
         }
-        // 값을 낸 호출은 그 값을 쓰는 호출보다 뒤에 있을 수 있으므로 번호를 다 받은 뒤에 적는다.
+        // A call that produces a value may come after the call that uses it, so it is recorded after every id is assigned.
         let mut valued = tx.prepare_cached("UPDATE call SET value = ?1 WHERE id = ?2")?;
         for (call, &row) in facts.calls.iter().zip(&calls) {
             if let Some(value) = call.value {
@@ -1684,7 +1900,7 @@ impl Work<'_> {
             insert.execute(params![id, export.name, export.local, spec, from_file, from_other, there])?;
         }
         let after = self.exports_of(id)?;
-        // 내보내는 이름은 이름 순서로 읽으므로 패키지 줄(이름이 빈 글자)이 있으면 맨 앞이다. 패키지 줄만 달라지거나 없어진 것도 여기 든다.
+        // Exported names are read in name order, so a package row (empty name) comes first. A change or removal of just the package row is included here too.
         let packaged = |rows: &[[rusqlite::types::Value; 6]]| rows.first().is_some_and(|row| row[0] == rusqlite::types::Value::Text(String::new()));
         if before != after && (packaged(&before) || packaged(&after)) {
             self.rescope.borrow_mut().extend(path.strip_prefix(self.root).ok().and_then(Path::to_str).map(|rel| parent(rel).to_string()));
@@ -1692,8 +1908,8 @@ impl Work<'_> {
         Ok((before != after, kept, hosts))
     }
 
-    /// `file` 이 내보내는 `name` 이 실제로 정의된 곳. 다시 내보내기를 따라간다. `seen` 은 돌고 도는 것을 막는다.
-    /// 같은 이름을 여러 곳에서 다시 내보내면 경로가 앞서는 파일을 따른다. 파일 번호로 고르면 파일을 더한 순서에 따라 답이 달라진다.
+    /// Where `name` exported by `file` is actually defined. Follows re-exports. `seen` prevents cycles.
+    /// If several places re-export the same name, the file with the earlier path wins. Picking by file id would make the answer depend on the order files were added.
     fn lookup(&self, file: i64, name: &str, seen: &mut HashSet<i64>) -> rusqlite::Result<Option<(i64, String)>> {
         if !seen.insert(file) {
             return Ok(None);
@@ -1705,21 +1921,21 @@ impl Work<'_> {
             .optional()?;
         match direct {
             Some((_, None)) => return Ok(Some((file, name.to_string()))),
-            // 색인하지 않는 파일이나 저장소 밖에서 다시 내보내는 이름이다. 정의한 곳을 모른다.
+            // A name re-exported from a non-indexed file or from outside the repository. Where it is defined is unknown.
             Some((None, Some(_))) => return Ok(None),
             Some((Some(from), Some(there))) if there == "*" => return Ok(Some((from, there))),
-            // Python 의 패키지 파일이 자기 하위 모듈을 가져온 것이다(from . import mod). 아래에서 하위 모듈로 찾는다.
+            // A Python package file imported its own submodule (from . import mod). It is looked up as a submodule below.
             Some((Some(from), Some(there))) if from == file && there == name => {}
             Some((Some(from), Some(there))) => return self.lookup(from, &there, seen),
             None => {}
         }
-        // 지운 파일을 가리키는 다시 내보내기는 연결을 다시 맞출 때까지 남는다(`sync` 의 2와 5 사이). 없는 파일은 아무것도 내보내지 않는다.
+        // A re-export pointing to a deleted file remains until links are matched again (between 2 and 5 of `sync`). A missing file exports nothing.
         let Some(path) = self.tx.prepare_cached("SELECT path FROM file WHERE id = ?1")?.query_row([file], |row| row.get::<_, String>(0)).optional()? else {
             return Ok(None);
         };
         let Some(lang) = lang::of(&path) else { return Ok(None) };
-        // export * from 은 default 를 넘기지 않는다. Python 의 from m import * 는 밑줄로 시작하는 이름을 넘기지 않는다.
-        // ponytail: __all__ 은 읽지 않는다. 거기 적어 넘긴 밑줄 이름은 잇지 못하고, 거기서 뺀 이름은 잇는다.
+        // export * from does not pass on default. Python's from m import * does not pass on names starting with an underscore.
+        // ponytail: __all__ is not read. Underscore names passed on by listing them there are not linked, and names left out there are linked.
         if lang.hidden.hides(name) {
             return self.package_member(lang, &path, name);
         }
@@ -1736,7 +1952,7 @@ impl Work<'_> {
         self.package_member(lang, &path, name)
     }
 
-    /// Python 의 패키지 파일(`__init__.py`)에 없는 이름은 같은 폴더의 하위 모듈이다(`from pkg import mod`).
+    /// A name missing from a Python package file (`__init__.py`) is a submodule in the same folder (`from pkg import mod`).
     fn package_member(&self, lang: &Lang, path: &str, name: &str) -> rusqlite::Result<Option<(i64, String)>> {
         match lang.package_init.first().and_then(|init| path.strip_suffix(init)) {
             Some(folder) if folder.is_empty() || folder.ends_with('/') => self.submodule(folder.trim_end_matches('/'), name),
@@ -1744,8 +1960,8 @@ impl Work<'_> {
         }
     }
 
-    /// Python 패키지 폴더 `folder` 의 하위 모듈 `name`. 통째로 가리키므로 그쪽 이름은 "*" 다.
-    /// 가져온 파일의 언어는 받지 않는다. 패키지 파일이 있는 언어마다 그 언어의 파일 이름으로 찾는다.
+    /// Submodule `name` of Python package folder `folder`. It points to the whole module, so the name on that side is "*".
+    /// The importing file's language is not taken. Each language with package files is looked up by that language's file names.
     fn submodule(&self, folder: &str, name: &str) -> rusqlite::Result<Option<(i64, String)>> {
         let below = if folder.is_empty() { name.to_string() } else { format!("{folder}/{name}") };
         for lang in lang::LANGS {
@@ -1759,8 +1975,8 @@ impl Work<'_> {
         Ok(None)
     }
 
-    /// 가져오는 이름 하나가 정의된 곳. 이름 없이 파일만 불러오거나 통째로 가져오면 그 파일이다.
-    /// `other` 는 import 문자열이 색인하지 않는 경로를 가리킬 때 그 경로다. Python 의 이름 공유 패키지(폴더)면 가져온 이름은 그 폴더의 하위 모듈이다.
+    /// Where one imported name is defined. When only a file is loaded without names, or imported whole, it is that file.
+    /// `other` is the path when the import string points to a non-indexed path. If it is a Python namespace package (a folder), the imported name is a submodule of that folder.
     fn define(&self, memo: &mut Memo, target: Option<i64>, other: Option<&str>, name: &str) -> rusqlite::Result<Option<(i64, String)>> {
         let Some(target) = target else {
             return match other {
@@ -1780,15 +1996,31 @@ impl Work<'_> {
         Ok(found)
     }
 
-    /// 경로가 빈 글자인 import 줄의 이름 `name` 이 정의된 곳. `local` 은 그 줄에 적힌, 파일 `path`(번호 `file`) 안에서 부르는 이름이다.
-    /// 패키지는 같은 폴더에서 패키지 줄의 이름이 같은 파일들이다. 한 파일만 그 이름을 내보내면 그 파일의 정의다.
-    /// 여러 파일이 내보내면 잇지 않는다. 빌드 조건으로 갈린 파일들이 같은 이름을 정의한 것이고, 빌드가 어느 파일을 쓰는지는 읽지 않는다. 하나를 고르면 잘못된 연결이 된다.
-    /// - 이름만 적은 줄(`local` 이 `name`)은 그 파일의 패키지에서 찾는다. 그 패키지에 없는 이름이면 점 import 로 들여온 폴더들에서 찾고, 한 폴더에만 있을 때 그 정의다.
-    /// - `p.X` 줄은 p 라는 이름으로 가져온 폴더에서 찾는다. 이름을 p 로 붙인 import 의 폴더와, 이름을 붙이지 않았고 `package` 문의 이름이 p 인 폴더다.
-    ///   그런 폴더가 꼭 하나일 때만 찾는다. 풀지 못한 import 에 붙인 이름이 p 면 p 는 저장소 밖의 패키지다.
-    /// - 다른 폴더에서는 대문자로 시작하는 이름만 찾는다(`imported`).
-    /// 패키지 줄이 없는 파일(다른 언어의 `import x from ""`)은 패키지가 없어 None 이다. `define` 이 그런 줄에 내던 답과 같다.
+    /// A Java single-type import of a member type (`import a.b.Outer.Inner`) is defined by that type's export row in the top-level type's file (`Outer.Inner`, written by `type_facts`).
+    /// The row's name must be the end of the spec, so a member type inherited from an ancestor is not taken for another type of that simple name in the file.
+    fn member(&self, target: Option<i64>, spec: &str, name: &str) -> rusqlite::Result<Option<(i64, String)>> {
+        let Some(target) = target.filter(|_| !spec.starts_with("static ") && !spec.ends_with(".*")) else { return Ok(None) };
+        let mut paths = self.tx.prepare_cached("SELECT name FROM export WHERE file = ?1 AND local = ?2 AND instr(name, '.') > 0")?;
+        let paths: Vec<String> = paths.query_map(params![target, name], |row| row.get(0))?.collect::<Result<_, _>>()?;
+        let mut ending = paths.into_iter().filter(|path| spec.strip_suffix(path.as_str()).is_some_and(|rest| rest.ends_with('.')));
+        Ok(match (ending.next(), ending.next()) {
+            (Some(path), None) => Some((target, path)),
+            _ => None,
+        })
+    }
+
+    /// Where name `name` of an import row with an empty path is defined. `local` is the name written in that row, used inside file `path` (id `file`).
+    /// A package is the files in one folder whose package rows have the same name. If only one file exports that name, it is that file's definition.
+    /// If several files export it, it is not linked. Those are files split by build constraints defining the same name, and which file the build uses is not read. Picking one would be a wrong link.
+    /// - A row with just a name (`local` is `name`) is looked up in that file's package. If the package does not have it, look in folders brought in by dot imports, and if exactly one folder has it, that is the definition.
+    /// - A `p.X` row is looked up in the folders imported as p: folders of imports named p, and folders imported without a name whose `package` clause name is p.
+    ///   Looked up only if there is exactly one such folder. If p names an import that could not be resolved, p is a package outside the repository.
+    /// - In other folders, only names starting with an uppercase letter are looked up (`imported`).
+    /// A file without a package row (another language's `import x from ""`) has no package, so None. The same answer `define` gave for such rows.
     fn scope(&self, path: &str, file: i64, name: &str, local: &str) -> rusqlite::Result<Option<(i64, String)>> {
+        if lang::of(path).is_some_and(|lang| matches!(lang.resolver, lang::Resolver::Java)) {
+            return self.java_scope(path, file, name);
+        }
         let folder = parent(path);
         let package = self.package(folder)?;
         let Some(clause) = package.clauses.get(&file) else { return Ok(None) };
@@ -1824,23 +2056,51 @@ impl Work<'_> {
         Ok(defined.map(|defined| (defined, name.to_string())))
     }
 
-    /// 파일이 통째로 가져온 줄 가운데 그 파일 안에서 부르는 이름이 `local` 인 줄들이 가리키는 폴더. 풀지 못한 줄은 None 이다.
-    /// 읽어 두지 않고 찾을 때마다 읽는다. 갱신 한 번 안에서도 `resolve_again` 이 가리키는 폴더를 바꾼다.
-    /// 파일을 다시 적을 때도 그 줄들이 먼저 들어 있다. 읽은 것이 통째로 가져온 줄을 경로가 빈 줄보다 앞에 두고 `put_imports` 가 그 차례로 적는다.
+    /// The definition for a Java empty-spec row: a type name the file uses, does not declare and does not import by a single-type import (`type_facts` in extract.rs).
+    /// A top-level type of the same package (by name, not folder) comes first. Otherwise the type from the only star-imported package that has it (JLS 6.4.1).
+    /// If the same package has it in several source roots and none can be picked, nothing links; star imports are not tried.
+    /// Two star-imported packages with that name is code javac rejects. Star imports of packages outside the repository (the JDK) are not read.
+    /// javac also rejects a name given by both an outside package and a repository package, so one repository hit is the answer.
+    fn java_scope(&self, path: &str, file: i64, name: &str) -> rusqlite::Result<Option<(i64, String)>> {
+        let package: Option<String> = self.tx.prepare_cached("SELECT local FROM export WHERE file = ?1 AND name = ''")?.query_row([file], |row| row.get(0)).optional()?.flatten();
+        let Some(package) = package else { return Ok(None) };
+        let table = self.java_types()?;
+        let defined = match table.named(path, &format!("{package}.{name}")) {
+            Some(found) => found,
+            None => {
+                let mut found = BTreeSet::new();
+                let packages: Vec<String> =
+                    self.tx.prepare_cached("SELECT other FROM import WHERE file = ?1 AND name = '*' AND other IS NOT NULL")?.query_map([file], |row| row.get(0))?.collect::<Result<_, _>>()?;
+                for package in packages {
+                    found.extend(table.named(path, &format!("{package}.{name}")));
+                }
+                let mut found = found.into_iter();
+                match (found.next(), found.next()) {
+                    (Some(only), None) => only,
+                    _ => None,
+                }
+            }
+        };
+        Ok(defined.map(|defined| (defined, name.to_string())))
+    }
+
+    /// Folders that a file's whole-package import rows with in-file name `local` point to. None for rows not resolved.
+    /// Read on every lookup instead of cached. Even within one refresh, `resolve_again` changes the folders they point to.
+    /// When a file is rewritten, those rows are in place first too. What was read puts whole-package rows before empty-path rows, and `put_imports` writes them in that order.
     fn whole(&self, file: i64, local: &str) -> rusqlite::Result<Vec<Option<String>>> {
         self.tx.prepare_cached("SELECT other FROM import WHERE file = ?1 AND local = ?2 AND name = '*'")?.query_map(params![file, local], |row| row.get(0))?.collect()
     }
 
-    /// 폴더 `folder` 를 가져온 파일이 보는 이름 `name` 을 정의한 파일. 그 폴더에 없는 이름이면 None 이고, 여러 파일이 정의한 이름이면 Some(None) 이다.
-    /// 다른 패키지에서는 대문자로 시작하는 이름만 보인다. 소문자로 시작하는 이름을 이름만으로 불렀는데 제 패키지에 없으면 미리 선언된 이름(len, min)이거나 읽지 못한 파일의 이름이다.
-    /// 점 import 로 들여온 폴더가 같은 이름을 정의했어도 그 정의가 아니다.
+    /// The file defining name `name` that a file importing folder `folder` sees. None if the folder does not have the name, Some(None) if several files define it.
+    /// From other packages only names starting with an uppercase letter are visible. A bare call of a lowercase name missing from its own package is a predeclared name (len, min) or a name in an unread file.
+    /// Even if a folder brought in by a dot import defines the same name, that is not the definition.
     fn imported(&self, folder: &str, name: &str) -> rusqlite::Result<Option<Option<i64>>> {
         let package = self.package(folder)?;
         let Some(clause) = package.importable.as_ref().filter(|_| name.starts_with(char::is_uppercase)) else { return Ok(None) };
         Ok(self.names(folder, clause)?.get(name).copied())
     }
 
-    /// 폴더에 바로 든 파일들의 패키지 줄을 읽는다.
+    /// Reads the package rows of the files directly in a folder.
     fn package(&self, folder: &str) -> rusqlite::Result<Rc<Package>> {
         if let Some(known) = self.packages.borrow().get(folder) {
             return Ok(known.clone());
@@ -1867,7 +2127,7 @@ impl Work<'_> {
         Ok(found)
     }
 
-    /// 폴더 `folder` 에서 패키지 줄의 이름이 `clause` 인 파일들이 내보내는 이름.
+    /// Names exported by the files in folder `folder` whose package row name is `clause`.
     fn names(&self, folder: &str, clause: &str) -> rusqlite::Result<Rc<Scope>> {
         let key = (folder.to_string(), clause.to_string());
         if let Some(known) = self.names.borrow().get(&key) {
@@ -1898,7 +2158,7 @@ impl Work<'_> {
             let (target, other) = resolved[import.spec.as_str()].columns();
             let found = match import.spec.is_empty() {
                 true => self.scope(rel, file.id, &import.name, &import.local)?,
-                false => self.define(memo, target, other, &import.name)?,
+                false => self.define(memo, target, other, &import.name)?.map_or_else(|| self.member(target, &import.spec, &import.name), |found| Ok(Some(found)))?,
             };
             let (def_file, def_name) = found.unzip();
             insert.execute(params![file.id, import.spec, import.name, import.local, target, other, def_file, def_name])?;
@@ -1906,8 +2166,8 @@ impl Work<'_> {
         Ok(())
     }
 
-    /// 모든 import 문자열을 다시 푼다. `java` 면 Java 파일의 것만 푼다. 바뀐 줄 수를 돌려준다.
-    // ponytail: 하나씩 차례로 푼다. 큰 저장소에서 느리면 푸는 일을 여러 스레드로 나눈다.
+    /// Resolves every import string again. If `java`, only Java files' ones. Returns the number of changed rows.
+    // ponytail: resolved one at a time in order. If slow on large repositories, split resolving across threads.
     fn resolve_again(&self, java: bool) -> rusqlite::Result<usize> {
         let paths: HashMap<i64, String> =
             self.tx.prepare("SELECT id, path FROM file")?.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?.collect::<Result<_, _>>()?;
@@ -1919,11 +2179,11 @@ impl Work<'_> {
                 "UPDATE export SET from_file = ?2, from_other = ?3 WHERE rowid = ?1",
             ),
         ] {
-            // 읽는 동안에는 쓰지 않는다. 달라진 줄만 모았다가 다 읽은 뒤에 쓴다.
+            // No writes while reading. Changed rows are collected and written after reading ends.
             let mut changes: Vec<(i64, Option<i64>, Option<String>)> = Vec::new();
             let mut statement = self.tx.prepare(select)?;
             let mut rows = statement.query([])?;
-            // 같은 파일의 같은 문자열은 한 번만 푼다. 줄이 파일 순서로 온다.
+            // The same string in the same file is resolved once. Rows arrive in file order.
             let mut file = 0;
             let mut skip = false;
             let mut solved: HashMap<String, ImportTarget> = HashMap::new();
@@ -1956,13 +2216,13 @@ impl Work<'_> {
         Ok(updated)
     }
 
-    /// 모든 가져오는 이름의 정의를 다시 찾는다. 바뀐 줄 수를 돌려준다.
+    /// Looks up the definitions of every imported name again. Returns the number of changed rows.
     fn relink_all(&self, memo: &mut Memo) -> rusqlite::Result<usize> {
         self.relink(memo, "SELECT rowid, target, name, def_file, def_name, file, other, CASE spec WHEN '' THEN (SELECT path FROM file WHERE id = import.file) END, local FROM import", [])
     }
 
-    /// 폴더 `folder` 에 바로 든 파일들과 그 폴더를 통째로 가져온 파일들의 경로가 빈 import 줄을 다시 잇는다. 그 폴더의 패키지 줄이나 내보내는 이름이 달라졌을 때 부른다.
-    /// 패키지 맨 바깥의 이름은 같은 폴더의 같은 패키지 안에서 이름만으로 보이고, 그 폴더를 가져온 파일에서 패키지 이름을 거치거나 점 import 로 보인다. 그 밖의 줄은 달라지지 않는다.
+    /// Links again the empty-path import rows of files directly in folder `folder` and of files importing that folder as a whole. Called when that folder's package rows or exported names change.
+    /// Top-level names of a package are visible by bare name within the same package in the same folder, and from files importing that folder through the package name or a dot import. Other rows do not change.
     fn relink_folder(&self, memo: &mut Memo, folder: &str) -> rusqlite::Result<usize> {
         let (directly, mut bounds) = directly(folder);
         bounds.push(folder.to_string());
@@ -1976,7 +2236,21 @@ impl Work<'_> {
         self.relink(memo, &select, rusqlite::params_from_iter(bounds))
     }
 
-    /// `id` 파일의 내보내기가 달라졌을 때, 그 파일을 가져오는 파일과 그 파일을 다시 내보내는 파일을 가져오는 파일의 연결을 다시 맞춘다.
+    /// Relinks the empty-spec import rows of all Java files (`java_scope`). A package spans folders and source roots, so this is not narrowed to a folder.
+    fn relink_java(&self, memo: &mut Memo) -> rusqlite::Result<usize> {
+        let files: Vec<(i64, String)> = self.tx.prepare("SELECT id, path FROM file")?.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?.collect::<Result<_, _>>()?;
+        let mut relinked = 0;
+        for (id, _) in files.iter().filter(|(_, path)| lang::of(path).is_some_and(|lang| matches!(lang.resolver, lang::Resolver::Java))) {
+            relinked += self.relink(
+                memo,
+                "SELECT i.rowid, i.target, i.name, i.def_file, i.def_name, i.file, i.other, f.path, i.local FROM import i CROSS JOIN file f ON f.id = i.file WHERE i.file = ?1 AND i.spec = ''",
+                [id],
+            )?;
+        }
+        Ok(relinked)
+    }
+
+    /// When the exports of file `id` changed, matches again the links of files importing that file and of files importing files that re-export it.
     fn relink_through(&self, memo: &mut Memo, id: i64) -> rusqlite::Result<usize> {
         self.relink(
             memo,
@@ -1987,7 +2261,7 @@ impl Work<'_> {
     }
 
     fn relink<P: rusqlite::Params>(&self, memo: &mut Memo, select: &str, params: P) -> rusqlite::Result<usize> {
-        // 끝에서 둘째 칸은 경로가 빈 줄을 적은 파일의 경로다. 그런 줄은 그 파일의 패키지와 그 파일이 가져온 패키지에서 찾고(`scope`), 나머지는 가리키는 파일에서 찾는다.
+        // The second-to-last column is the path of the file that wrote an empty-path row. Such rows are looked up in that file's package and the packages it imports (`scope`); the rest in the file they point to.
         type Row = (i64, Option<i64>, String, Option<i64>, Option<String>, i64, Option<String>, Option<String>, String);
         let rows: Vec<Row> = self
             .tx
@@ -1997,16 +2271,21 @@ impl Work<'_> {
         let mut update = self.tx.prepare_cached("UPDATE import SET def_file = ?2, def_name = ?3 WHERE rowid = ?1")?;
         let mut updated = 0;
         let mut holds = self.tx.prepare_cached("SELECT EXISTS (SELECT 1 FROM symbol WHERE file = ?1 AND container = ?2 AND binding = 'member')")?;
+        let mut spec = self.tx.prepare_cached("SELECT spec FROM import WHERE rowid = ?1")?;
         for (rowid, target, name, def_file, def_name, file, other, scoped, local) in rows {
             let found = match &scoped {
                 Some(path) => self.scope(path, file, &name, &local)?,
-                None => self.define(memo, target, other.as_deref(), &name)?,
+                None => match self.define(memo, target, other.as_deref(), &name)? {
+                    Some(found) => Some(found),
+                    None if target.is_some() => self.member(target, &spec.query_row([rowid], |row| row.get::<_, String>(0))?, &name)?,
+                    None => None,
+                },
             };
             let now = found.unzip();
             if now != (def_file, def_name) {
                 update.execute(params![rowid, now.0, now.1])?;
                 self.touched.borrow_mut().insert(file);
-                // 메서드의 주인을 찾던 줄이면 그 타입을 정의하던 파일에서도 넓힌다. 그 파일을 거쳐 이 파일의 메서드를 읽던 호출이 있다(`hosts`).
+                // If the row was finding a method's holder, also widen from the file that defined that type. Calls through that file read this file's methods (`hosts`).
                 if let Some(host) = def_file.filter(|_| scoped.is_some()) {
                     if holds.query_row(params![file, local], |row| row.get(0))? {
                         self.touched.borrow_mut().insert(host);
@@ -2024,7 +2303,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn 늦게_여는_연결은_먼저_만든_표를_읽고_첫_갱신을_기다리지_않는다() {
+    fn late_connection_reads_tables_made_earlier_and_does_not_wait_for_first_refresh() {
         let root = std::env::temp_dir().join(format!("galpi-initialize-{}", std::process::id()));
         fs::create_dir_all(&root).unwrap();
         let root = fs::canonicalize(root).unwrap();
@@ -2046,7 +2325,7 @@ mod tests {
                 send.send(result).unwrap();
             });
             gate.wait();
-            // 뒤의 연결은 아직 빈 스키마를 읽는다. 앞의 연결은 스키마를 커밋한 뒤 첫 갱신 동안 쓰기를 쥔다.
+            // The later connection still reads an empty schema. The earlier connection holds the write during its first refresh after committing the schema.
             let before = receive.recv_timeout(Duration::from_millis(60));
             schema.commit().unwrap();
             let syncing = first.transaction_with_behavior(TransactionBehavior::Immediate).unwrap();
@@ -2054,25 +2333,25 @@ mod tests {
             drop(syncing);
             opener.join().unwrap();
             assert!(matches!(before, Err(std::sync::mpsc::RecvTimeoutError::Timeout)));
-            assert_eq!(opened.expect("첫 갱신이 끝나기 전에 열려야 한다").unwrap(), "1.0");
+            assert_eq!(opened.expect("must open before the first refresh ends").unwrap(), "1.0");
         });
         drop(first);
         fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
-    fn 옮겨_올_worktree_는_커밋이_같은_것부터_git_이_적은_차례로_고른다() {
+    fn worktree_to_copy_from_is_picked_same_commit_first_then_in_git_order() {
         let listed = "worktree /r/main\nHEAD aaa\nbranch refs/heads/main\n\nworktree /r/bare\nbare\n\nworktree /r/b\nHEAD bbb\ndetached\n\n\
                       worktree /r/ours\nHEAD bbb\nbranch refs/heads/x\n\nworktree /r/c\nHEAD bbb\nlocked\n\n";
         let found = worktrees(listed);
-        assert_eq!(found.len(), 4, "저장소만 있는 항목은 뺀다: {found:?}");
+        assert_eq!(found.len(), 4, "repository-only entries are left out: {found:?}");
         assert_eq!(donors(Path::new("/r/ours"), found.clone()).unwrap(), ["/r/b", "/r/c", "/r/main"].map(PathBuf::from));
-        assert!(donors(Path::new("/r/ours/src"), found).is_none(), "worktree 의 맨 위 폴더가 아니면 옮겨 오지 않는다");
+        assert!(donors(Path::new("/r/ours/src"), found).is_none(), "nothing is copied unless the root is the worktree's top folder");
     }
 
     #[test]
-    fn java_의_import_는_package_문과_맨_바깥_타입으로_타입을_적은_파일이나_패키지로_푼다() {
-        // 소스 뿌리 셋(a/src, a/test, b/src)과 폴더가 package 문과 맞지 않는 파일 하나, 이름 없는 패키지의 파일 하나다.
+    fn java_imports_resolve_to_declaring_file_or_package_by_package_clause_and_top_level_types() {
+        // Three source roots (a/src, a/test, b/src), one file whose folder does not match its package clause, and one file in the unnamed package.
         let files = [
             (1, "a/src/p/C.java", "p", &["C"][..]),
             (2, "a/src/p/q/D.java", "p.q", &["D", "E"][..]),
@@ -2090,43 +2369,43 @@ mod tests {
         let table = JavaTypes::of(files.iter().map(|&(id, path, package, types)| (id, path.to_string(), package.to_string(), types.iter().map(|t| t.to_string()).collect())));
         use JavaTarget::{Package, Type, Unresolved};
         for (from, spec, want, rule) in [
-            ("a/test/p/CTest.java", "p.C", Type(1), "다른 소스 뿌리의 타입도 이름이 하나면 그 파일이다"),
-            ("a/src/p/C.java", "p.q.E", Type(2), "한 파일이 적은 둘째 맨 바깥 타입"),
-            ("a/src/p/C.java", "p.C.Inner", Type(1), "안쪽 타입은 맨 바깥 타입의 파일이다"),
-            ("a/src/p/C.java", "p.C.Inner.Deeper", Type(1), "안쪽의 안쪽도 같다"),
-            ("a/src/p/C.java", "p.C.Shadow", Type(1), "앞에서부터 처음 맞는 것이 타입이다. 패키지 p.C 의 Shadow 가 아니다(JLS 6.5.4)"),
-            ("a/src/p/C.java", "static p.C.m", Type(1), "static import 는 마지막 마디를 뗀 것이 타입이다"),
-            ("a/src/p/C.java", "static p.C.*", Type(1), "static import 의 * 앞은 타입이다"),
-            ("a/src/p/C.java", "static p.C.Inner.m", Type(1), "안쪽 타입의 static 멤버"),
-            ("a/src/p/C.java", "p.C.*", Type(1), "* 앞이 타입으로 풀리면 그 타입의 안쪽 타입을 가져온 것이다"),
-            ("a/src/p/C.java", "p.*", Package("p".to_string()), "* 앞이 저장소의 패키지면 그 이름이다. 뿌리 셋에 걸쳐 있다"),
-            ("a/src/p/C.java", "p.q.*", Package("p.q".to_string()), "아래 패키지"),
-            ("a/src/p/C.java", "static p.*", Unresolved, "static import 의 * 앞은 타입이어야 한다"),
-            ("a/src/p/C.java", "static p.q.D", Unresolved, "static import 의 마지막 마디는 멤버다. 패키지 p.q 의 타입 D 가 아니다"),
-            ("a/src/p/C.java", "p.Missing", Unresolved, "패키지는 있는데 타입이 없다. 저장소 밖(같은 패키지의 jar)일 수 있다"),
-            ("a/src/p/C.java", "java.util.List", Unresolved, "저장소 밖"),
-            ("a/src/p/C.java", "java.util.*", Unresolved, "저장소에 없는 패키지"),
-            ("a/src/p/C.java", "p", Unresolved, "패키지는 타입이 아니다"),
-            ("a/src/p/C.java", "Top", Unresolved, "이름 없는 패키지의 타입은 가져올 수 없다"),
-            ("a/src/p/C.java", "x.y.Odd", Unresolved, "폴더가 package 문과 맞지 않는 파일의 타입은 찾지 않는다"),
-            ("a/src/p/C.java", "x.y.*", Unresolved, "그 파일만 든 패키지도 없는 것이다"),
-            ("b/src/r/Two.java", "p.Twin", Type(4), "같은 타입을 여러 뿌리가 적었으면 가져온 파일과 같은 뿌리의 것이다"),
-            ("a/src/p/C.java", "p.Twin", Type(5), "같은 뿌리의 것"),
-            ("a/test/p/CTest.java", "static p.Twin.m", Type(6), "static import 도 같은 뿌리의 것"),
-            ("a/src/p/q/D.java", "p.Twin", Type(5), "같은 뿌리의 다른 폴더"),
-            ("fixtures/Odd.java", "p.Twin", Unresolved, "뿌리가 없는 파일에서는 여럿 가운데 고르지 않는다"),
-            ("b/src/r/Two.java", "r.Two", Unresolved, "같은 뿌리에 둘이면 고르지 않는다"),
-            ("a/src/p/C.java", "r.Two", Unresolved, "다른 뿌리에만 둘이면 고르지 않는다"),
-            ("Top.java", "p.C", Type(1), "이름 없는 패키지의 파일도 import 를 푼다"),
+            ("a/test/p/CTest.java", "p.C", Type(1), "a type in another source root is that file when the name is unique"),
+            ("a/src/p/C.java", "p.q.E", Type(2), "second top-level type declared in one file"),
+            ("a/src/p/C.java", "p.C.Inner", Type(1), "an inner type is in the top-level type's file"),
+            ("a/src/p/C.java", "p.C.Inner.Deeper", Type(1), "an inner type of an inner type too"),
+            ("a/src/p/C.java", "p.C.Shadow", Type(1), "the first match from the front is the type, not Shadow of package p.C (JLS 6.5.4)"),
+            ("a/src/p/C.java", "static p.C.m", Type(1), "a static import's type is the name minus its last segment"),
+            ("a/src/p/C.java", "static p.C.*", Type(1), "in a static import, the name before * is a type"),
+            ("a/src/p/C.java", "static p.C.Inner.m", Type(1), "static member of an inner type"),
+            ("a/src/p/C.java", "p.C.*", Type(1), "if the name before * resolves as a type, its inner types are imported"),
+            ("a/src/p/C.java", "p.*", Package("p".to_string()), "if the name before * is a package in the repository, it is that name; it spans three roots"),
+            ("a/src/p/C.java", "p.q.*", Package("p.q".to_string()), "subpackage"),
+            ("a/src/p/C.java", "static p.*", Unresolved, "in a static import, the name before * must be a type"),
+            ("a/src/p/C.java", "static p.q.D", Unresolved, "a static import's last segment is a member, not type D of package p.q"),
+            ("a/src/p/C.java", "p.Missing", Unresolved, "the package exists but the type does not; it may be outside the repository (a jar of the same package)"),
+            ("a/src/p/C.java", "java.util.List", Unresolved, "outside the repository"),
+            ("a/src/p/C.java", "java.util.*", Unresolved, "package not in the repository"),
+            ("a/src/p/C.java", "p", Unresolved, "a package is not a type"),
+            ("a/src/p/C.java", "Top", Unresolved, "types of the unnamed package cannot be imported"),
+            ("a/src/p/C.java", "x.y.Odd", Unresolved, "types of a file whose folder does not match its package clause are not found"),
+            ("a/src/p/C.java", "x.y.*", Unresolved, "a package holding only that file does not exist either"),
+            ("b/src/r/Two.java", "p.Twin", Type(4), "if several roots declare the same type, the one in the importing file's root"),
+            ("a/src/p/C.java", "p.Twin", Type(5), "the one in the same root"),
+            ("a/test/p/CTest.java", "static p.Twin.m", Type(6), "a static import too takes the one in the same root"),
+            ("a/src/p/q/D.java", "p.Twin", Type(5), "another folder in the same root"),
+            ("fixtures/Odd.java", "p.Twin", Unresolved, "a file without a root does not pick among several"),
+            ("b/src/r/Two.java", "r.Two", Unresolved, "two in the same root: none is picked"),
+            ("a/src/p/C.java", "r.Two", Unresolved, "two only in other roots: none is picked"),
+            ("Top.java", "p.C", Type(1), "files of the unnamed package resolve imports too"),
         ] {
-            assert_eq!(table.resolve(from, spec), want, "{from} 의 {spec:?}: {rule}");
+            assert_eq!(table.resolve(from, spec), want, "{spec:?} in {from}: {rule}");
         }
     }
 
     #[test]
-    fn go_의_import_경로는_가져올_수_있는_모듈_가운데_경로가_가장_긴_것의_폴더로_푼다() {
-        // 저장소 폴더의 모듈 m 과 워크스페이스. deep 은 경로가 폴더와 다른 모듈(m/w), near 는 m/a, twin 은 경로가 같은 모듈(m)이다.
-        // inner 는 어디에도 적지 않은 안쪽 모듈이고, app 은 워크스페이스 밖에서 바꿔 끼우기만 하는 모듈이다.
+    fn go_import_path_resolves_to_folder_of_longest_matching_importable_module() {
+        // Module m in the repository folder, and a workspace. deep is a module whose path differs from its folder (m/w), near is m/a, twin is a module with the same path (m).
+        // inner is an inner module listed nowhere, and app is a module outside the workspace that only swaps in replacements.
         let files = [
             ("go.mod", "module m\n\ngo 1.26\n\nrequire r v1.0.0\n\nreplace r => ./swapped\n"),
             ("go.work", "go 1.26\n\nuse (\n\t.\n\t./deep\n\t./near // 설명\n\t./twin\n)\n\nreplace s => ./side\n"),
@@ -2143,32 +2422,32 @@ mod tests {
         let files: Vec<(&str, String)> = files.into_iter().map(|(path, text)| (path, text.to_string())).collect();
         let map = GoModules::of(lang::of("x.go").unwrap(), &code, &files);
         for (from, spec, want, rule) in [
-            ("x.go", "m/p", Some("p"), "모듈 경로 뒤의 나머지가 모듈 폴더 아래의 폴더다. 경로가 같은 모듈(twin)이 있어도 자기 모듈이다"),
-            ("x.go", "m/w/p", Some("deep/p"), "경로가 가장 긴 모듈을 고른다. m 으로 풀면 w/p 다"),
-            ("x.go", "m/ab", Some("ab"), "앞머리는 / 에서 끝나야 한다. m/ab 는 m/a 의 아래가 아니다"),
-            ("twin/p/f.go", "m/p", Some("twin/p"), "경로가 같은 모듈이 둘이면 자기 모듈이다. go.work 에 적힌 차례가 뒤여도 같다"),
-            ("x.go", "m/empty", None, "색인한 Go 파일이 바로 든 폴더가 아니면 패키지가 아니다"),
-            ("x.go", "m/only", None, "아래 폴더에만 파일이 있어도 패키지가 아니다"),
-            ("x.go", "m/inner/p", None, "안쪽 모듈의 폴더는 다른 모듈이다"),
-            ("inner/y.go", "m/inner/p", Some("inner/p"), "그 폴더도 제 모듈의 파일에서는 풀린다"),
-            ("x.go", "r", Some("swapped"), "한 줄로 적은 상대 경로 replace"),
-            ("app/main.go", "r/p", Some("swapped/p"), "괄호로 묶고 판을 적은 상대 경로 replace"),
-            ("app/main.go", "gone", None, "저장소 밖을 가리키는 replace"),
-            ("app/main.go", "far", None, "다른 모듈 경로로 바꿔 끼운 replace"),
-            ("inner/y.go", "r/p", None, "replace 는 적은 모듈에만 듣는다"),
-            ("deep/z.go", "m", Some(""), "go.work 의 use 로 적은 모듈끼리 가져온다. 저장소 폴더의 패키지는 빈 글자다"),
-            ("app/main.go", "m/w/p", None, "go.work 에 적지 않은 모듈은 그 워크스페이스를 쓰지 않는다"),
-            ("deep/z.go", "s", Some("side"), "go.work 의 replace"),
-            ("app/main.go", "s", None, "go.work 의 replace 도 그 워크스페이스의 모듈에만 듣는다"),
-            ("x.go", "fmt", None, "표준 라이브러리"),
-            ("x.go", "net/http", None, "표준 라이브러리"),
-            ("x.go", "example.com/other/p", None, "저장소 밖의 모듈"),
-            ("x.go", "", None, "빈 경로"),
+            ("x.go", "m/p", Some("p"), "the rest after the module path is the folder under the module folder; the own module wins over a module with the same path (twin)"),
+            ("x.go", "m/w/p", Some("deep/p"), "the module with the longest path is picked; resolved by m it would be w/p"),
+            ("x.go", "m/ab", Some("ab"), "the prefix must end at /; m/ab is not under m/a"),
+            ("twin/p/f.go", "m/p", Some("twin/p"), "of two modules with the same path, the own module wins, even if listed later in go.work"),
+            ("x.go", "m/empty", None, "a folder that does not directly hold indexed Go files is not a package"),
+            ("x.go", "m/only", None, "files only in subfolders do not make a package"),
+            ("x.go", "m/inner/p", None, "an inner module's folder is another module"),
+            ("inner/y.go", "m/inner/p", Some("inner/p"), "that folder resolves from files of its own module"),
+            ("x.go", "r", Some("swapped"), "relative-path replace on one line"),
+            ("app/main.go", "r/p", Some("swapped/p"), "relative-path replace in parentheses with a version"),
+            ("app/main.go", "gone", None, "replace pointing outside the repository"),
+            ("app/main.go", "far", None, "replace swapping in another module path"),
+            ("inner/y.go", "r/p", None, "replace applies only to the module that writes it"),
+            ("deep/z.go", "m", Some(""), "modules listed in go.work use import each other; the repository folder's package is the empty string"),
+            ("app/main.go", "m/w/p", None, "a module not listed in go.work does not use that workspace"),
+            ("deep/z.go", "s", Some("side"), "replace in go.work"),
+            ("app/main.go", "s", None, "replace in go.work also applies only to that workspace's modules"),
+            ("x.go", "fmt", None, "standard library"),
+            ("x.go", "net/http", None, "standard library"),
+            ("x.go", "example.com/other/p", None, "module outside the repository"),
+            ("x.go", "", None, "empty path"),
         ] {
-            assert_eq!(map.folder(from, spec).as_deref(), want, "{from} 의 {spec:?}: {rule}");
+            assert_eq!(map.folder(from, spec).as_deref(), want, "{spec:?} in {from}: {rule}");
         }
         let bare = GoModules::of(lang::of("x.go").unwrap(), &code, &files[2..]);
-        assert_eq!(bare.folder("x.go", "m/p"), None, "모듈에 들지 않은 파일의 import 는 풀지 않는다");
-        assert_eq!(bare.folder("deep/z.go", "m/w/p").as_deref(), Some("deep/p"), "워크스페이스가 없어도 자기 모듈의 폴더는 풀린다");
+        assert_eq!(bare.folder("x.go", "m/p"), None, "imports of files in no module are not resolved");
+        assert_eq!(bare.folder("deep/z.go", "m/w/p").as_deref(), Some("deep/p"), "without a workspace, the own module's folders still resolve");
     }
 }

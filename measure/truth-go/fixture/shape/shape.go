@@ -1,9 +1,9 @@
-// Package shape 는 정답 생성기의 답을 손으로 적은 답(expected.jsonl)과 맞춰 보는 자료다.
+// Package shape is material for checking the truth generator's answers against hand-written answers (expected.jsonl).
 package shape
 
 import "strings"
 
-// Shape 는 인터페이스를 거친 호출의 대상이다.
+// Shape is the target of calls through an interface.
 type Shape interface {
 	Area() float64
 }
