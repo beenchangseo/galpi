@@ -1,0 +1,8 @@
+# Keeps the pinned GitHub Actions current. Cargo dependencies are pinned on purpose and are not bumped here;
+# security updates for them come from the repository's Dependabot security updates setting.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
