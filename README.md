@@ -20,9 +20,35 @@ Run this from the Git worktree you want to index. The installer supports macOS a
 curl -fsSL https://raw.githubusercontent.com/beenchangseo/galpi/main/install.sh | sh
 ```
 
-The installer registers `galpi` with the agents it detects and checks the connection. Restart your agent from that worktree and ask about a symbol in your code.
+The installer registers Galpi with the agents it detects and checks the connection. Restart any running agent from this worktree.
 
-> Where is `Greeter.greet` defined, and where is it called?
+### Claude Code plugin
+
+To switch Claude Code to the marketplace plugin after installing Galpi, run the following commands. The plugin uses `galpi serve` from your `PATH`.
+
+```sh
+export PATH="$HOME/.local/bin:$PATH"
+galpi uninstall --agent claude
+claude plugin marketplace add beenchangseo/galpi
+claude plugin install galpi@galpi
+```
+
+Run `claude` in the same shell and check Galpi in `/mcp`.
+
+### Codex
+
+The installer registers Galpi as a stdio MCP server when it detects Codex. After installing the binary, you can register just Codex and verify the entry.
+
+```sh
+~/.local/bin/galpi install --agent codex
+codex mcp get galpi
+```
+
+Start Codex from this worktree and use `/mcp` to check that `galpi` is available.
+
+In either agent, ask about a symbol in your code.
+
+> Use Galpi to find where `Greeter.greet` is defined and what calls it.
 
 ## Example
 

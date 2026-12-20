@@ -38,12 +38,12 @@ The binary is at `target/release/galpi`. From the worktree to index, run that bi
 
 | Agent | `--agent` name | Default config | Config location override | Checked with |
 | --- | --- | --- | --- | --- |
-| Claude Code | `claude` | `~/.claude.json` | `CLAUDE_CONFIG_DIR` | `claude mcp get galpi` connected to the server (2.1.341) |
-| Codex | `codex` | `~/.codex/config.toml` | `CODEX_HOME` | `codex mcp get galpi` read the entry (0.174.0) |
+| Claude Code | `claude` | `~/.claude.json` | `CLAUDE_CONFIG_DIR` | `claude mcp get galpi` connected to the server (2.1.341, 2026-12-13) |
+| Codex | `codex` | `~/.codex/config.toml` | `CODEX_HOME` | `codex mcp get galpi` read the entry and Codex called `find_symbol` over stdio (0.174.0, 2026-12-21) |
 | Cursor | `cursor` | `~/.cursor/mcp.json` | | Config file tests |
 | Gemini CLI | `gemini` | `~/.gemini/settings.json` | `GEMINI_CLI_HOME` | Config file tests |
 
-The Claude Code and Codex checks above were run on 2026-12-13. They cover registration and configuration discovery. The installer's self-check exercises its own MCP client.
+The Codex check used Galpi v0.1.0 in a temporary Git worktree. Codex discovered `find_symbol` and returned the definition, confirmed caller, and unresolved candidates. [Codex MCP configuration](https://learn.chatgpt.com/docs/extend/mcp?surface=cli#configure-with-configtoml)
 
 ### Manual registration
 
@@ -71,17 +71,16 @@ command = "/path/to/galpi"
 args = ["serve"]
 ```
 
-<details>
-<summary>Claude Code marketplace plugin</summary>
-
-The plugin starts `galpi serve` and requires the binary on `PATH`. Use one Claude Code registration method at a time. If the installer already registered it, run `galpi uninstall --agent claude` before adding the plugin.
+If you installed the binary in the default location, you can also register it with the Codex CLI.
 
 ```sh
-claude plugin marketplace add beenchangseo/galpi
-claude plugin install galpi@galpi
+codex mcp add galpi -- "$HOME/.local/bin/galpi" serve
+codex mcp get galpi
 ```
 
-</details>
+### Claude Code marketplace plugin
+
+Follow the [Claude Code plugin quick start](../README.md#claude-code-plugin) after installing the binary. If you chose a custom binary directory, add that directory to `PATH` before starting Claude Code. On 2026-12-21, Claude Code 2.1.348 installed `galpi@galpi` and reported its MCP server as connected in a temporary worktree.
 
 ## Uninstall
 
