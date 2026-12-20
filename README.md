@@ -24,27 +24,24 @@ The installer registers Galpi with the agents it detects and checks the connecti
 
 ### Claude Code plugin
 
-To switch Claude Code to the marketplace plugin after installing Galpi, run the following commands. The plugin uses `galpi serve` from your `PATH`.
+The plugin looks for `galpi` on your `PATH`. If `command -v galpi` returns no path or the installer already registered Galpi with Claude Code, follow the [plugin setup steps](docs/installation.md#claude-code-marketplace-plugin) first.
 
 ```sh
-export PATH="$HOME/.local/bin:$PATH"
-galpi uninstall --agent claude
 claude plugin marketplace add beenchangseo/galpi
 claude plugin install galpi@galpi
 ```
 
-Run `claude` in the same shell and check Galpi in `/mcp`.
+Run `claude` from this worktree in the same shell and check for Galpi in `/mcp`.
 
 ### Codex
 
-The installer registers Galpi as a stdio MCP server when it detects Codex. After installing the binary, you can register just Codex and verify the entry.
+The installer registers Galpi as a stdio MCP server when it detects Codex. Check the registration with the Codex CLI.
 
 ```sh
-~/.local/bin/galpi install --agent codex
 codex mcp get galpi
 ```
 
-Start Codex from this worktree and use `/mcp` to check that `galpi` is available.
+If the entry is missing, [register Galpi with Codex](docs/installation.md#register-with-codex-only). Start Codex from this worktree and check for `galpi` in `/mcp`.
 
 In either agent, ask about a symbol in your code.
 

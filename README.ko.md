@@ -24,11 +24,9 @@ curl -fsSL https://raw.githubusercontent.com/beenchangseo/galpi/main/install.sh 
 
 ### Claude Code 플러그인
 
-Galpi 설치 후 Claude Code를 마켓플레이스 플러그인으로 전환하려면 아래 명령을 실행합니다. 플러그인은 `PATH`에서 `galpi`를 찾아 `galpi serve`를 실행합니다.
+플러그인은 `PATH`에서 `galpi`를 찾습니다. `command -v galpi`에 경로가 표시되지 않거나 설치 프로그램이 Claude Code에 Galpi를 이미 등록했다면 [플러그인 준비 절차(영문)](docs/installation.md#claude-code-marketplace-plugin)를 먼저 따릅니다.
 
 ```sh
-export PATH="$HOME/.local/bin:$PATH"
-galpi uninstall --agent claude
 claude plugin marketplace add beenchangseo/galpi
 claude plugin install galpi@galpi
 ```
@@ -37,14 +35,13 @@ claude plugin install galpi@galpi
 
 ### Codex
 
-설치 프로그램은 Codex를 감지하면 Galpi를 stdio MCP 서버로 등록합니다. 바이너리 설치 후 Codex에만 등록하고 확인하려면 다음 명령을 실행합니다.
+설치 프로그램은 Codex를 감지하면 Galpi를 stdio MCP 서버로 등록합니다. 다음 명령으로 등록을 확인합니다.
 
 ```sh
-~/.local/bin/galpi install --agent codex
 codex mcp get galpi
 ```
 
-이 워크트리에서 Codex를 시작하고 `/mcp`에 `galpi`가 표시되는지 확인합니다.
+`galpi` 항목이 없다면 [Codex에만 등록하는 방법(영문)](docs/installation.md#register-with-codex-only)을 따릅니다. 이 워크트리에서 Codex를 시작하고 `/mcp`에 `galpi`가 표시되는지 확인합니다.
 
 에이전트에게 코드에 있는 심볼을 찾아 달라고 요청합니다.
 

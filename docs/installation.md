@@ -10,7 +10,7 @@ curl -fsSL https://raw.githubusercontent.com/beenchangseo/galpi/main/install.sh 
 
 [Release binaries](https://github.com/beenchangseo/galpi/releases/latest) are available for macOS and Linux on arm64 and x86_64. The script uses `curl` or `wget`, `tar`, and `shasum` or `sha256sum`. It verifies the archive against the release checksum and installs it under your user account.
 
-The default binary path is `~/.local/bin/galpi`. Agents get its absolute path. For terminal use, run it by that path or add the directory to your `PATH`.
+The default binary path is `~/.local/bin/galpi`. The installer uses the absolute path for direct MCP registrations. For terminal use, run it by that path or add the directory to your `PATH`.
 
 | Variable | Purpose | Default |
 | --- | --- | --- |
@@ -32,7 +32,7 @@ cd galpi
 cargo build --release
 ```
 
-The binary is at `target/release/galpi`. From the worktree to index, run that binary by its absolute path with `install`. To register only Codex, run it with `install --agent codex`. Use comma-separated names to select multiple agents.
+The binary is at `target/release/galpi`. From the worktree to index, run that binary by its absolute path with `install`. Use `--agent` with an agent name or a comma-separated list to register specific agents.
 
 ## Agent configuration
 
@@ -44,6 +44,17 @@ The binary is at `target/release/galpi`. From the worktree to index, run that bi
 | Gemini CLI | `gemini` | `~/.gemini/settings.json` | `GEMINI_CLI_HOME` | Config file tests |
 
 The Codex check used Galpi v0.1.0 in a temporary Git worktree. Codex discovered `find_symbol` and returned the definition, confirmed caller, and unresolved candidates. [Codex MCP configuration](https://learn.chatgpt.com/docs/extend/mcp?surface=cli#configure-with-configtoml)
+
+### Register with Codex only
+
+If you installed Codex after Galpi or want to register only Codex, run these commands from the worktree you want to index.
+
+```sh
+~/.local/bin/galpi install --agent codex
+codex mcp get galpi
+```
+
+Use the corresponding absolute path if you installed Galpi elsewhere. If the installer reports `codex: not found`, use `codex mcp add` as shown under [manual registration](#manual-registration).
 
 ### Manual registration
 
@@ -80,7 +91,21 @@ codex mcp get galpi
 
 ### Claude Code marketplace plugin
 
-Follow the [Claude Code plugin quick start](../README.md#claude-code-plugin) after installing the binary. If you chose a custom binary directory, add that directory to `PATH` before starting Claude Code. On 2026-12-21, Claude Code 2.1.348 installed `galpi@galpi` and reported its MCP server as connected in a temporary worktree.
+The plugin launches `galpi serve` by looking up the binary on `PATH`. If `command -v galpi` returns no path and you installed Galpi to the default directory, run this in the shell where you will start Claude Code.
+
+```sh
+export PATH="$HOME/.local/bin:$PATH"
+```
+
+If you installed Galpi elsewhere, add that directory to `PATH` instead.
+
+If the installer already registered Galpi with Claude Code, remove that direct MCP entry before installing the plugin to avoid two Galpi servers.
+
+```sh
+galpi uninstall --agent claude
+```
+
+Continue with the [Claude Code plugin quick start](../README.md#claude-code-plugin). On 2026-12-21, Claude Code 2.1.348 installed `galpi@galpi` and reported its MCP server as connected in a temporary worktree.
 
 ## Uninstall
 
@@ -95,4 +120,4 @@ The installer keeps a copy of an existing agent config in `*.galpi-backup` on th
 | `checksum mismatch` | The script stopped before installing a binary. Retry the download. |
 | `unsupported system` or `unsupported processor` | Check the platform and architecture listed above. |
 | `<agent>: failed: <reason>` | Check that agent's config and try [manual registration](#manual-registration). For example, the installer leaves JSON with comments and TOML with CRLF line endings intact. |
-| `<dir> is not on your PATH` | Call the binary by its full path or add the directory to your shell's `PATH`. The agent already uses the full path. |
+| `<dir> is not on your PATH` | Call the binary by its full path or add the directory to your shell's `PATH`. Direct MCP registrations use the full path. |
