@@ -1352,17 +1352,24 @@ fn structure<'a>(rules: &'a mut Rules, source: &'a str, receiver_type: &str, imp
     // (scope, name) -> (where it starts being visible, position of the bound name). If one scope binds the same name several times, the one visible earliest, and among equals the one read first.
     let mut bound: HashMap<(Option<usize>, &str), (usize, usize)> = HashMap::new();
     let mut scope_of: HashMap<usize, Option<usize>> = HashMap::new();
-    // Every position that binds a name in a scope (used to verify all assignments agree before inferring return type from a local variable).
-    let mut bindings_in: HashMap<(Option<usize>, &str), Vec<usize>> = HashMap::new();
+    // Only allocated when a name is bound more than once in the same scope (used to verify all assignments agree before inferring return type from a local variable).
+    let mut multi_bound: HashMap<(Option<usize>, &str), Vec<usize>> = HashMap::new();
     for (name, name_at, around) in bindings {
         let scope = scopes.around(around);
         let from = visible_from.get(&name_at).copied().unwrap_or(0);
-        let known = bound.entry((scope, name)).or_insert((from, name_at));
-        if from < known.0 {
-            *known = (from, name_at);
+        match bound.entry((scope, name)) {
+            std::collections::hash_map::Entry::Vacant(slot) => {
+                slot.insert((from, name_at));
+            }
+            std::collections::hash_map::Entry::Occupied(mut slot) => {
+                let first = slot.get().1;
+                multi_bound.entry((scope, name)).or_insert_with(|| vec![first]).push(name_at);
+                if from < slot.get().0 {
+                    *slot.get_mut() = (from, name_at);
+                }
+            }
         }
         scope_of.insert(name_at, scope);
-        bindings_in.entry((scope, name)).or_default().push(name_at);
     }
     // Uppercase constructor assignments (`x = T()`, `x = m.T()`) go directly into `typed_at` for fast 1-hop `via` lookup
     // (factory functions like `def Table() -> schema.Table` are still followed by `THROUGH_TYPE`'s seed), except when `T` is a duplicate local class
@@ -1565,10 +1572,10 @@ fn structure<'a>(rules: &'a mut Rules, source: &'a str, receiver_type: &str, imp
         } else if let Some((name, at)) = name {
             if let Some(name_at) = bound_at(name, (at, at + name.len())) {
                 let scope = scope_of.get(&name_at).copied().flatten();
-                let all_at = bindings_in.get(&(scope, name)).map(Vec::as_slice).unwrap_or(&[]);
+                let all_at = multi_bound.get(&(scope, name)).map(Vec::as_slice).unwrap_or(&[]);
                 if let Some(&of) = typed_at.get(&name_at) {
                     (Some(of), None, Vec::new())
-                } else if all_at.len() <= 1 {
+                } else if all_at.is_empty() {
                     let (of, c) = var_return(name_at);
                     (of, c, Vec::new())
                 } else {

@@ -182,24 +182,13 @@ const THROUGH_TYPE: &str = "WITH RECURSIVE {bridge}, {need}
          WHERE c.value IS NOT NULL AND k.target IS NULL AND k.lexical = 0{gated}{imported}
     ),
     walk(call, member, file, name, field, ofile, oname, far, trail, apart) AS (
-        SELECT c.id, c.name, COALESCE(fa.to_file, e.file, c.file), COALESCE(fa.to_name, e.local, c.via), c.field, NULL, NULL, 0, '', CASE WHEN fa.to_file IS NOT NULL THEN {apart_of_factory} ELSE {apart_of_via} END
+        SELECT c.id, c.name, {via_file}, {via_name}, c.field, NULL, NULL, 0, '', {via_apart}
           FROM {calls}
           LEFT JOIN import i ON i.file = c.file AND i.local = c.via
-          LEFT JOIN export e ON e.file = i.def_file AND e.name = i.def_name AND e.from_name IS NULL AND e.local IS NOT NULL
-          LEFT JOIN factories fa ON {has_factory}fa.file = COALESCE(e.file, c.file) AND fa.name = COALESCE(e.local, c.via)
-         WHERE c.via IS NOT NULL AND c.target IS NULL AND NOT (c.lexical = 0 AND c.outer IS 'super')
+          LEFT JOIN export e ON e.file = i.def_file AND e.name = i.def_name AND e.from_name IS NULL AND e.local IS NOT NULL{factory_join}
+         WHERE c.via IS NOT NULL AND c.target IS NULL{via_not_super}{py_super}
         UNION
-        SELECT c.id, c.name, COALESCE(te.file, t.file), COALESCE(te.local, t.type), c.field, CASE WHEN sd.id IS NOT NULL THEN c.file ELSE COALESCE(e.file, c.file) END, CASE WHEN sd.id IS NOT NULL THEN c.via ELSE COALESCE(e.local, c.via) END, 0, '', {apart_of_super}
-          FROM {calls}
-          LEFT JOIN symbol sd ON sd.file = c.file AND sd.name = c.via AND sd.kind = 'class'
-          LEFT JOIN import i ON sd.id IS NULL AND i.file = c.file AND i.local = c.via
-          LEFT JOIN export e ON e.file = i.def_file AND e.name = i.def_name AND e.from_name IS NULL AND e.local IS NOT NULL
-          CROSS JOIN typed t ON t.file = CASE WHEN sd.id IS NOT NULL THEN c.file ELSE COALESCE(e.file, c.file) END AND t.holder = CASE WHEN sd.id IS NOT NULL THEN c.via ELSE COALESCE(e.local, c.via) END AND t.name = '' AND t.type <> ''
-          LEFT JOIN import ti ON ti.file = t.file AND ti.local = t.type
-          LEFT JOIN export te ON te.file = ti.def_file AND te.name = ti.def_name AND te.from_name IS NULL AND te.local IS NOT NULL
-         WHERE {py_only}c.via IS NOT NULL AND c.target IS NULL AND c.lexical = 0 AND c.outer = 'super' AND ({apart_of_super_via} OR {agreed_of_super_via})
-        UNION
-        SELECT c.id, c.name, c.file, '', c.receiver, NULL, NULL, 0, '', {apart_of_file} FROM {calls} WHERE c.receiver IS NOT NULL AND c.target IS NULL AND c.lexical = 0
+        SELECT c.id, c.name, c.file, '', c.receiver, NULL, NULL, 0, '', 1 FROM {calls} WHERE c.receiver IS NOT NULL AND c.target IS NULL AND c.lexical = 0
         UNION
         SELECT c.id, c.name, CASE WHEN s.returns = '@this' OR (s.kind = 'class' AND s.returns = s.name) THEN s.file ELSE COALESCE(e.file, s.file) END, CASE WHEN s.returns = '@this' THEN s.container WHEN s.kind = 'class' AND s.returns = s.name THEN s.name ELSE COALESCE(e.local, s.returns) END, c.field, NULL, NULL, {multi_ret}, '', CASE WHEN s.returns = '@this' THEN 1 WHEN s.kind = 'class' AND s.returns = s.name THEN {apart_of_self_class} ELSE {apart_of_returns} END
           FROM made m
@@ -207,37 +196,18 @@ const THROUGH_TYPE: &str = "WITH RECURSIVE {bridge}, {need}
           CROSS JOIN symbol s ON s.id = m.symbol
           LEFT JOIN import i ON i.file = s.file AND i.local = s.returns
           LEFT JOIN export e ON e.file = i.def_file AND e.name = i.def_name AND e.from_name IS NULL AND e.local IS NOT NULL
-         WHERE s.returns IS NOT NULL AND (s.returns <> '@this' OR s.container IS NOT NULL) AND c.target IS NULL{multi_ret_ok}
+         WHERE s.returns IS NOT NULL AND (s.returns <> '@this' OR s.container IS NOT NULL) AND c.target IS NULL{multi_ret_ok}{passing_seed}
         UNION
-        SELECT c.id, c.name, COALESCE(e.file, k.file), COALESCE(e.local, k.arg), c.field, NULL, NULL, 0, '', {apart_of_arg}
-          FROM made m
-          CROSS JOIN call c ON c.id = m.call
-          CROSS JOIN symbol s ON s.id = m.symbol
-          CROSS JOIN call k ON k.id = c.value
-          LEFT JOIN import i ON i.file = k.file AND i.local = k.arg
-          LEFT JOIN export e ON e.file = i.def_file AND e.name = i.def_name AND e.from_name IS NULL AND e.local IS NOT NULL
-         WHERE {passing}s.passes = 1 AND k.arg IS NOT NULL AND c.target IS NULL
-        UNION
-        SELECT w.call, w.member, e.file, '', CASE instr(w.field, '.') WHEN 0 THEN e.local ELSE e.local || substr(w.field, instr(w.field, '.')) END, NULL, NULL, w.far, w.trail, {apart_of_module}
+        SELECT w.call, w.member, e.file, '', CASE instr(w.field, '.') WHEN 0 THEN e.local ELSE e.local || substr(w.field, instr(w.field, '.')) END, NULL, NULL, w.far, w.trail, 1
           FROM walk w
           JOIN import i ON i.file = w.file AND i.local = {first}
           JOIN export e ON e.file = i.def_file AND e.name = i.def_name AND e.from_name IS NULL AND e.local IS NOT NULL
          WHERE w.name = ''
         UNION
-        SELECT w.call, w.member, i.def_file, '', substr(w.field, instr(w.field, '.') + 1), NULL, NULL, w.far, w.trail, {apart_of_whole}
+        SELECT w.call, w.member, i.def_file, '', substr(w.field, instr(w.field, '.') + 1), NULL, NULL, w.far, w.trail, 1
           FROM walk w
           JOIN import i ON i.file = w.file AND i.local = {first} AND i.def_name = '*'
-         WHERE w.name = '' AND instr(w.field, '.') > 0
-        UNION
-        SELECT w.call, w.member, i.def_file, '', substr(w.field, length(i.local) + 2), NULL, NULL, w.far, w.trail, {apart_of_whole}
-          FROM walk w
-          CROSS JOIN dotted_star i ON {dotted_star}i.file = w.file AND substr(w.field, 1, length(i.local) + 1) = i.local || '.'
-         WHERE {dotted_star}w.name = '' AND instr(w.field, '.') > 0 AND instr(substr(w.field, instr(w.field, '.') + 1), '.') > 0
-        UNION
-        SELECT w.call, w.member, w.file, {first}, CASE instr(w.field, '.') WHEN 0 THEN NULL ELSE substr(w.field, instr(w.field, '.') + 1) END, NULL, NULL, w.far, w.trail, {apart_of_class}
-          FROM walk w
-          CROSS JOIN symbol s ON s.file = w.file AND s.name = {first} AND s.kind = 'class' AND s.binding = 'module' AND s.returns = s.name
-         WHERE {py_only}w.name = '' AND (instr(w.field, '.') > 0 OR NOT EXISTS (SELECT 1 FROM symbol m WHERE m.file = s.file AND m.container = s.name AND m.name = w.member AND m.binding = 'shared') OR EXISTS (SELECT 1 FROM call c WHERE c.id = w.call AND (c.receiver IS NULL OR instr(c.receiver, '.') > 0)))
+         WHERE w.name = '' AND instr(w.field, '.') > 0{py_dotted_star}{py_class}
         UNION
         SELECT w.call, w.member, CASE WHEN t.type = '@this' THEN COALESCE(w.ofile, w.file) ELSE COALESCE(e.file, t.file) END, CASE WHEN t.type = '@this' THEN COALESCE(w.oname, w.name) ELSE COALESCE(e.local, t.type) END, CASE WHEN t.name = '' THEN w.field WHEN instr(w.field, '.') > 0 THEN substr(w.field, instr(w.field, '.') + 1) END, CASE WHEN t.name = '' THEN COALESCE(w.ofile, w.file) END, CASE WHEN t.name = '' THEN COALESCE(w.oname, w.name) END, CASE WHEN t.name = '' THEN w.far | {wide} ELSE w.far & 5 END, CASE WHEN t.name = '' THEN w.trail ELSE {held}0 || ';' END END, CASE WHEN t.type = '@this' THEN 1 ELSE {apart_of_type} END
           FROM walk w
@@ -255,15 +225,7 @@ const THROUGH_TYPE: &str = "WITH RECURSIVE {bridge}, {need}
           CROSS JOIN call c ON c.value = w.call
           LEFT JOIN import i ON i.file = s.file AND i.local = s.returns
           LEFT JOIN export e ON e.file = i.def_file AND e.name = i.def_name AND e.from_name IS NULL AND e.local IS NOT NULL
-         WHERE w.field IS NULL AND w.apart AND s.returns IS NOT NULL AND c.target IS NULL{multi_ret_ok}{onward}
-        UNION
-        SELECT c.id, c.name, COALESCE(e.file, s.file), COALESCE(e.local, s.returns), c.field, NULL, NULL, 1 | (w.far & 4), {took}s.id || ';' END, {apart_of_returns}
-          FROM walk w
-          CROSS JOIN call c ON c.value = w.call
-          CROSS JOIN symbol s ON {packaged}s.id IN (SELECT s.id FROM (SELECT 1) {sibling} UNION ALL SELECT s.id FROM (SELECT 1) {aliased})
-          LEFT JOIN import i ON i.file = s.file AND i.local = s.returns
-          LEFT JOIN export e ON e.file = i.def_file AND e.name = i.def_name AND e.from_name IS NULL AND e.local IS NOT NULL
-         WHERE w.field IS NULL AND w.apart AND s.returns IS NOT NULL AND c.target IS NULL{onward}
+         WHERE w.field IS NULL AND w.apart AND s.returns IS NOT NULL AND c.target IS NULL{multi_ret_ok}{onward}{cross_walk}
         UNION
         SELECT c.id, c.name, CASE WHEN t.type = '@this' THEN COALESCE(w.ofile, w.file) ELSE COALESCE(e.file, t.file) END, CASE WHEN t.type = '@this' THEN COALESCE(w.oname, w.name) ELSE COALESCE(e.local, t.type) END, c.field, NULL, NULL, w.far, w.trail, CASE WHEN t.type = '@this' THEN 1 ELSE {apart_of_type} END
           FROM walk w
@@ -271,16 +233,7 @@ const THROUGH_TYPE: &str = "WITH RECURSIVE {bridge}, {need}
           CROSS JOIN call c ON c.value = w.call
           LEFT JOIN import i ON i.file = t.file AND i.local = t.type
           LEFT JOIN export e ON e.file = i.def_file AND e.name = i.def_name AND e.from_name IS NULL AND e.local IS NOT NULL
-         WHERE w.field IS NULL AND (w.far & 2) = 0 AND w.apart AND c.target IS NULL{onward}
-        UNION
-        SELECT c.id, c.name, COALESCE(e.file, k.file), COALESCE(e.local, k.arg), c.field, NULL, NULL, w.far & 5, {took}s.id || ';' END, {apart_of_arg}
-          FROM walk w
-          CROSS JOIN symbol s ON s.file = w.file AND s.name = w.member AND s.container = w.name AND s.binding IN ('member', 'shared')
-          CROSS JOIN call k ON k.id = w.call
-          CROSS JOIN call c ON c.value = w.call
-          LEFT JOIN import i ON i.file = k.file AND i.local = k.arg
-          LEFT JOIN export e ON e.file = i.def_file AND e.name = i.def_name AND e.from_name IS NULL AND e.local IS NOT NULL
-         WHERE w.field IS NULL AND w.apart AND {passing}s.passes = 1 AND k.arg IS NOT NULL AND c.target IS NULL{onward}
+         WHERE w.field IS NULL AND (w.far & 2) = 0 AND w.apart AND c.target IS NULL{onward}{passing_walk}
     )
     SELECT c.id, s.id, f.path, c.line, k.container, k.name, c.name, d.path, s.name, s.line, s.end_line, c.lexical, c.file, s.file, w.ofile, w.oname, w.name, w.far, w.trail, c.arity, c.args
       FROM walk w
@@ -291,8 +244,66 @@ const THROUGH_TYPE: &str = "WITH RECURSIVE {bridge}, {need}
             AND (s.binding IN ('member', 'shared') OR s.binding = 'static' AND EXISTS (SELECT 1 FROM export g WHERE g.file = s.file AND g.name = ''))
       CROSS JOIN call c ON c.id = w.call
       CROSS JOIN file f ON f.id = c.file CROSS JOIN file d ON d.id = s.file LEFT JOIN symbol k ON k.id = c.caller
-     WHERE w.field IS NULL AND w.apart{asked}
-    UNION ALL
+     WHERE w.field IS NULL AND w.apart{asked}{cross_select}";
+
+/// Python `super()` / `super(Cls, obj)` seed branch in `THROUGH_TYPE` (omitted completely on non-Python chunks).
+const PY_SUPER: &str = "\n        UNION
+        SELECT c.id, c.name, COALESCE(te.file, t.file), COALESCE(te.local, t.type), c.field, CASE WHEN sd.id IS NOT NULL THEN c.file ELSE COALESCE(e.file, c.file) END, CASE WHEN sd.id IS NOT NULL THEN c.via ELSE COALESCE(e.local, c.via) END, 0, '', {apart_of_super}
+          FROM {calls}
+          LEFT JOIN symbol sd ON sd.file = c.file AND sd.name = c.via AND sd.kind = 'class'
+          LEFT JOIN import i ON sd.id IS NULL AND i.file = c.file AND i.local = c.via
+          LEFT JOIN export e ON e.file = i.def_file AND e.name = i.def_name AND e.from_name IS NULL AND e.local IS NOT NULL
+          CROSS JOIN typed t ON t.file = CASE WHEN sd.id IS NOT NULL THEN c.file ELSE COALESCE(e.file, c.file) END AND t.holder = CASE WHEN sd.id IS NOT NULL THEN c.via ELSE COALESCE(e.local, c.via) END AND t.name = '' AND t.type <> ''
+          LEFT JOIN import ti ON ti.file = t.file AND ti.local = t.type
+          LEFT JOIN export te ON te.file = ti.def_file AND te.name = ti.def_name AND te.from_name IS NULL AND te.local IS NOT NULL
+         WHERE c.via IS NOT NULL AND c.target IS NULL AND c.lexical = 0 AND c.outer = 'super' AND ({apart_of_super_via} OR {agreed_of_super_via})";
+
+/// Python dotted wildcard module import branch (`import pkg.sub`) in `THROUGH_TYPE`.
+const PY_DOTTED_STAR: &str = "\n        UNION
+        SELECT w.call, w.member, i.def_file, '', substr(w.field, length(i.local) + 2), NULL, NULL, w.far, w.trail, 1
+          FROM walk w
+          CROSS JOIN dotted_star i ON i.file = w.file AND substr(w.field, 1, length(i.local) + 1) = i.local || '.'
+         WHERE w.name = '' AND instr(w.field, '.') > 0 AND instr(substr(w.field, instr(w.field, '.') + 1), '.') > 0";
+
+/// Python class-receiver entry branch (`Cls.inherited_method()`, `Cls.attr.method()`) in `THROUGH_TYPE`.
+const PY_CLASS: &str = "\n        UNION
+        SELECT w.call, w.member, w.file, {first}, CASE instr(w.field, '.') WHEN 0 THEN NULL ELSE substr(w.field, instr(w.field, '.') + 1) END, NULL, NULL, w.far, w.trail, {apart_of_class}
+          FROM walk w
+          CROSS JOIN symbol s ON s.file = w.file AND s.name = {first} AND s.kind = 'class' AND s.binding = 'module' AND s.returns = s.name
+         WHERE w.name = '' AND (instr(w.field, '.') > 0 OR NOT EXISTS (SELECT 1 FROM symbol m WHERE m.file = s.file AND m.container = s.name AND m.name = w.member AND m.binding = 'shared') OR EXISTS (SELECT 1 FROM call c WHERE c.id = w.call AND (c.receiver IS NULL OR instr(c.receiver, '.') > 0)))";
+
+/// TypeScript first-argument-type pass-through (`passes = 1`) seed and walk branches (omitted on non-TS chunks).
+const PASSING_SEED: &str = "\n        UNION
+        SELECT c.id, c.name, COALESCE(e.file, k.file), COALESCE(e.local, k.arg), c.field, NULL, NULL, 0, '', {apart_of_arg}
+          FROM made m
+          CROSS JOIN call c ON c.id = m.call
+          CROSS JOIN symbol s ON s.id = m.symbol
+          CROSS JOIN call k ON k.id = c.value
+          LEFT JOIN import i ON i.file = k.file AND i.local = k.arg
+          LEFT JOIN export e ON e.file = i.def_file AND e.name = i.def_name AND e.from_name IS NULL AND e.local IS NOT NULL
+         WHERE s.passes = 1 AND k.arg IS NOT NULL AND c.target IS NULL";
+
+const PASSING_WALK: &str = "\n        UNION
+        SELECT c.id, c.name, COALESCE(e.file, k.file), COALESCE(e.local, k.arg), c.field, NULL, NULL, w.far & 5, {took}s.id || ';' END, {apart_of_arg}
+          FROM walk w
+          CROSS JOIN symbol s ON s.file = w.file AND s.name = w.member AND s.container = w.name AND s.binding IN ('member', 'shared')
+          CROSS JOIN call k ON k.id = w.call
+          CROSS JOIN call c ON c.value = w.call
+          LEFT JOIN import i ON i.file = k.file AND i.local = k.arg
+          LEFT JOIN export e ON e.file = i.def_file AND e.name = i.def_name AND e.from_name IS NULL AND e.local IS NOT NULL
+         WHERE w.field IS NULL AND w.apart AND s.passes = 1 AND k.arg IS NOT NULL AND c.target IS NULL{onward}";
+
+/// Go cross-file method and type-alias branches (omitted completely on non-Go chunks).
+const CROSS_WALK: &str = "\n        UNION
+        SELECT c.id, c.name, COALESCE(e.file, s.file), COALESCE(e.local, s.returns), c.field, NULL, NULL, 1 | (w.far & 4), {took}s.id || ';' END, {apart_of_returns}
+          FROM walk w
+          CROSS JOIN call c ON c.value = w.call
+          CROSS JOIN symbol s ON s.id IN (SELECT s.id FROM (SELECT 1) {sibling} UNION ALL SELECT s.id FROM (SELECT 1) {aliased})
+          LEFT JOIN import i ON i.file = s.file AND i.local = s.returns
+          LEFT JOIN export e ON e.file = i.def_file AND e.name = i.def_name AND e.from_name IS NULL AND e.local IS NOT NULL
+         WHERE w.field IS NULL AND w.apart AND s.returns IS NOT NULL AND c.target IS NULL{onward}";
+
+const CROSS_SELECT: &str = "\n    UNION ALL
     SELECT c.id, s.id, f.path, c.line, k.container, k.name, c.name, d.path, s.name, s.line, s.end_line, c.lexical, c.file, s.file, w.ofile, w.oname, w.name, w.far | 1, w.trail, c.arity, c.args
       FROM walk w
       {sibling}
@@ -411,19 +422,20 @@ fn through_type(db: &Connection, scope: Scope) -> rusqlite::Result<Vec<Typed>> {
     // ponytail: in an index without package rows, every call scans all exported names (2ms in vscode). If that hurts, read it once per connection.
     // An index holding only those rows (`WHERE name = ''`) would avoid the scan, but with one the first index of outline was 1% longer.
     let packaged: bool = db.prepare_cached("SELECT EXISTS (SELECT 1 FROM export WHERE name = '')")?.query_row([], |row| row.get(0))?;
-    // In an index with no definition returning its first argument's type (passes), the conditions of the two branches that read it start with 0 (`{passing}`). They cost nothing in the steps.
-    // Whether such a definition exists is known only by scanning every definition, so it is checked only in an index with package rows. Steps in other indexes are as before.
-    // Java writes parameter types (`params`), and no other language does. Both answers come from one scan of the definitions.
-    let (passing, java): (bool, bool) = match packaged {
-        true => db.prepare_cached("SELECT COALESCE(max(passes = 1), 0), COALESCE(max(params IS NOT NULL), 0) FROM symbol")?.query_row([], |row| Ok((row.get(0)?, row.get(1)?)))?,
-        false => (true, false),
+    // Check whether the index actually contains `passes = 1` (TypeScript generic pass-through) or `params` (Java overloads) before emitting those branches.
+    // On single-symbol queries (`Scope::Named`), skip whole-table scans when `!packaged`.
+    let named_scope = matches!(scope, Scope::Named(_));
+    let (passing, java): (bool, bool) = match (packaged, named_scope) {
+        (true, _) => db.prepare_cached("SELECT COALESCE(max(passes = 1), 0), COALESCE(max(params IS NOT NULL), 0) FROM symbol")?.query_row([], |row| Ok((row.get(0)?, row.get(1)?)))?,
+        (false, false) => (db.prepare_cached("SELECT EXISTS (SELECT 1 FROM symbol WHERE passes = 1)")?.query_row([], |row| row.get(0))?, false),
+        (false, true) => (true, false),
     };
     // A chunk of files none of which is Java judges as an index without Java. Its calls cannot reach a Java file, so the Java-only parts of the walk below find nothing for them
     // (no gated static method in a file with a package row, `free` is set on Java calls only, and the trail's extra steps are read for Java callers only),
     // and `outward`, `holder_typed` and `imported_typed` keep Java callers only. vscode's two Java fixture files made every chunk judge as Java.
     // Similarly, only Go attaches methods to a type from sibling files (`SIBLING`) or declares package type aliases (`RENAMED`/`BRIDGE`).
     // A chunk with no Go files cannot reach Go types, so those branches and CTE materializations are skipped on pure Java and non-Go chunks.
-    let (java_files, go_files, py_files, many) = match scope {
+    let (java_files, go_files, py_files, ts_files, many) = match scope {
         Scope::Chunk => {
             let paths: Vec<String> = db
                 .prepare_cached("SELECT f.path FROM temp.chunk q CROSS JOIN file f ON f.id = q.file")?
@@ -432,17 +444,18 @@ fn through_type(db: &Connection, scope: Scope) -> rusqlite::Result<Vec<Typed>> {
             let java_files = paths.iter().any(|path| lang::of(path).is_some_and(|lang| matches!(lang.resolver, lang::Resolver::Java)));
             let go_files = paths.iter().any(|path| lang::of(path).is_some_and(|lang| matches!(lang.resolver, lang::Resolver::Go)));
             let py_files = paths.iter().any(|path| lang::of(path).is_some_and(|lang| matches!(lang.resolver, lang::Resolver::Python)));
+            let ts_files = paths.iter().any(|path| lang::of(path).is_some_and(|lang| matches!(lang.resolver, lang::Resolver::Oxc)));
             let many = db.prepare_cached(&format!("SELECT count(*) > {GATHER} FROM {CHUNK}"))?.query_row([], |row| row.get(0))?;
-            (java_files, go_files, py_files, many)
+            (java_files, go_files, py_files, ts_files, many)
         }
-        Scope::Everything => (true, true, true, true),
-        Scope::Named(_) => (true, true, true, false),
+        Scope::Everything => (true, true, true, true, true),
+        Scope::Named(_) => (true, true, true, true, false),
     };
     let java = java && java_files;
+    let passing = passing && ts_files;
     let cross_file = packaged && go_files;
     // Only pay for Python multi-return `@overload` checks, dotted wildcard imports, and uppercase factory functions when present.
     // On single-symbol queries (`Scope::Named`), skip whole-table scans and use inline/NOT MATERIALIZED lookups over the small `need` set instead.
-    let named_scope = matches!(scope, Scope::Named(_));
     let has_multi_ret = py_files
         && !packaged
         && (named_scope
@@ -495,36 +508,78 @@ fn through_type(db: &Connection, scope: Scope) -> rusqlite::Result<Vec<Typed>> {
             " AND (s.params IS NOT NULL OR NOT EXISTS (SELECT 1 FROM symbol o WHERE o.file = s.file AND o.container IS s.container AND o.name = s.name AND o.binding IS s.binding AND o.returns IS NOT NULL AND o.returns <> s.returns AND o.returns <> '@this' AND NOT EXISTS (SELECT 1 FROM symbol d WHERE d.file = o.file AND d.name = o.returns AND d.kind = 'class') AND NOT EXISTS (SELECT 1 FROM import oi CROSS JOIN export oe ON oe.file = oi.def_file AND oe.name = oi.def_name AND oe.from_name IS NULL AND oe.local IS NOT NULL CROSS JOIN symbol d ON d.file = oe.file AND d.name = oe.local AND d.kind = 'class' WHERE oi.file = o.file AND oi.local = o.returns)))",
         )
     };
-    let py_only = if py_files { "" } else { "0 AND " };
-    let dotted_star = if has_dotted_star { "" } else { "0 AND " };
-    let has_factory_cond = if has_factory { "" } else { "0 AND " };
     let factories_cte = match (has_factory, named_scope) {
         (true, false) => "factories(file, name, to_file, to_name) AS MATERIALIZED (SELECT s.file, s.name, COALESCE(e.file, s.file), COALESCE(e.local, s.returns) FROM symbol s LEFT JOIN import i ON i.file = s.file AND i.local = s.returns LEFT JOIN export e ON e.file = i.def_file AND e.name = i.def_name AND e.from_name IS NULL AND e.local IS NOT NULL WHERE s.kind = 'function' AND s.binding = 'module' AND s.returns IS NOT NULL AND s.returns <> '@this' AND (substr(s.name, 1, 1) BETWEEN 'A' AND 'Z' OR substr(s.name, 1, 2) BETWEEN '_A' AND '_Z')), ",
         (true, true) => "factories(file, name, to_file, to_name) AS NOT MATERIALIZED (SELECT s.file, s.name, COALESCE(e.file, s.file), COALESCE(e.local, s.returns) FROM symbol s LEFT JOIN import i ON i.file = s.file AND i.local = s.returns LEFT JOIN export e ON e.file = i.def_file AND e.name = i.def_name AND e.from_name IS NULL AND e.local IS NOT NULL WHERE s.kind = 'function' AND s.binding = 'module' AND s.returns IS NOT NULL AND s.returns <> '@this' AND (substr(s.name, 1, 1) BETWEEN 'A' AND 'Z' OR substr(s.name, 1, 2) BETWEEN '_A' AND '_Z')), ",
-        (false, _) => "factories(file, name, to_file, to_name) AS (SELECT 0, '', 0, '' WHERE 0), ",
+        (false, _) => "",
     };
     let dotted_star_cte = match (has_dotted_star, named_scope) {
         (true, false) => "dotted_star(file, local, def_file) AS MATERIALIZED (SELECT file, local, def_file FROM import WHERE def_name = '*' AND instr(local, '.') > 0), ",
         (true, true) => "dotted_star(file, local, def_file) AS NOT MATERIALIZED (SELECT file, local, def_file FROM import WHERE def_name = '*' AND instr(local, '.') > 0), ",
-        (false, _) => "dotted_star(file, local, def_file) AS (SELECT 0, '', 0 WHERE 0), ",
+        (false, _) => "",
     };
+    let (via_file, via_name, via_apart, factory_join) = if has_factory {
+        (
+            "COALESCE(fa.to_file, e.file, c.file)",
+            "COALESCE(fa.to_name, e.local, c.via)",
+            "CASE WHEN fa.to_file IS NOT NULL THEN {apart_of_factory} ELSE {apart_of_via} END",
+            "\n          LEFT JOIN factories fa ON fa.file = COALESCE(e.file, c.file) AND fa.name = COALESCE(e.local, c.via)",
+        )
+    } else {
+        ("COALESCE(e.file, c.file)", "COALESCE(e.local, c.via)", "{apart_of_via}", "")
+    };
+    let (via_not_super, py_super, py_class) = if py_files {
+        (" AND NOT (c.lexical = 0 AND c.outer IS 'super')", PY_SUPER, PY_CLASS)
+    } else {
+        ("", "", "")
+    };
+    let py_dotted_star = if has_dotted_star { PY_DOTTED_STAR } else { "" };
+    let (passing_seed, passing_walk) = if passing { (PASSING_SEED, PASSING_WALK) } else { ("", "") };
+    let (cross_walk, cross_select) = if cross_file { (CROSS_WALK, CROSS_SELECT) } else { ("", "") };
     let (wide, held) = (WIDE.replace("{nested}", &NESTED.to_string()), TOOK.replace("{name}", "t.name"));
     // APART is evaluated once per step row for that row's type (apart). Evaluating it per branch costs as many times as there are branches for every step row.
     let apart_of = |file: &str, name: &str| APART.replace("w.file", file).replace("w.name", name);
     let super_file = "CASE WHEN sd.id IS NOT NULL THEN c.file ELSE COALESCE(e.file, c.file) END";
     let super_name = "CASE WHEN sd.id IS NOT NULL THEN c.via ELSE COALESCE(e.local, c.via) END";
     let agreed_of_super_via = AGREED.replace("w.file", super_file).replace("w.name", super_name);
-    let sql = THROUGH_TYPE.replace("{bridge}", &format!("{factories_cte}{dotted_star_cte}{siblings}{bridge}")).replace("{held}", &held).replace("{elsewhere}", &elsewhere).replace("{need}", need).replace("{calls}", calls).replace("{first}", FIRST).replace("{onward}", onward).replace("{asked}", asked).replace("{sibling}", &kept).replace("{aliased}", &aliased).replace("{packaged}", if cross_file { "" } else { "0 AND " }).replace("{passing}", if passing { "" } else { "0 AND " }).replace("{agreed}", AGREED).replace("{agreed_of_super_via}", &agreed_of_super_via).replace("{wide}", &wide).replace("{took}", &took).replace("{gated}", &gated).replace("{imported}", &imported).replace("{multi_ret}", multi_ret).replace("{multi_ret_ok}", multi_ret_ok).replace("{py_only}", py_only).replace("{dotted_star}", dotted_star).replace("{has_factory}", has_factory_cond)
+    let sql = THROUGH_TYPE
+        .replace("{via_file}", via_file)
+        .replace("{via_name}", via_name)
+        .replace("{via_apart}", via_apart)
+        .replace("{factory_join}", factory_join)
+        .replace("{via_not_super}", via_not_super)
+        .replace("{py_super}", py_super)
+        .replace("{py_dotted_star}", py_dotted_star)
+        .replace("{py_class}", py_class)
+        .replace("{passing_seed}", passing_seed)
+        .replace("{passing_walk}", passing_walk)
+        .replace("{cross_walk}", cross_walk)
+        .replace("{cross_select}", cross_select)
+        .replace("{bridge}", &format!("{factories_cte}{dotted_star_cte}{siblings}{bridge}"))
+        .replace("{held}", &held)
+        .replace("{elsewhere}", &elsewhere)
+        .replace("{need}", need)
+        .replace("{calls}", calls)
+        .replace("{first}", FIRST)
+        .replace("{onward}", onward)
+        .replace("{asked}", asked)
+        .replace("{sibling}", &kept)
+        .replace("{aliased}", &aliased)
+        .replace("{agreed}", AGREED)
+        .replace("{agreed_of_super_via}", &agreed_of_super_via)
+        .replace("{wide}", &wide)
+        .replace("{took}", &took)
+        .replace("{gated}", &gated)
+        .replace("{imported}", &imported)
+        .replace("{multi_ret}", multi_ret)
+        .replace("{multi_ret_ok}", multi_ret_ok)
         .replace("{apart_of_via}", &apart_of("COALESCE(e.file, c.file)", "COALESCE(e.local, c.via)"))
         .replace("{apart_of_factory}", &apart_of("fa.to_file", "fa.to_name"))
         .replace("{apart_of_super_via}", &apart_of(super_file, super_name))
         .replace("{apart_of_super}", &apart_of("COALESCE(te.file, t.file)", "COALESCE(te.local, t.type)"))
-        .replace("{apart_of_file}", &apart_of("c.file", "''"))
         .replace("{apart_of_returns}", &apart_of("COALESCE(e.file, s.file)", "COALESCE(e.local, s.returns)"))
         .replace("{apart_of_self_class}", &apart_of("s.file", "s.name"))
         .replace("{apart_of_arg}", &apart_of("COALESCE(e.file, k.file)", "COALESCE(e.local, k.arg)"))
-        .replace("{apart_of_module}", &apart_of("e.file", "''"))
-        .replace("{apart_of_whole}", &apart_of("i.def_file", "''"))
         .replace("{apart_of_class}", &apart_of("w.file", FIRST))
         .replace("{apart_of_type}", &apart_of("COALESCE(e.file, t.file)", "COALESCE(e.local, t.type)"));
     // (settled call, class the climb started from, class where the member was found, the step's mark (far), what was taken as shallowest on the way (trail))
@@ -664,24 +719,33 @@ fn through_type(db: &Connection, scope: Scope) -> rusqlite::Result<Vec<Typed>> {
     // - Sibling/aliased Go calls (`far & 1 != 0`) are dropped when > 1 definition is reached (build-tag files).
     // - Go calls (overlapping embedded interfaces) and calls stepping through multi-return-type Python `@overload` (`far & 4 != 0`)
     //   are kept only when all reached definitions belong to one `(def_file, container)`.
-    let mut go_caller: HashMap<i64, bool> = HashMap::new();
-    let mut reached: HashMap<i64, (HashSet<i64>, bool, HashSet<(i64, String)>, bool)> = HashMap::new();
-    for (typed, _, class, far, ..) in &kept {
-        let is_go = *go_caller.entry(typed.5).or_insert_with(|| lang::of(&typed.4.0).is_some_and(|l| matches!(l.resolver, lang::Resolver::Go)));
-        let known = reached.entry(typed.0).or_default();
-        known.0.insert(typed.1);
-        known.1 |= far & 1 != 0;
-        known.2.insert((typed.6, class.clone()));
-        known.3 |= (far & 4 != 0) || is_go;
-    }
-    let mut settled: Vec<Typed> = kept
-        .into_iter()
-        .filter(|(typed, ..)| {
-            let entry = &reached[&typed.0];
-            (!entry.1 || entry.0.len() == 1) && (!entry.3 || entry.2.len() == 1)
-        })
-        .map(|(typed, ..)| typed.clone())
-        .collect();
+    // Skip allocation completely on chunks where neither cross-file Go nor multi-return Python `@overload` can apply.
+    let mut settled: Vec<Typed> = if !cross_file && !go_files && !has_multi_ret {
+        kept.into_iter().map(|(typed, ..)| typed.clone()).collect()
+    } else {
+        let mut go_caller: HashMap<i64, bool> = HashMap::new();
+        let mut reached: HashMap<i64, (HashSet<i64>, bool, HashSet<(i64, &str)>, bool)> = HashMap::new();
+        for (typed, _, class, far, ..) in &kept {
+            let is_go = go_files && *go_caller.entry(typed.5).or_insert_with(|| lang::of(&typed.4.0).is_some_and(|l| matches!(l.resolver, lang::Resolver::Go)));
+            let check_owners = is_go || has_multi_ret;
+            if !cross_file && !check_owners {
+                continue;
+            }
+            let known = reached.entry(typed.0).or_default();
+            if cross_file {
+                known.0.insert(typed.1);
+                known.1 |= far & 1 != 0;
+            }
+            if check_owners {
+                known.2.insert((typed.6, class.as_str()));
+                known.3 |= (far & 4 != 0) || is_go;
+            }
+        }
+        kept.into_iter()
+            .filter(|(typed, ..)| reached.get(&typed.0).is_none_or(|entry| (!entry.1 || entry.0.len() == 1) && (!entry.3 || entry.2.len() == 1)))
+            .map(|(typed, ..)| typed.clone())
+            .collect()
+    };
     let linked: HashSet<i64> = settled.iter().map(|typed| typed.0).collect();
     if java_files {
         settled.extend(outward(db, scope, &linked)?);
