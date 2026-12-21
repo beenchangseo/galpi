@@ -2286,15 +2286,16 @@ impl Work<'_> {
         let paths: HashMap<i64, String> =
             self.tx.prepare("SELECT id, path FROM file")?.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?.collect::<Result<_, _>>()?;
         let mut updated = 0;
-        for (select, update) in [
-            ("SELECT rowid, file, spec, target, other FROM import ORDER BY file", "UPDATE import SET target = ?2, other = ?3 WHERE rowid = ?1"),
+        for (is_import, select, update) in [
+            (true, "SELECT rowid, file, spec, target, other FROM import ORDER BY file", "UPDATE import SET target = ?2, other = ?3 WHERE rowid = ?1"),
             (
+                false,
                 "SELECT rowid, file, from_spec, from_file, from_other FROM export WHERE from_spec IS NOT NULL ORDER BY file",
                 "UPDATE export SET from_file = ?2, from_other = ?3 WHERE rowid = ?1",
             ),
         ] {
             // No writes while reading. Changed rows are collected and written after reading ends.
-            let mut changes: Vec<(i64, Option<i64>, Option<String>)> = Vec::new();
+            let mut changes: Vec<(i64, i64, Option<i64>, Option<String>)> = Vec::new();
             let mut statement = self.tx.prepare(select)?;
             let mut rows = statement.query([])?;
             // The same string in the same file is resolved once. Rows arrive in file order.
@@ -2318,12 +2319,15 @@ impl Work<'_> {
                 }
                 let (target, other) = solved[&spec].columns();
                 if (target, other) != (before.0, before.1.as_deref()) {
-                    changes.push((rowid, target, other.map(str::to_string)));
+                    changes.push((rowid, from, target, other.map(str::to_string)));
                 }
             }
             let mut update = self.tx.prepare(update)?;
-            for (rowid, target, other) in &changes {
+            for (rowid, from, target, other) in &changes {
                 update.execute(params![rowid, target, other])?;
+                if is_import {
+                    self.touched.borrow_mut().insert(*from);
+                }
             }
             updated += changes.len();
         }

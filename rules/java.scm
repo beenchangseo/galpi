@@ -204,6 +204,7 @@
 ; A receiver starting with a single name (x.f(), x.y.f()) that is not bound in this file is a field of an enclosing class (@base.field). `extract.rs` finds that class.
 (field_access object: (_) @hop.of field: (identifier) @hop.key) @hop
 (field_access object: (this) @base.this)
+((field_access object: (identifier) @base.type field: (this)) @base.at (#match? @base.type "^[\\w$.]+$"))
 (method_invocation object: (identifier) @base.name @base.field)
 ; The T of T.super.f() is a type name, not a receiver.
 (method_invocation object: (identifier) @base.field.not (super))
@@ -243,6 +244,8 @@
 (argument_list (object_creation_expression type: (_) @argument.type) @argument.typed)
 (argument_list (cast_expression type: (_) @argument.type) @argument.typed)
 (argument_list (identifier) @argument.name)
+(argument_list [(lambda_expression) (method_reference)] @argument.is._func)
+(argument_list (instanceof_expression) @argument.is.boolean)
 ; Declared types of names, as written (primitives, arrays and type arguments too). A varargs parameter (T... x) is T[] (@declared.rest). Dimensions written after the name (int x[]) are not read.
 ; Fields are @declared.field: found from the enclosing class (`field_of` in extract.rs), not by scope.
 (formal_parameter type: (_) @declared.type name: (identifier) @declared !dimensions)
@@ -253,6 +256,8 @@
 ((resource type: (_) @declared.type name: (identifier) @declared !dimensions) (#not-eq? @declared.type "var"))
 ((local_variable_declaration type: (type_identifier) @_var declarator: (variable_declarator name: (identifier) @declared !dimensions value: (object_creation_expression type: (_) @declared.type)))
   (#eq? @_var "var"))
+(instanceof_expression right: (_) @declared.type name: (identifier) @declared)
+(type_pattern . (_) @declared.type (identifier) @declared)
 (field_declaration type: (_) @declared.type declarator: (variable_declarator name: (identifier) @declared.field !dimensions))
 (constant_declaration type: (_) @declared.type declarator: (variable_declarator name: (identifier) @declared.field !dimensions))
 ; A type variable stands for its first bound (@bound.first of @bound.of), or Object without one (JLS 4.6). Its scope is the declaration that declares it (@generic.scope above).
@@ -272,8 +277,8 @@
 ((method_declaration type: [(type_identifier) @type (scoped_type_identifier) @type (generic_type . [(type_identifier) (scoped_type_identifier)] @type)] !dimensions) @returns
   (#match? @type "^[\\w$.]+$"))
 (method_invocation name: (identifier) @chain.name) @chain.call
-; new T(...) is a T. An anonymous class (new T() { }) is not T and is not read: the argument list must be the last child.
-((object_creation_expression type: [(type_identifier) @base.new (generic_type . (type_identifier) @base.new)] arguments: (argument_list) .) @base.at (#match? @base.at "^new"))
+; new T(...) is a T. An anonymous class (new T() { }) is a T too unless its body declares the called method (`extract.rs` filters overrides).
+((object_creation_expression type: [(type_identifier) @base.new (generic_type . (type_identifier) @base.new)] arguments: (argument_list)) @base.at (#match? @base.at "^new"))
 ; var x = <call> is what that call returns.
 ((local_variable_declaration type: (type_identifier) @_var declarator: (variable_declarator name: (identifier) @valued !dimensions value: (method_invocation) @value))
   (#eq? @_var "var"))

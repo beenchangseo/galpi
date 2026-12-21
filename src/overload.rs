@@ -15,13 +15,17 @@ use std::collections::HashMap;
 
 use rusqlite::{Connection, OptionalExtension, params};
 
-use crate::lang::{JAVA_BOXES, JAVA_FINAL, JAVA_LANG};
+use crate::extract::fits;
+use crate::lang::{JAVA_BOXES, JAVA_FINAL, JAVA_LANG, JAVA_LANG_INTERFACES, JAVA_LANG_SUPER, JAVA_STATICS_EMPTY};
 
 /// A call's argument types and where it is.
 pub(crate) struct Args {
     pub file: i64,
     pub line: usize,
     pub types: String,
+    /// When choosing among methods on a class chain (`inherited`), the type that chain started from.
+    /// Used for protected access checks (JLS 6.6.2): when `origin` is an enclosing type of the call, protected methods on its chain are accessible outside their package.
+    pub origin: Option<(i64, String)>,
 }
 
 const PRIMITIVES: [&str; 8] = ["byte", "short", "char", "int", "long", "float", "double", "boolean"];
@@ -31,10 +35,14 @@ const TYPES: &str = "('class', 'interface', 'enum', 'record', 'annotation')";
 enum Base {
     Primitive(&'static str),
     Null,
+    /// A lambda expression or method reference (`_func`): converts only to a functional interface (JLS 15.27.3, 15.13.2), never to a primitive, array, or class.
+    Functional,
     /// A type in the repository: (file, name).
     Repo(i64, String),
     /// A type outside the repository, by qualified name.
     Outside(String),
+    /// A type outside the repository brought in by an unresolved star import (exact package unknown, simple name known).
+    OutsideUnknown(String),
 }
 
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
@@ -85,6 +93,16 @@ struct Known {
     /// (repository types reached, outside types reached, every ancestor was read)
     above: HashMap<(i64, String), (Vec<(i64, String)>, Vec<String>, bool)>,
     qualified: HashMap<String, Option<Base>>,
+    /// Whether any type in the repository has this simple name.
+    anywhere: HashMap<String, bool>,
+    /// Whether every type named `(file, name)` in the repository is non-interface (class, enum, record, annotation).
+    non_interface: HashMap<(i64, String), bool>,
+    /// Whether `file` has at least one unresolved non-static star import (`import p.*;`).
+    outside_star: HashMap<i64, bool>,
+    /// Ordered call IDs per file (for resolving `@<ordinal>` argument call references without ROWID dependence).
+    file_calls: HashMap<i64, Vec<i64>>,
+    /// Cached resolved return type for `@<ordinal>` argument calls in a file.
+    call_type: HashMap<(i64, usize), Option<Type>>,
 }
 
 thread_local! {
@@ -109,6 +127,23 @@ impl Types<'_> {
     }
 
     fn resolve(&mut self, file: i64, written: &str) -> rusqlite::Result<Option<Type>> {
+        if let Some(rest) = written.strip_prefix('@') {
+            let Ok(ord) = rest.parse::<usize>() else { return Ok(None) };
+            return self.call_return(file, ord);
+        }
+        if let Some(rest) = written.strip_prefix('&') {
+            let Some((holder, field)) = rest.split_once('.') else { return Ok(None) };
+            let Some(Base::Repo(tfile, tname)) = self.simple(file, holder)? else { return Ok(None) };
+            let ftypes: Vec<String> = self
+                .db
+                .prepare_cached("SELECT type FROM typed WHERE file = ?1 AND holder = ?2 AND name = ?3 AND type <> ''")?
+                .query_map(params![tfile, tname, field], |row| row.get(0))?
+                .collect::<Result<_, _>>()?;
+            return match ftypes.as_slice() {
+                [only] => self.read(tfile, only),
+                _ => Ok(None),
+            };
+        }
         let (written, open) = match written.strip_prefix('^') {
             Some(rest) => (rest, true),
             None => (written, false),
@@ -123,6 +158,8 @@ impl Types<'_> {
             Some(Base::Primitive(primitive))
         } else if name == "null" {
             Some(Base::Null)
+        } else if name == "_func" && dims == 0 && args.is_empty() {
+            Some(Base::Functional)
         } else if name.starts_with(|c: char| c.is_ascii_lowercase()) && name.contains('.') {
             self.qualified(name)?
         } else if name.contains('.') || name.is_empty() {
@@ -134,7 +171,8 @@ impl Types<'_> {
         Ok(base.map(|base| Type { base, dims, args: args.to_string(), open }))
     }
 
-    /// A package-qualified name: the repository's type when exactly one file of that package declares it, else outside when the repository has no such package.
+    /// A package-qualified name: the repository's type when exactly one file of that package declares it, else outside when the repository has no such package
+    /// (or when it is a standard `java.lang` type no repository file declares, even if the repository holds stub files in `package java.lang`).
     fn qualified(&mut self, name: &str) -> rusqlite::Result<Option<Base>> {
         if let Some(known) = self.known.qualified.get(name) {
             return Ok(known.clone());
@@ -148,10 +186,241 @@ impl Types<'_> {
         let package_known: bool = self.db.prepare_cached("SELECT EXISTS (SELECT 1 FROM export WHERE name = '' AND local = ?1)")?.query_row([package], |row| row.get(0))?;
         let found = match files[..] {
             [only] => Some(Base::Repo(only, last.to_string())),
-            [] if !package_known => Some(Base::Outside(name.to_string())),
+            [] if !package_known || (package == "java.lang" && JAVA_LANG.contains(&last)) => Some(Base::Outside(name.to_string())),
             _ => None,
         };
         self.known.qualified.insert(name.to_string(), found.clone());
+        Ok(found)
+    }
+
+    /// Whether any type in the repository declares this simple name.
+    fn exists_anywhere(&mut self, name: &str) -> rusqlite::Result<bool> {
+        if let Some(&known) = self.known.anywhere.get(name) {
+            return Ok(known);
+        }
+        let found: bool = self.db.prepare_cached(&format!("SELECT EXISTS (SELECT 1 FROM symbol WHERE name = ?1 AND kind IN {TYPES})"))?.query_row([name], |row| row.get(0))?;
+        self.known.anywhere.insert(name.to_string(), found);
+        Ok(found)
+    }
+
+    /// Whether `(file, name)` is known to be a non-interface type (class, enum, record, or annotation).
+    fn is_non_interface(&mut self, file: i64, name: &str) -> rusqlite::Result<bool> {
+        let key = (file, name.to_string());
+        if let Some(&known) = self.known.non_interface.get(&key) {
+            return Ok(known);
+        }
+        let kinds: Vec<String> = self
+            .db
+            .prepare_cached(&format!("SELECT kind FROM symbol WHERE file = ?1 AND name = ?2 AND kind IN {TYPES}"))?
+            .query_map(params![file, name], |row| row.get(0))?
+            .collect::<Result<_, _>>()?;
+        let non_iface = !kinds.is_empty() && kinds.iter().all(|kind| kind != "interface");
+        self.known.non_interface.insert(key, non_iface);
+        Ok(non_iface)
+    }
+
+    /// Return type of an unlinked Java method call at 0-based ordinal `ord` in `file` (`@<ordinal>` in `call.args`).
+    /// Reads the return type when every repository candidate method that fits the call's arity agrees on one written `returns` type
+    /// (covering `T.m(...)`, statically imported `m(...)`, and instance calls `obj.m(...)` whose receiver has a declared type).
+    /// Marks the returned `Type` with `open = true` since `symbol.returns` erases type arguments, so it never overrides an incompatible generic overload.
+    fn call_return(&mut self, file: i64, ord: usize) -> rusqlite::Result<Option<Type>> {
+        if let Some(known) = self.known.call_type.get(&(file, ord)) {
+            return Ok(known.clone());
+        }
+        // Break any hypothetical cycle before recursing.
+        self.known.call_type.insert((file, ord), None);
+        if !self.known.file_calls.contains_key(&file) {
+            let ids: Vec<i64> = self
+                .db
+                .prepare_cached("SELECT id FROM call WHERE file = ?1 ORDER BY id")?
+                .query_map([file], |row| row.get(0))?
+                .collect::<Result<_, _>>()?;
+            self.known.file_calls.insert(file, ids);
+        }
+        let Some(&call_id) = self.known.file_calls[&file].get(ord) else { return Ok(None) };
+        let Some((name, lexical, free, target, receiver, via, field, arity)) = self
+            .db
+            .prepare_cached("SELECT name, lexical, free, target, receiver, via, field, arity FROM call WHERE id = ?1")?
+            .query_row([call_id], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, bool>(1)?,
+                    row.get::<_, Option<i64>>(2)?,
+                    row.get::<_, Option<i64>>(3)?,
+                    row.get::<_, Option<String>>(4)?,
+                    row.get::<_, Option<String>>(5)?,
+                    row.get::<_, Option<String>>(6)?,
+                    row.get::<_, Option<usize>>(7)?,
+                ))
+            })
+            .optional()?
+        else {
+            return Ok(None);
+        };
+        let mut found: Option<Type> = None;
+        let resolve_ret = |this: &mut Self, sfile: i64, ret: &str, receiver_type: Option<(i64, String)>| -> rusqlite::Result<Option<Type>> {
+            let mut ty = if ret == "@this" {
+                receiver_type.map(|(f, n)| Type { base: Base::Repo(f, n), dims: 0, args: String::new(), open: false })
+            } else {
+                this.read(sfile, ret)?
+            };
+            if let Some(t) = &mut ty {
+                t.open = true;
+            }
+            Ok(ty)
+        };
+        if let Some(sym_id) = target {
+            if let Some((sfile, Some(ret))) = self
+                .db
+                .prepare_cached("SELECT file, returns FROM symbol WHERE id = ?1")?
+                .query_row([sym_id], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, Option<String>>(1)?)))
+                .optional()?
+            {
+                found = resolve_ret(self, sfile, &ret, None)?;
+            }
+        } else if !lexical && field.is_none() {
+            if let Some(recv) = receiver {
+                // Static call through an imported or same-package type name (`T.m(...)`).
+                if let Some(Base::Repo(tfile, tname)) = self.simple(file, &recv)? {
+                    let is_enum: bool = self
+                        .db
+                        .prepare_cached("SELECT EXISTS (SELECT 1 FROM symbol WHERE file = ?1 AND name = ?2 AND kind = 'enum')")?
+                        .query_row(params![tfile, tname], |row| row.get(0))?;
+                    if !is_enum || (name != "values" && name != "valueOf") {
+                        let rows: Vec<(Option<i64>, Option<String>)> = self
+                            .db
+                            .prepare_cached("SELECT arity, returns FROM symbol WHERE file = ?1 AND container = ?2 AND name = ?3 AND kind = 'method' AND binding IN ('static', 'shared')")?
+                            .query_map(params![tfile, tname, name], |row| Ok((row.get(0)?, row.get(1)?)))?
+                            .collect::<Result<_, _>>()?;
+                        let matching: Vec<Option<String>> = rows.into_iter().filter(|(a, _)| fits(*a, arity)).map(|(_, r)| r).collect();
+                        if !matching.is_empty() && matching.iter().all(|r| r.is_some() && *r == matching[0]) {
+                            if let Some(ret) = &matching[0] {
+                                found = resolve_ret(self, tfile, ret, None)?;
+                            }
+                        }
+                    }
+                }
+            } else if let Some(v) = via {
+                // Instance call on a receiver with declared type (`obj.m(...)`). Check `v`'s repo class chain when all ancestors in chain are known.
+                if let Some(Base::Repo(vfile, vname)) = self.simple(file, &v)? {
+                    let (repo, _, whole) = self.ancestry(&(vfile, vname.clone()))?;
+                    if whole || self.only_outside(vfile, &vname)? {
+                        let mut matching: Vec<(i64, Option<String>)> = Vec::new();
+                        for &(af, ref an) in &repo {
+                            let rows: Vec<(Option<i64>, Option<String>)> = self
+                                .db
+                                .prepare_cached("SELECT arity, returns FROM symbol WHERE file = ?1 AND container = ?2 AND name = ?3 AND kind = 'method' AND binding IN ('member', 'shared', 'static')")?
+                                .query_map(params![af, an, name], |row| Ok((row.get(0)?, row.get(1)?)))?
+                                .collect::<Result<_, _>>()?;
+                            for (a, r) in rows {
+                                if fits(a, arity) {
+                                    matching.push((af, r));
+                                }
+                            }
+                        }
+                        if !matching.is_empty() && matching.iter().all(|(_, r)| r.is_some()) {
+                            let mut resolved_all: Vec<Option<Type>> = Vec::new();
+                            for (af, r) in matching {
+                                resolved_all.push(resolve_ret(self, af, r.as_deref().unwrap_or(""), Some((vfile, vname.clone())))?);
+                            }
+                            if let Some(Some(first)) = resolved_all.first() {
+                                if resolved_all.iter().all(|t| t.as_ref() == Some(first)) {
+                                    found = Some(first.clone());
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        } else if lexical && (free == Some(1) || via.is_some()) {
+            // Statically imported bare call (`selectPackage(...)`, `uniqueId(...)`, `of(...)`).
+            // When `free != 1`, verify that neither this file nor any ancestor of `via` declares a method of that name (and every ancestor of `via` is in the repository).
+            let mut may_static = free == Some(1);
+            if !may_static {
+                if let Some(ref v) = via {
+                    let has_local_method: bool = self
+                        .db
+                        .prepare_cached("SELECT EXISTS (SELECT 1 FROM symbol WHERE file = ?1 AND name = ?2 AND kind = 'method')")?
+                        .query_row(params![file, name], |row| row.get(0))?;
+                    let top_level: bool = self
+                        .db
+                        .prepare_cached(&format!("SELECT EXISTS (SELECT 1 FROM symbol WHERE file = ?1 AND name = ?2 AND container IS NULL AND kind IN {TYPES})"))?
+                        .query_row(params![file, v], |row| row.get(0))?;
+                    if !has_local_method && top_level {
+                        let (repo, _, whole) = self.ancestry(&(file, v.clone()))?;
+                        if whole {
+                            let mut inherited_hit = false;
+                            for &(af, ref an) in &repo {
+                                let has: bool = self
+                                    .db
+                                    .prepare_cached("SELECT EXISTS (SELECT 1 FROM symbol WHERE file = ?1 AND container = ?2 AND name = ?3 AND kind = 'method')")?
+                                    .query_row(params![af, an, name], |row| row.get(0))?;
+                                if has {
+                                    inherited_hit = true;
+                                    break;
+                                }
+                            }
+                            may_static = !inherited_hit;
+                        }
+                    }
+                }
+            }
+            if may_static {
+                let mut suppliers: Vec<(String, String, Option<i64>)> = self
+                    .db
+                    .prepare_cached("SELECT spec, name, target FROM import WHERE file = ?1 AND spec LIKE 'static %' AND (name = ?2 OR name = '*')")?
+                    .query_map(params![file, name], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
+                    .collect::<Result<_, _>>()?;
+                if suppliers.iter().any(|(_, n, _)| n == &name) {
+                    suppliers.retain(|(_, n, _)| n == &name);
+                }
+                let mut ok = !suppliers.is_empty();
+                let mut matching: Vec<(i64, Option<String>)> = Vec::new();
+                for (spec, _, tgt) in suppliers {
+                    let holder = spec.rsplit('.').nth(1).map(str::to_string);
+                    let (Some(tgt), Some(holder)) = (tgt, holder) else {
+                        ok = false;
+                        break;
+                    };
+                    let is_enum: bool = self
+                        .db
+                        .prepare_cached("SELECT EXISTS (SELECT 1 FROM symbol WHERE file = ?1 AND name = ?2 AND kind = 'enum')")?
+                        .query_row(params![tgt, holder], |row| row.get(0))?;
+                    let supers: Vec<String> = self
+                        .db
+                        .prepare_cached("SELECT type FROM typed WHERE file = ?1 AND holder = ?2 AND name = '' AND rank = 4294967293")?
+                        .query_map(params![tgt, holder], |row| row.get(0))?
+                        .collect::<Result<_, _>>()?;
+                    let safe_super = supers.is_empty() || matches!(supers.as_slice(), [s] if JAVA_STATICS_EMPTY.contains(&s.strip_prefix("java.lang.").unwrap_or(s.as_str())));
+                    if is_enum || !safe_super {
+                        ok = false;
+                        break;
+                    }
+                    let rows: Vec<(Option<i64>, Option<String>)> = self
+                        .db
+                        .prepare_cached("SELECT arity, returns FROM symbol WHERE file = ?1 AND container = ?2 AND name = ?3 AND kind = 'method' AND binding IN ('static', 'shared')")?
+                        .query_map(params![tgt, holder, name], |row| Ok((row.get(0)?, row.get(1)?)))?
+                        .collect::<Result<_, _>>()?;
+                    for (a, r) in rows {
+                        if fits(a, arity) {
+                            matching.push((tgt, r));
+                        }
+                    }
+                }
+                if ok && !matching.is_empty() && matching.iter().all(|(_, r)| r.is_some()) {
+                    let mut resolved_all: Vec<Option<Type>> = Vec::new();
+                    for (af, r) in matching {
+                        resolved_all.push(resolve_ret(self, af, r.as_deref().unwrap_or(""), None)?);
+                    }
+                    if let Some(Some(first)) = resolved_all.first() {
+                        if resolved_all.iter().all(|t| t.as_ref() == Some(first)) {
+                            found = Some(first.clone());
+                        }
+                    }
+                }
+            }
+        }
+        self.known.call_type.insert((file, ord), found.clone());
         Ok(found)
     }
 
@@ -177,7 +446,45 @@ impl Types<'_> {
             // A single-type import no repository file answers: outside, unless the repository has that package (then it is a type it could not pick).
             Some((spec, None, _)) if !spec.is_empty() => self.qualified(spec)?.filter(|base| matches!(base, Base::Outside(_))),
             Some((_, Some(_), None)) => None,
-            _ => JAVA_LANG.contains(&name).then(|| Base::Outside(format!("java.lang.{name}"))),
+            _ if JAVA_LANG.contains(&name) => Some(Base::Outside(format!("java.lang.{name}"))),
+            _ => {
+                // If this file has an unresolved outside star import (`import p.*;`) and no repo star-imported package or imported type's nested type supplies `name`,
+                // then `name` is an outside type (exact package unknown, simple name `name`). Depends only on this file and its imports, keeping incremental sync invariant.
+                let has_outside_star = match self.known.outside_star.get(&file) {
+                    Some(&v) => v,
+                    None => {
+                        let v: bool = self
+                            .db
+                            .prepare_cached("SELECT EXISTS (SELECT 1 FROM import WHERE file = ?1 AND name = '*' AND spec NOT LIKE 'static %' AND target IS NULL AND other IS NULL)")?
+                            .query_row([file], |row| row.get(0))?;
+                        self.known.outside_star.insert(file, v);
+                        v
+                    }
+                };
+                if !has_outside_star {
+                    None
+                } else {
+                    let from_repo_star: bool = self
+                        .db
+                        .prepare_cached(
+                            "SELECT EXISTS (SELECT 1 FROM import s
+                              CROSS JOIN export p ON p.name = '' AND p.local = s.other
+                              CROSS JOIN export e ON e.file = p.file AND e.name = ?2 AND e.from_name IS NULL
+                             WHERE s.file = ?1 AND s.name = '*' AND s.other IS NOT NULL)",
+                        )?
+                        .query_row(params![file, name], |row| row.get(0))?;
+                    let nested_reachable: bool = from_repo_star
+                        || self
+                            .db
+                            .prepare_cached(
+                                "SELECT EXISTS (SELECT 1 FROM export e
+                                 WHERE e.from_name IS NULL AND instr(e.name, '.') > 0 AND e.local = ?2
+                                   AND (e.file = ?1 OR EXISTS (SELECT 1 FROM import u WHERE u.file = ?1 AND u.def_file = e.file)))",
+                            )?
+                            .query_row(params![file, name], |row| row.get(0))?;
+                    (!nested_reachable).then(|| Base::OutsideUnknown(name.to_string()))
+                }
+            }
         })
     }
 
@@ -221,7 +528,7 @@ impl Types<'_> {
 
     /// Whether reference type `from` is a subtype of reference type `to` (both without type arguments).
     fn subtype(&mut self, from: &Type, to: &Type) -> rusqlite::Result<Option<bool>> {
-        if from.base == Base::Null || (from.base == to.base && from.dims == to.dims) {
+        if from.base == Base::Null || (from.base == to.base && from.dims == to.dims && !matches!(from.base, Base::OutsideUnknown(_))) {
             return Ok(Some(true));
         }
         let object = |of: &Type| of.dims == 0 && of.base == Base::Outside("java.lang.Object".to_string());
@@ -243,20 +550,49 @@ impl Types<'_> {
             return self.subtype(&inner, &outer);
         }
         let final_supers = |name: &str| JAVA_FINAL.iter().find(|(of, _)| *of == name).map(|(_, supers)| *supers);
+        fn short_of(qualified: &str) -> &str {
+            qualified.rsplit('.').next().unwrap_or(qualified)
+        }
+        let lang_sub = |of: &str, target: &str| {
+            let mut stack = vec![of];
+            let mut visited = Vec::new();
+            while let Some(cur) = stack.pop() {
+                if cur == target {
+                    return true;
+                }
+                if visited.contains(&cur) {
+                    continue;
+                }
+                visited.push(cur);
+                if let Some((_, supers)) = JAVA_LANG_SUPER.iter().find(|(k, _)| *k == cur) {
+                    stack.extend_from_slice(supers);
+                }
+            }
+            false
+        };
         match (&from.base, &to.base) {
             (Base::Outside(of), Base::Outside(target)) => Ok(match (final_supers(of), final_supers(target)) {
                 (Some(supers), _) => Some(supers.contains(&target.as_str())),
                 // A final class has no subtype but itself.
                 (None, Some(_)) => Some(false),
+                _ if lang_sub(of, target) => Some(true),
                 // Only Object is a supertype of every interface (JLS 4.10.2); other unrelated outside types are unknown.
                 _ => None,
             }),
-            (Base::Outside(_), Base::Repo(..)) => Ok(Some(false)),
+            (Base::Outside(of), Base::OutsideUnknown(u)) => Ok(match final_supers(of) {
+                Some(supers) if short_of(of) != u && !supers.iter().any(|s| short_of(s) == u) => Some(false),
+                _ => None,
+            }),
+            (Base::OutsideUnknown(u), Base::Outside(target)) => Ok(match final_supers(target) {
+                Some(_) if short_of(target) != u => Some(false),
+                _ => None,
+            }),
+            (Base::Outside(_) | Base::OutsideUnknown(_), Base::Repo(..)) => Ok(Some(false)),
             (Base::Repo(file, name), target) => {
                 let (repo, outside, whole) = self.ancestry(&(*file, name.clone()))?;
                 Ok(match target {
                     Base::Repo(at, named) if repo.contains(&(*at, named.clone())) => Some(true),
-                    Base::Outside(named) if outside.contains(named) => Some(true),
+                    Base::Outside(named) if outside.iter().any(|up| up == named || lang_sub(up, named)) => Some(true),
                     Base::Outside(named) if final_supers(named).is_some() => Some(false),
                     // Unread ancestors outside the repository cannot reach a repository type; ones that may be in the repository can.
                     Base::Repo(..) if whole || self.only_outside(*file, name)? => Some(false),
@@ -268,14 +604,19 @@ impl Types<'_> {
         }
     }
 
-    /// Whether every ancestor a repository type reaches that is not a repository type is a known outside type.
+    /// Whether every ancestor a repository type reaches that is not a repository type is outside the repository
+    /// (either resolved as `Base::Outside`, or an unread name not declared by any type in the repository).
     fn only_outside(&mut self, file: i64, name: &str) -> rusqlite::Result<bool> {
         let (repo, ..) = self.ancestry(&(file, name.to_string()))?;
         for at in repo {
             let written: Vec<String> = self.db.prepare_cached("SELECT type FROM typed WHERE file = ?1 AND holder = ?2 AND name = ''")?.query_map(params![at.0, at.1], |row| row.get(0))?.collect::<Result<_, _>>()?;
             for written in written {
                 if self.read(at.0, &written)?.is_none() {
-                    return Ok(false);
+                    let core = written.split('<').next().unwrap_or(&written).trim_end_matches("[]");
+                    let last = core.rsplit('.').next().unwrap_or(core);
+                    if last.is_empty() || self.exists_anywhere(last)? {
+                        return Ok(false);
+                    }
                 }
             }
         }
@@ -284,6 +625,24 @@ impl Types<'_> {
 
     /// Whether an argument of type `from` can be passed to a parameter of type `to` in phase 1 (strict) or 2 (loose) (JLS 5.3).
     fn converts(&mut self, from: &Type, to: &Type, loose: bool) -> rusqlite::Result<Option<bool>> {
+        if from.base == Base::Functional {
+            if to.open {
+                return Ok(None);
+            }
+            if to.dims > 0 {
+                return Ok(Some(false));
+            }
+            return Ok(match &to.base {
+                Base::Primitive(_) => Some(false),
+                Base::Outside(name) => {
+                    let is_class = JAVA_FINAL.iter().any(|(k, _)| k == name)
+                        || name.strip_prefix("java.lang.").is_some_and(|short| JAVA_LANG.contains(&short) && !JAVA_LANG_INTERFACES.contains(&short));
+                    if is_class { Some(false) } else { None }
+                }
+                Base::Repo(file, name) => if self.is_non_interface(*file, name)? { Some(false) } else { None },
+                _ => None,
+            });
+        }
         let boxed = |primitive: &str| JAVA_BOXES.iter().find(|(p, _)| *p == primitive).map(|(_, boxed)| Type { base: Base::Outside(boxed.to_string()), dims: 0, args: String::new(), open: false });
         let known = match (&from.base, from.dims, &to.base, to.dims) {
             (Base::Primitive(of), 0, Base::Primitive(target), 0) => Some(widens(of, target)),
@@ -301,8 +660,9 @@ impl Types<'_> {
             _ => self.subtype(from, to)?,
         };
         // Generics are invariant: a parameter with type arguments takes an argument of other type arguments only if it is raw (unchecked conversion).
+        // When `from.open` is set (erased return type from `symbol.returns`), a parameterized parameter cannot be confirmed true (only non-matching candidates can be ruled out).
         Ok(match known {
-            Some(true) if to.open || !to.args.is_empty() && !from.args.is_empty() && (from.args != to.args || from.base != to.base) => None,
+            Some(true) if to.open || (from.open && !to.args.is_empty()) || (!to.args.is_empty() && !from.args.is_empty() && (from.args != to.args || from.base != to.base)) => None,
             known => known,
         })
     }
@@ -370,8 +730,18 @@ fn choose_in(types: &mut Types, call: &Args, ids: &[i64], made: &[Option<&str>])
                 }
             }
             Some('~') if !same_package => continue,
-            // Protected outside the package: seen from subclasses only; not read.
-            Some('#') if !same_package => return Ok(None),
+            // Protected outside the package: accessible when the receiver's type (`origin`) is an enclosing subclass of this call (JLS 6.6.2).
+            Some('#') if !same_package => {
+                let in_subclass = match &call.origin {
+                    Some((ofile, oname)) if *ofile == call.file => db
+                        .prepare_cached(&format!("SELECT EXISTS (SELECT 1 FROM symbol WHERE file = ?1 AND name = ?2 AND kind IN {TYPES} AND line <= ?3 AND end_line >= ?3)"))?
+                        .query_row(params![call.file, oname, call.line], |row| row.get(0))?,
+                    _ => false,
+                };
+                if !in_subclass {
+                    return Ok(None);
+                }
+            }
             _ => {}
         }
         let types: Vec<String> = if list.is_empty() { Vec::new() } else { list.split(';').map(str::to_string).collect() };
