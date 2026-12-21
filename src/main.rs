@@ -278,14 +278,15 @@ fn print_status(root: Option<&std::path::Path>, db: Option<&std::path::Path>, as
 /// Rows with an empty path in files that have a package row (Go) are not printed. They are not imports written in source; they tell the engine to look up bare-name calls and calls through a package name in a package.
 fn print_edges(index: &Index) -> Result<(), Error> {
     let db = index.db();
-    let mut edges = db.prepare(
+    let rust_like = galpi::lang::sql_like("f.path", galpi::lang::Resolver::Rust);
+    let mut edges = db.prepare(&format!(
         "SELECT i.spec, COALESCE(t.path, i.other) FROM import i LEFT JOIN file t ON t.id = i.target
-          WHERE i.file = ?1 AND NOT (i.spec = '' AND EXISTS (SELECT 1 FROM export e WHERE e.file = ?1 AND e.name = ''))
+          WHERE i.file = ?1 AND NOT (i.spec = '' AND (EXISTS (SELECT 1 FROM export e WHERE e.file = ?1 AND e.name = '') OR EXISTS (SELECT 1 FROM file f WHERE f.id = ?1 AND {rust_like})))
          UNION
          SELECT e.from_spec, COALESCE(t.path, e.from_other) FROM export e LEFT JOIN file t ON t.id = e.from_file
           WHERE e.file = ?1 AND e.from_spec IS NOT NULL
-         ORDER BY 1",
-    )?;
+         ORDER BY 1"
+    ))?;
     let files: Vec<(i64, String, bool)> =
         db.prepare("SELECT id, path, unreadable FROM file ORDER BY path")?.query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?.collect::<Result<_, _>>()?;
     for (id, path, unreadable) in files {

@@ -3537,8 +3537,135 @@ const JAVA_ROWS: [&str; 31] = [
     "symbol class static", "symbol constructor static", "symbol enum module", "symbol interface module", "symbol method -", "symbol method member", "symbol method static", "symbol record module",
 ];
 
+/// Makes one Rust file's content at random. It imports other modules via `crate::` and `super::`, re-exports with `pub use`,
+/// defines structs, traits, impls, cross-file impls, and calls bare, scoped, and typed receiver methods.
+fn content_rust(dice: &mut Dice) -> String {
+    if dice.roll(20) == 0 {
+        return "pub fn broken( {\n".to_string();
+    }
+    let mut lines = Vec::new();
+    let mut callable = Vec::new();
+    let mut spaces = vec!["obj".to_string()];
+    let module = |dice: &mut Dice| match dice.roll(2) {
+        0 => format!("super::m{}", dice.roll(6)),
+        _ => format!("crate::{}::m{}", dice.pick(&FOLDERS), dice.roll(6)),
+    };
+    for n in 0..dice.roll(4) {
+        let (name, from) = (*dice.pick(&NAMES), module(dice));
+        match dice.roll(5) {
+            0 => lines.push(format!("pub use {from}::{name};")),
+            1 => lines.push(format!("pub use {from}::*;")),
+            2 => lines.push(format!("pub use {from}::{name} as {};", dice.pick(&NAMES))),
+            3 => {
+                lines.push(format!("use {from} as ns{n};"));
+                spaces.push(format!("ns{n}"));
+            }
+            _ => {
+                lines.push(format!("use {from}::{name} as in{n};"));
+                callable.push(format!("in{n}"));
+            }
+        }
+    }
+    let mut defined: Vec<&str> = NAMES.iter().copied().filter(|_| dice.roll(2) == 0).collect();
+    defined.dedup();
+    callable.extend(defined.iter().map(|name| name.to_string()));
+    for name in &defined {
+        if dice.roll(3) == 0 {
+            let (method, other, kind) = (dice.pick(&NAMES), dice.pick(&NAMES), dice.pick(&callable).clone());
+            lines.push(format!("pub struct {name} {{ pub p: {kind} }}"));
+            lines.push(format!("impl {name} {{ pub fn {method}(&self) -> {kind} {{ self.p }} pub fn {other}(&self) {{ self.p.{method}(); }} }}"));
+            continue;
+        }
+        let mut body = String::new();
+        for _ in 0..dice.roll(3) {
+            match (callable.is_empty(), dice.roll(3)) {
+                (false, 0 | 1) => body += &format!(" {}();", dice.pick(&callable)),
+                _ => {
+                    let sp = dice.pick(&spaces);
+                    if sp == "obj" {
+                        body += &format!(" {sp}.{}();", dice.pick(&NAMES));
+                    } else {
+                        body += &format!(" {sp}::{}();", dice.pick(&NAMES));
+                    }
+                }
+            }
+        }
+        lines.push(format!("{}fn {name}() {{{body} }}", if dice.roll(3) > 0 { "pub " } else { "" }));
+    }
+    lines.push(format!("use {}::{{C as C9, maker as mk9}};", module(dice)));
+    let kinds = ["C", "C9", "C9", callable.first().map_or("alpha", String::as_str)];
+    let name = |dice: &mut Dice| *dice.pick(&NAMES);
+    if dice.roll(4) > 0 {
+        let mut members = String::new();
+        for member in NAMES {
+            if dice.roll(3) > 0 {
+                let recv = ["&self", "&self", ""][dice.roll(3)];
+                members += &format!(" pub fn {member}({recv}) -> {} {{ todo!() }}", dice.pick(&kinds));
+            }
+        }
+        lines.push(format!("pub struct C {{ pub p: {} }}", dice.pick(&kinds)));
+        lines.push(format!("impl C {{{members} }}"));
+        if dice.roll(2) == 0 {
+            lines.push(format!("impl C9 {{ pub fn {} (&self) -> {} {{ todo!() }} }}", name(dice), dice.pick(&kinds)));
+        }
+    }
+    if dice.roll(4) > 0 {
+        let kind = dice.pick(&kinds);
+        lines.push(format!("pub fn maker() -> {kind} {{ todo!() }}"));
+    }
+    lines.push(format!("pub trait Base {{ fn {} (&self) -> {} {{ todo!() }} }}", name(dice), dice.pick(&kinds)));
+    lines.push(format!(
+        "pub struct K {{ pub x: C9 }}\nimpl Base for K {{}}\nimpl K {{ pub fn go(&self, a: C9) {{ self.x.{}(); a.{}(); self.{}(); C9::{}(); }} }}",
+        name(dice), name(dice), name(dice), name(dice)
+    ));
+    lines.push(format!(
+        "pub fn chain() {{ mk9().{}(); let v = mk9(); v.{}(); maker().{}(); mk9().{}().{}(); }}",
+        name(dice), name(dice), name(dice), name(dice), name(dice)
+    ));
+    lines.join("\n") + "\n"
+}
+
+/// Edits only bodies in Rust: shifts lines and adds calls inside `chain()` without changing exports, types, or signatures.
+fn tinker_rust(dice: &mut Dice, text: &str) -> String {
+    let head = if dice.roll(2) == 0 { "// moved\n" } else { "" };
+    if let Some((before, after)) = text.rsplit_once("pub fn chain() {") {
+        let added = format!(" mk9().{}(); maker().{}();", dice.pick(&NAMES), dice.pick(&NAMES));
+        return format!("{head}{before}pub fn chain() {{{added}{after}");
+    }
+    format!("{head}{text}")
+}
+
+/// Adds or modifies a Cargo.toml in the repo root or a subfolder so config refreshes are exercised.
+fn config_rust(dice: &mut Dice, repo: &Path) -> PathBuf {
+    let path = repo.join(["", "a", "b", "c"][dice.roll(4)]).join("Cargo.toml");
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    if path == repo.join("Cargo.toml") {
+        let name = ["demo", "demo_alt", "demo"][dice.roll(3)];
+        fs::write(&path, format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[lib]\npath = \"lib.rs\"\n")).unwrap();
+    } else {
+        match dice.roll(2) {
+            0 => drop(fs::remove_file(&path)),
+            _ => fs::write(&path, "[package]\nname = \"sub\"\nversion = \"0.1.0\"\n").unwrap(),
+        }
+    }
+    path
+}
+
+const RUST_PLANTED: &[(&str, &str)] = &[
+    ("Cargo.toml", "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[lib]\npath = \"lib.rs\"\n"),
+    ("lib.rs", "pub mod a;\npub mod b;\npub mod c;\n"),
+    ("a.rs", "pub mod m0;\npub mod m1;\npub mod m2;\npub mod m3;\npub mod m4;\npub mod m5;\n"),
+    ("b.rs", "pub mod m0;\npub mod m1;\npub mod m2;\npub mod m3;\npub mod m4;\npub mod m5;\n"),
+    ("c.rs", "pub mod m0;\npub mod m1;\npub mod m2;\npub mod m3;\npub mod m4;\npub mod m5;\n"),
+];
+
+fn rust(name: &'static str) -> Flavor {
+    let define = |name: &str| format!("pub fn {name}() {{}}\n");
+    Flavor { name, ext: "rs", content: content_rust, tinker: tinker_rust, config: config_rust, other: |_| "README.txt".to_string(), returns: "-> ", define, head: "", stems: STEMS, planted: RUST_PLANTED, by_package: false, retyped: RETYPED }
+}
+
 /// One per language the engine reads (`galpi::lang::LANGS`).
-const FLAVORS: [fn(&'static str) -> Flavor; 4] = [typescript, python, go, java];
+const FLAVORS: [fn(&'static str) -> Flavor; 5] = [typescript, python, go, java, rust];
 
 #[test]
 fn every_language_the_engine_reads_has_material_for_the_random_edit_test() {
@@ -3566,6 +3693,11 @@ fn random_go_edits_leave_a_graph_equal_to_the_reindexed_graph() {
 #[test]
 fn random_java_edits_leave_a_graph_equal_to_the_reindexed_graph() {
     random_edits(java("random-java"));
+}
+
+#[test]
+fn random_rust_edits_leave_a_graph_equal_to_the_reindexed_graph() {
+    random_edits(rust("random-rust"));
 }
 
 /// Checks what the Go index upholds. Returns the kinds of rows in that index.
@@ -4679,6 +4811,11 @@ fn a_go_worktree_starting_from_another_worktrees_index_equals_the_graph_indexed_
 #[test]
 fn a_java_worktree_starting_from_another_worktrees_index_equals_the_graph_indexed_from_scratch() {
     seeded_like_fresh(java("seeded-java"));
+}
+
+#[test]
+fn a_rust_worktree_starting_from_another_worktrees_index_equals_the_graph_indexed_from_scratch() {
+    seeded_like_fresh(rust("seeded-rust"));
 }
 
 /// The comparison test for copied indexes. Edits two worktrees (A, B) of one repository, switches B's branch, and copies B's index again from A's.
@@ -6301,4 +6438,90 @@ fn go_multi_embedded_interface_same_name_method_is_not_linked_to_both() {
     fs::write(&b, "package p\n\ntype B interface {\n\tDo()\n}\n").unwrap();
     bench.check(&mut index, &[b], "restore overlapping Do on B");
     assert_eq!(links(&index), vec![(22, "p/a.go".into()), (23, "p/use.go".into())]);
+}
+
+/// Rust workspace, module tree (`mod`, `#[path]`, inline `mod`), `pub use` re-exports, cross-file `impl Type`
+/// and `impl Trait for Type`, inherent-vs-trait shadowing, `Option`/`Result` wrapper chaining, macro-argument calls,
+/// and incremental refresh parity across Cargo.toml, `#[path]`, re-export, cross-file impl, and body-only edits.
+#[test]
+fn rust_cargo_modules_reexports_cross_file_impls_and_macros_refresh() {
+    let mut bench = Bench::new("rust-refresh");
+    bench.write("Cargo.toml", "[workspace]\nmembers = [\"crates/shape\", \"crates/app\"]\n");
+    bench.write("crates/shape/Cargo.toml", "[package]\nname = \"shape\"\nversion = \"0.1.0\"\nedition = \"2021\"\n");
+    let shape_lib = bench.write(
+        "crates/shape/src/lib.rs",
+        "pub mod geom;\nmod ext_impl;\n#[path = \"extra_a.rs\"]\npub mod extra;\npub use geom::{Circle, Shape};\npub use extra::helper;\n",
+    );
+    bench.write(
+        "crates/shape/src/geom.rs",
+        "pub trait Shape {\n    fn area(&self) -> f64;\n    fn label(&self) -> f64 { 0.0 }\n}\npub struct Circle { pub r: f64 }\nimpl Circle {\n    pub fn unit() -> Self { Circle { r: 1.0 } }\n    pub fn area(&self) -> f64 { self.r * self.r }\n}\nimpl Shape for Circle {\n    fn area(&self) -> f64 { 99.0 }\n}\n",
+    );
+    let ext_impl = bench.write(
+        "crates/shape/src/ext_impl.rs",
+        "use crate::geom::{Circle, Shape};\nimpl Circle {\n    pub fn radius(&self) -> f64 { self.r }\n}\n",
+    );
+    bench.write("crates/shape/src/extra_a.rs", "pub fn helper() -> f64 { 1.0 }\n");
+    bench.write("crates/shape/src/extra_b.rs", "pub fn helper() -> f64 { 2.0 }\n");
+    let app_toml = bench.write(
+        "crates/app/Cargo.toml",
+        "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[dependencies]\nshape = { path = \"../shape\" }\n",
+    );
+    let app_main = bench.write(
+        "crates/app/src/main.rs",
+        "use shape::{Circle, helper};\nfn run(opt: Option<Circle>, items: &[Circle]) -> f64 {\n    let c = opt.unwrap();\n    let a = c.area();\n    let r = c.radius();\n    let l = c.label();\n    let m: Vec<f64> = items.iter().map(|x| x.radius()).collect();\n    let _ = vec![Circle::unit()];\n    a + r + l + helper() + m.len() as f64\n}\n",
+    );
+
+    let mut index = bench.open();
+    settle(&mut index);
+    assert_eq!(index.dump().unwrap(), bench.rebuilt());
+
+    let confirmed_in_main = |index: &Index| -> Vec<(usize, String, String)> {
+        let mut out: Vec<(usize, String, String)> = confirmed(index.db())
+            .unwrap()
+            .into_iter()
+            .filter(|(f, ..)| f == "crates/app/src/main.rs")
+            .map(|(_, line, name, _, to, ..)| (line, name, to))
+            .collect();
+        out.sort();
+        out
+    };
+    let initial = confirmed_in_main(&index);
+    assert!(initial.contains(&(4, "area".into(), "crates/shape/src/geom.rs".into())), "inherent area shadows trait impl: {initial:?}");
+    assert!(initial.contains(&(5, "radius".into(), "crates/shape/src/ext_impl.rs".into())), "cross-file impl Circle::radius: {initial:?}");
+    assert!(initial.contains(&(6, "label".into(), "crates/shape/src/geom.rs".into())), "default trait method Shape::label: {initial:?}");
+    assert!(initial.contains(&(7, "radius".into(), "crates/shape/src/ext_impl.rs".into())), "slice.iter().map closure elem propagation: {initial:?}");
+    assert!(initial.contains(&(8, "unit".into(), "crates/shape/src/geom.rs".into())), "macro-argument call vec![Circle::unit()]: {initial:?}");
+    assert!(initial.contains(&(9, "helper".into(), "crates/shape/src/extra_a.rs".into())), "#[path = extra_a.rs] + pub use re-export: {initial:?}");
+
+    // 1. Body-only edit settles inline with zero stale widening.
+    let body_edit = fs::read_to_string(&app_main).unwrap().replace("let a = c.area();", "// body edit\n    let a = c.area();");
+    fs::write(&app_main, body_edit).unwrap();
+    bench.check(&mut index, &[app_main.clone()], "rust body-only edit");
+    assert_eq!(bench.marked, [], "small rust body-only edit settles inline");
+
+    // 2. Removing cross-file `impl Circle::radius` re-judges `crates/app/src/main.rs` via widening.
+    fs::write(&ext_impl, "use crate::geom::Circle;\nimpl Circle {\n    pub fn diameter(&self) -> f64 { self.r * 2.0 }\n}\n").unwrap();
+    bench.check(&mut index, &[ext_impl.clone()], "remove cross-file impl method");
+    assert!(!confirmed_in_main(&index).iter().any(|(_, n, _)| n == "radius"));
+
+    // 3. Restoring cross-file `impl Circle::radius` restores confirmed links.
+    fs::write(&ext_impl, "use crate::geom::Circle;\nimpl Circle {\n    pub fn radius(&self) -> f64 { self.r }\n}\n").unwrap();
+    bench.check(&mut index, &[ext_impl], "restore cross-file impl method");
+    assert!(confirmed_in_main(&index).iter().any(|(_, n, to)| n == "radius" && to == "crates/shape/src/ext_impl.rs"));
+
+    // 4. Switching `#[path = "extra_b.rs"]` moves `helper` from extra_a.rs to extra_b.rs.
+    let switched = fs::read_to_string(&shape_lib).unwrap().replace("extra_a.rs", "extra_b.rs");
+    fs::write(&shape_lib, switched).unwrap();
+    bench.check(&mut index, &[shape_lib], "switch #[path] module target");
+    assert!(confirmed_in_main(&index).iter().any(|(_, n, to)| n == "helper" && to == "crates/shape/src/extra_b.rs"));
+
+    // 5. Removing dependency from Cargo.toml breaks cross-crate links cleanly and matches fresh index.
+    fs::write(&app_toml, "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n").unwrap();
+    bench.check(&mut index, &[app_toml.clone()], "remove Cargo.toml path dependency");
+    assert!(confirmed_in_main(&index).is_empty(), "without dependency in Cargo.toml, cross-crate links must drop");
+
+    // 6. Restoring dependency in Cargo.toml restores all links cleanly.
+    fs::write(&app_toml, "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[dependencies]\nshape = { path = \"../shape\" }\n").unwrap();
+    bench.check(&mut index, &[app_toml], "restore Cargo.toml path dependency");
+    assert!(confirmed_in_main(&index).iter().any(|(_, n, to)| n == "helper" && to == "crates/shape/src/extra_b.rs"));
 }

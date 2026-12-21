@@ -6,6 +6,7 @@
 #   PYTHON=1 measures the Python repositories (run PYTHON=1 measure/calls.sh first). The language-server configuration is given as PYRIGHT=<folder containing pyright-langserver>.
 #   GO=1 measures the Go repositories (run GO=1 measure/calls.sh first). The language-server configuration is given as GOPLS=<folder containing gopls and go>.
 #   JAVA=1 measures the Java repositories. The truth is target/measure-calls-java/<name>.truth.jsonl (measure/truth-java.sh). There is no language-server configuration.
+#   RUST=1 measures the Rust repositories. The truth is target/measure-calls-rust/<name>.truth.jsonl (measure/truth-rust.sh). There is no language-server configuration.
 #   A repository without galpi's answer (<name>.calls.jsonl) is measured for the three tools only. Add the answer later and rerun with DUMPS=keep to get the galpi column.
 #   GORTEX_WAIT=<seconds> is how long to wait for Gortex's background resolution (default 60). DUMPS=keep reuses tool answers already extracted and only reprints the tables.
 #   Afterwards, reading the tables with measure/others-cells.py counts the cells where the engine does worse than another tool.
@@ -15,7 +16,8 @@
 set -eu
 here=$(cd "$(dirname "$0")" && pwd)
 root=$(cd "$here/.." && pwd)
-if [ -n "${GO:-}" ]; then list=go suffix=-go lsp=${GOPLS:-} server=gopls
+if [ -n "${RUST:-}" ]; then list=rust suffix=-rust lsp= server=
+elif [ -n "${GO:-}" ]; then list=go suffix=-go lsp=${GOPLS:-} server=gopls
 elif [ -n "${JAVA:-}" ]; then list=java suffix=-java lsp= server=
 elif [ -n "${PYTHON:-}" ]; then list=python suffix=-python lsp=${PYRIGHT:-} server=pyright
 else list=typescript suffix= lsp=${TSGO:-} server=tsgo; fi

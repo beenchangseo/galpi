@@ -6,6 +6,8 @@
 #   The truth (<name>.truth.jsonl, <name>.files.jsonl) is made in the output folder by measure/truth-ts/imports.mjs.
 # With GO=1, compares Go repositories (measure/corpus/go.txt) with what go/types resolved. Default output folder: target/measure-quality-go.
 #   The truth (<name>.imports.jsonl, <name>.files.jsonl) is made in the output folder by measure/truth-go.sh (needs docker).
+# With RUST=1, compares Rust repositories (measure/corpus/rust.txt) with what rust-analyzer resolved. Default output folder: target/measure-quality-rust.
+#   Passing target/measure-calls-rust with TRUTH=keep reuses the truth made by measure/calls.sh.
 # With PYTHON=1, compares Python repositories (measure/corpus/python.txt) with what pyright resolved. Default output folder: target/measure-quality-python.
 #   The truth is read from measure/truth-python-import/out/, which measure/truth-python-import/run.sh makes.
 # TRUTH=keep reuses the truth already in the output folder. For GO=1, passing the output folder of measure/calls.sh uses the truth made there.
@@ -13,6 +15,23 @@ set -eu
 here=$(cd "$(dirname "$0")/.." && pwd)
 cargo build --release --quiet --manifest-path "$here/Cargo.toml"
 names=""
+if [ -n "${RUST:-}" ]; then
+  out=${1:-"$here/target/measure-quality-rust"}
+  mkdir -p "$out"
+  while read -r name _; do
+    case "$name" in ''|'#'*) continue ;; esac
+    case " ${ONLY:-$name} " in *" $name "*) ;; *) continue ;; esac
+    if [ "${TRUTH:-}" != keep ] || [ ! -s "$out/$name.imports.jsonl" ]; then
+      "$here/measure/truth-rust.sh" "$here/.corpus/$name" "$out/$name"
+    fi
+    rm -f "$out/$name.sqlite" "$out/$name.sqlite-wal" "$out/$name.sqlite-shm"
+    "$here/target/release/galpi" index --root "$here/.corpus/$name" --db "$out/$name.sqlite"
+    "$here/target/release/galpi" edges --root "$here/.corpus/$name" --db "$out/$name.sqlite" > "$out/$name.edges.jsonl"
+    names="$names $name"
+  done < "$here/measure/corpus/rust.txt"
+  # shellcheck disable=SC2086
+  exec node "$here/measure/imports-rust.mjs" "$out" $names
+fi
 if [ -n "${GO:-}" ]; then
   out=${1:-"$here/target/measure-quality-go"}
   mkdir -p "$out"

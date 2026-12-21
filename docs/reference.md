@@ -103,11 +103,13 @@ Continue a paginated reply with its `cursor` and the same `name` and `file`. For
 | Python | `.py` | Local scopes and imports, qualified receivers such as `self` and `cls`, and types visible in source. |
 | Go | `.go` | Same-package and imported functions, and methods whose receiver type can be followed. |
 | Java | `.java` | Package and type names, enclosing or inherited methods, constructors, static imports and typed receivers. |
+| Rust | `.rs` | Crate and module trees, `use`/`pub use` re-exports, inherent and trait impls, typed receivers and macro-argument calls. |
 
 - **TypeScript and JavaScript.** Import resolution follows tsconfig paths, inheritance, project references and package exports. Declaration files and installed modules are outside the index. Calls through inferred callback types, union or intersection types, and narrowing can differ from compiler results.
 - **Python.** Import resolution uses relative imports and source roots from `pyproject.toml`, `setup.py`, or `setup.cfg`. C3 order is used for multiple inheritance. Python's installed packages, stub files and `__all__` behavior are outside this analysis.
 - **Go.** Call links use one build, `linux/amd64` with `CGO_ENABLED=0`, shown in the reply as `analysis:`. Import resolution uses `go.mod` and `go.work`. Embedded methods are linked to a unique method at the shallowest depth. The index skips symbolic links.
 - **Java.** Package declarations determine source roots. Overloads are resolved by argument count and known argument types. External ancestors and missing types can leave calls unconfirmed. Java build files are outside the analysis.
+- **Rust.** Crate roots, workspace dependencies and `[patch.crates-io]` come from `Cargo.toml`. Module resolution follows `mod` declarations, `#[path]` overrides, `use`/`pub use` re-exports, `extern crate` and zero-argument item macros. Inherent methods shadow same-named trait-impl methods, and calls inside macro arguments are scanned as call sites. Build scripts (`build.rs`), procedural macro expansion, `#[cfg]` evaluation and external crates are outside this analysis.
 
 See the [benchmark notes](../measure/README.md) for measurements and known differences from compiler or language server results.
 

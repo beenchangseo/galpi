@@ -210,9 +210,12 @@ pub enum Imports {
     /// Import statements read by the rule file with `import.*` roles. One import brings in one type or one package (Java).
     /// The name of the file's package (`package` role) is written as one export row, and every name bound at the top level of the file (the top-level types) is exported.
     Types,
+    /// Rust `mod` declarations, `#[path]` attributes, nested `use`/`pub use` trees, macro-argument call sites, and `impl`/`trait` metadata (`rust.rs`).
+    Rust,
 }
 
 /// The part that resolves import strings. `index::Work::resolve` matches on it.
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Resolver {
     /// oxc_resolver. It reads config files and installed packages itself.
     Oxc,
@@ -222,6 +225,8 @@ pub enum Resolver {
     Go,
     /// The engine finds it from the `package` clauses and top-level types written in the repository's files (`index::JavaTypes`). A type points to the file that declares it; a package points to its name.
     Java,
+    /// The engine builds Cargo workspaces, crate targets, and module trees from `Cargo.toml` and `mod`/`use` declarations (`rust::RustWorkspace`).
+    Rust,
 }
 
 /// Names that a whole re-export does not pass on.
@@ -257,6 +262,7 @@ const JSX: Rule = rule!("jsx.scm");
 const PYTHON: Rule = rule!("python.scm");
 const GO: Rule = rule!("go.scm");
 const JAVA: Rule = rule!("java.scm");
+const RUST: Rule = rule!("rust.scm");
 
 pub static LANGS: &[Lang] = &[
     // JavaScript and TypeScript. They import each other and resolve with the same config, so they are one language. Only the grammar differs by extension.
@@ -373,6 +379,23 @@ pub static LANGS: &[Lang] = &[
             ("enum", "valueOf", 1),
             ("enum", "valueOf", 2),
         ],
+        build: None,
+    },
+    // Rust. Reads definitions, call sites (including calls inside macro arguments), `mod`/`#[path]`/`use`/`pub use` trees, `impl` blocks, traits, and types.
+    // Resolves imports through Cargo.toml workspaces, crate roots, module trees, and `pub use` re-exports (`rust.rs`).
+    Lang {
+        grammars: &[Grammar { extensions: &["rs"], language: || tree_sitter_rust::LANGUAGE.into(), rules: &[RUST] }],
+        skip_suffixes: &[],
+        skip_dirs: &[],
+        config: &["Cargo.toml"],
+        markers: &[],
+        imports: Imports::Rust,
+        resolver: Resolver::Rust,
+        hidden: Hidden::Named(""),
+        package_init: &[],
+        module_suffixes: &[],
+        receiver_type: "Self",
+        implicit: &[],
         build: None,
     },
 ];
@@ -660,6 +683,26 @@ fn named(patterns: &[&str], name: &str) -> bool {
     })
 }
 
+/// Standard Rust file names and suffix used by `rust::RustWorkspace` (kept in `lang.rs` so extensions live in one file).
+pub(crate) const RUST_EXT: &str = ".rs";
+pub(crate) const RUST_LIB: &str = "src/lib.rs";
+pub(crate) const RUST_MAIN: &str = "src/main.rs";
+pub(crate) const RUST_MOD: &str = "mod.rs";
+pub(crate) const RUST_BUILD: &str = "build.rs";
+pub(crate) const RUST_MAIN_FILE: &str = "main.rs";
+
+/// SQL predicate matching `file` rows (under column/alias `column`, e.g. `"path"` or `"f.path"`) whose extension belongs to `resolver`.
+pub fn sql_like(column: &str, resolver: Resolver) -> String {
+    let parts: Vec<String> = LANGS
+        .iter()
+        .filter(|lang| lang.resolver == resolver)
+        .flat_map(|lang| lang.grammars)
+        .flat_map(|grammar| grammar.extensions)
+        .map(|ext| format!("{column} LIKE '%.{ext}'"))
+        .collect();
+    if parts.is_empty() { "0".to_string() } else { format!("({})", parts.join(" OR ")) }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -680,6 +723,7 @@ mod tests {
             ("cmd/a.go", Some("go")),
             ("a_test.go", Some("go")),
             ("src/A.java", Some("java")),
+            ("src/lib.rs", Some("rs")),
             (".ts", Some("ts")),
             // Declaration files and stubs are not indexed.
             ("a.d.ts", None),
@@ -693,19 +737,19 @@ mod tests {
         ] {
             assert_eq!(read(path), want, "{path}");
         }
-        let languages: Vec<_> = ["a.ts", "a.tsx", "a.js", "a.py", "a.go", "A.java"].iter().map(|path| LANGS.iter().position(|lang| std::ptr::eq(lang, of(path).unwrap()))).collect();
-        assert_eq!(languages, [Some(0), Some(0), Some(0), Some(1), Some(2), Some(3)], "JavaScript and TypeScript share a row; Python, Go and Java each have their own");
+        let languages: Vec<_> = ["a.ts", "a.tsx", "a.js", "a.py", "a.go", "A.java", "lib.rs"].iter().map(|path| LANGS.iter().position(|lang| std::ptr::eq(lang, of(path).unwrap()))).collect();
+        assert_eq!(languages, [Some(0), Some(0), Some(0), Some(1), Some(2), Some(3), Some(4)], "JavaScript and TypeScript share a row; Python, Go, Java and Rust each have their own");
     }
 
     #[test]
     fn config_files_skipped_folders_and_module_files_are_told_by_name() {
         let config = ["package.json", "package-lock.json", "pnpm-lock.yaml", "yarn.lock", "bun.lock", "tsconfig.json", "tsconfig.build.json", "jsconfig.json"];
         let markers = ["pyproject.toml", "setup.py", "setup.cfg"];
-        for name in config.iter().chain(&markers).chain(&["go.mod", "go.work"]) {
+        for name in config.iter().chain(&markers).chain(&["go.mod", "go.work", "Cargo.toml"]) {
             assert!(is_config(name), "{name}");
         }
-        assert!(!is_marker("go.mod") && !is_marker("go.work"), "Go module files do not go down Python's root-collecting path");
-        for name in ["tsconfig.ts", "config.json", "package.json5", "requirements.txt", "Cargo.toml", "go.sum", "go.mod.bak"] {
+        assert!(!is_marker("go.mod") && !is_marker("go.work") && !is_marker("Cargo.toml"), "Go and Rust manifests do not go down Python's root-collecting path");
+        for name in ["tsconfig.ts", "config.json", "package.json5", "requirements.txt", "Cargo.lock", "go.sum", "go.mod.bak"] {
             assert!(!is_config(name) && !is_marker(name), "{name}");
         }
         assert!(markers.iter().all(|name| is_marker(name)) && !config.iter().any(|name| is_marker(name)));

@@ -74,7 +74,7 @@ src/main.ts
 
 ## 지원 언어와 색인
 
-TypeScript, JavaScript, Python, Go, Java를 지원합니다. 각 Git 워크트리의 `.galpi/index.sqlite`에 별도 색인을 저장합니다. MCP 서버를 실행하면 파일 변경을 감지해 색인을 갱신합니다.
+TypeScript, JavaScript, Python, Go, Java, Rust를 지원합니다. 각 Git 워크트리의 `.galpi/index.sqlite`에 별도 색인을 저장합니다. MCP 서버를 실행하면 파일 변경을 감지해 색인을 갱신합니다.
 
 ## 상세 문서
 

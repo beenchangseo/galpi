@@ -74,7 +74,7 @@ src/main.ts
 
 ## Language support
 
-Galpi indexes TypeScript, JavaScript, Python, Go, and Java. Each Git worktree has its own SQLite index at `.galpi/index.sqlite`. The MCP server updates that index as files change.
+Galpi indexes TypeScript, JavaScript, Python, Go, Java, and Rust. Each Git worktree has its own SQLite index at `.galpi/index.sqlite`. The MCP server updates that index as files change.
 
 ## Documentation
 

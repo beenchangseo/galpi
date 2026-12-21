@@ -6,20 +6,21 @@ These are project measurements from December 2026. Corpus names and pinned commi
 
 Measured on 2026-12-11 through 2026-12-19. Bare calls have the form `f()`.
 
-| Measured | TypeScript<br>JavaScript | Python | Go | Java |
-| --- | ---: | ---: | ---: | ---: |
-| Ground truth | TypeScript compiler | pyright | `go/types` | `javac` |
-| Public repositories | 6 | 7 | 6 | 4 |
-| Imports, wrong links | at most 0.64% | 0.00 to 0.25% | 0.00% | 0.00% |
-| Imports, missed links | at most 0.11% | 0.00 to 0.50% | 0.00% | 0.00% |
-| Bare calls `f()`, wrong links | at most 0.80% | at most 0.29% | 0.00% | at most 0.29% |
-| Bare calls `f()`, missed links | at most 1.55% | at most 0.59% | 0.00% | at most 22.84% |
+| Measured | TypeScript<br>JavaScript | Python | Go | Java | Rust |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Ground truth | TypeScript compiler | pyright | `go/types` | `javac` | `rust-analyzer` |
+| Public repositories | 6 | 7 | 6 | 4 | 6 |
+| Imports, wrong links | at most 0.64% | 0.00 to 0.25% | 0.00% | 0.00% | 0.00 to 2.46% |
+| Imports, missed links | at most 0.11% | 0.00 to 0.50% | 0.00% | 0.00% | 0.00 to 2.08% |
+| Bare calls `f()`, wrong links | at most 0.80% | at most 0.29% | 0.00% | at most 0.29% | 0.00 to 0.28% |
+| Bare calls `f()`, missed links | at most 1.55% | at most 0.59% | 0.00% | at most 22.84% | 0.21 to 13.59% |
 
 The recorded import targets were at most 1% wrong links and 2% missed links.
 
 - Go compares files that both sides read. Counting the 11 etcd symbolic links as missed would make its import miss rate 0.76%.
 - The Java table covers gson, junit, rxjava, and netty. The oracle lacks library types for spring-petclinic and commons-lang. Counting the 99 unresolved netty imports as wrong would make its import error rate 0.54%.
 - The Java bare-call error metric counts 117 confirmed links at sites the oracle could not resolve. Excluding them leaves two links the oracle resolves outside the repository. That rounds to 0.00% across the measured set.
+- The Rust table covers fd, ripgrep, serde, helix, tokio, and rust-analyzer (0.00–0.44% wrong and 0.00–1.74% missed on five of six repos; tokio's `#[cfg]`-gated modules account for its 2.46% wrong / 2.08% missed imports and 13.59% missed bare calls). Rust bare-call wrong links exclude sites the oracle left unresolved (0.00–2.27% including unresolved).
 
 ## Call links across tools
 
@@ -31,11 +32,13 @@ Each cell shows the range across repositories as **missed links / wrong links**.
 | Python (6) | 0.97–16.35% / 0.00–0.35% | 5.59–29.48% / 0.53–3.41% | 15.86–57.60% / 10.67–21.78% | 67.17–83.94% / 3.81–8.87% |
 | Go (6) | 0.19–2.42% / 0.00% | 2.99–10.72% / 0.38–3.10% | 3.55–33.91% / 7.86–28.16% | 24.67–57.74% / 1.71–7.50% |
 | Java (4) | 6.03–20.69% / 0.00–0.07% | 9.41–18.43% / 3.00–6.71% | 23.17–47.30% / 23.58–26.75% | 85.48–95.11% / 11.21–53.26% |
+| Rust (6) | 12.10–45.06% / 0.00–1.08% | 2.42–38.09% / 1.63–16.07% | 15.32–53.75% / 12.13–35.37% | 54.84–85.93% / 0.00–1.19% |
 
 - **TypeScript** used TypeScript 6.0.3 on 2026-12-12 with nest, immich, outline, vue-core, vscode, and shadcn-admin. Gortex and Madar have no vscode result.
 - **Python** used pyright 1.1.414 on 2026-12-13 with flask, pytest, fastapi, sqlalchemy, django, and langchain.
 - **Go** used `go/types` with cobra, gin, caddy, hugo, etcd, and prometheus. Other tools ran on 2026-12-16 and Galpi ran on 2026-12-17.
 - **Java** used JDK 21's `javac` on 2026-12-18 and 2026-12-19 with gson, junit, rxjava, and netty.
+- **Rust** used `rust-analyzer` on 2026-12-21 with fd, ripgrep, serde, helix, tokio, and rust-analyzer.
 
 ### Go and Java compiler checks
 
@@ -51,6 +54,7 @@ Follow-up precision improvements (all keeping storage format 23 unchanged) furth
 - **Java (`javac` JDK 21, 2026-12-21)**: Complete JDK 21 `java.lang` tables, stub-resilient resolution, JLS-sound argument typing and overload disambiguation, static-import superclass chains, and CRTP return chaining recovered **+18,994 confirmed calls** with zero new wrong links. Four-repository combined call misses dropped from `13.66%` to **`8.87%`** (vs CodeGraph `16.55%`), flipping `java-junit` (`19.80% → 6.66%` vs CodeGraph `18.43%`) and `java-commons-lang` (`15.09% → 11.82%` vs CodeGraph `12.40%`) from losses to wins.
 - **Python (`pyright 1.1.414`, 2026-12-21)**: Qualified constructor assignments (`x = m.T()`), factory-function return lookup, body return forwarding, concrete-subclass `@this` (`Self` / PEP 484 `self: _T -> _T` / `__enter__`), sound multi-return `@overload` sets, inherited classmethods via imported classes, C3 `super()` MRO, and local duplicate class chains recovered **+17,046 confirmed receiver calls**: `py-sqlalchemy` `38.60% → 13.69%` (+16,226, -64.5%), `py-django` `3.64% → 2.13%` (+677, -41.6%), `py-pytest` `5.89% → 4.78%` (+130, -18.9%), and `py-flask` `3.34% → 2.08%` (+11, -37.9%), with `0.00–0.12%` wrong links excluding unresolved oracle sites.
 - **Go (`go/types`, 2026-12-21)**: Ambiguous calls across overlapping embedded interfaces (`type C interface { A; B }`) are left unconfirmed rather than linking to both owners.
+- **Rust (`rust-analyzer`, `v0.2.0`, 2026-12-21)**: Added full Rust support (`tree-sitter-rust`, `Cargo.toml` workspace/crate/module-tree resolution, `#[path]`, `use`/`pub use`/`extern crate`, inherent-vs-trait method shadowing, cross-file `impl Type` and `impl Trait for Type`, `Option`/`Result`/smart-pointer/iterator chaining, zero-argument item macros, and macro-argument call scanning) while keeping storage format 23 and 100% row-level parity (`same-index.py`) on TypeScript, Python, Go, and Java. On the hand-written fixture (`measure/truth-rust/fixture`), imports match `23/23` (`0.00%` wrong, `0.00%` missed) and bare calls hit `0.00%` wrong. Across the six public Rust repositories (`fd`, `ripgrep`, `serde`, `helix`, `tokio`, `rust-analyzer`), Galpi keeps wrong links to `0.00–1.08%` (vs CodeGraph `1.63–16.07%` and Gortex `12.13–35.37%`), beats Gortex on both missed and wrong links on all six repositories, beats CodeGraph on both missed and wrong links on `serde`, and indexes in `0.14 s` (`fd`), `0.38 s` (`serde`), `0.61 s` (`ripgrep`), `1.30 s` (`helix`), `1.96 s` (`tokio`), and `7.95 s` (`rust-analyzer`, 1,554 files / 143,365 calls).
 
 ## Indexing and refresh
 
@@ -118,7 +122,7 @@ Across all 100 symbols, total response tokens are 121,980 for `galpi` default (7
 Run from the Galpi repository root. [fetch-corpus.sh](fetch-corpus.sh) downloads the pinned source archives. The corpus is input for static analysis.
 
 - [quality.sh](quality.sh) compares import resolution. Its header lists the language flags and compiler dependencies.
-- [calls.sh](calls.sh) builds the tool and compares call links with the compiler or language server. Its header covers `PYTHON=1`, `GO=1`, `JAVA=1` and `TRUTH=keep`.
+- [calls.sh](calls.sh) builds the tool and compares call links with the compiler or language server. Its header covers `PYTHON=1`, `GO=1`, `JAVA=1`, `RUST=1` and `TRUTH=keep`.
 - [others.sh](others.sh) compares links from the other tools against the same oracle. Run `calls.sh` for the same language first.
 - [perf.sh](perf.sh) measures indexing, query latency, size, and edit reflection on macOS and Linux. It writes Markdown and JSON results.
 - [gate.sh](gate.sh) runs an interleaved A/B performance and row-level index-parity (`same-index.py`) regression gate comparing a candidate binary (`GALPI`) against a baseline (`GALPI_BASE`). It powers `.github/workflows/perf-gate.yml`.

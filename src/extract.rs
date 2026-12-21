@@ -631,7 +631,10 @@ impl Extractor {
             self.rules.push((grammar, compile(grammar)));
             self.rules.len() - 1
         });
-        let read = structure(&mut self.rules[at].1, source, lang.receiver_type, lang.implicit);
+        let Some(tree) = self.rules[at].1.parser.parse(source, None) else {
+            return Facts { unreadable: true, ..Facts::default() };
+        };
+        let read = structure(&self.rules[at].1, &tree, source, lang.receiver_type, lang.implicit);
         let Structure { mut symbols, calls, typed, imports: ts_imports, export_equals, export_aliases, ns_exports, .. } = match lang.imports {
             Imports::Captures => return python_facts(read),
             Imports::Packages => {
@@ -640,6 +643,17 @@ impl Extractor {
                 return package_facts(read, aside);
             }
             Imports::Types => return type_facts(read),
+            Imports::Rust => {
+                let facts = Facts {
+                    unreadable: read.broken,
+                    symbols: read.symbols,
+                    calls: read.calls,
+                    typed: read.typed,
+                    imports: Vec::new(),
+                    exports: Vec::new(),
+                };
+                return crate::rust::enrich(facts, &tree, source);
+            }
             Imports::ModuleRecord => read,
         };
         let (unreadable, mut imports, mut exports) = modules(path, source);
@@ -777,7 +791,7 @@ struct Imported {
     top: bool,
 }
 
-fn structure<'a>(rules: &'a mut Rules, source: &'a str, receiver_type: &str, implicit: &[(&str, &str, i64)]) -> Structure {
+fn structure<'a>(rules: &'a Rules, tree: &tree_sitter::Tree, source: &'a str, receiver_type: &str, implicit: &[(&str, &str, i64)]) -> Structure {
     struct Definition<'a> {
         name: &'a str,
         kind: &'a str,
@@ -818,7 +832,6 @@ fn structure<'a>(rules: &'a mut Rules, source: &'a str, receiver_type: &str, imp
         Some((span(parent), span(parent.parent()?)))
     };
 
-    let Some(tree) = rules.parser.parse(source, None) else { return Structure { broken: true, ..Structure::default() } };
     let text = source.as_bytes();
     let mut definitions: Vec<Definition> = Vec::new();
     let mut references: Vec<Reference> = Vec::new();
@@ -995,19 +1008,19 @@ fn structure<'a>(rules: &'a mut Rules, source: &'a str, receiver_type: &str, imp
                 Role::Call => call = Some(node),
                 Role::Scope => scopes.push(span(node)),
                 Role::ScopeOwn => drop((scopes.push(span(node)), own_scopes.insert(span(node)))),
-                Role::LocalDefinition => bindings.push((node.utf8_text(text).unwrap_or(""), node.start_byte(), span(node))),
+                Role::LocalDefinition => bindings.push((crate::rust::strip_raw(node.utf8_text(text).unwrap_or("")), node.start_byte(), span(node))),
                 Role::Declaration => {
                     let around = node.parent().map_or(span(node), span);
-                    bindings.push((node.utf8_text(text).unwrap_or(""), node.start_byte(), around));
+                    bindings.push((crate::rust::strip_raw(node.utf8_text(text).unwrap_or("")), node.start_byte(), around));
                 }
                 Role::LocalAfter => after = Some(node.end_byte()),
                 Role::Receiver => receiver = Some(span(node)),
                 Role::Hop => hop = Some(span(node)),
                 Role::HopOf => hop_of = Some(span(node)),
-                Role::HopKey => hop_key = node.utf8_text(text).ok(),
+                Role::HopKey => hop_key = node.utf8_text(text).ok().map(crate::rust::strip_raw),
                 Role::BaseThis => base = Some((span(node), Base::This(node.start_byte()))),
                 Role::BaseSuper => base = Some((span(node), Base::Super(node.utf8_text(text).unwrap_or("super"), node.start_byte()))),
-                Role::BaseName => base = Some((span(node), Base::Name(node.utf8_text(text).unwrap_or(""), node.start_byte()))),
+                Role::BaseName => base = Some((span(node), Base::Name(crate::rust::strip_raw(node.utf8_text(text).unwrap_or("")), node.start_byte()))),
                 Role::BaseNew => base = Some((span(node), Base::New(node.utf8_text(text).unwrap_or(""), node.start_byte()))),
                 Role::BaseType => base = Some((span(node), Base::Type(node.utf8_text(text).unwrap_or("")))),
                 Role::BaseAt => base_at = Some(span(node)),
@@ -1280,6 +1293,7 @@ fn structure<'a>(rules: &'a mut Rules, source: &'a str, receiver_type: &str, imp
         }
         let Some(name) = name else { continue };
         let Ok(written) = name.utf8_text(text) else { continue };
+        let written = crate::rust::strip_raw(written);
         if let Some((node, kind)) = definition {
             definitions.push(Definition {
                 name: written,
@@ -1295,7 +1309,7 @@ fn structure<'a>(rules: &'a mut Rules, source: &'a str, receiver_type: &str, imp
             // If the name is the single word directly under the call, it is a bare call.
             let lexical = name.child_count() == 0 && name.parent().is_some_and(|parent| parent.id() == node.id());
             // `new a.B()` keeps only the last name. Other expressions are not names.
-            let last = written.rsplit('.').next().unwrap_or("");
+            let last = crate::rust::strip_raw(written.rsplit('.').next().unwrap_or(""));
             if !last.is_empty() && last.chars().all(|c| c.is_alphanumeric() || c == '_' || c == '$') {
                 references.push(Reference { name: last, at: name.start_byte(), line: name.start_position().row + 1, lexical, receiver, arity, seek });
             }
@@ -1453,7 +1467,13 @@ fn structure<'a>(rules: &'a mut Rules, source: &'a str, receiver_type: &str, imp
                 Some(_) if is_shared(d.above) => Some(Binding::Shared),
                 Some((_, direct)) => Some(if direct { Binding::Static } else { Binding::Member }),
                 // A definition whose holder the rule file wrote is a member even outside the holder's body.
-                None if d.held.is_some() => Some(Binding::Member),
+                None if d.held.is_some() => Some(if is_shared(d.above) {
+                    Binding::Shared
+                } else if statics.contains(&d.whole) {
+                    Binding::Static
+                } else {
+                    Binding::Member
+                }),
                 None => scope_of.get(&d.name_at).map(|scope| if scope.is_none() { Binding::Module } else { Binding::Local }),
             },
             line: d.lines.0,
@@ -1668,7 +1688,9 @@ fn structure<'a>(rules: &'a mut Rules, source: &'a str, receiver_type: &str, imp
         .zip(&symbols)
         .map(|(d, symbol)| match gives.get(&d.whole).or_else(|| by_parent.get(&d.whole)).or_else(|| typed_at.get(&d.name_at).filter(|_| d.kind == "variable")).copied() {
             Some("@this") if symbol.container.is_none() => None,
-            Some(of) if of == receiver_type => symbol.container.clone().filter(|_| symbol.binding == Some(Binding::Member)),
+            Some(of) if of == receiver_type => {
+                symbol.container.clone().filter(|_| matches!(symbol.binding, Some(Binding::Member | Binding::Shared)) || (receiver_type == "Self" && symbol.binding == Some(Binding::Static)))
+            }
             of => of.map(str::to_string),
         })
         .collect();
