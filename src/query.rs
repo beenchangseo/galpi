@@ -420,7 +420,9 @@ fn through_type(db: &Connection, scope: Scope) -> rusqlite::Result<Vec<Typed>> {
     let took = TOOK.replace("{name}", "w.member");
     let took = if java { took.replacen("THEN w.trail ELSE", "THEN w.trail || COALESCE(w.ofile, w.file) || '|' || COALESCE(w.oname, w.name) || '|' || w.call || ';' ELSE", 1) } else { took };
     let sibling = SIBLING.replace("{packaged}", if packaged { "" } else { "0 AND " });
-    let (kept, siblings) = if packaged && many { (SIBLING_KEPT.to_string(), format!("{SIBLINGS}, ")) } else { (sibling.clone(), String::new()) };
+    // SIBLINGS avoids scanning Java's dense same-package empty-spec imports on every walk row.
+    // On Go chunks (no Java files), direct indexed SIBLING lookups via import_by_package are faster than re-materializing SIBLINGS per chunk.
+    let (kept, siblings) = if java && many { (SIBLING_KEPT.to_string(), format!("{SIBLINGS}, ")) } else { (sibling.clone(), String::new()) };
     let renamed = RENAMED.replace("{packaged}", if packaged { "" } else { "0 AND " });
     let aliased = format!("{renamed}\n          CROSS JOIN symbol s ON {HELD}");
     // Before climbing to ancestors, also check whether the member is outside the file that defines the type. In an index without package rows this condition is not written at all, so steps pay nothing for it.
