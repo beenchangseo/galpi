@@ -198,6 +198,10 @@ enum Role {
     Value,
     /// A function whose return type is written as one name. That name is `Type`.
     Returns,
+    /// A method declared to return the receiver's concrete type (`@this`, e.g. Python `-> Self` or `self: _T -> _T`).
+    ReturnsSelf,
+    /// A `@overload`-decorated Python stub definition.
+    Overload,
     /// A name whose `Returns` is read only if it names an imported module: not bound in this file, and this file imported a module of the same path under that name.
     ReturnsImported,
     /// A function with a written return type. Even if it is not a single name, the type is not taken from returns in the body.
@@ -253,6 +257,8 @@ enum Role {
     HopBy(&'static str),
     /// Name of a variable or parameter with a written type.
     Typed,
+    /// Name of a variable assigned from an uppercase call (`x = T()`, `x = m.T()`).
+    TypedConstructed,
     /// A name bound outside a scope is `Type` inside it (`case T:` of a Go type switch). `NarrowedAt` is the node inside that scope, and the name is bound again to that type there.
     Narrowed,
     NarrowedAt,
@@ -269,6 +275,8 @@ enum Role {
     ElementTyped,
     /// A property written with a function type. The type that function returns is `Type`.
     FieldCall,
+    /// A `__enter__`/`__aenter__` method returning the receiver's concrete type (`@this`).
+    FieldCallSelf,
     /// Name of a call that did not link inside this file and is recorded as a member of the enclosing type that names ancestors (Java f(), this.f()), or of the superclass (super.f()).
     Inherits,
     InheritsSuper,
@@ -456,6 +464,8 @@ impl Rules {
                 "type.key" => Role::TypeKey,
                 "value" => Role::Value,
                 "returns" => Role::Returns,
+                "returns.self" => Role::ReturnsSelf,
+                "overload" => Role::Overload,
                 "returns.imported" => Role::ReturnsImported,
                 "returns.written" => Role::ReturnsWritten,
                 "returns.scope" => Role::ReturnsScope,
@@ -488,6 +498,7 @@ impl Rules {
                 "bound" => Role::Bound,
                 "type" => Role::Type,
                 "typed" => Role::Typed,
+                "typed.constructed" => Role::TypedConstructed,
                 "narrowed" => Role::Narrowed,
                 "narrowed.at" => Role::NarrowedAt,
                 "type.inline" => Role::TypeInline,
@@ -495,6 +506,7 @@ impl Rules {
                 "field.valued" => Role::FieldValued,
                 "element" => Role::Element,
                 "field.call" => Role::FieldCall,
+                "field.call.self" => Role::FieldCallSelf,
                 "element.typed" => Role::ElementTyped,
                 "extends" => Role::Extends,
                 "extends.ordered" => Role::ExtendsOrdered,
@@ -782,7 +794,7 @@ fn structure<'a>(rules: &'a mut Rules, source: &'a str, receiver_type: &str, imp
     #[derive(Clone, Copy)]
     enum Base<'a> {
         This(usize),
-        Super(usize),
+        Super(&'a str, usize),
         /// The class name of an instance created on the spot.
         New(&'a str, usize),
         /// The type name of a value cast to a type (x as T).
@@ -834,6 +846,14 @@ fn structure<'a>(rules: &'a mut Rules, source: &'a str, receiver_type: &str, imp
     let mut statics: HashSet<Span> = HashSet::new();
     // Variables and parameters with written types: name position -> type name
     let mut typed_at: HashMap<usize, &str> = HashMap::new();
+    // Variables assigned from uppercase calls (`x = T()`, `x = m.T()`): name position -> written call target
+    let mut constructed_at: HashMap<usize, &str> = HashMap::new();
+    // Methods whose `__enter__`/`__aenter__` returns `@this` (overrides plain `call_fields` on the same name).
+    let mut call_fields_self: HashSet<usize> = HashSet::new();
+    // Functions/methods returning `@this` (overrides plain `written_returns` on the same span).
+    let mut returns_self: HashSet<Span> = HashSet::new();
+    // `@overload`-decorated Python definitions.
+    let mut overload_stubs: HashSet<Span> = HashSet::new();
     // Positions of names that bind types.
     let mut type_names: HashSet<usize> = HashSet::new();
     // A type parameter's name position → its one bound.
@@ -949,14 +969,14 @@ fn structure<'a>(rules: &'a mut Rules, source: &'a str, receiver_type: &str, imp
         let (mut hop, mut hop_of, mut hop_key, mut base, mut base_at) = (None, None, None, None, None);
         let (mut keep, mut keep_of) = (None, None);
         let mut written: Option<&str> = None;
-        let (mut typed, mut field, mut extends, mut ordered, mut fixed) = (None, None, None, false, 0);
+        let (mut typed, mut constructed, mut field, mut extends, mut ordered, mut fixed) = (None, None, None, None, false, 0);
         let (mut valued, mut value, mut returns, mut ret, mut gives, mut gives_call) = (None, None, None, None, None, None);
         let (mut chain_call, mut chain_name, mut chain_same, mut chain_of, mut generic, mut generic_scope) = (None, None, None, None, None, None);
         let (mut arg, mut arg_new, mut arg_name) = (None, None, None);
         let (mut context, mut context_param, mut parameters, mut parameter) = (None, None, None, None);
         let (mut split, mut split_hop, mut split_key, mut split_from, mut this_typed_at) = (None, None, None, None, None);
         let (mut export_eq, mut export_alias, mut export_from, mut export_member, mut export_ns, mut export_ns_member) = (None, None, None, None, None, None);
-        let (mut element, mut element_typed, mut field_call) = (None, None, None);
+        let (mut element, mut element_typed, mut field_call, mut field_call_self) = (None, None, None, None);
         let (mut wraps, mut part): (Option<(Node, &str)>, Option<&str>) = (None, None);
         let (mut handed, mut handed_own, mut handed_in, mut handed_spread) = (None, None, None, None);
         let (mut import_module, mut import_name, mut import_alias) = (None, None, None);
@@ -986,7 +1006,7 @@ fn structure<'a>(rules: &'a mut Rules, source: &'a str, receiver_type: &str, imp
                 Role::HopOf => hop_of = Some(span(node)),
                 Role::HopKey => hop_key = node.utf8_text(text).ok(),
                 Role::BaseThis => base = Some((span(node), Base::This(node.start_byte()))),
-                Role::BaseSuper => base = Some((span(node), Base::Super(node.start_byte()))),
+                Role::BaseSuper => base = Some((span(node), Base::Super(node.utf8_text(text).unwrap_or("super"), node.start_byte()))),
                 Role::BaseName => base = Some((span(node), Base::Name(node.utf8_text(text).unwrap_or(""), node.start_byte()))),
                 Role::BaseNew => base = Some((span(node), Base::New(node.utf8_text(text).unwrap_or(""), node.start_byte()))),
                 Role::BaseType => base = Some((span(node), Base::Type(node.utf8_text(text).unwrap_or("")))),
@@ -1004,6 +1024,12 @@ fn structure<'a>(rules: &'a mut Rules, source: &'a str, receiver_type: &str, imp
                 }
                 Role::Value => value = Some(node),
                 Role::Returns => returns = Some(node),
+                Role::ReturnsSelf => {
+                    written_returns.insert(span(node), "@this");
+                    returns_self.insert(span(node));
+                    node.parent().map(|parent| function_parent.insert(span(node), span(parent)));
+                }
+                Role::Overload => drop(overload_stubs.insert(span(node))),
                 Role::ReturnsImported => module_name = Some(node),
                 Role::ReturnsWritten => drop(returns_written.insert(span(node))),
                 Role::ReturnsScope => drop(node.parent().map(|parent| function_parent.insert(span(node), span(parent)))),
@@ -1043,6 +1069,7 @@ fn structure<'a>(rules: &'a mut Rules, source: &'a str, receiver_type: &str, imp
                 Role::TypeKey => part = node.utf8_text(text).ok(),
                 Role::HopBy(key) => (hop, hop_key) = (Some(span(node)), Some(*key)),
                 Role::Typed => typed = Some(node),
+                Role::TypedConstructed => constructed = Some(node),
                 Role::Narrowed => narrowed = Some(node),
                 Role::NarrowedAt => narrowed_at = Some(node),
                 Role::TypeInline => inline = Some(span(node)),
@@ -1054,6 +1081,7 @@ fn structure<'a>(rules: &'a mut Rules, source: &'a str, receiver_type: &str, imp
                 }
                 Role::Element => element = Some(node),
                 Role::FieldCall => field_call = Some(node),
+                Role::FieldCallSelf => field_call_self = Some(node),
                 Role::ElementTyped => element_typed = Some(node),
                 Role::Extends => extends = Some(node),
                 Role::ExtendsOrdered => (extends, ordered) = (Some(node), true),
@@ -1145,8 +1173,14 @@ fn structure<'a>(rules: &'a mut Rules, source: &'a str, receiver_type: &str, imp
         if let (Some(inside), Some(node)) = (handed_in, handed_spread) {
             spread_in.entry(span(inside)).or_default().push(node.start_byte());
         }
+        if let Some(node) = field_call_self {
+            call_fields_self.insert(node.start_byte());
+            call_fields.insert(node.start_byte(), (node, "@this"));
+        }
         if let (Some(node), Some(of)) = (field_call, written) {
-            call_fields.insert(node.start_byte(), (node, of));
+            if !call_fields_self.contains(&node.start_byte()) {
+                call_fields.insert(node.start_byte(), (node, of));
+            }
         }
         if let (Some(node), Some(of)) = (element, written) {
             element_fields.insert(node.start_byte(), (node, of));
@@ -1170,6 +1204,7 @@ fn structure<'a>(rules: &'a mut Rules, source: &'a str, receiver_type: &str, imp
         }
         if let Some(of) = written {
             typed.map(|node| typed_at.insert(node.start_byte(), of));
+            constructed.map(|node| constructed_at.insert(node.start_byte(), of));
         }
         if let (Some(name), Some(here)) = (narrowed, narrowed_at) {
             bindings.push((name.utf8_text(text).unwrap_or(""), here.start_byte(), span(here)));
@@ -1223,7 +1258,9 @@ fn structure<'a>(rules: &'a mut Rules, source: &'a str, receiver_type: &str, imp
         }
         returns_imported.extend(returns.map(span).zip(module_name));
         if let (Some(node), Some(of)) = (returns, written) {
-            written_returns.insert(span(node), of);
+            if !returns_self.contains(&span(node)) {
+                written_returns.insert(span(node), of);
+            }
             node.parent().map(|parent| function_parent.insert(span(node), span(parent)));
         }
         if let Some(node) = ret {
@@ -1315,6 +1352,8 @@ fn structure<'a>(rules: &'a mut Rules, source: &'a str, receiver_type: &str, imp
     // (scope, name) -> (where it starts being visible, position of the bound name). If one scope binds the same name several times, the one visible earliest, and among equals the one read first.
     let mut bound: HashMap<(Option<usize>, &str), (usize, usize)> = HashMap::new();
     let mut scope_of: HashMap<usize, Option<usize>> = HashMap::new();
+    // Every position that binds a name in a scope (used to verify all assignments agree before inferring return type from a local variable).
+    let mut bindings_in: HashMap<(Option<usize>, &str), Vec<usize>> = HashMap::new();
     for (name, name_at, around) in bindings {
         let scope = scopes.around(around);
         let from = visible_from.get(&name_at).copied().unwrap_or(0);
@@ -1323,6 +1362,15 @@ fn structure<'a>(rules: &'a mut Rules, source: &'a str, receiver_type: &str, imp
             *known = (from, name_at);
         }
         scope_of.insert(name_at, scope);
+        bindings_in.entry((scope, name)).or_default().push(name_at);
+    }
+    // Top-level uppercase assignments (`APP = Flask()`, `APP = orm.Session()`) and 2+-dot qualified calls (`sa.orm.Session()`) record written types
+    // so other files importing the top-level variable or 2+-dot chains still resolve. Single-name / 1-dot local assignments stay in `constructed_at`
+    // so calls on the local variable follow the call's actual return type (handling factory functions like `def Table() -> schema.Table`).
+    for (&at, &of) in &constructed_at {
+        if !typed_at.contains_key(&at) && (scope_of.get(&at) == Some(&None) || of.matches('.').count() >= 2) {
+            typed_at.insert(at, of);
+        }
     }
 
     let nest = Nest::new(definitions.iter().map(|d| d.whole).collect());
@@ -1483,15 +1531,71 @@ fn structure<'a>(rules: &'a mut Rules, source: &'a str, receiver_type: &str, imp
     // The type a function returns. A written return type comes first. If none is written and the body has a single return, the type of that value.
     // A return belongs to the innermost function enclosing it. Functions that return a type parameter are left out, since the type differs at each call.
     let functions = Nest::new(function_parent.keys().copied().collect());
-    let mut counted: HashMap<Span, (usize, Option<&str>, Option<Span>)> = HashMap::new();
+    // Resolves what a local variable assignment (`valued_at` / `constructed_at`) yields when returned: either a concrete type name (`of`) or a producing call span (`call`).
+    let var_return = |name_at: usize| -> (Option<&str>, Option<Span>) {
+        if let Some(&of) = typed_at.get(&name_at) {
+            return (Some(of), None);
+        }
+        if let Some(&of) = constructed_at.get(&name_at) {
+            return (Some(of), None);
+        }
+        if let Some(&(val, false)) = valued_at.get(&name_at) {
+            if matches!(as_this(starts.get(&val).copied()), Some(Base::This(_))) {
+                return (Some("@this"), None);
+            }
+            return (None, Some(val));
+        }
+        (None, None)
+    };
+    let mut counted: HashMap<Span, (usize, Option<&str>, Option<Span>, Vec<Span>)> = HashMap::new();
     for (&at, &(made, name, call)) in &returned {
         let Some(index) = functions.around(at) else { continue };
-        let of = made.or_else(|| {
-            let (name, at) = name?;
-            typed_at.get(&bound_at(name, (at, at + name.len()))?).copied()
-        });
-        let known = counted.entry(functions.spans[index]).or_insert((0, None, None));
-        *known = (known.0 + 1, of, call);
+        let (of, call, extra_calls) = if let Some(of) = made {
+            (Some(of), None, Vec::new())
+        } else if let Some((name, at)) = name {
+            if let Some(name_at) = bound_at(name, (at, at + name.len())) {
+                let scope = scope_of.get(&name_at).copied().flatten();
+                let all_at = bindings_in.get(&(scope, name)).map(Vec::as_slice).unwrap_or(&[]);
+                if let Some(&of) = typed_at.get(&name_at) {
+                    (Some(of), None, Vec::new())
+                } else if all_at.len() <= 1 {
+                    let (of, c) = var_return(name_at);
+                    (of, c, Vec::new())
+                } else {
+                    // Several assignments to the same local name in this scope (e.g. `if ...: obj = self else: obj = self._clone()`).
+                    // Accept only when every assignment gives the same known type, or a mix of `@this` and producing calls that all propagate `@this`.
+                    let mut ofs: HashSet<&str> = HashSet::new();
+                    let mut calls_v: Vec<Span> = Vec::new();
+                    let mut unknown = false;
+                    for &pos in all_at {
+                        match var_return(pos) {
+                            (Some(of), _) => drop(ofs.insert(of)),
+                            (None, Some(c)) => calls_v.push(c),
+                            (None, None) => unknown = true,
+                        }
+                    }
+                    if !unknown && calls_v.is_empty() && ofs.len() == 1 {
+                        (ofs.into_iter().next(), None, Vec::new())
+                    } else if !unknown && ofs.len() <= 1 && !calls_v.is_empty() {
+                        (ofs.into_iter().next(), None, calls_v)
+                    } else {
+                        (None, None, Vec::new())
+                    }
+                }
+            } else {
+                (None, None, Vec::new())
+            }
+        } else if let Some(call) = call {
+            if matches!(as_this(starts.get(&call).copied()), Some(Base::This(_))) {
+                (Some("@this"), None, Vec::new())
+            } else {
+                (None, Some(call), Vec::new())
+            }
+        } else {
+            (None, None, Vec::new())
+        };
+        let known = counted.entry(functions.spans[index]).or_insert((0, None, None, Vec::new()));
+        *known = (known.0 + 1, of, call, extra_calls);
     }
     let mut gives = written_returns;
     for (function, name) in returns_imported {
@@ -1501,15 +1605,16 @@ fn structure<'a>(rules: &'a mut Rules, source: &'a str, receiver_type: &str, imp
             gives.remove(&function);
         }
     }
-    // Function whose body returns the value of a single other call -> that call's span. The return type is carried over after the call is settled.
-    let mut passes: Vec<(Span, Span)> = Vec::new();
-    for (function, (count, of, call)) in counted {
+    // Function whose body returns the value of a single other call (or a local variable assigned across branches that must all agree on one return type).
+    let mut passes: Vec<(Span, Option<&str>, Vec<Span>)> = Vec::new();
+    for (function, (count, of, call, extra_calls)) in counted {
         if count != 1 || returns_written.contains(&function) {
             continue;
         }
-        match (of, call) {
-            (Some(of), _) => drop(gives.entry(function).or_insert(of)),
-            (None, Some(call)) => passes.push((function, call)),
+        match (of, call, extra_calls.is_empty()) {
+            (Some(of), None, true) => drop(gives.entry(function).or_insert(of)),
+            (None, Some(call), true) => passes.push((function, None, vec![call])),
+            (of, None, false) => passes.push((function, of, extra_calls)),
             _ => {}
         }
     }
@@ -1548,28 +1653,41 @@ fn structure<'a>(rules: &'a mut Rules, source: &'a str, receiver_type: &str, imp
             of => of.map(str::to_string),
         })
         .collect();
-    // If overloads return different types, the arguments decide which one. Not followed.
+    // If overloads return different types, the arguments decide which one. Not followed, except for Python `@overload` sets where every `@overload` stub
+    // names a non-builtin type (`query.rs` then verifies all types resolve to in-repo classes and drops calls reaching conflicting containers).
     // Overloads with return types not readable as one name (`T[]`) are not compared. The rules read `T | null` as T.
-    let mut kinds: HashMap<(Option<&str>, &str, Option<Binding>), (usize, HashSet<&str>)> = HashMap::new();
-    for (symbol, of) in symbols.iter().zip(&returns) {
+    const PY_BUILTIN_RET: &[&str] = &["Any", "object", "str", "int", "float", "bool", "bytes", "list", "dict", "set", "tuple", "type", "Callable", "Iterator", "Iterable", "Sequence", "Mapping", "Union"];
+    let mut kinds: HashMap<(Option<&str>, &str, Option<Binding>), (usize, HashSet<&str>, usize, usize, bool)> = HashMap::new();
+    for ((d, symbol), of) in definitions.iter().zip(&symbols).zip(&returns) {
         let known = kinds.entry((symbol.container.as_deref(), &symbol.name, symbol.binding)).or_default();
         known.0 += 1;
         known.1.extend(of.as_deref());
+        if overload_stubs.contains(&d.whole) {
+            known.2 += 1;
+            if let Some(ret) = of.as_deref() {
+                known.3 += 1;
+                let tail = ret.rsplit('.').next().unwrap_or(ret);
+                if PY_BUILTIN_RET.contains(&tail) {
+                    known.4 = true;
+                }
+            }
+        }
     }
-    let shape: Vec<(bool, bool)> = symbols
+    let shape: Vec<(bool, bool, bool)> = symbols
         .iter()
         .map(|symbol| {
-            let (count, of) = &kinds[&(symbol.container.as_deref(), symbol.name.as_str(), symbol.binding)];
-            (of.len() == 1, *count > 1)
+            let &(count, ref of, ov_count, ov_typed, ov_builtin) = &kinds[&(symbol.container.as_deref(), symbol.name.as_str(), symbol.binding)];
+            let py_multi = ov_count >= 2 && ov_typed == ov_count && !ov_builtin;
+            (of.len() == 1, count > 1, py_multi)
         })
         .collect();
     // A method with written parameter types (Java) keeps its own: the query picks one overload by argument count and follows only that one's type (`through_type` in query.rs).
-    for ((symbol, of), &(single, _)) in symbols.iter_mut().zip(returns).zip(&shape) {
-        symbol.returns = of.filter(|_| single || symbol.params.is_some());
+    for ((symbol, of), &(single, _, py_multi)) in symbols.iter_mut().zip(returns).zip(&shape) {
+        symbol.returns = of.filter(|_| single || py_multi || symbol.params.is_some());
     }
     // Functions returning their first argument's type. Overloads are left out, since which one is called is unknown.
     let passing_parent: HashSet<Span> = passing.iter().filter_map(|function| function_parent.get(function).copied()).collect();
-    for ((symbol, d), &(_, overloaded)) in symbols.iter_mut().zip(&definitions).zip(&shape) {
+    for ((symbol, d), &(_, overloaded, _)) in symbols.iter_mut().zip(&definitions).zip(&shape) {
         symbol.passes = !overloaded && (passing.contains(&d.whole) || passing_parent.contains(&d.whole));
     }
 
@@ -1594,13 +1712,19 @@ fn structure<'a>(rules: &'a mut Rules, source: &'a str, receiver_type: &str, imp
         }
     }
     let mut ranks: HashMap<usize, u32> = HashMap::new();
+    // Per class definition index, the ancestor names it writes in order.
+    let mut bases_of: HashMap<usize, Vec<&str>> = HashMap::new();
     // In languages that name the superclass separately (Java), super is the superclass. It never goes to an interface.
     let classed = roles.contains(&Role::ExtendsClass);
+    let ordered_bases = roles.contains(&Role::ExtendsOrdered);
     // Types that name ancestors.
     let mut based: HashSet<usize> = HashSet::new();
     for (class, of, ordered, fixed) in bases {
         if let Some(&holder) = first_at.get(&class) {
             based.insert(holder);
+            if !of.is_empty() {
+                bases_of.entry(holder).or_default().push(of);
+            }
             if !classed || fixed == SUPERCLASS {
                 base_of.entry(holder).or_insert(of);
             }
@@ -1609,6 +1733,27 @@ fn structure<'a>(rules: &'a mut Rules, source: &'a str, receiver_type: &str, imp
             write(definitions[holder].name, "", of, if fixed != 0 { fixed } else { *rank });
         }
     }
+    // Local class/interface definitions that share their name with another class/interface in this file (rejected by APART at query time).
+    // Resolving direct calls on such local classes by climbing single-base local chains within the file restores visibility without changing schema.
+    let mut type_name_counts: HashMap<&str, usize> = HashMap::new();
+    for (d, sym) in definitions.iter().zip(&symbols) {
+        if matches!(d.kind, "class" | "interface" | "record" | "annotation") && sym.binding != Some(Binding::Module) {
+            *type_name_counts.entry(d.name).or_default() += 2;
+        } else if matches!(d.kind, "class" | "interface" | "record" | "annotation") {
+            *type_name_counts.entry(d.name).or_default() += 1;
+        }
+    }
+    let duplicate_local: HashSet<usize> = definitions
+        .iter()
+        .enumerate()
+        .filter(|&(idx, d)| {
+            matches!(d.kind, "class" | "interface" | "record" | "annotation")
+                && symbols[idx].binding != Some(Binding::Module)
+                && definitions.iter().filter(|other| other.name == d.name && matches!(other.kind, "class" | "interface" | "record" | "annotation")).count() > 1
+        })
+        .map(|(idx, _)| idx)
+        .collect();
+    let _ = type_name_counts;
     for (alias, at, of) in alias_params {
         if let Some(&holder) = first_at.get(&alias) {
             write(definitions[holder].name, &at.to_string(), of, 0);
@@ -2371,12 +2516,58 @@ fn structure<'a>(rules: &'a mut Rules, source: &'a str, receiver_type: &str, imp
             // Properties the name resolved itself: properties of a destructured name from a value with a written type, and parameter positions set by a function type.
             let mut first: Option<String> = None;
             let class_of = |at: usize| instance(at).map(|holder| definitions[holder].name).or_else(|| this_written(at));
+            // Climbs a duplicate local class's single-base chain within this file (D25). Returns (Some(target), None) if found on a same-file ancestor,
+            // or (None, Some(external_base)) when the chain exits to a non-duplicate class name.
+            let climb_local = |mut cur: usize, direct: bool, skip_self: bool| -> (Option<usize>, Option<&str>) {
+                let mut visited: HashSet<usize> = HashSet::new();
+                let mut first_step = true;
+                while visited.insert(cur) {
+                    if !(skip_self && first_step) {
+                        if let Some(def) = own((cur, direct)) {
+                            return (Some(def), None);
+                        }
+                        if field_at.contains_key(&(cur, reference.name)) {
+                            return (None, None);
+                        }
+                    }
+                    first_step = false;
+                    let Some(parent_names) = bases_of.get(&cur) else { return (None, None) };
+                    let [base_name] = parent_names.as_slice() else { return (None, None) };
+                    // Resolve base_name in the enclosing scope of `cur` (a local class cannot inherit from itself).
+                    let at = definitions[cur].whole;
+                    if let Some(&next) = bound_at(base_name, at).and_then(|name_at| symbol_at.get(&name_at)).filter(|&&idx| idx != cur && matches!(definitions[idx].kind, "class" | "interface")) {
+                        if duplicate_local.contains(&next) {
+                            cur = next;
+                            continue;
+                        }
+                        if let Some(def) = own((next, direct)) {
+                            return (Some(def), None);
+                        }
+                        if !field_at.contains_key(&(next, reference.name)) {
+                            return (None, Some(definitions[next].name));
+                        }
+                        return (None, None);
+                    }
+                    return (None, Some(*base_name));
+                }
+                (None, None)
+            };
             match start {
                 None => {}
                 Some(Base::This(at)) if rest.is_empty() => {
                     target = this_holder(at).and_then(own);
                     // A member not in this class may be an ancestor's.
-                    via = instance(at).filter(|_| target.is_none()).map(|holder| definitions[holder].name).or_else(|| this_written(at));
+                    if target.is_none() {
+                        if let Some(holder) = instance(at) {
+                            if duplicate_local.contains(&holder) {
+                                (target, via) = climb_local(holder, false, true);
+                            } else {
+                                via = Some(definitions[holder].name);
+                            }
+                        } else {
+                            via = this_written(at);
+                        }
+                    }
                 }
                 Some(Base::This(at)) => {
                     via = class_of(at);
@@ -2386,7 +2577,30 @@ fn structure<'a>(rules: &'a mut Rules, source: &'a str, receiver_type: &str, imp
                         (via, rest) = (Some(to), &rest[1..]);
                     }
                 }
-                Some(Base::Super(at)) => via = instance(at).filter(|_| rest.is_empty()).and_then(|holder| base_of.get(&holder).copied()),
+                Some(Base::Super(cls, at)) if rest.is_empty() => {
+                    if ordered_bases {
+                        // Python `super()` (cls == "super") climbs the enclosing class's ancestors in C3 order; `super(Cls, obj)` starts after `Cls`.
+                        let holder = if cls == "super" {
+                            instance(at)
+                        } else {
+                            bound_at(cls, (at, at + cls.len())).and_then(|name_at| symbol_at.get(&name_at).copied()).filter(|&idx| definitions[idx].kind == "class")
+                        };
+                        if let Some(holder) = holder {
+                            if duplicate_local.contains(&holder) {
+                                (target, via) = climb_local(holder, false, true);
+                            } else if based.contains(&holder) {
+                                via = Some(definitions[holder].name);
+                                outer = Some("super".to_string());
+                            }
+                        } else if cls != "super" && bound_at(cls, (at, at + cls.len())).is_none() {
+                            via = Some(cls);
+                            outer = Some("super".to_string());
+                        }
+                    } else {
+                        via = instance(at).and_then(|holder| base_of.get(&holder).copied());
+                    }
+                }
+                Some(Base::Super(..)) => {}
                 // What is created from a name bound again in an inner scope (a parameter, a variable) is an instance of something unknown.
                 // For an anonymous class (`new T() { ... }.f()`), skip when the anonymous body itself declares the directly called method `f`.
                 Some(Base::New(name, at)) => {
@@ -2418,7 +2632,13 @@ fn structure<'a>(rules: &'a mut Rules, source: &'a str, receiver_type: &str, imp
                         via = via.filter(|of| !vessels.contains(of) && !inside.contains_key(of));
                         // For a class in a language that calls instance members on the class name too (Python's C.f()), members not in this class are ancestors'.
                         if target.is_none() && via.is_none() {
-                            via = symbol_at.get(&name_at).filter(|&&holder| shared_class.contains(&definitions[holder].whole)).map(|&holder| definitions[holder].name);
+                            if let Some(&holder) = symbol_at.get(&name_at).filter(|&&holder| shared_class.contains(&definitions[holder].whole)) {
+                                if duplicate_local.contains(&holder) && rest.is_empty() {
+                                    (target, via) = climb_local(holder, true, true);
+                                } else {
+                                    via = Some(definitions[holder].name);
+                                }
+                            }
                         }
                         // A parameter set by a function type is the parameter at the same position of that function type.
                         if let Some(&(of, at)) = contextual.get(&name_at).filter(|_| target.is_none() && via.is_none()) {
@@ -2555,6 +2775,49 @@ fn structure<'a>(rules: &'a mut Rules, source: &'a str, receiver_type: &str, imp
     for (call, value) in calls.iter_mut().zip(values) {
         call.value = value.and_then(|name| call_index.get(&name).copied());
     }
+    // D25 for local instances: `x = Local(); x.m()` where `Local` is a duplicate local class in this file.
+    // `calls[val].target` already points to the exact visible `Local` class definition, so resolve `x.m()` directly against it.
+    if !duplicate_local.is_empty() {
+        for index in 0..calls.len() {
+            if calls[index].target.is_some() || calls[index].via.is_some() || calls[index].field.is_some() {
+                continue;
+            }
+            let Some(val_idx) = calls[index].value else { continue };
+            let Some(holder) = calls[val_idx].target.filter(|holder| duplicate_local.contains(holder)) else { continue };
+            let called_name = calls[index].name.clone();
+            let mut cur = holder;
+            let mut visited: HashSet<usize> = HashSet::new();
+            while visited.insert(cur) {
+                if let Some(&def) = member.get(&(cur, false, called_name.as_str())) {
+                    calls[index].target = Some(def);
+                    calls[index].value = None;
+                    break;
+                }
+                if field_at.contains_key(&(cur, called_name.as_str())) {
+                    break;
+                }
+                let Some([base_name]) = bases_of.get(&cur).map(Vec::as_slice) else { break };
+                let at = definitions[cur].whole;
+                if let Some(&next) = bound_at(base_name, at).and_then(|name_at| symbol_at.get(&name_at)).filter(|&&idx| idx != cur && matches!(definitions[idx].kind, "class" | "interface")) {
+                    if duplicate_local.contains(&next) {
+                        cur = next;
+                        continue;
+                    }
+                    if let Some(&def) = member.get(&(next, false, called_name.as_str())) {
+                        calls[index].target = Some(def);
+                        calls[index].value = None;
+                    } else if !field_at.contains_key(&(next, called_name.as_str())) {
+                        calls[index].via = Some(definitions[next].name.to_string());
+                        calls[index].value = None;
+                    }
+                    break;
+                }
+                calls[index].via = Some((*base_name).to_string());
+                calls[index].value = None;
+                break;
+            }
+        }
+    }
     // An argument that is a call linked to a method of this file has the exact return type written on that method (primitives, arrays, and parameterized types included),
     // unless that return type mentions a type variable (whose instantiation depends on the call or receiver).
     // An unlinked call argument (`target.is_none()`) records `@<ordinal>` (its 0-based index in `calls`) so `overload.rs` can read its cross-file return type without ROWID dependence.
@@ -2603,23 +2866,45 @@ fn structure<'a>(rules: &'a mut Rules, source: &'a str, receiver_type: &str, imp
             }
         }
     }
-    // A function returning another call's value returns the return type of the definition that call links to (return this.push(x)).
+    // A function returning another call's value (or a local variable assigned from calls across branches) returns the return type of those definitions when they agree.
     // Only calls settled in the same file count. Overloads are skipped. Chains can be long, so it repeats until nothing changes.
-    let passes: Vec<(usize, usize)> = passes
+    let passes: Vec<(usize, Option<&str>, Vec<usize>)> = passes
         .into_iter()
-        .filter_map(|(function, value)| {
+        .filter_map(|(function, fixed_of, values)| {
             let definition = *first_at.get(&function).or_else(|| first_at.get(function_parent.get(&function)?))?;
-            Some((definition, *call_index.get(&source(value)?)?)).filter(|_| !shape[definition].1)
+            if shape[definition].1 {
+                return None;
+            }
+            let call_ids: Option<Vec<usize>> = values.into_iter().map(|value| call_index.get(&source(value)?).copied()).collect();
+            Some((definition, fixed_of, call_ids?))
         })
         .collect();
     let mut changed = true;
     while changed {
         changed = false;
-        for &(definition, call) in &passes {
-            if symbols[definition].returns.is_none() {
-                if let Some(of) = calls[call].target.and_then(|target| symbols[target].returns.clone()) {
-                    symbols[definition].returns = Some(of);
-                    changed = true;
+        for (definition, fixed_of, call_ids) in &passes {
+            if symbols[*definition].returns.is_none() {
+                let mut agreed: Option<&str> = *fixed_of;
+                let mut ok = true;
+                for &call in call_ids {
+                    let Some(of) = calls[call].target.and_then(|target| symbols[target].returns.as_deref()) else {
+                        ok = false;
+                        break;
+                    };
+                    match agreed {
+                        None => agreed = Some(of),
+                        Some(prev) if prev == of => {}
+                        _ => {
+                            ok = false;
+                            break;
+                        }
+                    }
+                }
+                if ok {
+                    if let Some(of) = agreed {
+                        symbols[*definition].returns = Some(of.to_string());
+                        changed = true;
+                    }
                 }
             }
         }
@@ -2633,7 +2918,7 @@ fn structure<'a>(rules: &'a mut Rules, source: &'a str, receiver_type: &str, imp
         let Some(&(value, false)) = at.and_then(|at| valued_at.get(&at)) else { continue };
         let written = std::str::from_utf8(&text[value.0..value.1]).unwrap_or("");
         let of = if !written.is_empty() && written.chars().all(|c| c.is_alphanumeric() || c == '_' || c == '$') {
-            bound_at(written, value).and_then(|name_at| typed_at.get(&name_at)).map(|of| of.to_string())
+            bound_at(written, value).and_then(|name_at| typed_at.get(&name_at).or_else(|| constructed_at.get(&name_at))).map(|of| of.to_string())
         } else {
             // A value from calling what a property of the same class holds (self.x = self.maker()) has the type of the value of calling that property.
             let call = source(value).and_then(|name| call_index.get(&name)).map(|&call| &calls[call]);
@@ -4159,8 +4444,8 @@ def top(child: Child):
             vec![("Child", "", "Base", 1), ("Child", "", "Other", 2), ("Child", "limit", "int", 0), ("Child", "made", "Base", 0), ("Child", "repo", "Repo", 0), ("Child", "shared", "Base", 0)]
         );
         let call = |line: usize, name: &str| facts.calls.iter().find(|c| c.line == line && c.name == name).unwrap();
-        // super() is the first parent. Optional[T] is T, and dotted types stay as written.
-        assert_eq!(call(13, "run").via.as_deref(), Some("Base"));
+        // super() records its enclosing class in `via` with `outer = "super"` so C3 MRO is searched after `Child`. Optional[T] is T, and dotted types stay as written.
+        assert_eq!((call(13, "run").via.as_deref(), call(13, "run").outer.as_deref()), (Some("Child"), Some("super")));
         assert_eq!(call(16, "save").via.as_deref(), Some("Repo"));
         assert_eq!(call(17, "serve").via.as_deref(), Some("pkg.app.Flask"));
         // A name imported inside a function is also an imported name. It is not settled in this file.

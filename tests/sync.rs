@@ -3993,7 +3993,8 @@ fn linked_by_package(index: &Index, what: &str) -> Vec<String> {
                     climbed = climbed.or(Some(*from).filter(|from| count > 0 && !from.is_empty()));
                 }
             }
-            let to: BTreeSet<&String> = found.iter().map(|(file, ..)| file).filter(|_| !flagged || found.len() == 1).collect();
+            let owners: BTreeSet<(&String, &String)> = found.iter().map(|(file, owner, _)| (file, owner)).collect();
+            let to: BTreeSet<&String> = found.iter().map(|(file, ..)| file).filter(|_| (!flagged || found.len() == 1) && owners.len() == 1).collect();
             links.extend(to.iter().map(|to| (path.clone(), *line, member.clone(), (*to).clone())));
             let outcome = if !to.is_empty() { "linked" } else if found.len() > 1 { "held back" } else { "not linked" };
             kinds.extend(notes.iter().map(|note| note.to_string()));
@@ -5372,7 +5373,7 @@ fn python_imports_and_types_are_followed_through_to_members() {
          \x20       with self.engine.connect() as conn:\n            conn.execute()\n\
          def run(engine: Engine, conn: pkg.core.Conn):\n    engine.connect().execute()\n    conn.execute()\n    tools.helper()\n    util.lazy()\n    Both().go()\n",
     );
-    // Each function defines a class of the same name. Calls to the class are told apart by scope and linked, but members of its values are not linked because which class they belong to cannot be told.
+    // Each function defines a local class of the same name. Both the class call and calls on its direct instance resolve to that scope's class and method (D25).
     bench.write(
         "app/local.py",
         "def one():\n    class Box:\n        def open(self): ...\n    Box().open()\n\
@@ -5383,7 +5384,9 @@ fn python_imports_and_types_are_followed_through_to_members() {
         confirmed_edges(&index),
         [
             edge("app/local.py", 4, "app/local.py", "Box"),
+            edge("app/local.py", 4, "app/local.py", "open"),
             edge("app/local.py", 8, "app/local.py", "Box"),
+            edge("app/local.py", 8, "app/local.py", "open"),
             // both is in Root and B. The parent order followed is Both, A, B, Root, so it is B's. Going depth first in written order would give Root, which is wrong.
             edge("app/main.py", 12, "pkg/right.py", "both"),
             edge("app/main.py", 12, "pkg/root.py", "root"),
@@ -6080,4 +6083,222 @@ fn java_overloads_crtp_static_imports_and_cross_file_args_link_and_refresh() {
     bench.check(&mut index, &[selectors], "change return type of cross-file argument call");
     assert_eq!(callers(&index, "with", "p/BaseBuilder.java"), 0);
     assert_eq!(callers(&index, "subOnly", "p/SubBuilder.java"), 0);
+}
+
+/// Python accuracy features:
+/// - Function-body return inference for qualified constructor calls (`sess = orm.Session(); return sess`), factory functions (`def Table() -> schema.Table`),
+///   and local-variable call forwarding (`obj = self._chain(); return obj` + `self.__class__(...)`).
+/// - `@this` preservation for `-> Self`, PEP 484 `self: _S -> _S`, and `__enter__(self: _S) -> _S` across subclasses.
+/// - Multi-return-type `@overload` sets (`Query` / `RowReturningQuery` subclass: shared methods confirm, overridden methods drop, unread external alternatives drop).
+/// - Inherited class methods called through imported classes (`RedirectView.as_view()`) and module paths (`views.AuthorList.as_view()`, `pkg.sub.Sub.as_view()`).
+/// - `super()` C3 MRO across multiple/diamond inheritance, `super(Cls, obj)`, and same-file class shadowing an imported class.
+/// - D25 duplicate local classes climbing single-base chains within a file.
+#[test]
+fn python_super_mro_inherited_classmethods_self_overloads_and_local_classes_refresh() {
+    let mut bench = Bench::new("py-track3");
+    bench.write("pkg/__init__.py", "");
+    bench.write(
+        "pkg/orm.py",
+        r#"from typing import TypeVar, Self, overload
+_S = TypeVar('_S', bound='Session')
+class BaseExec:
+    def options(self) -> Self: ...
+class Query(BaseExec):
+    def filter(self) -> Self: ...
+    def tuples(self): ...
+    def all(self): ...
+class RowQuery(Query):
+    def tuples(self): ...
+class Session:
+    def __enter__(self: _S) -> _S:
+        return self
+    def keep(self: _S) -> _S:
+        return self
+    @overload
+    def query(self, a: int) -> Query: ...
+    @overload
+    def query(self, a: str) -> RowQuery: ...
+    def query(self, a) -> Query:
+        return Query()
+class SubSession(Session):
+    def sub_only(self): ...
+@overload
+def mixed(x: int) -> Query: ...
+@overload
+def mixed(x: str) -> ExternalUnknown: ...
+def mixed(x): ...
+"#,
+    );
+    bench.write(
+        "pkg/fixtures.py",
+        r#"from . import orm
+def fixture_session():
+    sess = orm.Session()
+    return sess
+def Table() -> orm.Query:
+    return orm.Query()
+"#,
+    );
+    bench.write(
+        "pkg/views.py",
+        r#"class View:
+    @classmethod
+    def as_view(cls): ...
+class RedirectView(View): ...
+class AuthorList(View): ...
+class QuerySet:
+    def _clone(self):
+        c = self.__class__()
+        return c
+    def _chain(self):
+        if True:
+            obj = self
+        else:
+            obj = self._clone()
+        return obj
+    def filter_qs(self):
+        obj = self._chain()
+        return obj
+    def count_qs(self): ...
+"#,
+    );
+    let mro_file = bench.write(
+        "pkg/mro.py",
+        r#"from .views import RedirectView
+class Root:
+    def pick(self): ...
+class Mixin(Root): ...
+class Right(Root):
+    def pick(self): ...
+class Diamond(Mixin, Right):
+    def run(self):
+        super().pick()
+        super(Diamond, self).pick()
+class RedirectView(Right):
+    def call_super(self):
+        super().pick()
+"#,
+    );
+    bench.write(
+        "pkg/use.py",
+        r#"from .fixtures import fixture_session, Table
+from .orm import SubSession, mixed
+from .views import RedirectView, View, QuerySet
+from . import views
+import pkg.views
+def run(qs: QuerySet):
+    s = fixture_session()
+    s.query(1).options().filter().all()
+    s.query(1).tuples()
+    mixed(1).all()
+    with SubSession() as sub:
+        sub.keep().sub_only()
+    t = Table()
+    t.filter()
+    RedirectView.as_view()
+    views.AuthorList.as_view()
+    pkg.views.AuthorList.as_view()
+    qs.filter_qs().count_qs()
+def test_a():
+    class Index(View): ...
+    Index.as_view()
+def test_b():
+    class Index(RedirectView): ...
+    Index.as_view()
+"#,
+    );
+
+    let mut index = bench.open();
+    settle(&mut index);
+    assert_eq!(index.dump().unwrap(), bench.rebuilt());
+
+    let links: std::collections::BTreeSet<(String, usize, String, String)> = confirmed(index.db())
+        .unwrap()
+        .into_iter()
+        .map(|(f, l, n, _, tf, ..)| (f, l, n, tf))
+        .collect();
+    // fixture_session() -> orm.Session -> query() (@overload Query/RowQuery) -> options() (@this) -> filter() (@this) -> all()
+    assert!(links.contains(&("pkg/use.py".into(), 8, "query".into(), "pkg/orm.py".into())));
+    assert!(links.contains(&("pkg/use.py".into(), 8, "options".into(), "pkg/orm.py".into())));
+    assert!(links.contains(&("pkg/use.py".into(), 8, "filter".into(), "pkg/orm.py".into())));
+    assert!(links.contains(&("pkg/use.py".into(), 8, "all".into(), "pkg/orm.py".into())));
+    // Overridden method `tuples` differs between Query and RowQuery -> must NOT confirm-link.
+    assert!(!links.iter().any(|(f, l, n, _)| f == "pkg/use.py" && *l == 9 && n == "tuples"));
+    // Unread external alternative in `@overload mixed` -> must NOT confirm-link.
+    assert!(!links.iter().any(|(f, l, n, _)| f == "pkg/use.py" && *l == 10 && n == "all"));
+    // SubSession.__enter__ (@this) and keep (@this) preserve SubSession for sub_only().
+    assert!(links.contains(&("pkg/use.py".into(), 12, "keep".into(), "pkg/orm.py".into())));
+    assert!(links.contains(&("pkg/use.py".into(), 12, "sub_only".into(), "pkg/orm.py".into())));
+    // Factory function `t = Table(); t.filter()` follows Table's return type `orm.Query`.
+    assert!(links.contains(&("pkg/use.py".into(), 14, "filter".into(), "pkg/orm.py".into())));
+    // Inherited classmethods through imported class, module import, and dotted module import.
+    assert!(links.contains(&("pkg/use.py".into(), 15, "as_view".into(), "pkg/views.py".into())));
+    assert!(links.contains(&("pkg/use.py".into(), 16, "as_view".into(), "pkg/views.py".into())));
+    assert!(links.contains(&("pkg/use.py".into(), 17, "as_view".into(), "pkg/views.py".into())));
+    // QuerySet._clone (self.__class__) -> _chain (branched obj=self / obj=self._clone) -> filter_qs -> count_qs.
+    assert!(links.contains(&("pkg/use.py".into(), 18, "count_qs".into(), "pkg/views.py".into())));
+    // D25 duplicate local classes both link Index.as_view() to View.as_view().
+    assert!(links.contains(&("pkg/use.py".into(), 21, "as_view".into(), "pkg/views.py".into())));
+    assert!(links.contains(&("pkg/use.py".into(), 24, "as_view".into(), "pkg/views.py".into())));
+    // C3 MRO diamond super().pick() and super(Diamond, self).pick() both pick Right.pick (line 6), not Root.pick (line 3),
+    // and shadowed class RedirectView's super().pick() uses local RedirectView(Right), not imported views.RedirectView.
+    let mro_picks: Vec<(usize, usize)> = confirmed(index.db())
+        .unwrap()
+        .into_iter()
+        .filter(|(f, _, n, ..)| f == "pkg/mro.py" && n == "pick")
+        .map(|(_, l, _, _, _, _, lines)| (l, lines.unwrap().0))
+        .collect();
+    assert_eq!(mro_picks, vec![(9, 6), (10, 6), (13, 6)]);
+
+    // Incremental edit: remove Right.pick -> all three super() calls fall through C3 MRO to Root.pick (line 3).
+    let updated = fs::read_to_string(&mro_file).unwrap().replace("    def pick(self): ...\nclass Diamond", "    pass\nclass Diamond");
+    fs::write(&mro_file, updated).unwrap();
+    bench.check(&mut index, &[mro_file], "remove Right.pick so super() falls through C3 MRO to Root");
+    let mro_picks_after: Vec<(usize, usize)> = confirmed(index.db())
+        .unwrap()
+        .into_iter()
+        .filter(|(f, _, n, ..)| f == "pkg/mro.py" && n == "pick")
+        .map(|(_, l, _, _, _, _, lines)| (l, lines.unwrap().0))
+        .collect();
+    assert_eq!(mro_picks_after, vec![(9, 3), (10, 3), (13, 3)]);
+}
+
+/// In Go, an interface embedding two interfaces that declare the same method name must not confirm-link to both methods,
+/// while an interface embedding one in-repo interface alongside an external interface (io.Reader) or declaring the method itself still links.
+#[test]
+fn go_multi_embedded_interface_same_name_method_is_not_linked_to_both() {
+    let mut bench = Bench::new("go-multi-iface");
+    bench.write("go.mod", "module example.com/m\n");
+    bench.write("p/a.go", "package p\n\ntype A interface {\n\tDo()\n}\n");
+    let b = bench.write("p/b.go", "package p\n\ntype B interface {\n\tDo()\n}\n");
+    bench.write(
+        "p/use.go",
+        "package p\n\nimport \"io\"\n\ntype C interface {\n\tA\n\tB\n}\n\ntype D interface {\n\tA\n\tio.Reader\n}\n\ntype E interface {\n\tDo()\n\tA\n}\n\nfunc use(c C, d D, e E) {\n\tc.Do()\n\td.Do()\n\te.Do()\n}\n",
+    );
+    let mut index = bench.open();
+    settle(&mut index);
+    assert_eq!(index.dump().unwrap(), bench.rebuilt());
+
+    let links = |index: &Index| -> Vec<(usize, String)> {
+        let mut out: Vec<(usize, String)> = confirmed(index.db())
+            .unwrap()
+            .into_iter()
+            .filter(|(f, _, n, ..)| f == "p/use.go" && n == "Do")
+            .map(|(_, l, _, _, tf, ..)| (l, tf))
+            .collect();
+        out.sort();
+        out
+    };
+    // Line 21 (c.Do) is NOT linked to both A.Do and B.Do; line 22 (d.Do) links to A; line 23 (e.Do) links to E.
+    assert_eq!(links(&index), vec![(22, "p/a.go".into()), (23, "p/use.go".into())]);
+
+    // Remove Do() from B: incremental sync re-judges p/use.go and c.Do() now links uniquely to A.Do().
+    fs::write(&b, "package p\n\ntype B interface {\n\tOther()\n}\n").unwrap();
+    bench.check(&mut index, &[b.clone()], "remove overlapping Do from B");
+    assert_eq!(links(&index), vec![(21, "p/a.go".into()), (22, "p/a.go".into()), (23, "p/use.go".into())]);
+
+    // Add Do() back to B: c.Do() drops back to unconfirmed.
+    fs::write(&b, "package p\n\ntype B interface {\n\tDo()\n}\n").unwrap();
+    bench.check(&mut index, &[b], "restore overlapping Do on B");
+    assert_eq!(links(&index), vec![(22, "p/a.go".into()), (23, "p/use.go".into())]);
 }

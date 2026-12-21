@@ -186,17 +186,26 @@ const THROUGH_TYPE: &str = "WITH RECURSIVE {bridge}, {need}
           FROM {calls}
           LEFT JOIN import i ON i.file = c.file AND i.local = c.via
           LEFT JOIN export e ON e.file = i.def_file AND e.name = i.def_name AND e.from_name IS NULL AND e.local IS NOT NULL
-         WHERE c.via IS NOT NULL AND c.target IS NULL
+         WHERE c.via IS NOT NULL AND c.target IS NULL AND NOT (c.lexical = 0 AND c.outer IS 'super')
+        UNION
+        SELECT c.id, c.name, COALESCE(te.file, t.file), COALESCE(te.local, t.type), c.field, COALESCE(e.file, c.file), COALESCE(e.local, c.via), 0, '', {apart_of_super}
+          FROM {calls}
+          LEFT JOIN import i ON i.file = c.file AND i.local = c.via AND NOT EXISTS (SELECT 1 FROM symbol d WHERE d.file = c.file AND d.name = c.via AND d.kind = 'class')
+          LEFT JOIN export e ON e.file = i.def_file AND e.name = i.def_name AND e.from_name IS NULL AND e.local IS NOT NULL
+          JOIN typed t ON t.file = COALESCE(e.file, c.file) AND t.holder = COALESCE(e.local, c.via) AND t.name = '' AND t.type <> ''
+          LEFT JOIN import ti ON ti.file = t.file AND ti.local = t.type
+          LEFT JOIN export te ON te.file = ti.def_file AND te.name = ti.def_name AND te.from_name IS NULL AND te.local IS NOT NULL
+         WHERE c.via IS NOT NULL AND c.target IS NULL AND c.lexical = 0 AND c.outer = 'super' AND ({apart_of_via} OR {agreed_of_via})
         UNION
         SELECT c.id, c.name, c.file, '', c.receiver, NULL, NULL, 0, '', {apart_of_file} FROM {calls} WHERE c.receiver IS NOT NULL AND c.target IS NULL AND c.lexical = 0
         UNION
-        SELECT c.id, c.name, CASE WHEN s.returns = '@this' THEN s.file ELSE COALESCE(e.file, s.file) END, CASE WHEN s.returns = '@this' THEN s.container ELSE COALESCE(e.local, s.returns) END, c.field, NULL, NULL, 0, '', CASE WHEN s.returns = '@this' THEN 1 ELSE {apart_of_returns} END
+        SELECT c.id, c.name, CASE WHEN s.returns = '@this' OR (s.kind = 'class' AND s.returns = s.name) THEN s.file ELSE COALESCE(e.file, s.file) END, CASE WHEN s.returns = '@this' THEN s.container WHEN s.kind = 'class' AND s.returns = s.name THEN s.name ELSE COALESCE(e.local, s.returns) END, c.field, NULL, NULL, {multi_ret}, '', CASE WHEN s.returns = '@this' THEN 1 WHEN s.kind = 'class' AND s.returns = s.name THEN {apart_of_self_class} ELSE {apart_of_returns} END
           FROM made m
           CROSS JOIN call c ON c.id = m.call
           CROSS JOIN symbol s ON s.id = m.symbol
           LEFT JOIN import i ON i.file = s.file AND i.local = s.returns
           LEFT JOIN export e ON e.file = i.def_file AND e.name = i.def_name AND e.from_name IS NULL AND e.local IS NOT NULL
-         WHERE s.returns IS NOT NULL AND (s.returns <> '@this' OR s.container IS NOT NULL) AND c.target IS NULL
+         WHERE s.returns IS NOT NULL AND (s.returns <> '@this' OR s.container IS NOT NULL) AND c.target IS NULL{multi_ret_ok}
         UNION
         SELECT c.id, c.name, COALESCE(e.file, k.file), COALESCE(e.local, k.arg), c.field, NULL, NULL, 0, '', {apart_of_arg}
           FROM made m
@@ -218,7 +227,17 @@ const THROUGH_TYPE: &str = "WITH RECURSIVE {bridge}, {need}
           JOIN import i ON i.file = w.file AND i.local = {first} AND i.def_name = '*'
          WHERE w.name = '' AND instr(w.field, '.') > 0
         UNION
-        SELECT w.call, w.member, COALESCE(e.file, t.file), COALESCE(e.local, t.type), CASE WHEN t.name = '' THEN w.field WHEN instr(w.field, '.') > 0 THEN substr(w.field, instr(w.field, '.') + 1) END, CASE WHEN t.name = '' THEN COALESCE(w.ofile, w.file) END, CASE WHEN t.name = '' THEN COALESCE(w.oname, w.name) END, CASE WHEN t.name = '' THEN w.far | {wide} ELSE w.far & 1 END, CASE WHEN t.name = '' THEN w.trail ELSE {held}0 || ';' END END, {apart_of_type}
+        SELECT w.call, w.member, i.def_file, '', substr(w.field, length(i.local) + 2), NULL, NULL, w.far, w.trail, {apart_of_whole}
+          FROM walk w
+          JOIN import i ON i.file = w.file AND i.def_name = '*' AND instr(i.local, '.') > 0 AND substr(w.field, 1, length(i.local) + 1) = i.local || '.'
+         WHERE w.name = '' AND instr(substr(w.field, instr(w.field, '.') + 1), '.') > 0
+        UNION
+        SELECT w.call, w.member, w.file, {first}, CASE instr(w.field, '.') WHEN 0 THEN NULL ELSE substr(w.field, instr(w.field, '.') + 1) END, NULL, NULL, w.far, w.trail, {apart_of_class}
+          FROM walk w
+          JOIN symbol s ON s.file = w.file AND s.name = {first} AND s.kind = 'class' AND s.binding = 'module' AND s.returns = s.name
+         WHERE w.name = ''
+        UNION
+        SELECT w.call, w.member, CASE WHEN t.type = '@this' THEN COALESCE(w.ofile, w.file) ELSE COALESCE(e.file, t.file) END, CASE WHEN t.type = '@this' THEN COALESCE(w.oname, w.name) ELSE COALESCE(e.local, t.type) END, CASE WHEN t.name = '' THEN w.field WHEN instr(w.field, '.') > 0 THEN substr(w.field, instr(w.field, '.') + 1) END, CASE WHEN t.name = '' THEN COALESCE(w.ofile, w.file) END, CASE WHEN t.name = '' THEN COALESCE(w.oname, w.name) END, CASE WHEN t.name = '' THEN w.far | {wide} ELSE w.far & 5 END, CASE WHEN t.name = '' THEN w.trail ELSE {held}0 || ';' END END, CASE WHEN t.type = '@this' THEN 1 ELSE {apart_of_type} END
           FROM walk w
           JOIN typed t ON t.file = w.file AND t.holder = w.name AND t.name IN ({first}, '') AND ((t.name = {first} AND t.type <> '') OR (t.name = '' AND t.type <> '' AND NOT CASE
                 WHEN w.field IS NULL THEN EXISTS (SELECT 1 FROM symbol s WHERE s.file = w.file AND s.name = w.member AND s.container = w.name AND s.binding IN ('member', 'shared'))
@@ -228,15 +247,15 @@ const THROUGH_TYPE: &str = "WITH RECURSIVE {bridge}, {need}
           LEFT JOIN export e ON e.file = i.def_file AND e.name = i.def_name AND e.from_name IS NULL AND e.local IS NOT NULL
          WHERE (w.apart OR (t.name = '' AND {agreed}))
         UNION
-        SELECT c.id, c.name, CASE WHEN s.returns = '@this' THEN COALESCE(w.ofile, w.file) ELSE COALESCE(e.file, s.file) END, CASE WHEN s.returns = '@this' THEN COALESCE(w.oname, w.name) ELSE COALESCE(e.local, s.returns) END, c.field, NULL, NULL, w.far & 1, {took}s.id || ';' END, CASE WHEN s.returns = '@this' THEN 1 ELSE {apart_of_returns} END
+        SELECT c.id, c.name, CASE WHEN s.returns = '@this' THEN COALESCE(w.ofile, w.file) ELSE COALESCE(e.file, s.file) END, CASE WHEN s.returns = '@this' THEN COALESCE(w.oname, w.name) ELSE COALESCE(e.local, s.returns) END, c.field, NULL, NULL, (w.far & 5) | {multi_ret}, {took}s.id || ';' END, CASE WHEN s.returns = '@this' THEN 1 ELSE {apart_of_returns} END
           FROM walk w
           CROSS JOIN symbol s ON s.file = w.file AND s.name = w.member AND s.container = w.name AND s.binding IN ('member', 'shared')
           CROSS JOIN call c ON c.value = w.call
           LEFT JOIN import i ON i.file = s.file AND i.local = s.returns
           LEFT JOIN export e ON e.file = i.def_file AND e.name = i.def_name AND e.from_name IS NULL AND e.local IS NOT NULL
-         WHERE w.field IS NULL AND w.apart AND s.returns IS NOT NULL AND c.target IS NULL{onward}
+         WHERE w.field IS NULL AND w.apart AND s.returns IS NOT NULL AND c.target IS NULL{multi_ret_ok}{onward}
         UNION
-        SELECT c.id, c.name, COALESCE(e.file, s.file), COALESCE(e.local, s.returns), c.field, NULL, NULL, 1, {took}s.id || ';' END, {apart_of_returns}
+        SELECT c.id, c.name, COALESCE(e.file, s.file), COALESCE(e.local, s.returns), c.field, NULL, NULL, 1 | (w.far & 4), {took}s.id || ';' END, {apart_of_returns}
           FROM walk w
           CROSS JOIN call c ON c.value = w.call
           CROSS JOIN symbol s ON {packaged}s.id IN (SELECT s.id FROM (SELECT 1) {sibling} UNION ALL SELECT s.id FROM (SELECT 1) {aliased})
@@ -244,15 +263,15 @@ const THROUGH_TYPE: &str = "WITH RECURSIVE {bridge}, {need}
           LEFT JOIN export e ON e.file = i.def_file AND e.name = i.def_name AND e.from_name IS NULL AND e.local IS NOT NULL
          WHERE w.field IS NULL AND w.apart AND s.returns IS NOT NULL AND c.target IS NULL{onward}
         UNION
-        SELECT c.id, c.name, COALESCE(e.file, t.file), COALESCE(e.local, t.type), c.field, NULL, NULL, w.far, w.trail, {apart_of_type}
+        SELECT c.id, c.name, CASE WHEN t.type = '@this' THEN COALESCE(w.ofile, w.file) ELSE COALESCE(e.file, t.file) END, CASE WHEN t.type = '@this' THEN COALESCE(w.oname, w.name) ELSE COALESCE(e.local, t.type) END, c.field, NULL, NULL, w.far, w.trail, CASE WHEN t.type = '@this' THEN 1 ELSE {apart_of_type} END
           FROM walk w
           CROSS JOIN typed t ON t.file = w.file AND t.holder = w.name AND t.name = w.member || '()'
           CROSS JOIN call c ON c.value = w.call
           LEFT JOIN import i ON i.file = t.file AND i.local = t.type
           LEFT JOIN export e ON e.file = i.def_file AND e.name = i.def_name AND e.from_name IS NULL AND e.local IS NOT NULL
-         WHERE w.field IS NULL AND w.far < 2 AND w.apart AND c.target IS NULL{onward}
+         WHERE w.field IS NULL AND (w.far & 2) = 0 AND w.apart AND c.target IS NULL{onward}
         UNION
-        SELECT c.id, c.name, COALESCE(e.file, k.file), COALESCE(e.local, k.arg), c.field, NULL, NULL, w.far & 1, {took}s.id || ';' END, {apart_of_arg}
+        SELECT c.id, c.name, COALESCE(e.file, k.file), COALESCE(e.local, k.arg), c.field, NULL, NULL, w.far & 5, {took}s.id || ';' END, {apart_of_arg}
           FROM walk w
           CROSS JOIN symbol s ON s.file = w.file AND s.name = w.member AND s.container = w.name AND s.binding IN ('member', 'shared')
           CROSS JOIN call k ON k.id = w.call
@@ -270,7 +289,7 @@ const THROUGH_TYPE: &str = "WITH RECURSIVE {bridge}, {need}
             AND (s.binding IN ('member', 'shared') OR s.binding = 'static' AND EXISTS (SELECT 1 FROM export g WHERE g.file = s.file AND g.name = ''))
       CROSS JOIN call c ON c.id = w.call
       CROSS JOIN file f ON f.id = c.file CROSS JOIN file d ON d.id = s.file LEFT JOIN symbol k ON k.id = c.caller
-     WHERE w.field IS NULL AND w.apart{asked}
+     WHERE w.field IS NULL AND w.apart AND NOT (w.ofile IS NULL AND c.receiver IS NOT NULL AND {receiver_settled}){asked}
     UNION ALL
     SELECT c.id, s.id, f.path, c.line, k.container, k.name, c.name, d.path, s.name, s.line, s.end_line, c.lexical, c.file, s.file, w.ofile, w.oname, w.name, w.far | 1, w.trail, c.arity, c.args
       FROM walk w
@@ -348,7 +367,7 @@ const AGREED: &str = "NOT EXISTS (SELECT 1 FROM typed p CROSS JOIN typed q ON q.
                        WHERE p.file = w.file AND p.holder = w.name AND p.name = '')";
 
 /// The front of the text appended to trail when a marked step w (second bit of far) takes the name `{name}` found on its type as the shallowest. Its definition (0 for a property) and `;` follow, and END closes it.
-const TOOK: &str = "CASE WHEN w.far < 2 THEN w.trail ELSE w.trail || w.ofile || '|' || w.oname || '|' || {name} || '|' || w.file || '|' || w.name || '|' || ";
+const TOOK: &str = "CASE WHEN (w.far & 2) = 0 THEN w.trail ELSE w.trail || w.ofile || '|' || w.oname || '|' || {name} || '|' || w.file || '|' || w.name || '|' || ";
 
 /// 2 (the second bit of far) if the ancestor row t the step climbs is an embedded ancestor and its holder also names another type as an ancestor. Otherwise 0.
 const WIDE: &str = "2 * (t.rank = {nested} AND EXISTS (SELECT 1 FROM typed y WHERE y.file = t.file AND y.holder = t.holder AND y.name = '' AND y.type <> t.type))";
@@ -442,16 +461,30 @@ fn through_type(db: &Connection, scope: Scope) -> rusqlite::Result<Vec<Typed>> {
     let aliased = format!("{renamed}\n          CROSS JOIN symbol s ON {HELD}");
     // Before climbing to ancestors, also check whether the member is outside the file that defines the type. In chunks without Go files this condition is not written at all, so steps pay nothing for it.
     let elsewhere = if cross_file { format!(" OR EXISTS (SELECT 1 FROM (SELECT 1) {kept}) OR EXISTS (SELECT 1 FROM (SELECT 1) {renamed} WHERE {RENAMED_AGAIN} OR EXISTS (SELECT 1 FROM symbol s WHERE {HELD}))") } else { String::new() };
+    // For Python `@overload` sets returning several types (e.g. Query / RowReturningQuery), bit 2 of `far` (`4`) marks steps through them,
+    // and `multi_ret_ok` verifies every alternative return type resolves to an in-repo class (so unread/external alternatives never produce false positives).
+    let (multi_ret, multi_ret_ok) = if packaged {
+        ("0", "")
+    } else {
+        (
+            "4 * (s.params IS NULL AND EXISTS (SELECT 1 FROM symbol o WHERE o.file = s.file AND o.container IS s.container AND o.name = s.name AND o.binding IS s.binding AND o.returns IS NOT NULL AND o.returns <> s.returns))",
+            " AND (s.params IS NOT NULL OR NOT EXISTS (SELECT 1 FROM symbol o WHERE o.file = s.file AND o.container IS s.container AND o.name = s.name AND o.binding IS s.binding AND o.returns IS NOT NULL AND o.returns <> s.returns AND o.returns <> '@this' AND NOT EXISTS (SELECT 1 FROM symbol d WHERE d.file = o.file AND d.name = o.returns AND d.kind = 'class') AND NOT EXISTS (SELECT 1 FROM import oi CROSS JOIN export oe ON oe.file = oi.def_file AND oe.name = oi.def_name AND oe.from_name IS NULL AND oe.local IS NOT NULL CROSS JOIN symbol d ON d.file = oe.file AND d.name = oe.local AND d.kind = 'class' WHERE oi.file = o.file AND oi.local = o.returns)))",
+        )
+    };
     let (wide, held) = (WIDE.replace("{nested}", &NESTED.to_string()), TOOK.replace("{name}", "t.name"));
     // APART is evaluated once per step row for that row's type (apart). Evaluating it per branch costs as many times as there are branches for every step row.
     let apart_of = |file: &str, name: &str| APART.replace("w.file", file).replace("w.name", name);
-    let sql = THROUGH_TYPE.replace("{bridge}", &format!("{siblings}{bridge}")).replace("{held}", &held).replace("{elsewhere}", &elsewhere).replace("{need}", need).replace("{calls}", calls).replace("{first}", FIRST).replace("{onward}", onward).replace("{asked}", asked).replace("{sibling}", &kept).replace("{aliased}", &aliased).replace("{packaged}", if cross_file { "" } else { "0 AND " }).replace("{passing}", if passing { "" } else { "0 AND " }).replace("{agreed}", AGREED).replace("{wide}", &wide).replace("{took}", &took).replace("{gated}", &gated).replace("{imported}", &imported)
+    let agreed_of_via = AGREED.replace("w.file", "COALESCE(e.file, c.file)").replace("w.name", "COALESCE(e.local, c.via)");
+    let sql = THROUGH_TYPE.replace("{bridge}", &format!("{siblings}{bridge}")).replace("{held}", &held).replace("{elsewhere}", &elsewhere).replace("{need}", need).replace("{calls}", calls).replace("{first}", FIRST).replace("{onward}", onward).replace("{asked}", asked).replace("{sibling}", &kept).replace("{aliased}", &aliased).replace("{packaged}", if cross_file { "" } else { "0 AND " }).replace("{passing}", if passing { "" } else { "0 AND " }).replace("{agreed}", AGREED).replace("{agreed_of_via}", &agreed_of_via).replace("{wide}", &wide).replace("{took}", &took).replace("{gated}", &gated).replace("{imported}", &imported).replace("{multi_ret}", multi_ret).replace("{multi_ret_ok}", multi_ret_ok).replace("{receiver_settled}", RECEIVER_SETTLED)
         .replace("{apart_of_via}", &apart_of("COALESCE(e.file, c.file)", "COALESCE(e.local, c.via)"))
+        .replace("{apart_of_super}", &apart_of("COALESCE(te.file, t.file)", "COALESCE(te.local, t.type)"))
         .replace("{apart_of_file}", &apart_of("c.file", "''"))
         .replace("{apart_of_returns}", &apart_of("COALESCE(e.file, s.file)", "COALESCE(e.local, s.returns)"))
+        .replace("{apart_of_self_class}", &apart_of("s.file", "s.name"))
         .replace("{apart_of_arg}", &apart_of("COALESCE(e.file, k.file)", "COALESCE(e.local, k.arg)"))
         .replace("{apart_of_module}", &apart_of("e.file", "''"))
         .replace("{apart_of_whole}", &apart_of("i.def_file", "''"))
+        .replace("{apart_of_class}", &apart_of("w.file", FIRST))
         .replace("{apart_of_type}", &apart_of("COALESCE(e.file, t.file)", "COALESCE(e.local, t.type)"));
     // (settled call, class the climb started from, class where the member was found, the step's mark (far), what was taken as shallowest on the way (trail))
     // The first bit of the mark means a member found outside the file defining the type, or a value such a member returned; the second bit means a climb from a type with two or more embedded ancestors.
@@ -587,16 +620,27 @@ fn through_type(db: &Connection, scope: Scope) -> rusqlite::Result<Vec<Typed>> {
         }
     }
     let kept: Vec<&Climbed> = rows.iter().filter(|(typed, origin, class, ..)| origin.as_ref().and_then(|origin| first.get(&(typed.0, origin))).is_none_or(|&first| first == (typed.6, class.as_str()))).collect();
-    // A call that reaches two or more definitions, counting members outside the file defining the type (SIBLING), is linked to neither. Two files write one method and the index cannot tell which one the build includes.
-    // Picking one would be a wrong link. The call stays unconfirmed. Calls not involving such members are as before.
-    // Definitions reached by a step that continued through a value such a member returned (far) count the same way. If the two files' methods return different types, the member of that value is found once per type.
-    let mut reached: HashMap<i64, (HashSet<i64>, bool)> = HashMap::new();
-    for (typed, _, _, far, ..) in &kept {
+    // - Sibling/aliased Go calls (`far & 1 != 0`) are dropped when > 1 definition is reached (build-tag files).
+    // - Go calls (overlapping embedded interfaces) and calls stepping through multi-return-type Python `@overload` (`far & 4 != 0`)
+    //   are kept only when all reached definitions belong to one `(def_file, container)`.
+    let mut go_caller: HashMap<i64, bool> = HashMap::new();
+    let mut reached: HashMap<i64, (HashSet<i64>, bool, HashSet<(i64, String)>, bool)> = HashMap::new();
+    for (typed, _, class, far, ..) in &kept {
+        let is_go = *go_caller.entry(typed.5).or_insert_with(|| lang::of(&typed.4.0).is_some_and(|l| matches!(l.resolver, lang::Resolver::Go)));
         let known = reached.entry(typed.0).or_default();
         known.0.insert(typed.1);
         known.1 |= far & 1 != 0;
+        known.2.insert((typed.6, class.clone()));
+        known.3 |= (far & 4 != 0) || is_go;
     }
-    let mut settled: Vec<Typed> = kept.into_iter().filter(|(typed, ..)| !reached[&typed.0].1 || reached[&typed.0].0.len() == 1).map(|(typed, ..)| typed.clone()).collect();
+    let mut settled: Vec<Typed> = kept
+        .into_iter()
+        .filter(|(typed, ..)| {
+            let entry = &reached[&typed.0];
+            (!entry.1 || entry.0.len() == 1) && (!entry.3 || entry.2.len() == 1)
+        })
+        .map(|(typed, ..)| typed.clone())
+        .collect();
     let linked: HashSet<i64> = settled.iter().map(|typed| typed.0).collect();
     if java_files {
         settled.extend(outward(db, scope, &linked)?);

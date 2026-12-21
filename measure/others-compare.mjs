@@ -25,8 +25,14 @@
 //   resolved to a value: the compiler resolved to a value that does not hold a function directly (variable, parameter, property).
 //     The tool may have followed the function held in that value, or linked to a definition that only shares the name.
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import readline from 'node:readline';
+
+// Partition huge edge dumps (e.g. vscode galpi+candidates) into contiguous truth-order shards on disk
+// so peak V8 heap stays bounded while preserving bit-for-bit identical tables and diff files.
+const SHARD_THRESHOLD_BYTES = 64 * 1024 * 1024;
+const SHARD_COUNT = 64;
 
 const [truthPath, diffDir, ...specs] = process.argv.slice(2);
 const read = (p) => readline.createInterface({ input: fs.createReadStream(p), crlfDelay: Infinity });
@@ -84,82 +90,136 @@ const same = (t, d) => {
     return holders.has(d[3]) && d[5] <= t[2] && t[3] === d[6];
 };
 
+const truthOrder = [...truth.keys()];
+
+const writeLine = (stream, text) => {
+    if (stream.write(text)) return null;
+    return new Promise((resolve) => stream.once('drain', resolve));
+};
+
+const evaluateFile = (f, here, files, byFile, s, byKind, diff) => {
+    if (files.has(f)) s.both++;
+    const all = [...(byFile.get(f)?.values() ?? [])];
+    const targets = new Map(); // definition file → the tool's definitions
+    for (const target of all) {
+        if (!targets.has(target.t[0])) targets.set(target.t[0], []);
+        targets.get(target.t[0]).push(target);
+    }
+    const declared = new Map(); // declaration file → [declaration, symbol]
+    for (const symbol of here.symbols.values()) {
+        for (const d of symbol.decls) {
+            if (!declared.has(d[0])) declared.set(d[0], []);
+            declared.get(d[0]).push([d, symbol]);
+        }
+        // Missing link: a truth link the tool does not have.
+        let wanted = symbol.decls.filter((d) => d[4]);
+        const side = wanted.length ? sideOf(symbol.how) : VALUE;
+        if (!wanted.length) wanted = symbol.decls.filter((d) => d[7] && !ambient(d[0]));
+        if (!wanted.length) continue;
+        s[side].truth++;
+        if (wanted.some((d) => (targets.get(d[0]) ?? []).some((target) => same(target.t, d)))) s[side].found++;
+        else diff.write(`missing\t${side === VALUE ? VALUE : sideName(symbol.how)}\t${f}\t${wanted.map((d) => `${d[0]}:${d[2]}:${d[1]}(${d[3]})`).join('|')}\n`);
+    }
+    // Compare the tool's links with the truth one by one.
+    for (const target of all) {
+        const hits = (declared.get(target.t[0]) ?? []).filter(([d]) => same(target.t, d));
+        let verdict;
+        let side;
+        let how = 0;
+        if (hits.some(([d]) => d[4])) {
+            verdict = 'agree';
+            for (const [d, symbol] of hits) if (d[4]) how |= symbol.how;
+            side = sideOf(how);
+        } else if (hits.some(([d]) => d[7] && !ambient(d[0]))) {
+            verdict = 'agree';
+            side = VALUE;
+        } else if (hits.length) verdict = 'local'; // matches a variable or parameter inside a function, or a declaration in a declaration file
+        else {
+            for (const name of target.names) how |= here.names.get(name) ?? 0;
+            verdict = !how ? 'uncounted' : how & DEFINED ? 'wrong' : how & OUTSIDE ? 'outside' : how & HELD ? 'held' : 'unresolved';
+            if (how) side = sideOf(how);
+        }
+        if (side) s[side][verdict]++;
+        else s[verdict]++;
+        for (const kind of target.kinds) {
+            if (!byKind.has(kind)) byKind.set(kind, { agree: 0, wrong: 0, outside: 0, unresolved: 0, held: 0, local: 0, uncounted: 0 });
+            byKind.get(kind)[verdict]++;
+        }
+        if (verdict !== 'agree' && verdict !== 'local') diff.write(`${verdict}\t${sideName(how)}\t${f}\t${target.t.join(':')}\t${[...target.kinds].join(',')}\n`);
+    }
+};
+
+const addEdge = (byFile, e) => {
+    if (!byFile.has(e.f)) byFile.set(e.f, new Map());
+    const here = byFile.get(e.f);
+    const key = e.t.join('\t');
+    if (!here.has(key)) here.set(key, { t: e.t, names: new Set([e.t[1]]), kinds: new Set() });
+    const target = here.get(key);
+    if (e.n) target.names.add(e.n);
+    target.kinds.add(e.k);
+};
+
 const rows = [];
 for (const spec of specs) {
     const [label, source] = spec.split('=');
     const [edgesPath, only] = source.split('@');
     const kept = only && new Set(only.split(','));
-    let files = null;
-    const byFile = new Map(); // calling file → definition key → { t, names, kinds }
-    for await (const line of read(edgesPath)) {
-        const e = JSON.parse(line);
-        if (e.files) {
-            files = new Set(e.files);
-            continue;
-        }
-        if (kept && !kept.has(e.k)) continue;
-        if (!byFile.has(e.f)) byFile.set(e.f, new Map());
-        const here = byFile.get(e.f);
-        const key = e.t.join('\t');
-        if (!here.has(key)) here.set(key, { t: e.t, names: new Set([e.t[1]]), kinds: new Set() });
-        const target = here.get(key);
-        if (e.n) target.names.add(e.n);
-        target.kinds.add(e.k);
-    }
-
     const tally = () => ({ truth: 0, found: 0, agree: 0, wrong: 0, outside: 0, unresolved: 0, held: 0 });
     const s = { both: 0, [LEXICAL]: tally(), [JSX]: tally(), [PACKAGE]: tally(), [MEMBER]: tally(), [CONSTRUCTOR]: tally(), [VALUE]: tally(), local: 0, uncounted: 0 };
     const byKind = new Map();
     const diff = fs.createWriteStream(path.join(diffDir, `${label}.diff.txt`));
-    for (const [f, here] of truth) {
-        if (files.has(f)) s.both++;
-        const all = [...(byFile.get(f)?.values() ?? [])];
-        const targets = new Map(); // definition file → the tool's definitions
-        for (const target of all) {
-            if (!targets.has(target.t[0])) targets.set(target.t[0], []);
-            targets.get(target.t[0]).push(target);
+    let files = null;
+    const size = fs.statSync(edgesPath).size;
+    if (size <= SHARD_THRESHOLD_BYTES || truthOrder.length <= 1) {
+        const byFile = new Map(); // calling file → definition key → { t, names, kinds }
+        for await (const line of read(edgesPath)) {
+            const e = JSON.parse(line);
+            if (e.files) {
+                files = new Set(e.files);
+                continue;
+            }
+            if (!truth.has(e.f)) continue;
+            if (kept && !kept.has(e.k)) continue;
+            addEdge(byFile, e);
         }
-        const declared = new Map(); // declaration file → [declaration, symbol]
-        for (const symbol of here.symbols.values()) {
-            for (const d of symbol.decls) {
-                if (!declared.has(d[0])) declared.set(d[0], []);
-                declared.get(d[0]).push([d, symbol]);
-            }
-            // Missing link: a truth link the tool does not have.
-            let wanted = symbol.decls.filter((d) => d[4]);
-            const side = wanted.length ? sideOf(symbol.how) : VALUE;
-            if (!wanted.length) wanted = symbol.decls.filter((d) => d[7] && !ambient(d[0]));
-            if (!wanted.length) continue;
-            s[side].truth++;
-            if (wanted.some((d) => (targets.get(d[0]) ?? []).some((target) => same(target.t, d)))) s[side].found++;
-            else diff.write(`missing\t${side === VALUE ? VALUE : sideName(symbol.how)}\t${f}\t${wanted.map((d) => `${d[0]}:${d[2]}:${d[1]}(${d[3]})`).join('|')}\n`);
+        for (const [f, here] of truth) evaluateFile(f, here, files, byFile, s, byKind, diff);
+    } else {
+        const shardCount = Math.min(SHARD_COUNT, truthOrder.length);
+        const perShard = Math.ceil(truthOrder.length / shardCount);
+        const fileShard = new Map();
+        const shardFiles = Array.from({ length: shardCount }, () => []);
+        for (let i = 0; i < truthOrder.length; i++) {
+            const shard = Math.floor(i / perShard);
+            fileShard.set(truthOrder[i], shard);
+            shardFiles[shard].push(truthOrder[i]);
         }
-        // Compare the tool's links with the truth one by one.
-        for (const target of all) {
-            const hits = (declared.get(target.t[0]) ?? []).filter(([d]) => same(target.t, d));
-            let verdict;
-            let side;
-            let how = 0;
-            if (hits.some(([d]) => d[4])) {
-                verdict = 'agree';
-                for (const [d, symbol] of hits) if (d[4]) how |= symbol.how;
-                side = sideOf(how);
-            } else if (hits.some(([d]) => d[7] && !ambient(d[0]))) {
-                verdict = 'agree';
-                side = VALUE;
-            } else if (hits.length) verdict = 'local'; // matches a variable or parameter inside a function, or a declaration in a declaration file
-            else {
-                for (const name of target.names) how |= here.names.get(name) ?? 0;
-                verdict = !how ? 'uncounted' : how & DEFINED ? 'wrong' : how & OUTSIDE ? 'outside' : how & HELD ? 'held' : 'unresolved';
-                if (how) side = sideOf(how);
+        const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'galpi-compare-'));
+        try {
+            const shardPaths = Array.from({ length: shardCount }, (_, i) => path.join(tmpDir, `s${i}.jsonl`));
+            const writers = shardPaths.map((p) => fs.createWriteStream(p));
+            for await (const line of read(edgesPath)) {
+                const e = JSON.parse(line);
+                if (e.files) {
+                    files = new Set(e.files);
+                    continue;
+                }
+                const shard = fileShard.get(e.f);
+                if (shard === undefined) continue;
+                if (kept && !kept.has(e.k)) continue;
+                const wait = writeLine(writers[shard], `${line}\n`);
+                if (wait) await wait;
             }
-            if (side) s[side][verdict]++;
-            else s[verdict]++;
-            for (const kind of target.kinds) {
-                if (!byKind.has(kind)) byKind.set(kind, { agree: 0, wrong: 0, outside: 0, unresolved: 0, held: 0, local: 0, uncounted: 0 });
-                byKind.get(kind)[verdict]++;
+            await Promise.all(writers.map((w) => new Promise((done) => w.end(done))));
+            for (let i = 0; i < shardCount; i++) {
+                const byFile = new Map();
+                for await (const line of read(shardPaths[i])) {
+                    if (!line) continue;
+                    addEdge(byFile, JSON.parse(line));
+                }
+                for (const f of shardFiles[i]) evaluateFile(f, truth.get(f), files, byFile, s, byKind, diff);
             }
-            if (verdict !== 'agree' && verdict !== 'local') diff.write(`${verdict}\t${sideName(how)}\t${f}\t${target.t.join(':')}\t${[...target.kinds].join(',')}\n`);
+        } finally {
+            fs.rmSync(tmpDir, { recursive: true, force: true });
         }
     }
     await new Promise((done) => diff.end(done));
