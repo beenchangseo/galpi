@@ -1982,7 +1982,7 @@ fn go_calls_through_the_value_of_calling_a_function_value_are_judged_again_when_
     // The confirmed links where M on the values of calling the field, the named function type and the variable holding a literal links to `to`, and with `once` M on the value of calling the variable declared with sync.OnceValue links to `to` too.
     let linked = |to: Option<&str>, once: bool| -> Vec<Edge> {
         let mut edges = vec![edge("p/use.go", 6, "p/decl.go", "Mk"), edge("p/use.go", 7, "p/decl.go", "Once"), edge("q/q.go", 8, "p/decl.go", "Mk"), edge("q/q.go", 9, "p/decl.go", "Once")];
-        for to in to {
+        if let Some(to) = to {
             edges.extend([4, 5, 6].into_iter().chain(once.then_some(7)).map(|line| edge("p/use.go", line, to, "M")));
             edges.extend([6, 7, 8].into_iter().chain(once.then_some(9)).map(|line| edge("q/q.go", line, to, "M")));
         }

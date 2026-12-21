@@ -123,7 +123,7 @@ const results = [];
 for (const name of names) results.push([name, await compare(name)]);
 const why = (bag) => Object.entries(bag).sort((a, b) => b[1] - a[1]).map(([k, v]) => `${k} ${v}`).join(', ') || '-';
 
-print('파일', ['저장소', '정답 쪽이 읽은 파일', '엔진이 색인한 파일', '둘 다'], results.map(([name, s]) => [name, s.tsFiles, s.engineFiles, s.both]));
+print('Files', ['repository', 'truth files', 'engine files', 'both'], results.map(([name, s]) => [name, s.tsFiles, s.engineFiles, s.both]));
 // Wrong links = confirmed links that differ from the truth or have no truth. Missing links = truth links that were not confirmed.
 // Sites the truth could not resolve (unresolved) cannot be judged right or wrong by the truth. The rate without them is given separately.
 // Python's truth (pyright) cannot resolve many sites in packages that are not installed or in classes behind decorators.
@@ -134,13 +134,13 @@ const confirmed = (kind) => results.map(([name, s]) => {
     return [name, g.same + wrong + g.missing, g.same, g.otherDefinition, g.otherFile, g.missing, g.extra,
         pct(wrong + g.extra, g.same + wrong + g.extra), pct(g.missing, g.same + wrong + g.missing), pct(wrong + judged, g.same + wrong + judged), ...(kind === 'lexical' ? [s.unseen] : [])];
 });
-const head = ['저장소', '정답 연결', '같음', '같은 파일의 다른 정의', '다른 파일', '빠짐', '정답에 없는 확정', '잘못된 연결', '빠진 연결', '정답이 풀지 못한 자리를 빼면'];
-print('이름만으로 부른 호출', [...head, '정답 쪽에 없는 자리의 확정'], confirmed('lexical'));
-print('이름만으로 부른 호출: 어긋난 까닭', ['저장소', '빠짐', '정답에 없는 확정'], results.map(([name, s]) => [name, why(s.lexical.missingWhy), why(s.lexical.extraWhy)]));
+const head = ['repository', 'truth links', 'same', 'other def in file', 'other file', 'missing', 'extra confirmed', 'wrong links', 'missing links', 'excluding unresolved'];
+print('Bare calls', [...head, 'extra at unseen sites'], confirmed('lexical'));
+print('Bare calls: mismatch reasons', ['repository', 'missing', 'extra confirmed'], results.map(([name, s]) => [name, why(s.lexical.missingWhy), why(s.lexical.extraWhy)]));
 // Missing calls through a receiver are those answered as unconfirmed instead of confirmed.
-print('대상을 거쳐 부른 호출: 확정한 것', head, confirmed('member'));
-print('대상을 거쳐 부른 호출: 정답에 없는 확정의 까닭', ['저장소', '정답에 없는 확정'], results.map(([name, s]) => [name, why(s.member.extraWhy)]));
-print('대상을 거쳐 부른 호출: 미확정으로 답한 것의 후보',
-    ['저장소', '미확정으로 답한 정답 연결', '후보에 정답이 있음', '후보에 정답이 없음', '엔진이 호출로 읽지 않음', '후보에 정답이 있는 비율', '후보 수 중앙값', '후보 수 90%'],
+print('Calls through a receiver: confirmed', head, confirmed('member'));
+print('Calls through a receiver: extra confirmed reasons', ['repository', 'extra confirmed'], results.map(([name, s]) => [name, why(s.member.extraWhy)]));
+print('Calls through a receiver: candidates for unconfirmed calls',
+    ['repository', 'unconfirmed truth links', 'truth in candidates', 'truth not in candidates', 'not read as call', 'truth-in-candidates rate', 'median candidates', 'p90 candidates'],
     results.map(([name, s]) => [name, s.member.missing, s.memberListed, s.memberNoCandidate, s.memberUnread, pct(s.memberListed, s.member.missing),
         median(s.candidateCounts), s.candidateCounts.length ? s.candidateCounts[Math.floor(s.candidateCounts.length * 0.9)] : '-']));
