@@ -374,8 +374,15 @@ const measureRepo = async (bin, corpusDir, outDir, repo, scales) => {
         );
     }
 
-    // --- C. Ignored-folder event flood (.git, node_modules, target) ---
+    // --- C. Ignored-folder event flood (.git, node_modules, gitignored target) ---
     git(copy, ['checkout', '-q', 'main']);
+    const giPath = path.join(copy, '.gitignore');
+    const giText = fs.existsSync(giPath) ? fs.readFileSync(giPath, 'utf8') : '';
+    if (!/^\s*\/?target\/?\s*$/m.test(giText)) {
+        fs.writeFileSync(giPath, giText + (giText && !giText.endsWith('\n') ? '\n' : '') + '/target/\n');
+        git(copy, ['add', '.gitignore']);
+        git(copy, ['commit', '-q', '-m', 'ignore target for flood test']);
+    }
     indexWallMs(bin, copy);
     const floodLog = path.join(outDir, 'logs', `${repo}.flood.serve.log`);
     const floodClient = await connectMcp(bin, copy, floodLog);
