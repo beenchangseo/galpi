@@ -77,7 +77,8 @@ Run from the Galpi repository root. [fetch-corpus.sh](fetch-corpus.sh) downloads
 - [quality.sh](quality.sh) compares import resolution. Its header lists the language flags and compiler dependencies.
 - [calls.sh](calls.sh) builds the tool and compares call links with the compiler or language server. Its header covers `PYTHON=1`, `GO=1`, `JAVA=1` and `TRUTH=keep`.
 - [others.sh](others.sh) compares links from the other tools against the same oracle. Run `calls.sh` for the same language first.
-- [perf.sh](perf.sh) measures indexing, query latency, size, and edit reflection on macOS. It writes Markdown and JSON results.
+- [perf.sh](perf.sh) measures indexing, query latency, size, and edit reflection on macOS and Linux. It writes Markdown and JSON results.
+- [gate.sh](gate.sh) runs an interleaved A/B performance and row-level index-parity (`same-index.py`) regression gate comparing a candidate binary (`GALPI`) against a baseline (`GALPI_BASE`). It powers `.github/workflows/perf-gate.yml`.
 
 For a TypeScript call-link run on Outline, prepare the corpus and pinned compiler first.
 

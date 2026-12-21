@@ -1,6 +1,6 @@
 #!/bin/sh
 # Downloads the public repositories used for measurement as archives of pinned commits and unpacks them. No git history is fetched.
-# Usage: fetch-corpus.sh [destination folder] [list file]   default: .corpus/ at the repository root and measure/corpus/typescript.txt
+# Usage: [ONLY="name1 name2"] fetch-corpus.sh [destination folder] [list file]   default: .corpus/ at the repository root and measure/corpus/typescript.txt
 set -eu
 here=$(cd "$(dirname "$0")" && pwd)
 dest=${1:-"$here/../.corpus"}
@@ -8,6 +8,7 @@ list=${2:-"$here/corpus/typescript.txt"}
 mkdir -p "$dest"
 while read -r name repo sha link; do
   case "$name" in ''|'#'*) continue ;; esac
+  case " ${ONLY:-$name} " in *" $name "*) ;; *) continue ;; esac
   d="$dest/$name"
   if [ -f "$d/.sha" ] && [ "$(cat "$d/.sha")" = "$sha" ]; then echo "have $name"; continue; fi
   mkdir -p "$d"
