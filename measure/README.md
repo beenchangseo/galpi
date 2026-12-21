@@ -45,30 +45,64 @@ In six Java repositories, Galpi found all but three of 590,508 call sites. The t
 
 ## Indexing and refresh
 
-These are medians from an Apple M4 with 24 GB of memory on macOS 15.6. The Outline and VS Code tests ran on 2026-12-12 to 2026-12-13, with Galpi as of 2026-12-13. For Netty, other tools ran on 2026-12-18 and Galpi on 2026-12-19 on the same machine. Edit-to-answer time was measured with the server running.
+These are medians from an Apple M4 with 24 GB of memory on macOS 15.6. Peer-tool baselines (`CodeGraph`, `Gortex`, `Madar`) ran on 2026-12-12 to 2026-12-18; Galpi's `outline`, `netty`, `junit`, `commons-lang`, and `prometheus` measurements were refreshed on 2026-12-21 for `v0.1.1` (after Go/Java `settle_all` optimization and `LARGE=60,000` chunk parallelization). Edit-to-answer time was measured with the server running.
 
 | Repository (files) | Measured | galpi | CodeGraph<br>1.6.7 | Gortex<br>v0.64.13 | Madar<br>0.33.1 |
 | --- | --- | ---: | ---: | ---: | ---: |
-| outline (2,560) | First index (ms) | 2,665 | 5,939 | 25,382 | 14,393 |
-| | Peak memory (MB) | 43.1 | 1,629 | 3,494 | 2,387 |
-| | Index size (MB) | 17.5 | 119 | 726 | 69.5 |
-| | Edit to answer (ms) | 69.0 | 1,124 | 221 | 18,456 |
+| outline (2,560) | First index (ms) | 2,410 | 5,939 | 25,382 | 14,393 |
+| | Peak memory (MB) | 74.2 | 1,629 | 3,494 | 2,387 |
+| | Index size (MB) | 18.1 | 119 | 726 | 69.5 |
+| | Edit to answer (ms) | 69.1 | 1,124 | 221 | 18,456 |
 | vscode (16,907) | First index (ms) | 49,454 | 187,876 | over 900 s cap | failed (SIGABRT) |
 | | Peak memory (MB) | 290 | 7,760 | - | - |
 | | Index size (MB) | 406 | 2,577 | - | - |
 | | Edit to answer (ms) | 68.4 | 32,352 | - | - |
-| netty (3,686) | First index (ms) | 6,650 | 11,590 | 117,169 | 9,177 |
-| | Peak memory (MB) | 253 | 2,415 | 4,373 | 2,084 |
+| netty (3,686) | First index (ms) | 6,185 | 11,590 | 117,169 | 9,177 |
+| | Peak memory (MB) | 262 | 2,415 | 4,373 | 2,084 |
 | | Index size (MB) | 53.3 | 345 | 1,880 | 104 |
-| | Edit to answer (ms) | 85.3 | 1,888 | 221 | not measured |
+| | Edit to answer (ms) | 80.8 | 1,888 | 221 | not measured |
 
-Madar's Netty queries timed out during edit measurement. On two of five further Java repositories Madar indexed faster than Galpi. It took 2.1 s versus 3.9 s on commons-lang and 3.6 s versus 5.2 s on junit. The published performance measurements cover the Apple M4 setup. Linux container runs covered tests and installation.
+Madar's Netty queries timed out during edit measurement. With `v0.1.1`, Galpi also cut `java-junit` first index from 5.2 s to 2.8 s (faster than Madar's 3.6 s and CodeGraph's 4.9 s), `java-commons-lang` from 3.9 s to 2.3 s (vs Madar's 2.1 s, where Madar misses 85.4% of calls), `go-prometheus` from 5.3 s to 3.4 s (vs CodeGraph's 5.0 s), and `java-junit` `event` static-import queries from 9.2 ms to 1.0 ms. With generalized name-narrowed widening (`v0.1.1`), editing a high-fanout hub file (`src/vs/base/common/lifecycle.ts` in `vscode`, adding a method or exported function) drains all stale calls in the live server in 391–673 ms (down from ~27 s, 41–70x faster), and editing `lib/sqlalchemy/__init__.py` in `py-sqlalchemy` drops CLI refresh from 1,595 ms to 230 ms (6.9x faster) with row-for-row SQLite graph parity (`same-index.py`). The published performance measurements cover the Apple M4 setup; Linux `aarch64-unknown-linux-musl` container runs covered tests, non-CoW worktree seeding, and installation.
 
-## Agent pilot and response size
+## Token efficiency and agent evaluation
 
-The 2026-12-14 pilot used Claude Code 2.1.346 and `claude-sonnet-5-5` on two SWE-bench Verified tasks. The graph tool was called in 0 of 16 sessions when the prompt omitted tool guidance and in 24 of 24 sessions when the prompt added a sentence about the tool. The pilot checked whether agents used the tools. Comparing costs and pass rates calls for a larger sample.
+Measured on 2026-12-21 with [tokens.sh](tokens.sh) across 100 stratified symbols (25 each from `outline`, `py-sqlalchemy`, `go-prometheus`, and `java-junit`, split evenly across focused symbols, long definitions `>=60` lines, homonyms in `>=5` files, hubs `>=40` confirmed callers, and unconfirmed dynamic receivers). Token counts in the first two tables use a deterministic code-aware BPE estimator; exact UTF-8 byte counts are recorded alongside them in the script's JSON output.
 
-In a separate 20-name comparison on 2026-12-14, Galpi's combined response was smaller than CodeGraph 1.6.7's `codegraph_explore` responses, and Galpi's response was larger for 12 individual names. That run used an earlier Galpi response format.
+### Fixed per-turn MCP schema tax
+
+Every turn in an MCP session pays the server's `initialize.instructions` and `tools/list` schema in the prompt context before any tool is called.
+
+| Tool | MCP tools | `instructions` (B / tok) | `tools/list` (B / tok) | Per-turn total (B / tok) | 20-turn session tax (tok) | Ratio vs galpi |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| galpi | 1 | 527 / 200 | 1,573 / 597 | 2,100 / 797 | 15,940 | 1.00x |
+| Madar 0.33.1 | 7 | 85 / 32 | 3,018 / 1,024 | 3,103 / 1,056 | 21,120 | 1.32x |
+| CodeGraph 1.6.7 | 1 | 1,157 / 478 | 1,962 / 746 | 3,119 / 1,224 | 24,480 | 1.54x |
+| Gortex v0.64.13 | 21 | 398 / 149 | 14,783 / 4,714 | 15,181 / 4,863 | 97,260 | 6.10x |
+
+### Stratified 100-symbol response efficiency
+
+Compares `find_symbol` default and compact (`source: false, snippets: false`) modes against a deterministic `rg` (capped at 200 matching lines) + 80-line definition `Read` baseline and `CodeGraph` (`codegraph_explore` / `codegraph_callers`). Homonyms (`>4` defining files) include both the disambiguation turn and the narrowed lookup.
+
+| Category (N) | galpi default med (tok) | galpi compact med (tok) | `rg+Read` cap200 med (tok) | `rg+Read` / galpi | CodeGraph explore med (tok) | CodeGraph callers med (tok) | `rg` noise % med |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| focused (20) | 686 | 309 | 1,714 | 2.50x | 970 | 368 | 7.1% |
+| long_def (20) | 1,107 | 493 | 10,060 | 9.09x | 4,957 | 1,862 | 65.7% |
+| homonym (20) | 1,607 | 1,224 | 7,603 | 4.73x | 9,674 | 454 | 60.7% |
+| hub (20) | 1,485 | 871 | 7,382 | 4.97x | 2,453 | 2,060 | 10.9% |
+| unconfirmed (20) | 1,059 | 688 | 8,157 | 7.70x | 3,520 | 291 | 24.6% |
+| **All (100)** | **1,107** | **672** | **7,049** | **6.37x** | **3,433** | **630** | **27.9%** |
+
+Across all 100 symbols, total response tokens are 121,980 for `galpi` default (73,693 compact) versus 451,001 for `codegraph_explore`, 875,921 for `rg+Read` capped at 200 lines, and 2,755,207 for uncapped `rg+Read`. Packing confirmed callers by actual file-header changes (instead of charging 2 lines per call site) raised median page-1 confirmed callers on hubs from 23 to 36 (+56.5%) and cut full-drain cursor pages by 33–50% across all four languages.
+
+### External LLM unprompted MCP evaluation and subagent A/B
+
+- **Unprompted external MCP evaluation (`codex-cli 0.179.0`, 2026-12-21)**: 12 developer prompts on `outline` (8 symbol/caller/impact/outline prompts and 4 negative env-var/string/JSON/YAML prompts) plus 1 unsupported-language Rust lookup, with **zero mention** of Galpi or `find_symbol` in any prompt (`--ignore-user-config --ephemeral --sandbox read-only`):
+  - **Control (no MCP)** vs **`v0.1.1` baseline MCP** vs **tuned MCP** (routing-aware `instructions`/description, `source: false` hint, unsupported-language notice, and per-file caller packing):
+    - Unprompted `find_symbol` call rate on positive prompts: `0/8` (control) -> `3/8` (`v0.1.1`) -> **`8/8` (100%, tuned)**, and first-tool call rate `0/8` -> **`8/8` (100%)**.
+    - Negative prompt over-calling: **`0/4`** across all arms, and the unsupported-language Rust lookup dropped from 3 wasted `find_symbol` retries (73,322 input tokens, 13 s) to **0 calls** (28,338 input tokens, 6 s).
+    - On the 8 positive prompts, tuned MCP cut shell calls by **56.5%** (23 -> 10), tool output bytes by **61.9%** (112,944 -> 42,983 B), uncached input tokens by **56.2%** (101,889 -> 44,636), and output tokens by **15.5%** (4,022 -> 3,398) relative to control, while all 12 prompts answered accurately in every arm.
+- **4-language subagent A/B (2026-12-21)**: 16 tasks (4 per language across `outline`, `py-sqlalchemy`, `go-prometheus`, and `java-junit`: focused impact, homonym refactoring, multi-hop/method tracing, and a negative literal-string search) run with and without `galpi` (32 task evaluations). Both arms reached 16/16 accuracy with **0/4** negative over-calls; the `galpi` arm reduced tool output bytes by **51.1%** (737,414 -> 360,871 B), total input tokens by **20.7%** (354,565 -> 281,044), output tokens by **26.7%** (84,384 -> 61,854), tool calls by **24.5%** (155 -> 117), and wall-clock time by **28.2%** (682 s -> 490 s).
+- **Earlier Claude Code pilot (2026-12-14)**: Claude Code 2.1.346 with `claude-sonnet-5-5` on two SWE-bench Verified tasks called the graph tool in 0 of 16 sessions without prompt guidance and 24 of 24 with a guidance sentence. Re-measuring unprompted pass rates and end-to-end costs on a larger SWE-bench sample remains future work.
 
 ## Reproduce the measurements
 
@@ -82,6 +116,7 @@ Run from the Galpi repository root. [fetch-corpus.sh](fetch-corpus.sh) downloads
 - [worktree.sh](worktree.sh) measures git worktree index seeding, copy-on-write private blocks (macOS APFS) vs full allocated blocks (Linux non-CoW), live server startup, and graph parity (`galpi calls` and `galpi edges`) across TypeScript, Python, Go, and Java repositories.
 - [bulk-git.sh](bulk-git.sh) measures CLI and live MCP recovery under 50/200/500-file mixed `git checkout` branch switches (modify, delete, add, rename) and 2,000-file ignored-folder event floods (`.git`, `node_modules`, `target`), checking graph parity after each switch.
 - [stress.sh](stress.sh) runs an 8-server concurrent cold-init race and an 8-client read/write storm with cursor pagination, continuous file edits, and periodic CLI `galpi index` runs, tracking SQLite lock errors, latency percentiles, WAL size, RSS drift, open FDs, and final graph parity.
+- [tokens.sh](tokens.sh) measures fixed per-turn MCP schema tax (`initialize.instructions` + `tools/list`), stratified 5-category symbol response tokens and internal token breakdown across repositories, hub cursor pagination overhead, and comparisons against `rg + Read` and optional peer MCP servers.
 
 For a TypeScript call-link run on Outline, prepare the corpus and pinned compiler first.
 

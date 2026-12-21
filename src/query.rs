@@ -1360,6 +1360,40 @@ impl Listing {
         Ok(total)
     }
 
+    /// Counts how many items starting at `skip` fit within `max_items` and `max_lines`, charging one header
+    /// line only when the file changes (`carry_path` is the file already opened on this page, if any).
+    fn fit(&self, skip: usize, max_items: usize, max_lines: usize, carry_path: Option<&str>) -> (usize, usize) {
+        let mut at = 0;
+        let mut taken = 0;
+        let mut used = 0;
+        let mut last = carry_path;
+        for (path, group) in &self.0 {
+            if taken >= max_items || used >= max_lines {
+                break;
+            }
+            let end = at + group.count;
+            if end <= skip {
+                at = end;
+                continue;
+            }
+            let avail = (end - skip.max(at)).min(max_items - taken);
+            let header = usize::from(last != Some(path.as_str()));
+            if used + header + 1 > max_lines {
+                break;
+            }
+            let room = max_lines - used - header;
+            let take = avail.min(room);
+            taken += take;
+            used += header + take;
+            last = Some(path.as_str());
+            at = end;
+            if take < avail {
+                break;
+            }
+        }
+        (taken, used)
+    }
+
     /// The items at positions [from, to) of the list.
     fn slice(&self, from: usize, to: usize, mut read: impl FnMut(i64) -> rusqlite::Result<BTreeSet<Spot>>) -> rusqlite::Result<Vec<(&str, Spot)>> {
         let mut page = Vec::new();
@@ -1649,6 +1683,11 @@ pub fn find(db: &Connection, root: &Path, request: &Request, pending: &Pending, 
         // Asked with a file chosen, the answer is that it is not in that file. Similar names are looked up in other files too.
         if let Some(file) = &request.file {
             answer["file"] = json!(file);
+            if lang::of(file).is_none() {
+                answer["unindexed_reason"] = json!(format!("{file} is not in an indexed language; galpi indexes TS/JS, Python, Go and Java"));
+            }
+        } else if total == 0 && !tx.query_row("SELECT EXISTS (SELECT 1 FROM file)", [], |row| row.get::<_, bool>(0))? {
+            answer["unindexed_reason"] = json!("no TS/JS, Python, Go or Java files are indexed in this worktree");
         }
         answer["message"] = json!("No definition with this name in the indexed files.");
         answer["similar"] = json!(page);
@@ -1889,8 +1928,25 @@ fn one_file(tx: &Connection, root: &Path, name: &str, named: &[Found], found: &[
     let rest_source = pagination.take(lead - opening, 1, 0);
     let source_start = if first_source.is_empty() { opening + rest_source.start } else { 0 };
     let source_page = source_start..opening + rest_source.end;
-    // A call site uses one line for the calling line, plus one line for the path when the file changes.
-    let confirmed_page = pagination.take(callers_confirmed - priority, 2, 0);
+    // Pack confirmed call sites using exact per-file line counts: one line for a file path header only when
+    // the file changes (carrying the file opened by `priority_page` when present), plus one line per site.
+    let confirmed_page = {
+        let rem = callers_confirmed - priority;
+        if pagination.full {
+            0..0
+        } else {
+            let first_rem = pagination.skip.min(rem);
+            pagination.skip -= first_rem;
+            let carry = (!priority_page.is_empty()).then(|| confirmed.0.keys().next().map(String::as_str)).flatten();
+            let (shown, used) = confirmed.fit(priority + first_rem, (rem - first_rem).min(pagination.limit), pagination.lines, carry);
+            pagination.limit -= shown;
+            pagination.shown += shown;
+            pagination.lines -= used;
+            let end = first_rem + shown;
+            pagination.full = end < rem;
+            first_rem..end
+        }
+    };
     let first = if priority_page.is_empty() { priority + confirmed_page.start } else { priority_page.start };
     let past = first + priority_page.len() + confirmed_page.len();
 
@@ -2077,7 +2133,8 @@ pub fn render(answer: &Value) -> String {
             line!("{}-{} {} {}", row["line"], row["end_line"], text(&row["kind"]), full(&row["in"], text(&row["name"])));
         }
     } else if let Some(similar) = answer["similar"].as_array() {
-        line!("no definition named \"{}\"{}", text(&answer["name"]), within(&answer["file"]));
+        let reason = answer["unindexed_reason"].as_str().map(|r| format!(" ({r})")).unwrap_or_default();
+        line!("no definition named \"{}\"{}{reason}", text(&answer["name"]), within(&answer["file"]));
         if !similar.is_empty() {
             line!("similar names:");
         }
