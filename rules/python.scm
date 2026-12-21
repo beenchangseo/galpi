@@ -152,16 +152,16 @@
   (subscript value: (attribute) @type)
 ]) (#any-of? @_wrap "Optional" "ClassVar" "Final" "Annotated" "Required" "NotRequired" "ReadOnly" "InitVar")
   (#match? @type "^[A-Za-z_][A-Za-z0-9_]*([.][A-Za-z_][A-Za-z0-9_]*)*$") (#not-match? @type "(^|[.])(Optional|ClassVar|Final|Annotated|Required|NotRequired|ReadOnly|InitVar)$"))
-; A name holding a value made by calling an uppercase name (x = T(), x = m.T()) records that type for module-level variables and body return inference; inside functions calls on x still follow the call's return type so factory functions (def Table() -> schema.Table) work too.
+; A name holding a value made by calling an uppercase name (x = T(), x = m.T()) is an instance of T (or follows a factory function's return type in query.rs).
 ; For a name with a written type (x: T = U()) the written type comes first.
-((assignment left: (identifier) @typed.constructed !type right: (call function: (identifier) @type)) (#match? @type "^_*[A-Z]"))
-((assignment left: (identifier) @typed.constructed !type right: (call function: (attribute) @type)) (#match? @type "^[A-Za-z_][A-Za-z0-9_]*([.][A-Za-z_][A-Za-z0-9_]*)*[.]_*[A-Z][A-Za-z0-9_]*$"))
+((assignment left: (identifier) @typed.constructed !type right: (call function: [(identifier) @type (attribute) @type])) (#match? @type "^([A-Za-z_][A-Za-z0-9_]*[.])*_*[A-Z][A-Za-z0-9_]*$"))
 ; Names holding values. The type is the return type of the definition linked to the call that produced the value.
 (assignment left: (identifier) @valued right: (_) @value)
 ; In with f() as x, x is what __enter__() returns on f()'s result. For async with it is __aenter__().
 (with_statement . "with" (with_clause (with_item value: (as_pattern (_) @value alias: (as_pattern_target (identifier) @valued.via.__enter__)))))
 (with_statement . "async" (with_clause (with_item value: (as_pattern (_) @value alias: (as_pattern_target (identifier) @valued.via.__aenter__)))))
 ; The type __enter__ returns: a written type, Self, PEP 484 self: _T -> _T, or self returned without a written type (with optional docstring).
+; Rooted at function_definition rather than class_definition so tree-sitter does not track open matches across whole class bodies; `held` in extract.rs scopes them to class methods.
 ((function_definition name: (identifier) @field.call return_type: (type [
   (identifier) @type
   (attribute) @type
@@ -170,17 +170,17 @@
   (subscript value: (attribute) @type)
 ])) (#any-of? @field.call "__enter__" "__aenter__")
   (#match? @type "^[A-Za-z_][A-Za-z0-9_]*([.][A-Za-z_][A-Za-z0-9_]*)*$") (#not-match? @type "(^|[.])Self$"))
-((class_definition body: (block (function_definition name: (identifier) @field.call.self return_type: (type [
+((function_definition name: (identifier) @field.call.self return_type: (type [
   (identifier) @_self
   (string (string_content) @_self)
   (attribute attribute: (identifier) @_self)
-])))) (#any-of? @field.call.self "__enter__" "__aenter__") (#eq? @_self "Self"))
-((class_definition body: (block (function_definition name: (identifier) @field.call.self
+])) (#any-of? @field.call.self "__enter__" "__aenter__") (#eq? @_self "Self"))
+((function_definition name: (identifier) @field.call.self
   parameters: (parameters . (typed_parameter (identifier) @_self type: (type (identifier) @_tv)))
-  return_type: (type (identifier) @_ret))))
+  return_type: (type (identifier) @_ret))
   (#any-of? @field.call.self "__enter__" "__aenter__") (#eq? @_self "self") (#eq? @_tv @_ret))
-((class_definition body: (block (function_definition name: (identifier) @field.call.self !return_type
-  body: (block . (expression_statement (string))? (return_statement (identifier) @_self) .))))
+((function_definition name: (identifier) @field.call.self !return_type
+  body: (block . (expression_statement (string))? (return_statement (identifier) @_self) .))
   (#any-of? @field.call.self "__enter__" "__aenter__") (#eq? @_self "self"))
 
 ; Attributes: those written in the class body (x: T) and those assigned to self or cls inside methods (self.x = v).
@@ -258,24 +258,9 @@
 ; Calling a class gives an instance of that class.
 (class_definition name: (identifier) @type) @returns
 ; A method declared to return Self or PEP 484 self: _T -> _T returns the receiver's concrete type (@this).
-((class_definition body: (block [
-  (function_definition return_type: (type [(identifier) @_self (string (string_content) @_self) (attribute attribute: (identifier) @_self)])) @returns.self
-  (decorated_definition definition: (function_definition return_type: (type [(identifier) @_self (string (string_content) @_self) (attribute attribute: (identifier) @_self)])) @returns.self)
-  (if_statement [
-    (block [
-      (function_definition return_type: (type [(identifier) @_self (string (string_content) @_self) (attribute attribute: (identifier) @_self)])) @returns.self
-      (decorated_definition definition: (function_definition return_type: (type [(identifier) @_self (string (string_content) @_self) (attribute attribute: (identifier) @_self)])) @returns.self)
-    ])
-    (_ (block [
-      (function_definition return_type: (type [(identifier) @_self (string (string_content) @_self) (attribute attribute: (identifier) @_self)])) @returns.self
-      (decorated_definition definition: (function_definition return_type: (type [(identifier) @_self (string (string_content) @_self) (attribute attribute: (identifier) @_self)])) @returns.self)
-    ]))
-  ])
-])) (#eq? @_self "Self"))
-((class_definition body: (block [
-  (function_definition parameters: (parameters . (typed_parameter (identifier) @_self type: (type (identifier) @_tv))) return_type: (type (identifier) @_ret)) @returns.self
-  (decorated_definition definition: (function_definition parameters: (parameters . (typed_parameter (identifier) @_self type: (type (identifier) @_tv))) return_type: (type (identifier) @_ret))) @returns.self
-])) (#eq? @_self "self") (#eq? @_tv @_ret))
+; Rooted at function_definition so decorated and conditional methods match via `by_parent` in extract.rs without holding class-wide query matches.
+((function_definition return_type: (type [(identifier) @_self (string (string_content) @_self) (attribute attribute: (identifier) @_self)])) @returns.self (#eq? @_self "Self"))
+((function_definition parameters: (parameters . (typed_parameter (identifier) @_self type: (type (identifier) @_tv))) return_type: (type (identifier) @_ret)) @returns.self (#eq? @_self "self") (#eq? @_tv @_ret))
 ; @overload stubs (typing.overload) are marked so multi-return-type overload sets can preserve each overload's return type safely.
 ((decorated_definition
   (decorator [(identifier) @_ov (attribute attribute: (identifier) @_ov)])

@@ -1364,11 +1364,21 @@ fn structure<'a>(rules: &'a mut Rules, source: &'a str, receiver_type: &str, imp
         scope_of.insert(name_at, scope);
         bindings_in.entry((scope, name)).or_default().push(name_at);
     }
-    // Top-level uppercase assignments (`APP = Flask()`, `APP = orm.Session()`) and 2+-dot qualified calls (`sa.orm.Session()`) record written types
-    // so other files importing the top-level variable or 2+-dot chains still resolve. Single-name / 1-dot local assignments stay in `constructed_at`
-    // so calls on the local variable follow the call's actual return type (handling factory functions like `def Table() -> schema.Table`).
+    // Uppercase constructor assignments (`x = T()`, `x = m.T()`) go directly into `typed_at` for fast 1-hop `via` lookup
+    // (factory functions like `def Table() -> schema.Table` are still followed by `THROUGH_TYPE`'s seed), except when `T` is a duplicate local class
+    // (kept out of `typed_at` so `valued_at` resolves `x.m()` directly against the exact visible local class definition).
+    let mut dup_type_names: HashSet<&str> = HashSet::new();
+    if !constructed_at.is_empty() {
+        let mut counts: HashMap<&str, usize> = HashMap::new();
+        for d in &definitions {
+            if matches!(d.kind, "class" | "interface" | "record" | "annotation") {
+                *counts.entry(d.name).or_default() += 1;
+            }
+        }
+        dup_type_names.extend(counts.into_iter().filter(|&(_, n)| n > 1).map(|(name, _)| name));
+    }
     for (&at, &of) in &constructed_at {
-        if !typed_at.contains_key(&at) && (scope_of.get(&at) == Some(&None) || of.matches('.').count() >= 2) {
+        if !typed_at.contains_key(&at) && !dup_type_names.contains(of) {
             typed_at.insert(at, of);
         }
     }
@@ -1644,11 +1654,13 @@ fn structure<'a>(rules: &'a mut Rules, source: &'a str, receiver_type: &str, imp
     // A definition node is a function node or a node holding a function as its value (variable, property).
     let by_parent: HashMap<Span, &str> = gives.iter().filter_map(|(function, of)| Some((*function_parent.get(function)?, *of))).collect();
     // Returning this means the class only for instance members. this in a static member is the class itself, so linking to instance members would be wrong.
+    // `@this` from `-> Self` / `self: _T -> _T` applies only to class methods (not top-level functions).
     // Calling a variable holding a non-function value goes through the type written on that variable. If it is a function type alias, go to the type that alias returns (@extends in rules).
     let returns: Vec<Option<String>> = definitions
         .iter()
         .zip(&symbols)
         .map(|(d, symbol)| match gives.get(&d.whole).or_else(|| by_parent.get(&d.whole)).or_else(|| typed_at.get(&d.name_at).filter(|_| d.kind == "variable")).copied() {
+            Some("@this") if symbol.container.is_none() => None,
             Some(of) if of == receiver_type => symbol.container.clone().filter(|_| symbol.binding == Some(Binding::Member)),
             of => of.map(str::to_string),
         })
@@ -1736,10 +1748,8 @@ fn structure<'a>(rules: &'a mut Rules, source: &'a str, receiver_type: &str, imp
     // Local class/interface definitions that share their name with another class/interface in this file (rejected by APART at query time).
     // Resolving direct calls on such local classes by climbing single-base local chains within the file restores visibility without changing schema.
     let mut type_name_counts: HashMap<&str, usize> = HashMap::new();
-    for (d, sym) in definitions.iter().zip(&symbols) {
-        if matches!(d.kind, "class" | "interface" | "record" | "annotation") && sym.binding != Some(Binding::Module) {
-            *type_name_counts.entry(d.name).or_default() += 2;
-        } else if matches!(d.kind, "class" | "interface" | "record" | "annotation") {
+    for d in &definitions {
+        if matches!(d.kind, "class" | "interface" | "record" | "annotation") {
             *type_name_counts.entry(d.name).or_default() += 1;
         }
     }
@@ -1749,11 +1759,10 @@ fn structure<'a>(rules: &'a mut Rules, source: &'a str, receiver_type: &str, imp
         .filter(|&(idx, d)| {
             matches!(d.kind, "class" | "interface" | "record" | "annotation")
                 && symbols[idx].binding != Some(Binding::Module)
-                && definitions.iter().filter(|other| other.name == d.name && matches!(other.kind, "class" | "interface" | "record" | "annotation")).count() > 1
+                && type_name_counts.get(d.name).copied().unwrap_or(0) > 1
         })
         .map(|(idx, _)| idx)
         .collect();
-    let _ = type_name_counts;
     for (alias, at, of) in alias_params {
         if let Some(&holder) = first_at.get(&alias) {
             write(definitions[holder].name, &at.to_string(), of, 0);
