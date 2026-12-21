@@ -721,7 +721,7 @@ impl Index {
             };
             let id = work.file_id(rel)?.expect("file whose row was created above");
             let types_before = if java_file(rel) { declared_types(&tx, id)? } else { Vec::new() };
-            let read = if java_file(rel) && !added.contains(rel) { Some(read_rows(&tx, id)?) } else { None };
+            let read = if !added.contains(rel) { Some(read_rows(&tx, id)?) } else { None };
             let (exports_changed, kept, hosts) = work.rewrite(id, &path, hash, &facts)?;
             let types_moved = java_file(rel) && declared_types(&tx, id)? != types_before;
             rewritten.push(Rewritten { id, path, calls: facts.calls.len(), imports: facts.imports, exports_changed, types_moved, kept, hosts, read });
@@ -772,7 +772,7 @@ impl Index {
         {
             let mut mark = tx.prepare_cached(MARK)?;
             let mut reshaped: Vec<i64> = Vec::new();
-            let mut narrowed: Vec<(i64, BTreeSet<String>)> = Vec::new();
+            let mut narrowed: Vec<(i64, bool, Narrowed)> = Vec::new();
             for file in &rewritten {
                 let same = match &file.kept {
                     Some((names, before)) => *before == work.links(file.id, names)?,
@@ -781,18 +781,19 @@ impl Index {
                 // If the file of the type this file attached members to changed, also widen from that file as it was before the edit. Calls through that file read this file's members.
                 // From that file as it is now, widening goes through this file (`settle_some`). A file that dropped out of the build is caught here even if its fingerprint is unchanged.
                 let moved = hosts(&tx, file.id)? != file.hosts;
-                // A Java file whose rows changed only in members (`members_moved`) is widened below to the calls of those names only.
-                let members = match &file.read {
-                    Some(before) if !same && !moved && !file.exports_changed && !file.types_moved => members_moved(&tx, file.id, before)?,
+                let is_java = java(&file.path);
+                // When only member methods or top-level exported functions changed (`narrow_moved`), widen only to files calling those member names or importing those exported functions.
+                let narrow = match &file.read {
+                    Some(before) if !same && !moved && !file.types_moved => narrow_moved(&tx, file.id, before, file.exports_changed, is_java)?,
                     _ => None,
                 };
                 // Only a change to the names `inherited` looks up across the repository (exports, declared types) moves an unresolved ancestor. A new method does not.
-                java_names_moved |= (file.exports_changed || file.types_moved || moved) && java(&file.path);
-                if !same && java(&file.path) && members.is_none() {
+                java_names_moved |= (file.exports_changed || file.types_moved || moved) && is_java;
+                if !same && is_java && narrow.is_none() {
                     reshaped.push(file.id);
                 }
-                mark.execute(params![file.id, (!same || moved) && members.is_none()])?;
-                narrowed.extend(members.map(|names| (file.id, names)));
+                mark.execute(params![file.id, (!same || moved) && narrow.is_none()])?;
+                narrowed.extend(narrow.map(|names| (file.id, is_java, names)));
                 for host in file.hosts.iter().filter(|_| moved) {
                     mark.execute(params![host, true])?;
                 }
@@ -825,18 +826,39 @@ impl Index {
                     }
                 }
             }
-            // The files widening would reach from such a file (and from the files naming its types package-qualified, as above) re-judge their calls only when they call a changed name.
-            // Every lookup of a member or constructor in another file is by the called name or by the name of a call on whose value it was made, and that call is in the same file.
-            for (id, names) in narrowed {
-                let hit: HashSet<i64> = tx
-                    .prepare_cached(&format!("WITH RECURSIVE hit(file) AS (SELECT ?1 UNION {} {WIDEN}) SELECT file FROM hit", NAMING.replacen("DISTINCT ", "", 1)))?
-                    .query_map([id], |row| row.get(0))?
-                    .collect::<Result<_, _>>()?;
-                let mut calling = tx.prepare_cached("SELECT DISTINCT file FROM call WHERE name = ?1")?;
-                for name in &names {
-                    let files: Vec<i64> = calling.query_map([name], |row| row.get(0))?.collect::<Result<_, _>>()?;
-                    for file in files.into_iter().filter(|file| hit.contains(file)) {
-                        mark.execute(params![file, false])?;
+            // The files widening would reach from such a file (and from the files naming its types package-qualified for Java) re-judge their calls only when they call a changed member name
+            // or import a changed exported function. Every lookup of a member or constructor in another file is by the called name (in that file), and every lookup of a module function in `made`
+            // goes through an import row pointing to `(def_file, def_name)`.
+            for (id, is_java, moved_names) in narrowed {
+                if !moved_names.members.is_empty() {
+                    let mut calling = tx.prepare_cached("SELECT DISTINCT file FROM call WHERE name = ?1")?;
+                    let mut callers: Vec<i64> = Vec::new();
+                    for name in &moved_names.members {
+                        for file in calling.query_map([name], |row| row.get::<_, i64>(0))? {
+                            let file = file?;
+                            if file != id {
+                                callers.push(file);
+                            }
+                        }
+                    }
+                    if !callers.is_empty() {
+                        let sql = match is_java {
+                            true => format!("WITH RECURSIVE hit(file) AS (SELECT ?1 UNION {} {WIDEN}) SELECT file FROM hit", NAMING.replacen("DISTINCT ", "", 1)),
+                            false => format!("WITH RECURSIVE hit(file) AS (SELECT ?1 {WIDEN}) SELECT file FROM hit"),
+                        };
+                        let hit: HashSet<i64> = tx.prepare_cached(&sql)?.query_map([id], |row| row.get(0))?.collect::<Result<_, _>>()?;
+                        for file in callers.into_iter().filter(|file| hit.contains(file)) {
+                            mark.execute(params![file, false])?;
+                        }
+                    }
+                }
+                if !moved_names.exports.is_empty() {
+                    let mut importing = tx.prepare_cached("SELECT DISTINCT file FROM import WHERE def_file = ?1 AND def_name = ?2")?;
+                    for name in &moved_names.exports {
+                        let files: Vec<i64> = importing.query_map(params![id, name], |row| row.get(0))?.collect::<Result<_, _>>()?;
+                        for file in files {
+                            mark.execute(params![file, false])?;
+                        }
                     }
                 }
             }
@@ -1514,8 +1536,13 @@ const NAMING: &str = "SELECT DISTINCT t.file FROM export p CROSS JOIN export e O
                        CROSS JOIN typed t ON t.name = '' AND (t.type = p.local || '.' || e.name OR substr(t.type, 1, length(p.local || '.' || e.name) + 1) = p.local || '.' || e.name || '.')
                       WHERE p.file = ?1 AND p.name = ''";
 
-/// What other files' calls can read from a Java file, apart from its exports and `hosts`: its definitions without lines, its written types, its import rows. Each sorted.
-type Read = [Vec<Vec<rusqlite::types::Value>>; 3];
+/// What other files' calls can read from a file, apart from `hosts`: its definitions without lines, its written types, its import rows, and its export rows. Each sorted.
+type Read = [Vec<Vec<rusqlite::types::Value>>; 4];
+
+struct Narrowed {
+    members: BTreeSet<String>,
+    exports: BTreeSet<String>,
+}
 
 fn read_rows(tx: &Connection, file: i64) -> rusqlite::Result<Read> {
     let rows = |sql: &str, columns: usize| -> rusqlite::Result<Vec<Vec<rusqlite::types::Value>>> {
@@ -1525,14 +1552,19 @@ fn read_rows(tx: &Connection, file: i64) -> rusqlite::Result<Read> {
         rows("SELECT name, kind, container, binding, returns, passes, arity, params, accepts FROM symbol WHERE file = ?1 ORDER BY 1, 2, 3, 4, 5, 6, 7, 8, 9", 9)?,
         rows("SELECT holder, name, type, rank FROM typed WHERE file = ?1 ORDER BY 1, 2, 3, 4", 4)?,
         rows("SELECT spec, name, local, target, other, def_file, def_name FROM import WHERE file = ?1 ORDER BY 1, 2, 3, 4, 5, 6, 7", 7)?,
+        rows("SELECT name, local, from_spec, from_file, from_other, from_name FROM export WHERE file = ?1 ORDER BY 1, 2, 3, 4, 5, 6", 6)?,
     ])
 }
 
-/// The member names another file's calls must be judged again for after Java file `file` was rewritten from `before`, when nothing else they read from it changed. None otherwise.
-/// - Types and top-level definitions are read without the called name (APART, kinds, ancestors, `made`): they must be equal, as must the written types.
-/// - `through_type` builds Java's walk when any definition has parameter types: that must stay so.
-/// - Other files resolve the names written in this file (ancestors, return and parameter types) through its import rows (`links`). An import row that changed adds the members naming it.
-fn members_moved(tx: &Connection, file: i64, before: &Read) -> rusqlite::Result<Option<BTreeSet<String>>> {
+/// The member names and exported function names another file's calls must be judged again for after `file` was rewritten from `before`,
+/// when nothing else other files read from it changed. None otherwise (falls back to full widening).
+/// - Types, non-function top-level definitions, and written types (`typed`) are read without a call/export name (APART, kinds, ancestors, properties): they must be equal.
+/// - For Java, exports (package rows and top-level types) must also be unchanged, and `through_type`'s global `params IS NOT NULL` check must stay invariant.
+/// - For non-Java languages, direct local exports of top-level functions (`binding = 'module'`, `kind = 'function'`) may be added, removed, or have their signatures changed:
+///   `relink_through` / `relink_folder` already marked files whose import links moved (`work.touched`), and `made` reads such functions only through import rows pointing to `(file, export_name)`.
+/// - Other files resolve type names written in this file through its import rows. A changed import row mentioned by fixed rows falls back to full widening;
+///   one mentioned only by members or functions adds those members or exported functions.
+fn narrow_moved(tx: &Connection, file: i64, before: &Read, exports_changed: bool, is_java: bool) -> rusqlite::Result<Option<Narrowed>> {
     use rusqlite::types::Value;
     fn text(value: &Value) -> &str {
         match value {
@@ -1543,10 +1575,14 @@ fn members_moved(tx: &Connection, file: i64, before: &Read) -> rusqlite::Result<
     fn words(rows: &[&Vec<Value>]) -> HashSet<String> {
         rows.iter().flat_map(|row| row.iter()).flat_map(|value| text(value).split(|c: char| !(c.is_alphanumeric() || c == '_' || c == '$'))).filter(|word| !word.is_empty()).map(str::to_string).collect()
     }
+    if is_java && exports_changed {
+        return Ok(None);
+    }
     let after = read_rows(tx, file)?;
-    let typeish = |row: &&Vec<Value>| matches!(text(&row[1]), "class" | "interface" | "enum" | "record" | "annotation") || text(&row[3]) == "module";
-    let types = |read: &Read| read[0].iter().filter(typeish).cloned().collect::<Vec<_>>();
-    if before[1] != after[1] || types(before) != types(&after) {
+    let func_sym = |row: &&Vec<Value>| !is_java && text(&row[3]) == "module" && text(&row[1]) == "function";
+    let fixed_sym = |row: &&Vec<Value>| matches!(text(&row[1]), "class" | "interface" | "enum" | "record" | "annotation") || (text(&row[3]) == "module" && !func_sym(row));
+    let fixed_syms = |read: &Read| read[0].iter().filter(fixed_sym).cloned().collect::<Vec<_>>();
+    if before[1] != after[1] || fixed_syms(before) != fixed_syms(&after) {
         return Ok(None);
     }
     let params = |read: &Read| read[0].iter().any(|row| row[7] != Value::Null);
@@ -1564,20 +1600,84 @@ fn members_moved(tx: &Connection, file: i64, before: &Read) -> rusqlite::Result<
     let moved = |old: &BTreeMap<String, Vec<&Vec<Value>>>, new: &BTreeMap<String, Vec<&Vec<Value>>>| -> BTreeSet<String> {
         old.keys().chain(new.keys()).filter(|key| old.get(*key) != new.get(*key)).cloned().collect()
     };
-    let (old, new) = (by(&before[0], 0, |row| !typeish(row)), by(&after[0], 0, |row| !typeish(row)));
-    let mut names = moved(&old, &new);
-    let fixed = words(&before[1].iter().chain(before[0].iter().filter(typeish)).collect::<Vec<_>>());
-    for local in moved(&by(&before[2], 2, |_| true), &by(&after[2], 2, |_| true)).into_iter().filter(|local| !local.is_empty()) {
-        if fixed.contains(&local) {
+    let (old_members, new_members) = (by(&before[0], 0, |row| !fixed_sym(row) && !func_sym(row)), by(&after[0], 0, |row| !fixed_sym(row) && !func_sym(row)));
+    let (old_funcs, new_funcs) = (by(&before[0], 0, func_sym), by(&after[0], 0, func_sym));
+    let mut members = moved(&old_members, &new_members);
+    let mut changed_funcs = moved(&old_funcs, &new_funcs);
+    let mut exports = BTreeSet::new();
+
+    // Fixed names that a module function must not collide with (types, non-function top-level symbols, typed holders/variables).
+    let fixed_names: HashSet<&str> = before[0]
+        .iter()
+        .filter(fixed_sym)
+        .map(|row| text(&row[0]))
+        .chain(before[1].iter().flat_map(|row| [text(&row[0]), text(&row[1])]))
+        .filter(|name| !name.is_empty())
+        .collect();
+
+    // Check differing export rows: only direct local exports of pure module functions are narrowable.
+    if before[3] != after[3] {
+        let (old_exp, new_exp) = (by(&before[3], 0, |_| true), by(&after[3], 0, |_| true));
+        for exp_name in moved(&old_exp, &new_exp) {
+            for row in old_exp.get(&exp_name).into_iter().flatten().chain(new_exp.get(&exp_name).into_iter().flatten()) {
+                let local = text(&row[1]);
+                let direct = !exp_name.is_empty() && exp_name != "*" && !local.is_empty() && row[2] == Value::Null && row[3] == Value::Null && row[4] == Value::Null && row[5] == Value::Null;
+                if !direct || fixed_names.contains(local) || !(old_funcs.contains_key(local) || new_funcs.contains_key(local)) {
+                    return Ok(None);
+                }
+                changed_funcs.insert(local.to_string());
+            }
+            exports.insert(exp_name);
+        }
+    }
+
+    // Check changed import rows: any import mentioned by fixed rows falls back to full widening.
+    let fixed_words = words(&before[1].iter().chain(before[0].iter().filter(fixed_sym)).collect::<Vec<_>>());
+    for local in moved(&by(&before[2], 2, |_| true), &by(&after[2], 2, |_| true)) {
+        if local.is_empty() {
+            if !is_java {
+                return Ok(None);
+            }
+            continue;
+        }
+        if fixed_words.contains(&local) {
             return Ok(None);
         }
-        for (name, rows) in old.iter().chain(&new) {
+        for (name, rows) in old_members.iter().chain(&new_members) {
             if words(rows).contains(&local) {
-                names.insert(name.clone());
+                members.insert(name.clone());
+            }
+        }
+        for (name, rows) in old_funcs.iter().chain(&new_funcs) {
+            if words(rows).contains(&local) {
+                changed_funcs.insert(name.clone());
             }
         }
     }
-    Ok(Some(names))
+
+    // Map every changed module function to all of its direct export names (in before or after), rejecting collisions with fixed/non-function exports.
+    if !changed_funcs.is_empty() {
+        for local in &changed_funcs {
+            if fixed_names.contains(local.as_str()) {
+                return Ok(None);
+            }
+        }
+        for row in before[3].iter().chain(&after[3]) {
+            let (exp_name, local) = (text(&row[0]), text(&row[1]));
+            if row[5] == Value::Null && changed_funcs.contains(local) && !exp_name.is_empty() {
+                exports.insert(exp_name.to_string());
+            }
+        }
+        // Reject if any changed export name is also used by another non-function export (e.g. re-export or type export).
+        for row in before[3].iter().chain(&after[3]) {
+            let (exp_name, local) = (text(&row[0]), text(&row[1]));
+            if exports.contains(exp_name) && (row[5] != Value::Null || !changed_funcs.contains(local)) {
+                return Ok(None);
+            }
+        }
+    }
+
+    Ok(Some(Narrowed { members, exports }))
 }
 
 /// Sorts out the calls of a few files.
@@ -1704,7 +1804,7 @@ struct Rewritten {
     kept: Option<(HashSet<String>, Links)>,
     /// Files of the types this file attached members to before the edit (`hosts`).
     hosts: Vec<i64>,
-    /// A Java file that was indexed before: its rows before the rewrite (`read_rows`).
+    /// A file that was indexed before: its rows before the rewrite (`read_rows`).
     read: Option<Read>,
 }
 

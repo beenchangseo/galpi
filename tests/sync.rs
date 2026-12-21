@@ -342,14 +342,18 @@ fn when_lines_other_files_read_are_unchanged_only_the_edited_file_is_judged_agai
     assert_eq!(marked(&index), [("lib/big.ts".to_string(), false), ("lib/mid.ts".to_string(), false)]);
     bench.check(&mut index, &[], "deferred work judged");
 
-    // If an edit that needs widening has not been judged yet and the body of the same file changes again, the widening mark stays.
-    let wider = class.replace("own()", "stop() {} own()");
-    fs::write(&mid, format!("import {{ Base }} from './pick';\n{wider}")).unwrap();
+    // If an edit that needs widening (changing an ancestor) has not been judged yet and the body of the same file changes again, the widening mark stays.
+    let no_base = class.replace(" extends Base", "");
+    fs::write(&mid, format!("import {{ Base }} from './pick';\n{no_base}")).unwrap();
     index.sync(Scan::Paths(&[mid.clone()])).unwrap();
-    fs::write(&mid, format!("// moved\nimport {{ Base }} from './pick';\n{wider}")).unwrap();
+    fs::write(&mid, format!("// moved\nimport {{ Base }} from './pick';\n{no_base}")).unwrap();
     index.sync(Scan::Paths(&[mid.clone()])).unwrap();
     assert_eq!(marked(&index), [("lib/mid.ts".to_string(), true)]);
     bench.check(&mut index, &[], "body-only edit with the widening mark still set");
+    // Restoring `extends Base` and adding a member narrows directly to the file calling `stop`.
+    let wider = class.replace("own()", "stop() {} own()");
+    fs::write(&mid, format!("import {{ Base }} from './pick';\n{wider}")).unwrap();
+    bench.check(&mut index, &[mid.clone()], "member added");
     assert_eq!(callers_of(&index, "stop", "lib/mid.ts"), ["app/use.ts:2 confirmed"]);
 
     // Removing a called name from the body also removes the unconfirmed lines recorded under that name.
@@ -400,32 +404,36 @@ fn when_any_line_other_files_read_changes_files_going_through_it_are_judged_agai
     // The judged lines for the calls of app/use.ts.
     let leaning = |index: &Index| -> Vec<String> { index.dump().unwrap().into_iter().filter(|line| (line.starts_with("'tied'") || line.starts_with("'loose'")) && line.contains("'app/use.ts'")).collect() };
 
-    // (what changes, content before the edit, text to replace, replacement text). Only one place changes.
+    // (what changes, text to replace, replacement text, whether it narrows directly to affected files instead of full widening). Only one place changes.
     let one_line = [
-        ("member return type", "own(): Mid", "own(): Base"),
-        ("exported function return type", "make(): Mid", "make(): Base"),
-        ("static member return type", "static of(): Mid", "static of(): Base"),
-        ("whether a static member exists", " static of(): Mid { return new Mid(); }", ""),
-        ("declared property type", "p: Mid", "p: Base"),
-        ("ancestor", " extends Base", ""),
-        ("whether a member exists", "only() {}", "only() {} stop() {}"),
-        ("whether it returns the first argument's type", "same<T>(o: T): T", "same<T>(n: number, o: T): T"),
-        ("declared type of a top-level variable", "k: Base = new Base()", "k: Mid = new Mid()"),
-        ("name in this file an export points to", "export { Ia as I }", "export { Ib as I }"),
+        ("member return type", "own(): Mid", "own(): Base", true),
+        ("exported function return type", "make(): Mid", "make(): Base", true),
+        ("static member return type", "static of(): Mid", "static of(): Base", true),
+        ("whether a static member exists", " static of(): Mid { return new Mid(); }", "", true),
+        ("declared property type", "p: Mid", "p: Base", false),
+        ("ancestor", " extends Base", "", false),
+        ("whether a member exists", "only() {}", "only() {} stop() {}", true),
+        ("whether it returns the first argument's type", "same<T>(o: T): T", "same<T>(n: number, o: T): T", true),
+        ("declared type of a top-level variable", "k: Base = new Base()", "k: Mid = new Mid()", false),
+        ("name in this file an export points to", "export { Ia as I }", "export { Ib as I }", false),
     ];
-    for (what, from, to) in one_line {
+    for (what, from, to, narrowed) in one_line {
         assert_eq!(WHOLE.matches(from).count(), 1, "{what}");
         fs::write(&mid, WHOLE).unwrap();
         bench.check(&mut index, &[mid.clone()], &format!("{what}: before the edit"));
         let before = leaning(&index);
         fs::write(&mid, WHOLE.replace(from, to)).unwrap();
         bench.check(&mut index, &[mid.clone()], what);
-        assert_eq!(bench.marked, [("lib/mid.ts".to_string(), true)], "{what}");
+        let expected = match narrowed {
+            true => vec![("app/use.ts".to_string(), false), ("lib/mid.ts".to_string(), false)],
+            false => vec![("lib/mid.ts".to_string(), true)],
+        };
+        assert_eq!(bench.marked, expected, "{what}");
         assert_ne!(leaning(&index), before, "{what}: judged lines of the unedited file did not change");
     }
 
     // Only bodies changed, but in the same refresh a type name declared in that file links to another definition. The name appears in only one of declared types and return types.
-    for (what, text) in [("name in a declared type", WHOLE), ("name in a return type", RETURNS)] {
+    for (what, text, narrowed) in [("name in a declared type", WHOLE, false), ("name in a return type", RETURNS, true)] {
         fs::write(&pick, "export { Base } from './a';\n").unwrap();
         fs::write(&mid, text).unwrap();
         bench.check(&mut index, &[pick.clone(), mid.clone()], &format!("{what}: before the edit"));
@@ -433,7 +441,11 @@ fn when_any_line_other_files_read_changes_files_going_through_it_are_judged_agai
         fs::write(&pick, "export { Base } from './b';\n").unwrap();
         fs::write(&mid, format!("{text}function extra() {{}}\n")).unwrap();
         bench.check(&mut index, &[pick.clone(), mid.clone()], what);
-        assert_eq!(bench.marked, [("lib/mid.ts".to_string(), true), ("lib/pick.ts".to_string(), true)], "{what}");
+        let expected = match narrowed {
+            true => vec![("app/use.ts".to_string(), false), ("lib/mid.ts".to_string(), false), ("lib/pick.ts".to_string(), true)],
+            false => vec![("lib/mid.ts".to_string(), true), ("lib/pick.ts".to_string(), true)],
+        };
+        assert_eq!(bench.marked, expected, "{what}");
         assert_ne!(leaning(&index), before, "{what}: judged lines of the unedited file did not change");
         // With the same content, a body-only edit judges only that file again.
         fs::write(&mid, format!("// moved\n{text}function extra() {{ make(); }}\n")).unwrap();
@@ -5824,4 +5836,115 @@ fn java_qualified_superclass_whose_own_superclass_changes_moves_the_inherited_ca
     fs::write(&base, BASE).unwrap();
     bench.check(&mut index, &[base], "change it back");
     assert_eq!(confirmed_edges(&index), first);
+}
+
+#[test]
+fn narrowed_widening_rejudges_only_affected_callers_across_ts_python_and_go() {
+    let stale_paths = |index: &Index| -> Vec<String> {
+        index
+            .db()
+            .prepare("SELECT f.path FROM stale s JOIN file f ON f.id = s.file ORDER BY f.path")
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap()
+    };
+
+    // 1. TypeScript: hub class method edit, new exported function, and exported function return-type edit (including alias & barrel re-export).
+    {
+        let mut bench = Bench::new("narrow-ts");
+        bench.write("box.ts", "export class BoxA { ping() {} }\nexport class BoxB { ping() {} }\n");
+        let hub_src = "import { BoxA, BoxB } from './box';\nexport class Hub {\n  keep(): BoxA { return new BoxA(); }\n  move(): BoxA { return new BoxA(); }\n}\nexport function make(): BoxA { return new BoxA(); }\n";
+        let hub = bench.write("hub.ts", hub_src);
+        bench.write("barrel.ts", "export { make as makeAlias } from './hub';\n");
+        bench.write("idle.ts", "import { Hub } from './hub';\nexport function idle(h: Hub) { h.keep().ping(); }\n");
+        bench.write("mover.ts", "import { Hub } from './hub';\nexport function run(h: Hub) { h.move().ping(); }\n");
+        bench.write("aliased.ts", "import { make as f } from './hub';\nexport function run() { f().ping(); }\n");
+        bench.write("via_barrel.ts", "import { makeAlias } from './barrel';\nexport function run() { makeAlias().ping(); }\n");
+        let mut index = bench.open();
+        assert_eq!(index.dump().unwrap(), bench.rebuilt());
+
+        // Adding a new unused exported function touches zero importers (hub itself settles inline).
+        let with_extra = format!("{hub_src}export function unusedHelper(): BoxB {{ return new BoxB(); }}\n");
+        fs::write(&hub, &with_extra).unwrap();
+        index.sync(Scan::Paths(&[hub.clone()])).unwrap();
+        assert!(stale_paths(&index).is_empty(), "adding unused export should settle inline without widening to importers");
+        assert_eq!(index.dump().unwrap(), bench.rebuilt());
+
+        // Changing Hub.move()'s return type marks only hub.ts and mover.ts stale, not idle.ts / aliased.ts / via_barrel.ts.
+        let moved_method = with_extra.replace("move(): BoxA", "move(): BoxB");
+        fs::write(&hub, &moved_method).unwrap();
+        index.sync(Scan::Paths(&[hub.clone()])).unwrap();
+        assert_eq!(stale_paths(&index), ["hub.ts", "mover.ts"]);
+        settle(&mut index);
+        assert_eq!(index.dump().unwrap(), bench.rebuilt());
+
+        // Changing exported function make()'s return type marks hub.ts, aliased.ts, and via_barrel.ts stale, not idle.ts / mover.ts.
+        let moved_fn = moved_method.replace("make(): BoxA", "make(): BoxB");
+        fs::write(&hub, &moved_fn).unwrap();
+        index.sync(Scan::Paths(&[hub.clone()])).unwrap();
+        assert_eq!(stale_paths(&index), ["aliased.ts", "hub.ts", "via_barrel.ts"]);
+        settle(&mut index);
+        assert_eq!(index.dump().unwrap(), bench.rebuilt());
+    }
+
+    // 2. Python: hub __init__.py adding a function and changing a method return type.
+    {
+        let mut bench = Bench::new("narrow-py");
+        bench.write("pkg/boxes.py", "class BoxA:\n    def ping(self): pass\nclass BoxB:\n    def ping(self): pass\n");
+        let hub_src = "from .boxes import BoxA, BoxB\nclass Hub:\n    def keep(self) -> BoxA: pass\n    def move(self) -> BoxA: pass\ndef make() -> BoxA: pass\n";
+        let hub = bench.write("pkg/__init__.py", hub_src);
+        bench.write("idle.py", "from pkg import Hub\ndef idle(h: Hub):\n    h.keep().ping()\n");
+        bench.write("mover.py", "from pkg import Hub\ndef run(h: Hub):\n    h.move().ping()\n");
+        bench.write("fn_user.py", "from pkg import make as m\ndef run():\n    m().ping()\n");
+        let mut index = bench.open();
+        assert_eq!(index.dump().unwrap(), bench.rebuilt());
+
+        let with_extra = format!("{hub_src}def unused_helper() -> BoxB: pass\n");
+        fs::write(&hub, &with_extra).unwrap();
+        index.sync(Scan::Paths(&[hub.clone()])).unwrap();
+        assert!(stale_paths(&index).is_empty(), "adding unused Python function should settle inline");
+        assert_eq!(index.dump().unwrap(), bench.rebuilt());
+
+        let moved_method = with_extra.replace("def move(self) -> BoxA", "def move(self) -> BoxB");
+        fs::write(&hub, &moved_method).unwrap();
+        index.sync(Scan::Paths(&[hub.clone()])).unwrap();
+        assert_eq!(stale_paths(&index), ["mover.py", "pkg/__init__.py"]);
+        settle(&mut index);
+        assert_eq!(index.dump().unwrap(), bench.rebuilt());
+
+        let moved_fn = moved_method.replace("def make() -> BoxA", "def make() -> BoxB");
+        fs::write(&hub, &moved_fn).unwrap();
+        index.sync(Scan::Paths(&[hub.clone()])).unwrap();
+        assert_eq!(stale_paths(&index), ["fn_user.py", "pkg/__init__.py"]);
+        settle(&mut index);
+        assert_eq!(index.dump().unwrap(), bench.rebuilt());
+    }
+
+    // 3. Go: package function addition and sibling-file method return-type change.
+    {
+        let mut bench = Bench::new("narrow-go");
+        bench.write("go.mod", "module example.com/m\n");
+        bench.write("p/boxes.go", "package p\ntype BoxA struct{}\nfunc (*BoxA) Ping() {}\ntype BoxB struct{}\nfunc (*BoxB) Ping() {}\n");
+        let hub_src = "package p\ntype Hub struct{}\nfunc (*Hub) Keep() *BoxA { return nil }\n";
+        let hub = bench.write("p/hub.go", hub_src);
+        let methods_src = "package p\nfunc (*Hub) Move() *BoxA { return nil }\n";
+        let methods = bench.write("p/methods.go", methods_src);
+        bench.write("q/idle.go", "package q\nimport \"example.com/m/p\"\nfunc Idle(h *p.Hub) { h.Keep().Ping() }\n");
+        bench.write("q/mover.go", "package q\nimport \"example.com/m/p\"\nfunc Run(h *p.Hub) { h.Move().Ping() }\n");
+        let mut index = bench.open();
+        assert_eq!(index.dump().unwrap(), bench.rebuilt());
+
+        fs::write(&hub, format!("{hub_src}func UnusedHelper() *BoxB {{ return nil }}\n")).unwrap();
+        index.sync(Scan::Paths(&[hub.clone()])).unwrap();
+        assert!(stale_paths(&index).is_empty(), "adding unused Go function should settle inline");
+        assert_eq!(index.dump().unwrap(), bench.rebuilt());
+
+        fs::write(&methods, methods_src.replace("*BoxA", "*BoxB")).unwrap();
+        index.sync(Scan::Paths(&[methods.clone()])).unwrap();
+        assert_eq!(stale_paths(&index), ["p/methods.go", "q/mover.go"]);
+        settle(&mut index);
+        assert_eq!(index.dump().unwrap(), bench.rebuilt());
+    }
 }
