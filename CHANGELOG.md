@@ -2,6 +2,15 @@
 
 Notable changes per release. An index written by an older storage format is rebuilt on first open, so no release needs a manual migration.
 
+## 0.2.0
+
+Adds Rust as Galpi's 5th indexed language. Storage format stays at 23, so existing indexes open without a rebuild and TypeScript, Python, Go, and Java graphs stay row-for-row identical.
+
+- Added full Rust (`.rs`) indexing via `tree-sitter-rust`, including raw `r#` identifiers, nested `use`/`pub use`/`extern crate`, `mod`/`#[path]`/inline `mod` trees (with child `use super::*` visibility of parent private globs), `#[proc_macro_derive]`, `#[macro_export]`, zero-argument item macros (`crate_root!()`), inherent-vs-trait method shadowing, cross-file `impl Type` and `impl Trait for Type`, `Option`/`Result`/smart-pointer/iterator chaining, and macro-argument call scanning.
+- Added `Cargo.toml` workspace resolution covering `[workspace.dependencies]`, `[patch.crates-io]`, explicit and auto-discovered targets (`auto* = false`), module trees, and `pub use` re-export chains, with full incremental sync and worktree-seeding parity.
+- Locked SQLite join ordering in `receiver_settled()` (`CROSS JOIN` + `c.receiver IS NOT NULL`), accelerating Rust loose-call settling by 464x (`rust-rust-analyzer` first index `20.8 s → 7.9 s`) and trimming query latency across existing languages as well.
+- Added Rust accuracy and peer-comparison benchmarks against `rust-analyzer` across six public repositories (`fd`, `ripgrep`, `serde`, `helix`, `tokio`, `rust-analyzer`: `0.00–1.08%` wrong links vs CodeGraph `1.63–16.07%` and Gortex `12.13–35.37%`) and updated English/Korean documentation and MCP instructions.
+
 ## 0.1.2
 
 Major call-linking accuracy gains across TypeScript, Java, Python and Go, improved MCP routing and token efficiency, and read-only CLI diagnostics. Storage format stays at 23, so existing indexes open without a rebuild.
