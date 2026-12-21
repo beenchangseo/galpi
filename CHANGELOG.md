@@ -2,6 +2,17 @@
 
 Notable changes per release. An index written by an older storage format is rebuilt on first open, so no release needs a manual migration.
 
+## 0.1.2
+
+Major call-linking accuracy gains across TypeScript, Java, Python and Go, improved MCP routing and token efficiency, and read-only CLI diagnostics. Storage format stays at 23, so existing indexes open without a rebuild.
+
+- Tuned MCP `initialize.instructions` and `find_symbol` descriptions for unprompted routing (including unsupported-language notices), packed confirmed callers by actual file-header changes (+56.5% page-1 callers on hubs), and added `measure/tokens.sh` quantitative token-efficiency benchmarks.
+- Improved TypeScript and JavaScript call resolution for destructured exported variables, anonymous `export default` expressions, 2-level nested destructuring, and CJS/namespace exports (`outline` bare-call misses `1.55% → 0.01%`, `vue-core` `0.58% → 0.32%`, `vscode` `0.28% → 0.12%`).
+- Improved Java call resolution with complete JDK 21 `java.lang` tables, stub-resilient resolution, JLS-sound argument typing and overload disambiguation, static-import superclass chains, CRTP return chaining, and stale-clearing on deleted static-import files (+18,994 confirmed calls; 4-repo combined misses `13.66% → 8.87%`, `java-junit` `19.80% → 6.66%`).
+- Improved Python call resolution for qualified constructor assignments, factory functions, body return forwarding, concrete-subclass `Self` / PEP 484 `self: _T -> _T` / `__enter__`, sound multi-return `@overload` sets, inherited classmethods via imported classes, C3 `super()` MRO, and duplicate local class chains (+17,046 confirmed receiver calls; `py-sqlalchemy` `38.60% → 13.69%`, `py-django` `3.64% → 2.13%`), while omitting inactive language SQL walk branches to keep indexing speed at or faster than `v0.1.1`.
+- Fixed Go overlapping embedded interfaces (`type C interface { A; B }`) so ambiguous same-name methods stay unconfirmed instead of linking to both owners, and refactored `measure/others-compare.mjs` to shard large edge dumps on disk.
+- Added read-only `galpi status [--root <dir>] [--db <file>] [--json]` for inspecting binary, index health, and agent registrations without side effects, and added a 512×512 transparent `plugin/icon.png` so `claude plugin validate` passes with zero warnings.
+
 ## 0.1.1
 
 Performance and server reliability improvements across all four indexed languages. Storage format stays at 23, so existing indexes open without a rebuild.
