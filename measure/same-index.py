@@ -9,7 +9,7 @@ import sys
 a, b = (sqlite3.connect(f'file:{path}?mode=ro', uri=True) for path in sys.argv[1:3])
 names = "SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name"
 tables = [row[0] for row in a.execute(names)]
-assert tables == [row[0] for row in b.execute(names)], '표의 이름이 다르다'
+assert tables == [row[0] for row in b.execute(names)], 'table names differ'
 formats = [db.execute("SELECT value FROM meta WHERE key = 'format'").fetchone()[0] for db in (a, b)]
 # instance in meta is a value drawn anew every time an index is made.
 skipped = {'instance'} | ({'format'} if formats[0] != formats[1] else set())
@@ -21,13 +21,13 @@ for table in tables:
     for db, mine, other in ((a, columns[0], columns[1]), (b, columns[1], columns[0])):
         for column in (column for column in mine if column not in other):
             filled = db.execute(f'SELECT COUNT(*) FROM {table} WHERE {column} IS NOT NULL').fetchone()[0]
-            alone.append(f'{table}.{column} 은 한쪽에만 있고 NULL 이 아닌 줄 {filled}')
+            alone.append(f'{table}.{column} exists only on one side with {filled} non-NULL rows')
             differ += bool(filled)
     rows = [sorted(repr(row) for row in db.execute(f'SELECT {", ".join(both)} FROM {table}') if not (table == 'meta' and row[0] in skipped)) for db in (a, b)]
     if rows[0] != rows[1]:
         differ += 1
-        print(f'{table}: {len(rows[0])}줄 대 {len(rows[1])}줄, 앞에만 {len(set(rows[0]) - set(rows[1]))}줄, 뒤에만 {len(set(rows[1]) - set(rows[0]))}줄')
-note = [f'(저장 형식 {formats[0]} 대 {formats[1]}, 그 줄은 견주지 않음)'] if 'format' in skipped else []
+        print(f'{table}: {len(rows[0])} vs {len(rows[1])} rows, only in first {len(set(rows[0]) - set(rows[1]))}, only in second {len(set(rows[1]) - set(rows[0]))}')
+note = [f'(format {formats[0]} vs {formats[1]}, row skipped)'] if 'format' in skipped else []
 note += [f'({line})' for line in alone]
-print('같다' if not differ else f'표 {differ}개가 다르다', *note, {table: a.execute(f'SELECT COUNT(*) FROM {table}').fetchone()[0] for table in tables})
+print('same' if not differ else f'{differ} tables differ', *note, {table: a.execute(f'SELECT COUNT(*) FROM {table}').fetchone()[0] for table in tables})
 sys.exit(bool(differ))

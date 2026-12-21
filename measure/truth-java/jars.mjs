@@ -13,7 +13,7 @@ import path from 'node:path';
 
 const [repo, out] = process.argv.slice(2);
 if (!out) {
-    console.error('사용: node jars.mjs <저장소 폴더> <jar 를 둘 폴더>');
+    console.error('Usage: node jars.mjs <repository folder> <folder for jars>');
     process.exit(2);
 }
 
@@ -58,17 +58,17 @@ const add = (group, artifact, version, skip) => {
     if (!group || !artifact || group.includes('$') || artifact.includes('$')) return;
     const key = `${group}:${artifact}`;
     const at = found.get(key) ?? found.set(key, { versions: new Set(), why: new Set() }).get(key);
-    if (own.has(artifact) || version === '${project.version}') at.why.add('저장소 자신의 모듈');
+    if (own.has(artifact) || version === '${project.version}') at.why.add('own repository module');
     else if (skip) at.why.add(skip);
     else if (literal(version)) at.versions.add(literal(version));
-    else at.why.add(version ? `버전을 읽지 못함(${version})` : '버전이 저장소에 적혀 있지 않음');
+    else at.why.add(version ? `unreadable version (${version})` : 'version not written in repository');
 };
 for (const [file, text] of texts) {
     if (file.endsWith('pom.xml')) {
         const xml = strip(text).replace(/<(build|reporting)>[\s\S]*?<\/\1>/g, '');
         for (const [, block] of xml.matchAll(/<dependency>([\s\S]*?)<\/dependency>/g)) {
             const type = tag(block, 'type');
-            const skip = tag(block, 'classifier') ? 'classifier 가 붙음' : type && type !== 'jar' ? `type ${type}` : null;
+            const skip = tag(block, 'classifier') ? 'has classifier' : type && type !== 'jar' ? `type ${type}` : null;
             add(tag(block, 'groupId'), tag(block, 'artifactId'), tag(block, 'version'), skip);
         }
     } else if (file.endsWith('.toml')) {
@@ -102,10 +102,10 @@ for (const key of [...found.keys()].sort()) {
     if (!versions.size) rows.push(`${key}\t\t${[...why].sort().join(', ')}`);
     for (const version of [...versions].sort()) {
         const file = path.join(out, `${group}_${artifact}-${version}.jar`);
-        let state = '있음';
+        let state = 'existing';
         if (!fs.existsSync(file)) {
             const got = await fetch(`https://repo1.maven.org/maven2/${group.replaceAll('.', '/')}/${artifact}/${version}/${artifact}-${version}.jar`);
-            state = got.ok ? '받음' : `받지 못함(HTTP ${got.status})`;
+            state = got.ok ? 'downloaded' : `failed (HTTP ${got.status})`;
             if (got.ok) fs.writeFileSync(file, Buffer.from(await got.arrayBuffer()));
         }
         if (fs.existsSync(file)) {
@@ -117,5 +117,5 @@ for (const key of [...found.keys()].sort()) {
 }
 fs.writeFileSync(path.join(out, 'coordinates.tsv'), rows.join('\n') + '\n');
 const without = rows.filter((row) => row.split('\t')[1] === '').length;
-const failed = rows.filter((row) => row.includes('받지 못함')).length;
-console.error(`${path.basename(path.resolve(repo))}: 빌드 파일 ${builds.length}개, 좌표 ${found.size}개, jar ${jars}개(${(bytes / 1e6).toFixed(1)}MB), 받지 않은 좌표 ${without}개, 받지 못한 jar ${failed}개`);
+const failed = rows.filter((row) => row.includes('failed')).length;
+console.error(`${path.basename(path.resolve(repo))}: ${builds.length} build files, ${found.size} coordinates, ${jars} jars (${(bytes / 1e6).toFixed(1)}MB), ${without} skipped coordinates, ${failed} failed downloads`);

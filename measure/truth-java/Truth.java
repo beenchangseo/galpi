@@ -474,7 +474,7 @@ public final class Truth {
             name = ((MethodInvocationTree) path.getLeaf()).getMethodSelect();
         }
         answer = answer(unit, path);
-        if (unit.shadowed != null) answer = new None("찾지 못한 import 의 이름이 다른 클래스로 이어짐", unit.shadowed);
+        if (unit.shadowed != null) answer = new None("unresolved import shadowed by another class", unit.shadowed);
         expressions++;
         String text = name instanceof MemberSelectTree select ? select.getIdentifier().toString() : ((IdentifierTree) name).getName().toString();
         // A selector ends at its last name. One name starts on its own line.
@@ -540,15 +540,15 @@ public final class Truth {
     Answer created(Unit unit, TreePath path, ExecutableElement chosen, List<? extends ExpressionTree> arguments) {
         TypeElement owner = (TypeElement) chosen.getEnclosingElement();
         String lost = vague(unit, path, arguments, candidates(owner).getOrDefault("<init>", List.of()));
-        return lost != null ? new None("오버로드를 가릴 수 없음", lost) : judge(unit, chosen);
+        return lost != null ? new None("overload cannot be distinguished", lost) : judge(unit, chosen);
     }
 
     // A call javac could not resolve. If it is inside a class where checking stopped, that is written.
     None unsolved(Unit unit, TreePath path) {
         for (TreePath at = path; at != null; at = at.getParentPath()) {
-            if (at.getLeaf() instanceof ClassTree && stopped.containsKey(element(at))) return new None("javac 가 멈춘 클래스 안", null);
+            if (at.getLeaf() instanceof ClassTree && stopped.containsKey(element(at))) return new None("inside class where javac stopped", null);
         }
-        return new None("javac 가 풀지 못함", blame(unit, path, 0));
+        return new None("javac could not resolve", blame(unit, path, 0));
     }
 
     Answer answerCall(Unit unit, TreePath path, MethodInvocationTree call) {
@@ -560,7 +560,7 @@ public final class Truth {
         if (call.getMethodSelect() instanceof MemberSelectTree select) {
             TreePath target = new TreePath(new TreePath(path, select), select.getExpression());
             String lost = doubt(unit, target);
-            if (lost != null) return new None("받는 쪽의 타입을 믿을 수 없음", lost);
+            if (lost != null) return new None("receiver type cannot be trusted", lost);
             searched = classOf(type(target));
         } else {
             None lost = reach(unit, path, owner, name);
@@ -572,11 +572,11 @@ public final class Truth {
         from.add(searched == null ? owner : searched);
         List<Candidate> named = new ArrayList<>();
         for (TypeElement type : from) {
-            if (ancestor(type) != null) return new None("조상 타입을 모름", ancestor(type));
+            if (ancestor(type) != null) return new None("unknown ancestor type", ancestor(type));
             named.addAll(candidates(type).getOrDefault(name, List.of()));
         }
         String lost = vague(unit, path, call.getArguments(), named);
-        return lost != null ? new None("오버로드를 가릴 수 없음", lost) : judge(unit, chosen);
+        return lost != null ? new None("overload cannot be distinguished", lost) : judge(unit, chosen);
     }
 
     // The class holding a member (method, field) written as one name: the first class, from the innermost out, that inherits or declares that member. If none, it came in through a static import.
@@ -595,12 +595,12 @@ public final class Truth {
         TypeElement holder = holder(path, owner);
         for (TreePath at = path; at != null; at = at.getParentPath()) {
             if (!(at.getLeaf() instanceof ClassTree) || !(element(at) instanceof TypeElement enclosing)) continue;
-            if (ancestor(enclosing) != null) return new None("조상 타입을 모름", ancestor(enclosing));
+            if (ancestor(enclosing) != null) return new None("unknown ancestor type", ancestor(enclosing));
             if (enclosing == holder) return null;
         }
-        if (unit.lostStatics.contains(name)) return new None("static import 를 모름", imported(unit, name));
+        if (unit.lostStatics.contains(name)) return new None("unknown static import", imported(unit, name));
         boolean certain = unit.lostStaticStars.isEmpty() || unit.statics.contains(name);
-        return certain ? null : new None("static import 를 모름", String.join("|", unit.lostStaticStars));
+        return certain ? null : new None("unknown static import", String.join("|", unit.lostStaticStars));
     }
 
     // When two or more candidates match the name and argument count, javac's choice cannot be trusted if an argument's type cannot be trusted or a parameter's type is unknown.
@@ -899,13 +899,13 @@ public final class Truth {
         if (answer instanceof Declared written) {
             List<String> roots = rivals.get(written.decl().file());
             Source holder = byFile.get(written.decl().file());
-            if (!holder.why.isEmpty()) return new None("저장소가 적은 클래스를 밖에서 찾음", null);
+            if (!holder.why.isEmpty()) return new None("repository class resolved outside", null);
             if (roots != null && !(unit.source.project.equals(holder.project) && Collections.frequency(roots, holder.project) == 1)) {
-                return new None("같은 클래스가 저장소에 여럿", null);
+                return new None("duplicate class in repository", null);
             }
         } else if (answer == Elsewhere.OUTSIDE) {
             TypeElement top = outermost(chosen);
-            if (top != null && repoTypes.contains(top.getQualifiedName().toString())) return new None("저장소가 적은 클래스를 밖에서 찾음", null);
+            if (top != null && repoTypes.contains(top.getQualifiedName().toString())) return new None("repository class resolved outside", null);
         }
         return answer;
     }
@@ -1002,22 +1002,22 @@ public final class Truth {
             if (line.startsWith("VmHWM:")) peak = Long.parseLong(line.replaceAll("\\D", "")) / 1024;
         }
         PrintStream err = System.err;
-        err.printf("%s: 소스 뿌리 %d개, 디스크의 파일 %d개, 읽은 파일 %d개, 호출 식 %d개, 호출하는 곳 %d개(저장소 안 %d, 저장소 밖 %d, 적힌 선언 없음 %d, 답 없음 %d), "
-                + "import %d건(저장소 안 %d) (javac %s, %s, jar %d개, 오류 %d건, 메모리 최고 %dMB)%n",
+        err.printf("%s: %d source roots, %d files on disk, %d files read, %d call expressions, %d call sites (in repo %d, outside %d, unwritten decl %d, unresolved %d), "
+                + "%d imports (in repo %d) (javac %s, %s, %d jars, %d errors, peak RSS %dMB)%n",
             Path.of(prefix).getFileName(), projects.size(), sources.size(), units.size() - refused.size(), expressions, rows.size(), inside, outside, unwritten, unresolved,
             links.size(), linked, System.getProperty("java.version"), SourceVersion.latest(),
             classpath.stream().filter(path -> path.toString().endsWith(".jar")).count(), errors, peak);
-        skipped.forEach((why, files) -> err.printf("  읽지 않은 파일 %s: %d개%n", why, files));
-        whys.forEach((why, found) -> err.printf("  답 없는 자리 %s: %d개%n", why, found));
-        if (unresolved > 0) err.printf("  답 없는 자리가 몰랐던 타입: 저장소 밖 패키지 %d개, 저장소 안 패키지 %d개, 따라가지 못함 %d개%n", lostOutside, lostInside, lostNowhere);
+        skipped.forEach((why, files) -> err.printf("  unread files (%s): %d%n", why, files));
+        whys.forEach((why, found) -> err.printf("  unresolved sites (%s): %d%n", why, found));
+        if (unresolved > 0) err.printf("  unknown types behind unresolved sites: outside packages %d, inside packages %d, untraceable %d%n", lostOutside, lostInside, lostNowhere);
         lost.entrySet().stream().sorted(Map.Entry.<String, Integer>comparingByValue().reversed().thenComparing(Map.Entry.comparingByKey())).limit(15)
-            .forEach(entry -> err.printf("  찾지 못한 패키지 %s: %d자리%n", entry.getKey(), entry.getValue()));
-        stopped.forEach((type, where) -> err.printf("  javac 가 멈춘 클래스 %s: %s%n", type, where));
+            .forEach(entry -> err.printf("  missing package %s: %d sites%n", entry.getKey(), entry.getValue()));
+        stopped.forEach((type, where) -> err.printf("  class where javac stopped %s: %s%n", type, where));
     }
 
     public static void main(String[] args) throws IOException {
         if (args.length < 2 || args.length > 3) {
-            System.err.println("사용: java Truth <저장소 폴더> <결과 앞머리> [클래스 경로]");
+            System.err.println("Usage: java Truth <repository folder> <output prefix> [classpath]");
             System.exit(2);
         }
         List<Path> classpath = args.length < 3 ? List.of() : Arrays.stream(args[2].split(":")).filter(entry -> !entry.isEmpty()).map(Path::of).toList();
