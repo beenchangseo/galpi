@@ -43,11 +43,12 @@ From the worktree, run `galpi find Greeter.greet`. The typed receiver in `greetU
 | `galpi find <name>` | Refresh the index and look up a symbol. Use `--file <path>` to select one file or use it on its own to list that file's definitions. |
 | `galpi index` | Build or refresh the index. A running MCP server watches files and keeps its index current. |
 | `galpi serve` | Start the MCP server over stdio. |
+| `galpi status` | Inspect binary version, worktree index health, and agent registrations read-only (`--json` for machine output). |
 | `galpi install`, `galpi uninstall` | Change agent registration. See [installation](installation.md). |
 | `galpi edges`, `galpi calls` | Dump import edges or definitions and calls as JSON Lines for measurement. |
 | `galpi --version` | Print the binary version. |
 
-`find`, `index`, `serve`, `edges`, and `calls` default to the enclosing Git worktree and `<worktree>/.galpi/index.sqlite`. Use `--root <dir>` to select an explicit root or `--db <file>` for an explicit index path.
+`find`, `index`, `serve`, `status`, `edges`, and `calls` default to the enclosing Git worktree and `<worktree>/.galpi/index.sqlite`. Use `--root <dir>` to select an explicit root or `--db <file>` for an explicit index path. `status` opens the index read-only and never creates `.galpi/` or modifies agent configs.
 
 `find` accepts `--limit`, `--cursor`, `--no-source`, and `--no-snippets`. These map to the MCP settings below. A CLI cursor needs a file-backed index. `serve --limit <n>` sets the limit for that server and overrides limits sent in requests.
 

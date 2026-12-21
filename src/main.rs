@@ -6,7 +6,7 @@ use std::{
 };
 
 use galpi::{
-    index::{Error, Index, Scan, default_db},
+    index::{self, Error, Index, Scan, default_db},
     install,
     query::{self, Pending},
     serve,
@@ -16,6 +16,7 @@ const USAGE: &str = "usage:
   galpi serve [--root <dir>] [--db <file>] [--limit <n>]   MCP server on stdin/stdout
   galpi index [--root <dir>] [--db <file>]         build or refresh the index
   galpi find [<name>] [--file <path>] [--limit <n>] [--cursor <c>] [--no-source] [--no-snippets] [--root <dir>] [--db <file>]
+  galpi status [--root <dir>] [--db <file>] [--json] show index and agent registration status without modifying anything
   galpi edges [--root <dir>] [--db <file>]         print each file's import edges, one JSON object per line
   galpi calls [--root <dir>] [--db <file>]         print each file's definitions and calls, one JSON object per line
   galpi install [--agent <name>[,<name>]]          register this server with the agents found here, then ask it a first query
@@ -61,6 +62,18 @@ fn run() -> Result<(), Error> {
             return Err(USAGE.into());
         }
         return serve::run(root.as_deref(), db.as_deref(), limit);
+    }
+    if command == "status" {
+        let json_out = if let Some(at) = args.iter().position(|arg| arg == "--json") {
+            args.remove(at);
+            true
+        } else {
+            false
+        };
+        if !args.is_empty() {
+            return Err(USAGE.into());
+        }
+        return print_status(root.as_deref(), db.as_deref(), json_out);
     }
     if matches!(command.as_str(), "install" | "uninstall") {
         // Agents start the server without a folder argument. The self-check must run under the same condition, so it takes no folder.
@@ -129,6 +142,134 @@ fn run() -> Result<(), Error> {
         "edges" if args.is_empty() => print_edges(&index)?,
         "calls" if args.is_empty() => print_calls(&index)?,
         _ => return Err(USAGE.into()),
+    }
+    Ok(())
+}
+
+fn format_bytes(bytes: u64) -> String {
+    const KIB: f64 = 1024.0;
+    const MIB: f64 = 1024.0 * 1024.0;
+    if bytes as f64 >= MIB {
+        format!("{:.1} MB", bytes as f64 / MIB)
+    } else if bytes as f64 >= KIB {
+        format!("{:.1} KB", bytes as f64 / KIB)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+/// Read-only status report covering binary, worktree index health, and agent registrations.
+fn print_status(root: Option<&std::path::Path>, db: Option<&std::path::Path>, as_json: bool) -> Result<(), Error> {
+    let exe = std::env::current_exe().ok().and_then(|p| std::fs::canonicalize(&p).ok().or(Some(p)));
+    let worktree = root.map(|r| std::fs::canonicalize(r).unwrap_or_else(|_| r.to_path_buf()));
+    let idx = index::inspect(root, db);
+    let agents = install::inspect()?;
+    if as_json {
+        let counts = idx.counts.as_ref().map(|c| {
+            serde_json::json!({
+                "files": c.files,
+                "symbols": c.symbols,
+                "calls": c.calls,
+                "imports": c.imports,
+                "tied": c.tied,
+                "loose": c.loose,
+                "stale": c.stale,
+            })
+        });
+        let agents_json: Vec<serde_json::Value> = agents
+            .iter()
+            .map(|a| {
+                serde_json::json!({
+                    "name": a.name,
+                    "status": a.status,
+                    "config": a.config.to_string_lossy(),
+                    "command": a.command,
+                    "args": a.args,
+                    "matches_current": a.matches_current,
+                    "error": a.error,
+                })
+            })
+            .collect();
+        let payload = serde_json::json!({
+            "version": env!("CARGO_PKG_VERSION"),
+            "executable": exe.as_ref().map(|p| p.to_string_lossy().into_owned()),
+            "worktree": worktree.as_ref().map(|p| p.to_string_lossy().into_owned()),
+            "index": {
+                "path": idx.path.as_ref().map(|p| p.to_string_lossy().into_owned()),
+                "state": idx.state,
+                "format": idx.format,
+                "expected_format": idx.expected_format,
+                "root": idx.root,
+                "root_matches": idx.root_matches,
+                "revision": idx.revision,
+                "counts": counts,
+                "db_bytes": idx.db_bytes,
+                "wal_bytes": idx.wal_bytes,
+                "error": idx.error,
+            },
+            "agents": agents_json,
+        });
+        println!("{}", serde_json::to_string_pretty(&payload)?);
+        return Ok(());
+    }
+    match &exe {
+        Some(path) => println!("galpi {} ({})", env!("CARGO_PKG_VERSION"), path.display()),
+        None => println!("galpi {}", env!("CARGO_PKG_VERSION")),
+    }
+    match &worktree {
+        Some(path) => println!("worktree: {}", path.display()),
+        None => println!("worktree: none (run inside a git worktree or pass --root <dir>)"),
+    }
+    match idx.state {
+        "no_project" => println!("index: none"),
+        "missing" => println!("index: missing ({}; run `galpi index` to build)", idx.path.as_ref().unwrap().display()),
+        "uninitialized" => println!("index: uninitialized ({})", idx.path.as_ref().unwrap().display()),
+        "not_an_index" => println!("index: not a galpi index ({})", idx.path.as_ref().unwrap().display()),
+        "format_mismatch" => println!(
+            "index: format mismatch (found {}, expected {}; {})",
+            idx.format.as_deref().unwrap_or("?"),
+            idx.expected_format,
+            idx.path.as_ref().unwrap().display()
+        ),
+        "unreadable" => println!(
+            "index: unreadable ({}: {})",
+            idx.path.as_ref().unwrap().display(),
+            idx.error.as_deref().unwrap_or("unknown error")
+        ),
+        "ready" => {
+            println!(
+                "index: ready ({}, format {}, rev {})",
+                idx.path.as_ref().unwrap().display(),
+                idx.format.as_deref().unwrap_or(idx.expected_format),
+                idx.revision.as_deref().unwrap_or("?")
+            );
+            if idx.root_matches == Some(false) {
+                println!("  warning: index root ({}) differs from worktree", idx.root.as_deref().unwrap_or("?"));
+            }
+            if let Some(c) = &idx.counts {
+                println!("  files: {}  symbols: {}  calls: {}  imports: {}", c.files, c.symbols, c.calls, c.imports);
+                println!("  tied: {}  loose: {}  stale: {}  size: {} (wal {})", c.tied, c.loose, c.stale, format_bytes(idx.db_bytes), format_bytes(idx.wal_bytes));
+            }
+        }
+        other => println!("index: {other}"),
+    }
+    println!("agents:");
+    for a in &agents {
+        match a.status {
+            "registered" => {
+                let cmd = a.command.as_deref().unwrap_or("");
+                let args = a.args.as_deref().map(|v| v.join(" ")).unwrap_or_default();
+                let diff = if a.matches_current == Some(false) { " [other binary]" } else { "" };
+                println!("  {}: registered ({} {}){} [{}]", a.name, cmd, args, diff, a.config.display());
+            }
+            "missing_binary" => {
+                println!("  {}: missing binary ({}) [{}]", a.name, a.command.as_deref().unwrap_or(""), a.config.display());
+            }
+            "not_registered" => println!("  {}: not registered [{}]", a.name, a.config.display()),
+            "not_found" => println!("  {}: not found", a.name),
+            "unreadable" => println!("  {}: unreadable ({}) [{}]", a.name, a.error.as_deref().unwrap_or("error"), a.config.display()),
+            other => println!("  {}: {other}", a.name),
+        }
     }
     Ok(())
 }

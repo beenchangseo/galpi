@@ -24,7 +24,7 @@ use crate::{
 };
 
 /// Raise this when the storage format changes. If it differs, the index is discarded and rebuilt.
-const FORMAT: &str = "23";
+pub const FORMAT: &str = "23";
 /// Number of calls the server tries to sort out in one `settle`. It cuts at file boundaries, so one file with many calls can exceed it. A long run delays applying edits that arrive meanwhile.
 pub const SETTLE: usize = 4000;
 /// Number of calls one worker takes when sorting in parallel. Workers open new connections and drop what they read after each write, so with little work not splitting is faster.
@@ -180,6 +180,142 @@ pub struct Index {
 }
 
 pub type Error = Box<dyn std::error::Error + Send + Sync>;
+
+/// Default path of the index file inside a worktree without creating directories or copying a donor index.
+pub fn default_db_path(root: &Path) -> PathBuf {
+    root.join(".galpi").join("index.sqlite")
+}
+
+/// Read-only counts from a ready index.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IndexCounts {
+    pub files: i64,
+    pub symbols: i64,
+    pub calls: i64,
+    pub imports: i64,
+    pub tied: i64,
+    pub loose: i64,
+    pub stale: i64,
+}
+
+/// Read-only inspection of a worktree's index state. Never creates directories or opens the database for writing.
+#[derive(Debug, Clone)]
+pub struct IndexStatus {
+    pub path: Option<PathBuf>,
+    /// One of `"no_project"`, `"missing"`, `"uninitialized"`, `"format_mismatch"`, `"not_an_index"`, `"unreadable"`, or `"ready"`.
+    pub state: &'static str,
+    pub format: Option<String>,
+    pub expected_format: &'static str,
+    pub root: Option<String>,
+    pub root_matches: Option<bool>,
+    pub revision: Option<String>,
+    pub counts: Option<IndexCounts>,
+    pub db_bytes: u64,
+    pub wal_bytes: u64,
+    pub error: Option<String>,
+}
+
+/// Inspects an index strictly read-only without creating `.galpi/`, seeding a donor, or upgrading the schema.
+pub fn inspect(root: Option<&Path>, db: Option<&Path>) -> IndexStatus {
+    let canonical_root = root.and_then(|r| fs::canonicalize(r).ok().or_else(|| Some(r.to_path_buf())));
+    let db_path = db.map(Path::to_path_buf).or_else(|| canonical_root.as_deref().map(default_db_path));
+    let mut out = IndexStatus {
+        path: db_path.clone(),
+        state: "no_project",
+        format: None,
+        expected_format: FORMAT,
+        root: None,
+        root_matches: None,
+        revision: None,
+        counts: None,
+        db_bytes: 0,
+        wal_bytes: 0,
+        error: None,
+    };
+    let Some(path) = db_path else { return out };
+    let Ok(meta_fs) = fs::metadata(&path) else {
+        out.state = "missing";
+        return out;
+    };
+    out.db_bytes = meta_fs.len();
+    out.wal_bytes = fs::metadata(beside(&path, "-wal")).map(|m| m.len()).unwrap_or(0);
+    if out.db_bytes == 0 {
+        out.state = "uninitialized";
+        return out;
+    }
+    let conn = match Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX) {
+        Ok(conn) => conn,
+        Err(error) => {
+            out.state = "unreadable";
+            out.error = Some(error.to_string());
+            return out;
+        }
+    };
+    let _ = conn.busy_timeout(Duration::from_millis(500));
+    let mut inspect_db = || -> rusqlite::Result<Result<(), (&'static str, Option<String>)>> {
+        let tx = conn.unchecked_transaction()?;
+        let (objects, tables): (i64, i64) = tx.query_row(
+            "SELECT COUNT(*), COALESCE(SUM(type = 'table' AND name IN ('meta', 'file', 'symbol', 'call', 'export', 'import')), 0) FROM sqlite_master",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        if objects == 0 {
+            return Ok(Err(("uninitialized", None)));
+        }
+        let has_meta_cols: bool = tx.query_row("SELECT COUNT(*) = 2 FROM pragma_table_info('meta') WHERE name IN ('key', 'value')", [], |row| row.get(0))?;
+        if tables != 6 || !has_meta_cols {
+            return Ok(Err(("not_an_index", None)));
+        }
+        let format = meta(&tx, "format")?;
+        let stored_root = meta(&tx, "root")?;
+        let stored_instance = meta(&tx, "instance")?;
+        let stored_counter = meta(&tx, "counter")?;
+        let valid_meta = format.as_ref().and_then(|f| f.parse::<u32>().ok()).is_some_and(|f| f > 0)
+            && stored_root.as_deref().is_some_and(|r| Path::new(r).is_absolute())
+            && stored_instance.as_deref().is_some_and(|i| u64::from_str_radix(i, 16).is_ok())
+            && stored_counter.as_deref().is_some_and(|c| c.parse::<u64>().is_ok());
+        if !valid_meta {
+            return Ok(Err(("not_an_index", None)));
+        }
+        out.format = format.clone();
+        out.root = stored_root.clone();
+        out.root_matches = canonical_root.as_ref().zip(stored_root.as_deref()).map(|(work, stored)| Path::new(stored) == work);
+        out.revision = Some(format!("{}.{}", stored_instance.unwrap_or_default(), stored_counter.unwrap_or_default()));
+        if format.as_deref() != Some(FORMAT) {
+            return Ok(Err(("format_mismatch", None)));
+        }
+        let counts = tx.query_row(
+            "SELECT (SELECT COUNT(*) FROM file), (SELECT COUNT(*) FROM symbol), (SELECT COUNT(*) FROM call),
+                    (SELECT COUNT(*) FROM import), (SELECT COUNT(*) FROM tied), (SELECT COUNT(*) FROM loose), (SELECT COUNT(*) FROM stale)",
+            [],
+            |row| {
+                Ok(IndexCounts {
+                    files: row.get(0)?,
+                    symbols: row.get(1)?,
+                    calls: row.get(2)?,
+                    imports: row.get(3)?,
+                    tied: row.get(4)?,
+                    loose: row.get(5)?,
+                    stale: row.get(6)?,
+                })
+            },
+        )?;
+        out.counts = Some(counts);
+        Ok(Ok(()))
+    };
+    match inspect_db() {
+        Ok(Ok(())) => out.state = "ready",
+        Ok(Err((state, err))) => {
+            out.state = state;
+            out.error = err;
+        }
+        Err(error) => {
+            out.state = "unreadable";
+            out.error = Some(error.to_string());
+        }
+    }
+    out
+}
 
 /// Default place of the index file. It is inside the worktree, so each worktree has its own.
 /// If there is no file, copy in the index of another worktree of the same repository. If that fails, say so in one line and leave it empty. Then indexing starts from scratch.

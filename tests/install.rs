@@ -611,3 +611,108 @@ fn the_self_check_starts_and_queries_the_command_written_in_the_config() {
     assert!(bound.is_err(), "an answer from a server bound to another worktree does not count as the first query: {bound:?}");
     let _ = fs::remove_dir_all(dir);
 }
+
+#[test]
+fn status_is_strictly_read_only_and_classifies_agents() {
+    let dir = scratch("status-agents");
+    let project = repo(&dir.join("repo"));
+
+    // Outside a git worktree: succeeds and reports no_project without touching the folder.
+    let outside = galpi(&dir, &dir.join("plain"), &["status", "--json"]);
+    assert!(outside.ok, "{}", outside.notes);
+    let parsed: Value = serde_json::from_str(&outside.lines.join("\n")).unwrap();
+    assert!(parsed["worktree"].is_null());
+    assert_eq!(parsed["index"]["state"], "no_project");
+    assert!(names_in(&dir.join("plain")).is_empty());
+
+    // Set up each agent in a distinct state inside the isolated HOME.
+    let claude = AGENTS.iter().find(|a| a.name == "claude").unwrap();
+    let codex = AGENTS.iter().find(|a| a.name == "codex").unwrap();
+    let cursor = AGENTS.iter().find(|a| a.name == "cursor").unwrap();
+    fs::write(config_of(claude, &dir), serde_json::to_string(&json!({ "mcpServers": { "galpi": { "type": "stdio", "command": exe(), "args": ["serve"] } } })).unwrap()).unwrap();
+    fs::write(config_of(codex, &dir), "[mcp_servers.galpi]\ncommand = \"/nonexistent/galpi-missing-bin\"\nargs = [\"serve\"]\n").unwrap();
+    fs::write(config_of(cursor, &dir), "{ \"mcpServers\": { \"other\": { \"command\": \"/bin/echo\", \"args\": [] } } }").unwrap();
+
+    // Inside an unindexed git worktree: must NOT create `.galpi/`.
+    let run = galpi(&dir, &project, &["status", "--json"]);
+    assert!(run.ok, "{}", run.notes);
+    assert!(!project.join(".galpi").exists(), "galpi status must never create .galpi/");
+    let parsed: Value = serde_json::from_str(&run.lines.join("\n")).unwrap();
+    assert_eq!(parsed["index"]["state"], "missing");
+    let by_name = |name: &str| parsed["agents"].as_array().unwrap().iter().find(|a| a["name"] == name).unwrap().clone();
+    assert_eq!(by_name("claude")["status"], "registered");
+    assert_eq!(by_name("claude")["matches_current"], true);
+    assert_eq!(by_name("codex")["status"], "missing_binary");
+    assert_eq!(by_name("cursor")["status"], "not_registered");
+    assert_eq!(by_name("gemini")["status"], "not_found");
+
+    // Malformed config reports unreadable rather than silently not_registered.
+    fs::write(config_of(cursor, &dir), "{ not valid json").unwrap();
+    let broken = galpi(&dir, &project, &["status", "--json"]);
+    assert!(broken.ok, "{}", broken.notes);
+    let parsed: Value = serde_json::from_str(&broken.lines.join("\n")).unwrap();
+    let cursor_entry = parsed["agents"].as_array().unwrap().iter().find(|a| a["name"] == "cursor").unwrap();
+    assert_eq!(cursor_entry["status"], "unreadable");
+    assert!(cursor_entry["error"].as_str().is_some_and(|e| !e.is_empty()));
+
+    // Human-readable output succeeds cleanly too.
+    let human = galpi(&dir, &project, &["status"]);
+    assert!(human.ok, "{}", human.notes);
+    let text = human.lines.join("\n");
+    assert!(text.contains("index: missing") && text.contains("claude: registered") && text.contains("codex: missing binary"), "{text}");
+    assert!(!project.join(".galpi").exists());
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn status_reports_ready_index_format_mismatch_and_plain_sqlite_read_only() {
+    let dir = scratch("status-index");
+    let project = repo(&dir.join("repo"));
+    let other = repo(&dir.join("other"));
+    assert!(galpi(&dir, &project, &["index"]).ok);
+
+    // Ready index: exact counts, format, root match, and non-zero size.
+    let ready = galpi(&dir, &project, &["status", "--json"]);
+    assert!(ready.ok, "{}", ready.notes);
+    let parsed: Value = serde_json::from_str(&ready.lines.join("\n")).unwrap();
+    assert_eq!(parsed["index"]["state"], "ready");
+    assert_eq!(parsed["index"]["format"], galpi::index::FORMAT);
+    assert_eq!(parsed["index"]["root_matches"], true);
+    assert!(parsed["index"]["counts"]["files"].as_i64().unwrap() >= 1);
+    assert!(parsed["index"]["counts"]["symbols"].as_i64().unwrap() >= 1);
+    assert_eq!(parsed["index"]["counts"]["stale"], 0);
+    assert!(parsed["index"]["db_bytes"].as_u64().unwrap() > 0);
+
+    // Mismatched root warning when inspecting another worktree's DB.
+    let db_path = project.join(".galpi/index.sqlite");
+    let mismatch_root = galpi(&dir, &other, &["status", "--db", db_path.to_str().unwrap()]);
+    assert!(mismatch_root.ok, "{}", mismatch_root.notes);
+    let text = mismatch_root.lines.join("\n");
+    assert!(text.contains("index: ready") && text.contains("warning: index root"), "{text}");
+
+    // Format mismatch is reported without rebuilding or modifying the file.
+    let old_db = dir.join("old.sqlite");
+    fs::copy(&db_path, &old_db).unwrap();
+    let conn = rusqlite::Connection::open(&old_db).unwrap();
+    conn.execute("UPDATE meta SET value = '999' WHERE key = 'format'", []).unwrap();
+    drop(conn);
+    let old_run = galpi(&dir, &project, &["status", "--db", old_db.to_str().unwrap(), "--json"]);
+    assert!(old_run.ok, "{}", old_run.notes);
+    let parsed: Value = serde_json::from_str(&old_run.lines.join("\n")).unwrap();
+    assert_eq!(parsed["index"]["state"], "format_mismatch");
+    assert_eq!(parsed["index"]["format"], "999");
+    assert_eq!(parsed["index"]["expected_format"], galpi::index::FORMAT);
+
+    // Plain non-galpi SQLite file is classified as not_an_index and left byte-for-byte untouched.
+    let plain_db = dir.join("plain.sqlite");
+    let conn = rusqlite::Connection::open(&plain_db).unwrap();
+    conn.execute("CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT)", []).unwrap();
+    drop(conn);
+    let before = fs::read(&plain_db).unwrap();
+    let plain_run = galpi(&dir, &project, &["status", "--db", plain_db.to_str().unwrap(), "--json"]);
+    assert!(plain_run.ok, "{}", plain_run.notes);
+    let parsed: Value = serde_json::from_str(&plain_run.lines.join("\n")).unwrap();
+    assert_eq!(parsed["index"]["state"], "not_an_index");
+    assert_eq!(fs::read(&plain_db).unwrap(), before);
+    let _ = fs::remove_dir_all(dir);
+}
