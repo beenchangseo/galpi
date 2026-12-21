@@ -9,7 +9,7 @@
 #   So it measures from creating the worktree (g-same unchanged, g-edited with the same edits as edited) and running `gortex repos reconcile` until a query with `--require-fresh` succeeds. Daemon start-up is not included.
 #   galpi is measured once more in the same sense: from creating the worktree (s-same, s-edited) and starting `galpi serve` until a query gets an answer that is not a refusal. Server start-up is included.
 # Needs: git, python3, macOS (cp -c) or Linux (cp --reflink=auto). The repository copy is only read; nothing in it is run or modified.
-# "private bytes" in the results are the bytes freed by deleting that index file. Blocks shared with other cloned files are not counted. Read on APFS only (ATTR_CMNEXT_PRIVATESIZE of getattrlist), after all three worktrees are indexed.
+# "private/alloc bytes": on macOS APFS, ATTR_CMNEXT_PRIVATESIZE (blocks shared with cloned files excluded); on Linux, allocated file blocks (`st_blocks * 512`) so non-CoW filesystems (ext4/overlayfs) show the real copy footprint.
 # "free space" is the difference in free space on the work folder's volume before and after the index command. It means something only if nothing else writes to that volume, and can be negative when blocks of deleted files are freed late.
 set -eu
 : "${GALPI:?}"
@@ -20,6 +20,13 @@ mkdir -p "$work"
 main=$work/main same=$work/same edited=$work/edited
 # Do not follow the copy's git config and hooks. Hooks of a downloaded repository are never run.
 g() { GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 git -c user.name=measure -c user.email=measure@example.invalid -c init.defaultBranch=main -c core.hooksPath=/dev/null -c core.fsmonitor=false "$@"; }
+fs_type() {
+  if [ "$(uname)" = Darwin ]; then
+    df -Y "$work" 2>/dev/null | awk 'NR == 2 { print $2 }' || echo darwin
+  else
+    stat -f -c %T "$work" 2>/dev/null || echo linux
+  fi
+}
 # Block cloning (cp -c) only works within one volume. On another volume the whole copy is made.
 if [ "$(uname)" != Darwin ]; then
   cp -R --reflink=auto "$src" "$main"
@@ -47,9 +54,12 @@ while True:
     differ += x != y
 print(differ)' "$1" "$2"
 }
-# private <file>: bytes used only by that file. - if not APFS.
+# private <file>: APFS private bytes on macOS; allocated bytes (st_blocks * 512) on Linux.
 private() {
-  [ "$(uname)" = Darwin ] || { echo -; return; }
+  if [ "$(uname)" != Darwin ]; then
+    python3 -I -c 'import os, sys; print(os.stat(sys.argv[1]).st_blocks * 512)' "$1"
+    return
+  fi
   python3 -I -c '
 import ctypes, struct, sys
 class AttrList(ctypes.Structure):
@@ -64,13 +74,24 @@ rows=""
 # index <name> <worktree>: indexes at the default index location and adds one line to rows.
 index() {
   before=$(free)
-  /usr/bin/time -p "$GALPI" index --root "$2" 2> "$work/$1.log"
+  if [ -x /usr/bin/time ]; then
+    /usr/bin/time -p "$GALPI" index --root "$2" 2> "$work/$1.log"
+    seconds=$(awk '/^real/ { print $2 }' "$work/$1.log")
+  else
+    seconds=$(python3 -I -c '
+import subprocess, sys, time
+t0 = time.monotonic()
+with open(sys.argv[3], "w") as err:
+    subprocess.run([sys.argv[1], "index", "--root", sys.argv[2]], check=True, stderr=err)
+print(f"{time.monotonic() - t0:.2f}")' "$GALPI" "$2" "$work/$1.log")
+  fi
   after=$(free)
-  grep -v -e '^real' -e '^user' -e '^sys' "$work/$1.log" >&2
-  seconds=$(awk '/^real/ { print $2 }' "$work/$1.log")
+  grep -v -e '^real' -e '^user' -e '^sys' "$work/$1.log" >&2 || true
+  seed_ms=$(sed -n 's/.*starting from the index of .* (\([0-9]*\) ms).*/\1/p' "$work/$1.log" | head -n 1)
+  [ -n "$seed_ms" ] || seed_ms=-
   db=$2/.galpi/index.sqlite
   if [ "$1" = main ]; then differ=-; else differ=$(pages "$main/.galpi/index.sqlite" "$db"); fi
-  rows="$rows$1 $seconds $(wc -c < "$db" | tr -d ' ') $differ $((before - after))
+  rows="$rows$1 $seconds $seed_ms $(wc -c < "$db" | tr -d ' ') $differ $((before - after))
 "
 }
 failed=0
@@ -88,6 +109,7 @@ seeded() {
   done
 }
 
+echo "os: $(uname -s) $(uname -m), fs: $(fs_type)"
 echo "load: $(uptime)"
 index main "$main"
 g -C "$main" worktree add -q --detach "$same"
@@ -95,25 +117,42 @@ index same "$same"
 g -C "$main" worktree add -q --detach "$edited"
 # edit <worktree>: appends an exported function to the first 20 files in sorted order, deletes the next 2, adds 1.
 edit() {
-  files=$(g -C "$1" ls-files -- '*.ts' '*.tsx' '*.py' | grep -v '\.d\.ts$' | LC_ALL=C sort)
+  files=$(g -C "$1" ls-files -- '*.ts' '*.tsx' '*.py' '*.go' '*.java' | grep -v -e '\.d\.ts$' -e '_test\.go$' -e 'package-info\.java$' -e 'module-info\.java$' | LC_ALL=C sort)
   echo "$files" | head -20 | awk '{ print NR " " $0 }' | while read -r n rel; do
     case "$rel" in
-      *.py) printf '\n\ndef measure_added_%s():\n    pass\n' "$n" ;;
-      *) printf '\nexport function measureAdded%s() {}\n' "$n" ;;
-    esac >> "$1/$rel"
+      *.py) printf '\n\ndef measure_added_%s():\n    pass\n' "$n" >> "$1/$rel" ;;
+      *.go) printf '\nfunc MeasureAdded%s() int { return %s }\n' "$n" "$n" >> "$1/$rel" ;;
+      *.java)
+        python3 -I -c '
+import re, sys
+p, n = sys.argv[1], sys.argv[2]
+txt = open(p, encoding="utf-8", errors="replace").read()
+out = re.sub(r"\}\s*$", f"\n    public static int measureAdded{n}() {{ return {n}; }}\n}}\n", txt, count=1)
+open(p, "w", encoding="utf-8").write(out)' "$1/$rel" "$n" ;;
+      *) printf '\nexport function measureAdded%s() {}\n' "$n" >> "$1/$rel" ;;
+    esac
   done
   echo "$files" | sed -n '21,22p' | while IFS= read -r rel; do rm "$1/$rel"; done
-  case "$(echo "$files" | head -1)" in
+  first=$(echo "$files" | head -1)
+  case "$first" in
     *.py) printf 'def measure_new():\n    pass\n' > "$1/measure_new.py" ;;
+    *.go)
+      dir=$(dirname "$first")
+      pkg=$(awk '/^package [A-Za-z0-9_]+/ { print $2; exit }' "$1/$first")
+      printf 'package %s\n\nfunc MeasureNew() int { return 1 }\n' "${pkg:-main}" > "$1/$dir/measure_new.go" ;;
+    *.java)
+      dir=$(dirname "$first")
+      pkg=$(sed -n 's/^\(package [A-Za-z0-9_.]*;\).*/\1/p' "$1/$first" | head -n 1)
+      printf '%s\npublic class MeasureNewHost { public static int measureNew() { return 1; } }\n' "$pkg" > "$1/$dir/MeasureNewHost.java" ;;
     *) printf 'export function measureNew() {}\n' > "$1/measure-new.ts" ;;
   esac
 }
 edit "$edited"
 index edited "$edited"
 echo "load: $(uptime)"
-printf '%-8s %8s %14s %16s %14s %12s\n' worktree s 'index bytes' 'private bytes' 'differing 4KiB' 'free KiB'
-printf '%s' "$rows" | while read -r name seconds bytes differ freed; do
-  printf '%-8s %8s %14s %16s %14s %12s\n' "$name" "$seconds" "$bytes" "$(private "$work/$name/.galpi/index.sqlite")" "$differ" "$freed"
+printf '%-8s %8s %8s %14s %16s %14s %12s\n' worktree s 'seed ms' 'index bytes' 'private/alloc' 'differing 4KiB' 'free KiB'
+printf '%s' "$rows" | while read -r name seconds seed_ms bytes differ freed; do
+  printf '%-8s %8s %8s %14s %16s %14s %12s\n' "$name" "$seconds" "$seed_ms" "$bytes" "$(private "$work/$name/.galpi/index.sqlite")" "$differ" "$freed"
 done
 echo "differing 4KiB pages are compared with main's index file. Pages rewritten with the same content are not counted, so this is a lower bound on private blocks."
 seeded same "$same"
@@ -160,7 +199,13 @@ print(f"galpi server ({root.rsplit('/', 1)[1]}): first non-refusal answer {answe
 EOF
 }
 # The name to ask for is the function in the file edit adds. It must be absent from the unedited worktree's answer and present in the edited one's.
-if [ -e "$edited/measure_new.py" ]; then added=measure_new; else added=measureNew; fi
+if [ -e "$edited/measure_new.py" ]; then
+  added=measure_new
+elif [ -n "$(find "$edited" -name measure_new.go -print -quit)" ]; then
+  added=MeasureNew
+else
+  added=measureNew
+fi
 g -C "$main" worktree add -q --detach "$work/s-same"
 served s-same "$added"
 g -C "$main" worktree add -q --detach "$work/s-edited"
