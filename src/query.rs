@@ -93,8 +93,9 @@ const STATIC_IMPORTED: &str = "import i
 ///   Static methods of interfaces are not inherited, so interface ancestors do not count.
 /// - Another method o of that name in any supplying holder that fits the count (`fits` in extract.rs) is an overload or a second import: nothing is chosen.
 // ponytail: the superclass is climbed one level only; a holder two classes below Object links nothing. Climb further (as `inherited` does) if those calls matter.
-const STATIC_IMPORTED_ONLY: &str = "i.spec LIKE 'static %' AND c.free = 1 AND c.target IS NULL AND s.kind = 'method' AND s.binding IN ('static', 'shared') AND (s.arity IS NULL OR c.arity IS NULL OR s.arity >= 0 AND s.arity = c.arity OR s.arity < 0 AND c.arity >= -s.arity - 1)
-    AND NOT EXISTS (SELECT 1 FROM import j WHERE j.file = c.file AND j.spec LIKE 'static %' AND (j.name = c.name OR j.name = '*') AND (j.target IS NULL
+macro_rules! static_imported_unique {
+    () => {
+        "NOT EXISTS (SELECT 1 FROM import j WHERE j.file = c.file AND j.spec LIKE 'static %' AND (j.name = c.name OR j.name = '*') AND (j.target IS NULL
         OR EXISTS (SELECT 1 FROM typed t WHERE t.file = j.target AND t.name = '' AND t.rank = 4294967293 AND substr(j.spec, -length('.' || t.holder || '.' || j.name)) = '.' || t.holder || '.' || j.name
             AND NOT EXISTS (WITH sup(file, name) AS (
                     SELECT e.file, e.local FROM import u CROSS JOIN export e ON e.file = u.def_file AND e.name = u.def_name AND e.from_name IS NULL AND e.local IS NOT NULL WHERE u.file = t.file AND u.local = t.type
@@ -107,7 +108,15 @@ const STATIC_IMPORTED_ONLY: &str = "i.spec LIKE 'static %' AND c.free = 1 AND c.
                         AND (o.arity IS NULL OR c.arity IS NULL OR o.arity >= 0 AND o.arity = c.arity OR o.arity < 0 AND c.arity >= -o.arity - 1))))
         OR EXISTS (SELECT 1 FROM symbol t WHERE t.file = j.target AND t.kind = 'enum' AND substr(j.spec, -length('.' || t.name || '.' || j.name)) = '.' || t.name || '.' || j.name)
         OR EXISTS (SELECT 1 FROM symbol o WHERE o.file = j.target AND o.name = c.name AND o.kind = 'method' AND o.id <> s.id AND (o.arity IS NULL OR c.arity IS NULL OR o.arity >= 0 AND o.arity = c.arity OR o.arity < 0 AND c.arity >= -o.arity - 1)
-            AND substr(j.spec, -length('.' || o.container || '.' || j.name)) = '.' || o.container || '.' || j.name)))";
+            AND substr(j.spec, -length('.' || o.container || '.' || j.name)) = '.' || o.container || '.' || j.name)))"
+    };
+}
+const STATIC_IMPORTED_UNIQUE: &str = static_imported_unique!();
+const STATIC_IMPORTED_ONLY: &str = concat!(
+    "i.spec LIKE 'static %' AND c.free = 1 AND c.target IS NULL AND s.kind = 'method' AND s.binding IN ('static', 'shared') AND (s.arity IS NULL OR c.arity IS NULL OR s.arity >= 0 AND s.arity = c.arity OR s.arity < 0 AND c.arity >= -s.arity - 1)
+    AND ",
+    static_imported_unique!()
+);
 const _: () = assert!(SUPERCLASS == 4294967293, "STATIC_IMPORTED_ONLY writes the rank as a number");
 /// A call whose object is an imported name that reaches a definition. Which definition it calls is settled, so it is not an unconfirmed call of another definition that only shares the name.
 const RECEIVER_SETTLED: &str = "(EXISTS (SELECT 1 FROM import i WHERE i.file = c.file AND i.local = c.receiver || '.' || c.name AND i.def_file IS NOT NULL)
@@ -1751,7 +1760,38 @@ fn one_file(tx: &Connection, root: &Path, name: &str, named: &[Found], found: &[
     let mut same_file = tx.prepare_cached(&format!("{SHOWN} FROM call c {PLACE} WHERE c.target = ?1"))?;
     let mut through_holder = tx.prepare_cached(&format!("{SHOWN} FROM {THROUGH_HOLDER} {PLACE} WHERE s.id = ?1 AND {THROUGH_HOLDER_ONLY}"))?;
     let mut nested = tx.prepare_cached(&format!("{SHOWN} FROM {MEMBER_TYPE} {PLACE} WHERE s.id = ?1 AND {MEMBER_TYPE_ONLY}"))?;
-    let mut static_imported = tx.prepare_cached(&format!("{SHOWN} FROM {STATIC_IMPORTED} {PLACE} WHERE s.id = ?1 AND {STATIC_IMPORTED_ONLY}"))?;
+    // For a fixed symbol s, STATIC_IMPORTED_UNIQUE depends only on (c.file, c.arity).
+    // Grouping candidate calls by (c.file, c.arity) runs the correlated guard once per distinct pair
+    // instead of once per call site, then expands matching calls back with `IS` so NULL arity still matches.
+    let mut static_imported = tx.prepare_cached(&format!(
+        "WITH target AS (
+            SELECT id, file, name, container, arity FROM symbol
+             WHERE id = ?1 AND kind = 'method' AND binding IN ('static', 'shared')
+         ),
+         groups AS MATERIALIZED (
+            SELECT DISTINCT c.file, s.name, c.arity
+              FROM target s
+              CROSS JOIN import i ON i.target = s.file
+                AND i.spec LIKE 'static %'
+                AND (i.name = s.name OR i.name = '*')
+                AND substr(i.spec, -length('.' || s.container || '.' || i.name)) = '.' || s.container || '.' || i.name
+              CROSS JOIN call c ON c.file = i.file AND c.name = s.name
+             WHERE c.free = 1 AND c.target IS NULL
+               AND (s.arity IS NULL OR c.arity IS NULL OR s.arity >= 0 AND s.arity = c.arity OR s.arity < 0 AND c.arity >= -s.arity - 1)
+         ),
+         ok AS MATERIALIZED (
+            SELECT c.file, c.arity
+              FROM target s
+              CROSS JOIN groups c
+             WHERE {STATIC_IMPORTED_UNIQUE}
+         )
+         {SHOWN}
+           FROM target s
+           CROSS JOIN ok m
+           CROSS JOIN call c ON c.file = m.file AND c.name = s.name AND c.arity IS m.arity
+           {PLACE}
+          WHERE c.free = 1 AND c.target IS NULL"
+    ))?;
     for id in &ids {
         for statement in [&mut same_file, &mut through_holder, &mut nested, &mut static_imported] {
             let mut rows = statement.query([id])?;
@@ -2247,6 +2287,118 @@ mod tests {
         git(&other, &["checkout", "-q", "side"]);
         git(&dir, &["pack-refs", "--all"]);
         assert_eq!(both(&other, "worktree with a packed branch checked out"), first);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    /// Checks that the grouped STATIC_IMPORTED lookup in `find` matches direct STATIC_IMPORTED_ONLY
+    /// across single/wildcard imports, NULL arity, overloads, superclasses, stale indexes, owner filters and pagination.
+    #[test]
+    fn static_imported_grouped_query_matches_direct_query_on_edge_cases() {
+        let base = std::env::temp_dir().join(format!("galpi-static-imp-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        let base = fs::canonicalize(&base).unwrap();
+        let write = |rel: &str, body: &str| {
+            let at = base.join(rel);
+            fs::create_dir_all(at.parent().unwrap()).unwrap();
+            fs::write(at, body).unwrap();
+        };
+        write("p/BaseClean.java", "package p;\npublic class BaseClean { public static void other() {} }\n");
+        write("p/BaseBusy.java", "package p;\npublic class BaseBusy { public static void ev(int x) {} }\n");
+        write(
+            "p/Helper.java",
+            "package p;\npublic class Helper extends BaseClean {\n    public static void ev(String... xs) {}\n    public static void ov(int a) {}\n    public static void ov(int a, int b) {}\n}\nclass SameFileOther {\n    public static void ev(int a, int b) {}\n}\n",
+        );
+        write("p/BusySub.java", "package p;\npublic class BusySub extends BaseBusy {\n    public static void ev(String a) {}\n}\n");
+        write(
+            "q/SingleAndWild.java",
+            "package q;\nimport static p.Helper.ev;\nimport static p.Helper.*;\npublic class SingleAndWild {\n    void run() {\n        ev();\n        ev(\"a\");\n        ev(\"a\", \"b\");\n        ev(\"a\", \"b\", \"c\");\n        ov(1);\n        ov(1, 2);\n    }\n}\n",
+        );
+        write(
+            "q/Competing.java",
+            "package q;\nimport static p.Helper.ev;\nimport static external.Unknown.*;\npublic class Competing { void run() { ev(\"x\"); } }\n",
+        );
+        write(
+            "q/FromBusySub.java",
+            "package q;\nimport static p.BusySub.ev;\npublic class FromBusySub { void run() { ev(\"x\"); } }\n",
+        );
+        let db_path = base.join("index.sqlite");
+        let mut idx = crate::index::Index::open(&base, &db_path).unwrap();
+        idx.sync(crate::index::Scan::Everything).unwrap();
+        idx.settle_all().unwrap();
+        // Force one call's arity to NULL to verify `c.arity IS m.arity` handles NULL arity identically.
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute("UPDATE call SET arity = NULL WHERE name = 'ev' AND line = 6", []).unwrap();
+
+        let direct = |sym_id: i64| -> BTreeSet<(String, usize)> {
+            conn.prepare(&format!(
+                "SELECT f.path, c.line FROM {STATIC_IMPORTED} JOIN file f ON f.id = c.file WHERE s.id = ?1 AND {STATIC_IMPORTED_ONLY}"
+            ))
+            .unwrap()
+            .query_map([sym_id], |row| Ok((row.get::<_, String>(0)?, row.get::<_, usize>(1)?)))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap()
+        };
+        let collect_pages = |name: &str, file: &str, limit: usize| -> (usize, BTreeSet<(String, usize)>) {
+            let mut cursor = None;
+            let mut seen = BTreeSet::new();
+            let mut total = 0;
+            for _ in 0..20 {
+                let req = Request {
+                    name: Some(name.into()),
+                    file: Some(file.into()),
+                    limit,
+                    cursor: cursor.clone(),
+                    source: true,
+                    snippets: false,
+                };
+                let ans = find(&conn, &base, &req, &Pending::default(), || {}).unwrap();
+                total = ans["total"]["confirmed_callers"].as_u64().unwrap_or_else(|| panic!("unexpected answer: {ans}")) as usize;
+                for c in ans["callers"].as_array().unwrap() {
+                    if c["certainty"].as_str() == Some("confirmed") {
+                        seen.insert((c["file"].as_str().unwrap().to_string(), c["line"].as_u64().unwrap() as usize));
+                    }
+                }
+                cursor = ans["cursor"].as_str().map(str::to_string);
+                if cursor.is_none() {
+                    break;
+                }
+            }
+            (total, seen)
+        };
+
+        // 1. Helper.ev (owner filter + NULL arity at line 6 + varargs + competing unresolved rejected + tight pagination)
+        let helper_ev: i64 = conn
+            .query_row("SELECT s.id FROM symbol s JOIN file f ON f.id = s.file WHERE f.path = 'p/Helper.java' AND s.container = 'Helper' AND s.name = 'ev'", [], |r| r.get(0))
+            .unwrap();
+        let expected_ev = direct(helper_ev);
+        assert_eq!(expected_ev.len(), 4, "all 4 calls in SingleAndWild (including NULL arity at line 6), excluding Competing");
+        let (total_ev, got_ev) = collect_pages("Helper.ev", "p/Helper.java", 2);
+        assert_eq!(total_ev, expected_ev.len());
+        assert_eq!(got_ev, expected_ev);
+
+        // 2. Helper.ov (two distinct arities in one file via wildcard import)
+        let (total_ov, got_ov) = collect_pages("Helper.ov", "p/Helper.java", 60);
+        assert_eq!(total_ov, 2);
+        assert_eq!(got_ov.len(), 2);
+
+        // 3. BusySub.ev (superclass has ev(int) matching arity 1 -> must NOT link)
+        let busy_ev: i64 = conn
+            .query_row("SELECT s.id FROM symbol s JOIN file f ON f.id = s.file WHERE f.path = 'p/BusySub.java' AND s.name = 'ev'", [], |r| r.get(0))
+            .unwrap();
+        assert!(direct(busy_ev).is_empty());
+        let (total_busy, got_busy) = collect_pages("ev", "p/BusySub.java", 60);
+        assert_eq!(total_busy, 0);
+        assert!(got_busy.is_empty());
+
+        // 4. Stale index still returns the exact same static-imported callers.
+        let file_id: i64 = conn.query_row("SELECT id FROM file WHERE path = 'q/SingleAndWild.java'", [], |r| r.get(0)).unwrap();
+        conn.execute("INSERT OR IGNORE INTO stale (file, seed) VALUES (?1, 0)", [file_id]).unwrap();
+        let (total_stale, got_stale) = collect_pages("Helper.ev", "p/Helper.java", 20);
+        assert_eq!(total_stale, expected_ev.len());
+        assert_eq!(got_stale, expected_ev);
+
         let _ = fs::remove_dir_all(&base);
     }
 }
