@@ -523,14 +523,15 @@ const indexOnce = async (tool, ctx, capMs, corpus) => {
     return result;
 };
 
+// A successful answer is ready once it is no longer busy (refreshing). Only a failed answer is checked for "not found",
+// so words like "not found" in returned source text cannot end the wait while the server is still refreshing.
+const readyAnswer = (tool, answer) => (answer.failed ? /not[ _]found/i.test(answer.text) : !tool.read(answer).busy);
+
 const askAll = async (tool, ctx, client, symbols, capMs) => {
     // While the server reads the index it answers with an error or "refreshing". Wait until it answers the first symbol properly
     // An answer saying the symbol does not exist is an answer too. That symbol is counted as an error below
     const left = budget(capMs);
-    const first = async () => {
-        const answer = await client.call(tool.callers(ctx, symbols[0]), left());
-        return /not[ _]found/i.test(answer.text) || (!answer.failed && !tool.read(answer).busy);
-    };
+    const first = async () => readyAnswer(tool, await client.call(tool.callers(ctx, symbols[0]), left()));
     if (!(await until(first, left()))) throw new Error('the server did not answer the first query within the limit');
     const out = [];
     for (const symbol of symbols) {
@@ -808,6 +809,27 @@ const selfCheck = async () => {
     assert.equal(codegraph.read({ text: '**Callers of f (2 found)**\n\n- a (function) - a.ts:1\n- b (function) - b.ts:2' }).returned, 2);
     assert.equal(gortex(false).sees({ text: '{"content_matches":{"count":1},"results":[]}' }, 'p').seen, false);
     assert.equal(madar.sees({ text: '{"status":"target_not_found"}' }, 'p').seen, false);
+    // "not found" inside a refreshing answer's source text must not pass the readiness check, while a failed not-found error still does.
+    const refreshingNotFound = { failed: false, text: 'worktree /r @ none.ab.1\nrefreshing: all\na.py:1-3 function f\n1| def f():\n2|     """fallback if not found"""\ncallers: 2 confirmed, 0 unconfirmed\nb.py\n  1 g\n' };
+    assert.equal(readyAnswer(galpi, refreshingNotFound), false);
+    assert.equal(readyAnswer(galpi, { failed: false, text: refreshingNotFound.text.replace('refreshing: all\n', '') }), true);
+    assert.equal(readyAnswer(galpi, { failed: true, text: '{"error":"not_ready"}' }), false);
+    assert.equal(readyAnswer(codegraph, { failed: true, text: 'Symbol f not found' }), true);
+    assert.equal(readyAnswer(gortex(false), { failed: true, text: '{"error":"not_found"}' }), true);
+    assert.equal(readyAnswer(madar, { failed: false, text: '{"status":"target_not_found"}' }), true);
+    let calls = 0;
+    const mockClient = {
+        call: async ([, args]) => {
+            calls++;
+            if (calls === 1) return refreshingNotFound;
+            const n = args.limit >= 10 ? 2 : 1;
+            return { failed: false, text: `worktree /r @ none.ab.1\na.py:1-3 function f\n1| def f():\n2|     """fallback if not found"""\ncallers: 2 confirmed, 0 unconfirmed\nb.py\n${'  1 g\n'.repeat(n)}` };
+        },
+    };
+    const [asked] = await askAll(galpi, {}, mockClient, [{ spec: 'f@a.py', name: 'f', file: 'a.py' }], 5000);
+    assert.equal(asked.ok, true);
+    assert.equal(asked.returned, 2);
+    assert.equal(asked.total, 2);
     console.log('self-check ok');
 };
 
