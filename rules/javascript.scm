@@ -31,6 +31,34 @@
     (variable_declaration (variable_declarator name: (identifier) @name) @definition.variable)
   ])
 ])
+; Destructured exported top-level variables (`export const { a, b: c } = x`, `export const [d] = y`).
+; Captured on the binding node itself so each exported name keeps its own line range and does not enclose RHS bodies.
+(program (export_statement declaration: [
+  (lexical_declaration (variable_declarator name: (object_pattern [
+    (shorthand_property_identifier_pattern) @name @local.definition @definition.variable
+    (pair_pattern value: (identifier) @name @local.definition) @definition.variable
+    (object_assignment_pattern left: (shorthand_property_identifier_pattern) @name @local.definition) @definition.variable
+    (pair_pattern value: (assignment_pattern left: (identifier) @name @local.definition)) @definition.variable
+    (rest_pattern (identifier) @name @local.definition) @definition.variable
+  ])))
+  (variable_declaration (variable_declarator name: (object_pattern [
+    (shorthand_property_identifier_pattern) @name @local.definition @definition.variable
+    (pair_pattern value: (identifier) @name @local.definition) @definition.variable
+    (object_assignment_pattern left: (shorthand_property_identifier_pattern) @name @local.definition) @definition.variable
+    (pair_pattern value: (assignment_pattern left: (identifier) @name @local.definition)) @definition.variable
+    (rest_pattern (identifier) @name @local.definition) @definition.variable
+  ])))
+  (lexical_declaration (variable_declarator name: (array_pattern [
+    (identifier) @name @local.definition @definition.variable
+    (assignment_pattern left: (identifier) @name @local.definition) @definition.variable
+    (rest_pattern (identifier) @name @local.definition) @definition.variable
+  ])))
+  (variable_declaration (variable_declarator name: (array_pattern [
+    (identifier) @name @local.definition @definition.variable
+    (assignment_pattern left: (identifier) @name @local.definition) @definition.variable
+    (rest_pattern (identifier) @name @local.definition) @definition.variable
+  ])))
+]))
 
 ; Calls through an operand. The operand (a in a.f()) is read by the "operand chain" below.
 (call_expression
@@ -95,9 +123,11 @@
   (spread_element) @handed.spread
 ]) @handed.in))
 
-; Destructured names (const { a, b: c } = x). The name is x's same-named property. x is read by the "operand chain".
+; Destructured names (const { a, b: c } = x; const { o: { a, b: c } } = x). The name is x's property (or x.o's property). x is read by the "operand chain".
 (variable_declarator name: (object_pattern (shorthand_property_identifier_pattern) @split) value: (_) @split.from)
 (variable_declarator name: (object_pattern (pair_pattern key: (property_identifier) @split.key value: (identifier) @split)) value: (_) @split.from)
+(variable_declarator name: (object_pattern (pair_pattern key: (property_identifier) @split.hop value: (object_pattern (shorthand_property_identifier_pattern) @split))) value: (_) @split.from)
+(variable_declarator name: (object_pattern (pair_pattern key: (property_identifier) @split.hop value: (object_pattern (pair_pattern key: (property_identifier) @split.key value: (identifier) @split)))) value: (_) @split.from)
 ; In for (const x of xs), x is an element of xs. Names holding values (const x = a.b) are written per language (javascript-only.scm, typescript.scm).
 (for_in_statement kind: _ left: (identifier) @valued.element operator: "of" right: (_) @value)
 
@@ -125,7 +155,7 @@
 (export_statement "default" @name @local.declaration
   value: [(arrow_function) (function_expression) (generator_function)]) @definition.function
 (export_statement "default" @name @local.declaration value: (class)) @definition.class
-(export_statement "default" @name @local.declaration value: [(call_expression) (new_expression) (object)]) @definition.variable
+(export_statement "default" @name @local.declaration value: [(call_expression) (new_expression) (object) (binary_expression) (parenthesized_expression) (member_expression)]) @definition.variable
 ; The value of export default new T() is an instance of T ("written types" in typescript.scm).
 (export_statement "default" @typed value: (new_expression constructor: (identifier) @type))
 

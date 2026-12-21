@@ -228,8 +228,9 @@ enum Role {
     /// A function held in a variable with a written function type: that type's name (`Context`), and the parameters without written types.
     Context,
     ContextParam,
-    /// A destructured name, the name of the property it points to (b in `b: c`), and the destructured value (a single name or this). For a parameter, `Type` replaces the destructured value.
+    /// A destructured name, optional outer property hop (`o` in `{ o: { a } }`), the name of the property it points to (b in `b: c`), and the destructured value (a single name or this). For a parameter, `Type` replaces the destructured value.
     Split,
+    SplitHop,
     SplitKey,
     SplitFrom,
     /// A function type alias and one of its parameters. The parameter's type is `Type`.
@@ -346,6 +347,13 @@ enum Role {
     ImportName,
     ImportAlias,
     ImportStar,
+    /// TypeScript `export = x`, `export import a = ns.b`, and `namespace x { export ... }` members promoted by `export = x`.
+    ExportEquals,
+    ExportAlias,
+    ExportFrom,
+    ExportMember,
+    ExportNs,
+    ExportNsMember,
     Ignore,
 }
 
@@ -470,6 +478,7 @@ impl Rules {
                 "context.param" => Role::ContextParam,
                 "parameters" => Role::Parameters,
                 "split" => Role::Split,
+                "split.hop" => Role::SplitHop,
                 "split.key" => Role::SplitKey,
                 "split.from" => Role::SplitFrom,
                 "parameter" => Role::Parameter,
@@ -509,6 +518,12 @@ impl Rules {
                 "import.name" => Role::ImportName,
                 "import.alias" => Role::ImportAlias,
                 "import.star" => Role::ImportStar,
+                "export.equals" => Role::ExportEquals,
+                "export.alias" => Role::ExportAlias,
+                "export.from" => Role::ExportFrom,
+                "export.member" => Role::ExportMember,
+                "export.ns" => Role::ExportNs,
+                "export.ns.member" => Role::ExportNsMember,
                 "members" => Role::Members,
                 "members.static" => Role::MembersStatic,
                 "static" => Role::Static,
@@ -605,7 +620,7 @@ impl Extractor {
             self.rules.len() - 1
         });
         let read = structure(&mut self.rules[at].1, source, lang.receiver_type, lang.implicit);
-        let Structure { symbols, calls, typed, .. } = match lang.imports {
+        let Structure { mut symbols, calls, typed, imports: ts_imports, export_equals, export_aliases, ns_exports, .. } = match lang.imports {
             Imports::Captures => return python_facts(read),
             Imports::Packages => {
                 let file = path.file_name().and_then(|file| file.to_str()).unwrap_or_default();
@@ -615,7 +630,41 @@ impl Extractor {
             Imports::Types => return type_facts(read),
             Imports::ModuleRecord => read,
         };
-        let (unreadable, mut imports, exports) = modules(path, source);
+        let (unreadable, mut imports, mut exports) = modules(path, source);
+        // Merge TypeScript `import x = require("./mod")` statements captured by rules/typescript.scm.
+        for item in ts_imports {
+            if let Some(local) = item.alias {
+                imports.push(Import { spec: item.module.clone(), name: "default".to_string(), local: local.clone() });
+                imports.push(Import { spec: item.module, name: "*".to_string(), local });
+            }
+        }
+        // Merge `export import alias = ns.member` re-exports from namespace imports (`import * as ns from "./mod"`).
+        // Replace any placeholder local export oxc emitted for `export import alias = ...` so resolution follows the re-export.
+        for (alias, from_local, member) in export_aliases {
+            if let Some(whole) = imports.iter().find(|import| import.name == "*" && import.local == from_local) {
+                exports.retain(|export| !(export.name == alias && export.from.is_none()));
+                exports.push(Export { name: alias, local: None, from: Some((whole.spec.clone(), member)) });
+            }
+        }
+        // Merge `export = ident` (default export, plus top-level exported members of `namespace ident` when present).
+        if !export_equals.is_empty() {
+            for target in &export_equals {
+                if let Some(import) = imports.iter().find(|import| import.local == *target) {
+                    exports.push(Export { name: "default".to_string(), local: None, from: Some((import.spec.clone(), import.name.clone())) });
+                } else {
+                    exports.push(Export { name: "default".to_string(), local: Some(target.clone()), from: None });
+                }
+            }
+            for (ns, sym_idx) in ns_exports {
+                if export_equals.iter().any(|target| target == &ns) {
+                    symbols[sym_idx].binding = Some(Binding::Module);
+                    let name = symbols[sym_idx].name.clone();
+                    exports.push(Export { name: name.clone(), local: Some(name), from: None });
+                }
+            }
+            exports.sort();
+            exports.dedup();
+        }
         // A call through a whole-module import name (`ns.f()`) is recorded as importing f under the name `ns.f`. Then the import link follows through to the definition.
         let through: Vec<Import> = calls
             .iter()
@@ -625,10 +674,14 @@ impl Extractor {
                 Some(Import { spec: whole.spec.clone(), name: call.name.clone(), local: format!("{receiver}.{}", call.name) })
             })
             .collect();
-        if !through.is_empty() {
+        if !through.is_empty() || !imports.is_empty() {
             imports.extend(through);
             imports.sort();
             imports.dedup();
+        }
+        if !exports.is_empty() {
+            exports.sort();
+            exports.dedup();
         }
         Facts { unreadable, symbols, calls, typed, imports, exports }
     }
@@ -693,6 +746,10 @@ struct Structure {
     package: Option<String>,
     /// Type names this file uses but does not declare (Java). They are imported, or come from the same package or a star-imported package (`type_facts`).
     unbound: BTreeSet<String>,
+    /// TypeScript `export = ident` targets, `export import alias = ns.member` entries, and `(ns, symbol_index)` pairs for `namespace ns { export ... }`.
+    export_equals: Vec<String>,
+    export_aliases: Vec<(String, String, String)>,
+    ns_exports: Vec<(String, usize)>,
     /// There was a syntax error.
     broken: bool,
 }
@@ -845,7 +902,10 @@ fn structure<'a>(rules: &'a mut Rules, source: &'a str, receiver_type: &str, imp
         Type(&'a str),
         Value(Span),
     }
-    let mut split_at: HashMap<usize, (&str, From)> = HashMap::new();
+    let mut split_at: HashMap<usize, (Option<&str>, &str, From)> = HashMap::new();
+    let mut export_equals: Vec<&str> = Vec::new();
+    let mut export_aliases: Vec<(&str, &str, &str)> = Vec::new();
+    let mut ns_export_at: Vec<(&str, usize)> = Vec::new();
     // Parameter positions. For a name, counted from the parameter node holding it. Comments are not counted.
     let position = |node: Node| {
         let param = node.parent().filter(|parent| parent.kind().ends_with("_parameter")).unwrap_or(node);
@@ -894,7 +954,8 @@ fn structure<'a>(rules: &'a mut Rules, source: &'a str, receiver_type: &str, imp
         let (mut chain_call, mut chain_name, mut chain_same, mut chain_of, mut generic, mut generic_scope) = (None, None, None, None, None, None);
         let (mut arg, mut arg_new, mut arg_name) = (None, None, None);
         let (mut context, mut context_param, mut parameters, mut parameter) = (None, None, None, None);
-        let (mut split, mut split_key, mut split_from, mut this_typed_at) = (None, None, None, None);
+        let (mut split, mut split_hop, mut split_key, mut split_from, mut this_typed_at) = (None, None, None, None, None);
+        let (mut export_eq, mut export_alias, mut export_from, mut export_member, mut export_ns, mut export_ns_member) = (None, None, None, None, None, None);
         let (mut element, mut element_typed, mut field_call) = (None, None, None);
         let (mut wraps, mut part): (Option<(Node, &str)>, Option<&str>) = (None, None);
         let (mut handed, mut handed_own, mut handed_in, mut handed_spread) = (None, None, None, None);
@@ -965,6 +1026,7 @@ fn structure<'a>(rules: &'a mut Rules, source: &'a str, receiver_type: &str, imp
                 Role::ContextParam => context_param = Some(node),
                 Role::Parameters => parameters = Some(node),
                 Role::Split => split = Some(node),
+                Role::SplitHop => split_hop = node.utf8_text(text).ok(),
                 Role::SplitKey => split_key = node.utf8_text(text).ok(),
                 Role::SplitFrom => split_from = Some(node),
                 Role::Parameter => parameter = Some(node),
@@ -1043,6 +1105,12 @@ fn structure<'a>(rules: &'a mut Rules, source: &'a str, receiver_type: &str, imp
                 Role::BoundOf => bound_of = Some(node),
                 Role::FirstBound => first_bound = Some(node),
                 Role::Access(mark) => drop(access.insert(span(node), *mark)),
+                Role::ExportEquals => export_eq = node.utf8_text(text).ok(),
+                Role::ExportAlias => export_alias = node.utf8_text(text).ok(),
+                Role::ExportFrom => export_from = node.utf8_text(text).ok(),
+                Role::ExportMember => export_member = node.utf8_text(text).ok(),
+                Role::ExportNs => export_ns = node.utf8_text(text).ok(),
+                Role::ExportNsMember => export_ns_member = Some(node.start_byte()),
                 Role::Ignore => {}
             }
         }
@@ -1124,8 +1192,17 @@ fn structure<'a>(rules: &'a mut Rules, source: &'a str, receiver_type: &str, imp
         if let Some(node) = split {
             let from = split_from.map(|from| From::Value(span(from))).or(written.map(From::Type));
             if let (Some(property), Some(from)) = (split_key.or(node.utf8_text(text).ok()), from) {
-                split_at.insert(node.start_byte(), (property, from));
+                split_at.insert(node.start_byte(), (split_hop, property, from));
             }
+        }
+        if let Some(target) = export_eq {
+            export_equals.push(target);
+        }
+        if let (Some(alias), Some(from_local), Some(member)) = (export_alias, export_from, export_member) {
+            export_aliases.push((alias, from_local, member));
+        }
+        if let (Some(ns), Some(at)) = (export_ns, export_ns_member) {
+            ns_export_at.push((ns, at));
         }
         if let (Some(of), Some(node)) = (context, context_param) {
             contextual.insert(node.start_byte(), (of, position(node)));
@@ -1637,7 +1714,7 @@ fn structure<'a>(rules: &'a mut Rules, source: &'a str, receiver_type: &str, imp
                 steps.remove(0);
                 continue;
             }
-            let (value, key, element, skip) = match start {
+            let (value, hop, key, element, skip) = match start {
                 Some(Base::Name(name, at)) => {
                     let Some(name_at) = bound_at(name, (at, at + name.len())) else { break };
                     // Names with written types, elements of names written as arrays, and members called directly on such names are not followed further.
@@ -1646,20 +1723,21 @@ fn structure<'a>(rules: &'a mut Rules, source: &'a str, receiver_type: &str, imp
                         || (steps.first() == Some(&None) && element_at.contains_key(&name_at))
                         || (steps.is_empty() && symbol_at.get(&name_at).is_some_and(|&holder| called.is_some_and(|called| member.contains_key(&(holder, true, called)))));
                     match (settled, valued_at.get(&name_at), split_at.get(&name_at)) {
-                        (false, Some(&(value, element)), _) => (value, entered_at.get(&name_at).copied(), element, 0),
-                        (false, None, Some(&(property, From::Value(value)))) => (value, Some(property), false, 0),
+                        (false, Some(&(value, element)), _) => (value, None, entered_at.get(&name_at).copied(), element, 0),
+                        (false, None, Some(&(hop, property, From::Value(value)))) => (value, hop, Some(property), false, 0),
                         _ => break,
                     }
                 }
                 Some(Base::This(at)) => {
                     let Some(&Some(property)) = steps.first() else { break };
                     let Some(&(value, element)) = instance(at).and_then(|holder| valued_at.get(&(*field_at.get(&(holder, property))?)?)) else { break };
-                    (value, None, element, 1)
+                    (value, None, None, element, 1)
                 }
                 _ => break,
             };
-            let (inner_start, inner_held, mut inner) = chain(Some(value), element || (key.is_none() && steps.get(skip) == Some(&None)));
+            let (inner_start, inner_held, mut inner) = chain(Some(value), element || (hop.is_none() && key.is_none() && steps.get(skip) == Some(&None)));
             inner.extend(element.then_some(None));
+            inner.extend(hop.map(Some));
             inner.extend(key.map(Some));
             inner.extend_from_slice(&steps[skip..]);
             (start, held, steps) = (inner_start, inner_held, inner);
@@ -1982,11 +2060,12 @@ fn structure<'a>(rules: &'a mut Rules, source: &'a str, receiver_type: &str, imp
         // The node naming the object. Calling a destructured name under its property name (const { f } = x; f()) calls member f of x, and the object is x.
         let mut through = reference.receiver;
         let mut split = false;
+        let mut split_hop: Option<&str> = None;
         if reference.lexical && !apart.contains(&reference.at) {
-            match bound_at(reference.name, here).map(|name_at| (symbol_at.get(&name_at), split_at.get(&name_at).copied().filter(|&(property, _)| property == reference.name))) {
+            match bound_at(reference.name, here).map(|name_at| (symbol_at.get(&name_at), split_at.get(&name_at).copied().filter(|&(_, property, _)| property == reference.name))) {
                 Some((Some(&symbol), _)) => target = Some(symbol),
-                Some((None, Some((_, From::Value(from))))) => (through, split) = (Some(from), true),
-                Some((None, Some((_, From::Type(of))))) => via = Some(of),
+                Some((None, Some((hop, _, From::Value(from))))) => (through, split, split_hop) = (Some(from), true, hop),
+                Some((None, Some((hop, _, From::Type(of))))) => (via, field) = (Some(of), hop.map(str::to_string)),
                 // It calls a value held in some other parameter or variable. Which definition is unknown, so it is not kept.
                 Some((None, None)) => continue,
                 None => {}
@@ -1994,7 +2073,10 @@ fn structure<'a>(rules: &'a mut Rules, source: &'a str, receiver_type: &str, imp
         }
         if !reference.lexical || through.is_some() {
             let own = |(holder, direct): (usize, bool)| member.get(&(holder, direct, reference.name)).copied();
-            let (start, held, steps) = chain(through, false);
+            let (start, held, mut steps) = chain(through, false);
+            if let Some(hop) = split_hop {
+                steps.push(Some(hop));
+            }
             let (start, held, steps) = settle(start, held, steps, Some(reference.name));
             // Calling a value through a field (f := s.x; f().m()) is not read. Whether x is a field or a method is unknown from this file alone.
             // If a method value were read as a field, walks would find a same-named field in an embedded type and go to the value of calling that type.
@@ -2052,10 +2134,13 @@ fn structure<'a>(rules: &'a mut Rules, source: &'a str, receiver_type: &str, imp
                             via = Some(of);
                             first = Some(at.to_string());
                         }
-                        // A destructured name from a value with a written type is that type's property of the same name.
-                        if let Some(&(property, From::Type(of))) = split_at.get(&name_at).filter(|_| target.is_none() && via.is_none()) {
+                        // A destructured name from a value with a written type is that type's property (or one nested property deeper).
+                        if let Some(&(hop, property, From::Type(of))) = split_at.get(&name_at).filter(|_| target.is_none() && via.is_none()) {
                             via = Some(of);
-                            first = Some(property.to_string());
+                            first = Some(match hop {
+                                Some(hop) => format!("{hop}.{property}"),
+                                None => property.to_string(),
+                            });
                         }
                     }
                     // A name that may be an enclosing-class field (Java) is looked up from the innermost class outwards (`field_of`). Found: a field of that class, or of its ancestors.
@@ -2277,7 +2362,19 @@ fn structure<'a>(rules: &'a mut Rules, source: &'a str, receiver_type: &str, imp
             unbound.insert(base.to_string());
         }
     }
-    Structure { symbols, calls, typed, imports, package: package.map(str::to_string), unbound, broken: tree.root_node().has_error() }
+    let ns_exports: Vec<(String, usize)> = ns_export_at.into_iter().filter_map(|(ns, at)| Some((ns.to_string(), *symbol_at.get(&at)?))).collect();
+    Structure {
+        symbols,
+        calls,
+        typed,
+        imports,
+        package: package.map(str::to_string),
+        unbound,
+        export_equals: export_equals.into_iter().map(str::to_string).collect(),
+        export_aliases: export_aliases.into_iter().map(|(a, f, m)| (a.to_string(), f.to_string(), m.to_string())).collect(),
+        ns_exports,
+        broken: tree.root_node().has_error(),
+    }
 }
 
 /// A written Java type as overload resolution by argument type compares it (`Symbol::accepts` with `param`, `Call::args` without). Whitespace and type annotations are dropped.
@@ -2534,7 +2631,7 @@ fn package_facts(read: Structure, aside: bool) -> Facts {
 ///   The lookup reads this file's star import rows, so these rows come after them.
 /// - A call whose object is a name from a single static import (`X.f()`) loses its object: the name may be a field, and a field obscures a type of the same name (JLS 6.5.2).
 fn type_facts(read: Structure) -> Facts {
-    let Structure { mut symbols, mut calls, typed, imports: read, package, unbound, broken } = read;
+    let Structure { mut symbols, mut calls, typed, imports: read, package, unbound, broken, .. } = read;
     let mut imports: Vec<Import> = read
         .into_iter()
         .map(|import| {
@@ -3638,6 +3735,58 @@ mod tests {
         assert_eq!(got, vec![("Page", "function", Some(Binding::Module), 1), ("default", "variable", Some(Binding::Module), 2)]);
         let facts = read("a.ts", "export default function () {}\n");
         assert_eq!(facts.symbols.iter().map(|s| (s.name.as_str(), s.kind.as_str())).collect::<Vec<_>>(), vec![("default", "function")]);
+
+        // Destructured exported variables record each exported binding at its own line with Binding::Module.
+        let facts = read(
+            "a.ts",
+            "const src = make();\nexport const {\n  can,\n  orig: alias,\n  fallback = 1,\n} = src;\nexport const [first, second = 2] = arr;\n",
+        );
+        let got: Vec<_> = facts.symbols.iter().map(|s| (s.name.as_str(), s.kind.as_str(), s.binding, s.line, s.end_line)).collect();
+        assert_eq!(
+            got,
+            vec![
+                ("src", "variable", Some(Binding::Module), 1, 1),
+                ("can", "variable", Some(Binding::Module), 3, 3),
+                ("alias", "variable", Some(Binding::Module), 4, 4),
+                ("fallback", "variable", Some(Binding::Module), 5, 5),
+                ("first", "variable", Some(Binding::Module), 7, 7),
+                ("second", "variable", Some(Binding::Module), 7, 7),
+            ]
+        );
+
+        // Anonymous export default of tagged template literals and `as` / `satisfies` expressions.
+        for code in [
+            "export default styled<Props>`color: red;`;\n",
+            "let C: any;\nexport default C as typeof Route;\n",
+            "export default ({ a: 1 }) satisfies Config;\n",
+        ] {
+            let facts = read("a.ts", code);
+            assert!(facts.exports.contains(&export("default", Some("default"), None)), "{code}: {:?}", facts.exports);
+            assert!(facts.symbols.iter().any(|s| s.name == "default" && s.binding == Some(Binding::Module)), "{code}: {:?}", facts.symbols);
+        }
+
+        // TypeScript `export import alias = ns.member`, `import x = require(...)`, and `namespace x { export ... } export = x`.
+        let facts = read("re.ts", "import * as base from './base';\nexport import flaky = base.flaky;\n");
+        assert_eq!(facts.exports, vec![export("flaky", None, Some(("./base", "flaky")))]);
+
+        let facts = read("cjs.ts", "import dep = require('./dep');\nnamespace ns {\n  export class Tool {}\n  export function run() {}\n}\nexport = ns;\n");
+        assert!(facts.imports.contains(&import("./dep", "default", "dep")), "{:?}", facts.imports);
+        assert!(facts.imports.contains(&import("./dep", "*", "dep")), "{:?}", facts.imports);
+        assert!(facts.exports.contains(&export("default", Some("ns"), None)), "{:?}", facts.exports);
+        assert!(facts.exports.contains(&export("Tool", Some("Tool"), None)), "{:?}", facts.exports);
+        assert!(facts.exports.contains(&export("run", Some("run"), None)), "{:?}", facts.exports);
+        assert!(facts.symbols.iter().any(|s| s.name == "Tool" && s.binding == Some(Binding::Module)), "{:?}", facts.symbols);
+        assert!(facts.symbols.iter().any(|s| s.name == "run" && s.binding == Some(Binding::Module)), "{:?}", facts.symbols);
+
+        // 2-level nested destructuring on typed parameters and values records the outer property hop.
+        let facts = read(
+            "nest.ts",
+            "function move({ o: { insert } }: Internals) {\n  insert();\n}\nfunction local(x: Internals) {\n  const { o: { remove } } = x;\n  remove();\n}\n",
+        );
+        let ins = facts.calls.iter().find(|c| c.name == "insert").unwrap();
+        assert_eq!((ins.via.as_deref(), ins.field.as_deref()), (Some("Internals"), Some("o")));
+        let rem = facts.calls.iter().find(|c| c.name == "remove").unwrap();
+        assert_eq!((rem.via.as_deref(), rem.field.as_deref()), (Some("Internals"), Some("o")));
     }
 
     const PY: &str = "\
