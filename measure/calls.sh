@@ -10,9 +10,10 @@
 #   Needs: docker. The truth writes, along with the call sites, the list of files it read (<name>.files.jsonl). The comparison uses that list.
 # JAVA=1 compares Java repositories (measure/corpus/java.txt) with the result javac resolved (measure/truth-java.sh). The default results folder is target/measure-calls-java.
 #   Needs: docker. To give library jars, set TRUTH_JAVA_JARS (measure/truth-java.sh). Like Go, the truth writes the list of files it read.
+# RUST=1 compares Rust repositories (measure/corpus/rust.txt) with the result rust-analyzer resolved (measure/truth-rust.sh). The default results folder is target/measure-calls-rust.
 set -eu
 here=$(cd "$(dirname "$0")/.." && pwd)
-if [ -n "${JAVA:-}" ]; then list=java suffix=-java; elif [ -n "${GO:-}" ]; then list=go suffix=-go; elif [ -n "${PYTHON:-}" ]; then list=python suffix=-python; else list=typescript suffix=; fi
+if [ -n "${RUST:-}" ]; then list=rust suffix=-rust; elif [ -n "${JAVA:-}" ]; then list=java suffix=-java; elif [ -n "${GO:-}" ]; then list=go suffix=-go; elif [ -n "${PYTHON:-}" ]; then list=python suffix=-python; else list=typescript suffix=; fi
 out=${1:-"$here/target/measure-calls$suffix"}
 mkdir -p "$out"
 cargo build --release --quiet --manifest-path "$here/Cargo.toml"
@@ -23,6 +24,8 @@ while read -r name _; do
   # vscode loads 126 projects into the compiler one after another and type-checks them. The default memory limit is not enough.
   if [ "${TRUTH:-}" = keep ] && [ -s "$out/$name.truth.jsonl" ]; then
     :
+  elif [ -n "${RUST:-}" ]; then
+    "$here/measure/truth-rust.sh" "$here/.corpus/$name" "$out/$name"
   elif [ -n "${JAVA:-}" ]; then
     "$here/measure/truth-java.sh" "$here/.corpus/$name" "$out/$name"
   elif [ -n "${GO:-}" ]; then

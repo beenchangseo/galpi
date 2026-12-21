@@ -1169,12 +1169,12 @@ fn confirmed_callers_pack_by_actual_file_headers_within_line_limit() {
 #[test]
 fn unindexed_language_file_and_empty_worktree_state_why_nothing_was_found() {
     let dir = scratch("unindexed-hint");
-    committed(&dir, &[("src/main.rs", "fn main() {}\n")]);
+    committed(&dir, &[("src/main.rb", "def main; end\n")]);
     let mut client = Client::handshake(&dir, &[]);
 
     // Pure unsupported-language worktree: empty file table explains why nothing was found on the first turn.
     let empty_tree = client.find_settled(json!({ "name": "main" }));
-    assert!(empty_tree.contains("no TS/JS, Python, Go or Java files are indexed"), "{empty_tree}");
+    assert!(empty_tree.contains("no TS/JS, Python, Go, Java or Rust files are indexed"), "{empty_tree}");
 
     // Passing a file whose language is not indexed explicitly states so even when other files are indexed.
     fs::write(dir.join("src/app.ts"), "export function hello() { return 1; }\n").unwrap();
@@ -1187,8 +1187,8 @@ fn unindexed_language_file_and_empty_worktree_state_why_nothing_was_found() {
         assert!(began.elapsed() < Duration::from_secs(3), "{ready}");
         std::thread::sleep(Duration::from_millis(20));
     }
-    let rust_file = client.find_settled(json!({ "name": "main", "file": "src/main.rs" }));
-    assert!(rust_file.contains("src/main.rs is not in an indexed language"), "{rust_file}");
+    let ruby_file = client.find_settled(json!({ "name": "main", "file": "src/main.rb" }));
+    assert!(ruby_file.contains("src/main.rb is not in an indexed language"), "{ruby_file}");
 
     // Unknown symbol in a supported language keeps the clean concise reply.
     let missing_ts = client.find_settled(json!({ "name": "missingSymbol" }));

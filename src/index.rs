@@ -20,6 +20,7 @@ use crate::{
     extract::{Binding, Extractor, Facts, Import},
     lang::{self, Lang},
     query::judge,
+    rust::RustWorkspace,
     typescript::TypeScriptImports,
 };
 
@@ -171,6 +172,8 @@ pub struct Index {
     python: Option<Python>,
     /// Module map for resolving Go imports. Discarded and rebuilt when the file set or config changes.
     go_modules: Option<GoModules>,
+    /// Repository-relative `Cargo.toml` paths when Rust files are indexed. Discarded and refreshed when the file set or config changes.
+    rust_configs: Option<Vec<String>>,
     extractor: Extractor,
     /// Paths among non-indexed files whose existence is already reflected in the graph.
     /// So that files that keep changing, such as build output, do not make the folders be walked again every time.
@@ -639,7 +642,7 @@ impl Index {
         // The first index grows the write log (WAL) as large as the index. After it is copied into the index, it is shrunk to this size.
         db.execute_batch("PRAGMA synchronous = NORMAL; PRAGMA journal_size_limit = 67108864;")?;
         let typescript = TypeScriptImports::new(&root);
-        Ok(Index { root, db, typescript, python: None, go_modules: None, extractor: Extractor::default(), seen: HashSet::new(), folders: HashSet::new() })
+        Ok(Index { root, db, typescript, python: None, go_modules: None, rust_configs: None, extractor: Extractor::default(), seen: HashSet::new(), folders: HashSet::new() })
     }
 
     pub fn root(&self) -> &Path {
@@ -754,6 +757,7 @@ impl Index {
         let rooted = |path: &String| lang::of(path).filter(|lang| !lang.markers.is_empty());
         // Languages that resolve imports by module files: rows in the language table that list module files as config files. The module map is built only when files of that language exist.
         let moduled = |path: &String| lang::of(path).filter(|lang| lang.config.contains(&GoModules::MODULE));
+        let rusted = |path: &String| lang::of(path).is_some_and(|lang| matches!(lang.resolver, lang::Resolver::Rust));
         if structural {
             let (disk, markers, configs, folders) = walk(root);
             self.folders = folders;
@@ -762,6 +766,7 @@ impl Index {
             submodules_moved = added.iter().any(packaged) || stored.keys().any(|path| packaged(path) && !disk.contains(path));
             self.python = disk.iter().find_map(rooted).map(|lang| Python::new(lang, root, &disk, &markers));
             self.go_modules = disk.iter().find_map(moduled).map(|lang| GoModules::new(lang, root, &disk, &configs));
+            self.rust_configs = disk.iter().any(rusted).then(|| configs.iter().filter(|c| c.rsplit('/').next() == Some("Cargo.toml")).cloned().collect());
             // When a whole folder disappears, the files in it may not get their own notifications. Forget paths that are gone now.
             self.seen.retain(|path| fs::symlink_metadata(path).is_ok());
             let unindexed = |path: &&PathBuf| !path.strip_prefix(root).ok().and_then(Path::to_str).is_some_and(|rel| disk.contains(rel));
@@ -805,7 +810,8 @@ impl Index {
         // Python roots and the Go module map are reused if the file set is unchanged. The first time in this process, the folders are walked to find them.
         let python = stored.keys().find_map(rooted).filter(|_| self.python.is_none());
         let go = stored.keys().find_map(moduled).filter(|_| self.go_modules.is_none());
-        if python.is_some() || go.is_some() {
+        let rust_missing = stored.keys().any(rusted) && self.rust_configs.is_none();
+        if python.is_some() || go.is_some() || rust_missing {
             let (disk, markers, configs, _) = walk(root);
             if let Some(lang) = python {
                 self.python = Some(Python::new(lang, root, &disk, &markers));
@@ -813,11 +819,16 @@ impl Index {
             if let Some(lang) = go {
                 self.go_modules = Some(GoModules::new(lang, root, &disk, &configs));
             }
+            if rust_missing {
+                self.rust_configs = Some(configs.into_iter().filter(|c| c.rsplit('/').next() == Some("Cargo.toml")).collect());
+            }
         }
         let no_python = Python::default();
         let python = self.python.as_ref().unwrap_or(&no_python);
         let no_modules = GoModules::default();
         let go_modules = self.go_modules.as_ref().unwrap_or(&no_modules);
+        let has_rust = self.rust_configs.is_some();
+        let rust_configs = self.rust_configs.as_deref().unwrap_or(&[]);
         // What was seen about whether a path is a file or a folder is used only within one refresh.
         python.seen.borrow_mut().clear();
         python.solved.borrow_mut().iter_mut().for_each(HashMap::clear);
@@ -827,11 +838,14 @@ impl Index {
             typescript: &self.typescript,
             python,
             go_modules,
+            rust_configs,
+            has_rust,
             touched: RefCell::default(),
             rescope: RefCell::new(rescope),
             packages: RefCell::default(),
             names: RefCell::default(),
             java_types: RefCell::default(),
+            rust: RefCell::default(),
         };
         let mut rewritten: Vec<Rewritten> = Vec::new();
         // The first index reads every file. Compile all the rules ahead of time.
@@ -858,11 +872,16 @@ impl Index {
             let id = work.file_id(rel)?.expect("file whose row was created above");
             let types_before = if java_file(rel) { declared_types(&tx, id)? } else { Vec::new() };
             let read = if !added.contains(rel) { Some(read_rows(&tx, id)?) } else { None };
-            let (exports_changed, kept, hosts) = work.rewrite(id, &path, hash, &facts)?;
+            let (exports_changed, kept, hosts, exports_before) = work.rewrite(id, &path, hash, &facts)?;
             let types_moved = java_file(rel) && declared_types(&tx, id)? != types_before;
-            rewritten.push(Rewritten { id, path, calls: facts.calls.len(), imports: facts.imports, exports_changed, types_moved, kept, hosts, read });
+            rewritten.push(Rewritten { id, path, calls: facts.calls.len(), imports: facts.imports, exports_changed, types_moved, kept, hosts, read, exports_before });
         }
         report.modified = rewritten.len() - report.added.min(rewritten.len());
+
+        // Resolve Rust `pub use` / `pub mod` export links once every rewritten file's export/mod metadata is in SQLite.
+        if rewritten.iter().any(|file| file.exports_before.is_some()) {
+            work.resolve_rust_exports(&mut rewritten)?;
+        }
 
         // For each folder whose package row or exported names changed, look up again the names unedited files found in the package.
         // Done before writing imports (4). Rows of rewritten files were deleted above and are not there yet, so only unedited files' rows are seen. The first index has no rows to look at.
@@ -883,12 +902,18 @@ impl Index {
         }
 
         // 5. Match links of unedited files again.
-        // Java imports resolve by the package clauses and top-level types other files declare. If any Java file changed those, every Java import is resolved again even if the file set is unchanged.
+        // Java imports resolve by the package clauses and top-level types other files declare. Rust imports resolve by Cargo manifests, `mod` trees, and `pub use` re-exports.
+        // If any Java or Rust file changed its exports, resolve that language's imports again even if the file set is unchanged.
         let java = |path: &Path| path.to_str().and_then(lang::of).is_some_and(|lang| matches!(lang.resolver, lang::Resolver::Java));
-        let moved = match structural {
-            true => work.resolve_again(false)?,
-            false if rewritten.iter().any(|file| file.exports_changed && java(&file.path)) => work.resolve_again(true)?,
-            false => 0,
+        let rust_path = |path: &Path| path.to_str().and_then(lang::of).is_some_and(|lang| matches!(lang.resolver, lang::Resolver::Rust));
+        let java_moved = rewritten.iter().any(|file| file.exports_changed && java(&file.path));
+        let rust_moved = rewritten.iter().any(|file| file.exports_changed && rust_path(&file.path));
+        let moved = match (structural, java_moved, rust_moved) {
+            (true, _, _) => work.resolve_again(ResolveFilter::All)?,
+            (false, true, true) => work.resolve_again(ResolveFilter::JavaAndRust)?,
+            (false, true, false) => work.resolve_again(ResolveFilter::Java)?,
+            (false, false, true) => work.resolve_again(ResolveFilter::Rust)?,
+            (false, false, false) => 0,
         };
         report.relinked += moved;
         if moved > 0 || submodules_moved {
@@ -899,6 +924,9 @@ impl Index {
             // If the files pointed to are unchanged, the only links whose definition can change are those through files whose exported names changed.
             for file in rewritten.iter().filter(|file| file.exports_changed) {
                 report.relinked += work.relink_through(&mut memo, file.id)?;
+            }
+            if rust_moved || (structural && has_rust) {
+                report.relinked += work.relink_rust(&mut memo)?;
             }
         }
 
@@ -978,9 +1006,10 @@ impl Index {
                         }
                     }
                     if !callers.is_empty() {
+                        let widen = widen_sql();
                         let sql = match is_java {
-                            true => format!("WITH RECURSIVE hit(file) AS (SELECT ?1 UNION {} {WIDEN}) SELECT file FROM hit", NAMING.replacen("DISTINCT ", "", 1)),
-                            false => format!("WITH RECURSIVE hit(file) AS (SELECT ?1 {WIDEN}) SELECT file FROM hit"),
+                            true => format!("WITH RECURSIVE hit(file) AS (SELECT ?1 UNION {} {widen}) SELECT file FROM hit", NAMING.replacen("DISTINCT ", "", 1)),
+                            false => format!("WITH RECURSIVE hit(file) AS (SELECT ?1 {widen}) SELECT file FROM hit"),
                         };
                         let hit: HashSet<i64> = tx.prepare_cached(&sql)?.query_map([id], |row| row.get(0))?.collect::<Result<_, _>>()?;
                         for file in callers.into_iter().filter(|file| hit.contains(file)) {
@@ -1577,10 +1606,11 @@ fn settle_some(tx: &Connection, calls: usize, share: usize) -> rusqlite::Result<
     // Java static imports (their rows have a target but no def_file) are followed too: a bare call's overload choice among statically imported methods is judged here (`imported_typed` in query.rs),
     // a walk can start from the method a static import supplies (`made().go()`), and a bare call no enclosing class answers links to a statically imported method (`outward` in query.rs).
     if tx.query_row("SELECT EXISTS (SELECT 1 FROM stale WHERE seed = 1)", [], |row| row.get(0))? {
+        let widen = widen_sql();
         tx.execute_batch(&format!(
             "WITH RECURSIVE hit(file) AS (
                  SELECT file FROM stale WHERE seed = 1
-                 {WIDEN})
+                 {widen})
              INSERT OR IGNORE INTO stale (file, seed) SELECT file, 0 FROM hit;
              UPDATE stale SET seed = 0 WHERE seed = 1;",
         ))?;
@@ -1659,13 +1689,24 @@ fn settle_some(tx: &Connection, calls: usize, share: usize) -> rusqlite::Result<
 }
 
 /// The recursive part of widening (`settle_some`): from the files in `hit`, the files whose walk goes through them.
-const WIDEN: &str = "UNION SELECT i.file FROM hit CROSS JOIN import i ON i.def_file = hit.file
+fn widen_sql() -> String {
+    let rust_like = lang::sql_like("f.path", lang::Resolver::Rust);
+    format!(
+        "UNION SELECT i.file FROM hit CROSS JOIN import i ON i.def_file = hit.file
                  UNION SELECT i.file FROM hit CROSS JOIN import i ON i.target = hit.file AND i.spec LIKE 'static %'
                  UNION SELECT j.def_file FROM hit CROSS JOIN export p ON p.file = hit.file AND p.name = ''
                         CROSS JOIN symbol s ON s.file = p.file AND s.binding = 'member'
                         CROSS JOIN import j ON j.file = s.file AND j.local = s.container AND j.spec = '' AND j.def_file IS NOT NULL
                  UNION SELECT j.def_file FROM hit CROSS JOIN export p ON p.file = hit.file AND p.name = ''
-                        CROSS JOIN import j ON j.file = p.file AND j.spec = '' AND j.local <> j.name AND instr(j.local, '.') = 0 AND j.def_file IS NOT NULL";
+                        CROSS JOIN import j ON j.file = p.file AND j.spec = '' AND j.local <> j.name AND instr(j.local, '.') = 0 AND j.def_file IS NOT NULL
+                 UNION SELECT j.def_file FROM hit CROSS JOIN file f ON f.id = hit.file AND {rust_like}
+                        CROSS JOIN symbol s ON s.file = f.id AND s.binding IN ('member', 'shared', 'static') AND s.container IS NOT NULL
+                        CROSS JOIN import j ON j.file = s.file AND j.local = s.container AND j.def_file IS NOT NULL AND j.def_file <> s.file
+                 UNION SELECT j.def_file FROM hit CROSS JOIN file f ON f.id = hit.file AND {rust_like}
+                        CROSS JOIN typed t ON t.file = f.id AND t.name = ''
+                        CROSS JOIN import j ON j.file = t.file AND j.local = t.holder AND j.def_file IS NOT NULL AND j.def_file <> t.file"
+    )
+}
 
 /// The files whose ancestor rows name a type of Java file ?1 package-qualified (a.b.C). Their walk lands in that file without an import row (`sync` 6).
 const NAMING: &str = "SELECT DISTINCT t.file FROM export p CROSS JOIN export e ON e.file = p.file AND e.from_name IS NULL AND e.name <> ''
@@ -1848,14 +1889,23 @@ const MARK: &str = "INSERT INTO stale (file, seed) SELECT id, ?2 FROM file WHERE
 /// The def of sorted rows (tied) does not find them all either: calls that reached two or more definitions and were not confirmed are not there. So this is read before deleting or changing the path.
 /// Also includes the file of a type when the file gave that type another name (an alias). A walk goes from that file through the alias to the file that attached members under the alias name (RENAMED in `query.rs`).
 fn hosts(tx: &Connection, file: i64) -> rusqlite::Result<Vec<i64>> {
-    tx.prepare_cached(
+    let rust_like = lang::sql_like("f.path", lang::Resolver::Rust);
+    tx.prepare_cached(&format!(
         "SELECT j.def_file FROM export p CROSS JOIN symbol s ON s.file = p.file AND s.binding = 'member'
           CROSS JOIN import j ON j.file = s.file AND j.local = s.container AND j.spec = '' AND j.def_file IS NOT NULL
           WHERE p.file = ?1 AND p.name = ''
           UNION SELECT j.def_file FROM export p
           CROSS JOIN import j ON j.file = p.file AND j.spec = '' AND j.local <> j.name AND instr(j.local, '.') = 0 AND j.def_file IS NOT NULL
-          WHERE p.file = ?1 AND p.name = '' ORDER BY 1",
-    )?
+          WHERE p.file = ?1 AND p.name = ''
+          UNION SELECT j.def_file FROM file f
+          CROSS JOIN symbol s ON s.file = f.id AND s.binding IN ('member', 'shared', 'static') AND s.container IS NOT NULL
+          CROSS JOIN import j ON j.file = s.file AND j.local = s.container AND j.def_file IS NOT NULL AND j.def_file <> s.file
+          WHERE f.id = ?1 AND {rust_like}
+          UNION SELECT j.def_file FROM file f
+          CROSS JOIN typed t ON t.file = f.id AND t.name = ''
+          CROSS JOIN import j ON j.file = t.file AND j.local = t.holder AND j.def_file IS NOT NULL AND j.def_file <> t.file
+          WHERE f.id = ?1 AND {rust_like} ORDER BY 1"
+    ))?
     .query_map([file], |row| row.get(0))?
     .collect()
 }
@@ -1942,6 +1992,17 @@ struct Rewritten {
     hosts: Vec<i64>,
     /// A file that was indexed before: its rows before the rewrite (`read_rows`).
     read: Option<Read>,
+    /// For rewritten Rust files, export rows before the rewrite (compared after `resolve_rust_exports`).
+    exports_before: Option<Vec<[rusqlite::types::Value; 6]>>,
+}
+
+/// Which languages' imports `resolve_again` re-resolves.
+#[derive(Clone, Copy)]
+enum ResolveFilter {
+    All,
+    Java,
+    Rust,
+    JavaAndRust,
 }
 
 /// (file, exported name) -> the (file, name) where that name is actually defined
@@ -1954,6 +2015,8 @@ struct Work<'a> {
     typescript: &'a TypeScriptImports,
     python: &'a Python,
     go_modules: &'a GoModules,
+    rust_configs: &'a [String],
+    has_rust: bool,
     /// Files not rewritten whose imports now point to a different definition. Their calls must be sorted again.
     touched: RefCell<HashSet<i64>>,
     /// Folders where a file with a package row changed its exported names, or where such a file disappeared. The definitions those folders' files find by bare name may change (`relink_folder`).
@@ -1965,6 +2028,8 @@ struct Work<'a> {
     names: RefCell<HashMap<(String, String), Rc<Scope>>>,
     /// Table that resolves Java imports. Like `packages`, built the first time Java imports are resolved after every file has been rewritten.
     java_types: RefCell<Option<Rc<JavaTypes>>>,
+    /// Workspace & module-tree resolver for Rust. Built after every file has been rewritten.
+    rust: RefCell<Option<Rc<RustWorkspace>>>,
 }
 
 /// Names visible by bare name in one package and the files defining them. None for names several files define.
@@ -2019,6 +2084,13 @@ impl Work<'_> {
                     JavaTarget::Unresolved => ImportTarget::Unresolved,
                 });
             }
+            Some((_, lang::Resolver::Rust)) => {
+                let rel = from.strip_prefix(self.root).ok().and_then(Path::to_str).unwrap_or_default();
+                return Ok(match self.rust_workspace()?.resolve_spec(rel, spec) {
+                    Some(file) => ImportTarget::Indexed(file),
+                    None => ImportTarget::Unresolved,
+                });
+            }
             Some((_, lang::Resolver::Oxc)) | None => self.typescript.resolve(from, spec),
         };
         let Some(rel) = found.as_ref().and_then(|path| path.strip_prefix(self.root).ok()).and_then(Path::to_str) else { return Ok(ImportTarget::Unresolved) };
@@ -2058,6 +2130,68 @@ impl Work<'_> {
         Ok(table)
     }
 
+    /// Workspace and module-tree resolver for Rust. Built once per sync from Cargo manifests and indexed `.rs` export rows.
+    fn rust_workspace(&self) -> rusqlite::Result<Rc<RustWorkspace>> {
+        if let Some(known) = self.rust.borrow().as_ref() {
+            return Ok(known.clone());
+        }
+        let mut rs_files: HashMap<String, i64> = HashMap::new();
+        let rust_like = lang::sql_like("path", lang::Resolver::Rust);
+        {
+            let mut stmt = self.tx.prepare(&format!("SELECT id, path FROM file WHERE {rust_like}"))?;
+            let mut rows = stmt.query([])?;
+            while let Some(row) = rows.next()? {
+                rs_files.insert(row.get(1)?, row.get(0)?);
+            }
+        }
+        let mut raw_exports: HashMap<String, Vec<(String, Option<String>, Option<String>, Option<String>)>> = HashMap::new();
+        if !rs_files.is_empty() {
+            let rust_like_f = lang::sql_like("f.path", lang::Resolver::Rust);
+            let mut stmt = self.tx.prepare(&format!(
+                "SELECT f.path, e.name, e.local, e.from_spec, e.from_name FROM file f JOIN export e ON e.file = f.id WHERE {rust_like_f}"
+            ))?;
+            let mut rows = stmt.query([])?;
+            while let Some(row) = rows.next()? {
+                raw_exports.entry(row.get(0)?).or_default().push((row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?));
+            }
+        }
+        let ws = Rc::new(RustWorkspace::build(self.root, self.rust_configs, &rs_files, &raw_exports));
+        *self.rust.borrow_mut() = Some(ws.clone());
+        Ok(ws)
+    }
+
+    fn rust_uses(&self, file: i64) -> rusqlite::Result<Vec<(String, String, String)>> {
+        self.tx
+            .prepare_cached("SELECT spec, name, local FROM import WHERE file = ?1 AND spec <> ''")?
+            .query_map([file], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
+            .collect()
+    }
+
+    fn rust_scope(&self, path: &str, file: i64, name: &str, local: &str) -> rusqlite::Result<Option<(i64, String)>> {
+        let uses = self.rust_uses(file)?;
+        Ok(self.rust_workspace()?.resolve_scope(path, name, local, &uses))
+    }
+
+    /// Resolves `from_file` on rewritten Rust files' re-exports once every file's export/mod metadata is written,
+    /// then updates `exports_changed` against each file's pre-rewrite exports.
+    fn resolve_rust_exports(&self, rewritten: &mut [Rewritten]) -> rusqlite::Result<()> {
+        let ws = self.rust_workspace()?;
+        let mut read_re = self.tx.prepare_cached("SELECT rowid, from_spec FROM export WHERE file = ?1 AND from_spec IS NOT NULL")?;
+        let mut upd = self.tx.prepare_cached("UPDATE export SET from_file = ?2 WHERE rowid = ?1")?;
+        for file in rewritten.iter_mut() {
+            let Some(before) = file.exports_before.take() else { continue };
+            let rel = file.path.strip_prefix(self.root).ok().and_then(Path::to_str).unwrap_or_default();
+            let pending: Vec<(i64, String)> = read_re.query_map([file.id], |row| Ok((row.get(0)?, row.get(1)?)))?.collect::<Result<_, _>>()?;
+            for (rowid, spec) in pending {
+                if let Some(target) = ws.resolve_spec(rel, &spec) {
+                    upd.execute(params![rowid, target])?;
+                }
+            }
+            file.exports_changed = self.exports_of(file.id)? != before;
+        }
+        Ok(())
+    }
+
     fn exports_of(&self, id: i64) -> rusqlite::Result<Vec<[rusqlite::types::Value; 6]>> {
         self.tx
             .prepare_cached("SELECT name, local, from_spec, from_file, from_other, from_name FROM export WHERE file = ?1 ORDER BY 1, 2, 3, 4, 5, 6")?
@@ -2077,9 +2211,10 @@ impl Work<'_> {
         Ok(links)
     }
 
-    /// Deletes one file's rows and writes them anew. Imports are written by `put_imports`. Returns whether exported names changed, plus `Rewritten::kept` and `Rewritten::hosts`.
-    fn rewrite(&self, id: i64, path: &Path, hash: i64, facts: &Facts) -> rusqlite::Result<(bool, Option<(HashSet<String>, Links)>, Vec<i64>)> {
+    /// Deletes one file's rows and writes them anew. Imports are written by `put_imports`. Returns whether exported names changed, plus `Rewritten::kept`, `Rewritten::hosts`, and pre-rewrite Rust exports.
+    fn rewrite(&self, id: i64, path: &Path, hash: i64, facts: &Facts) -> rusqlite::Result<(bool, Option<(HashSet<String>, Links)>, Vec<i64>, Option<Vec<[rusqlite::types::Value; 6]>>)> {
         let tx = self.tx;
+        let is_rust = path.to_str().and_then(lang::of).is_some_and(|lang| matches!(lang.resolver, lang::Resolver::Rust));
         let before = self.exports_of(id)?;
         let hosts = hosts(tx, id)?;
         let shape = shape(facts);
@@ -2143,11 +2278,14 @@ impl Work<'_> {
         for export in &facts.exports {
             let (spec, there) = export.from.as_ref().map_or((None, None), |(spec, there)| (Some(spec), Some(there)));
             let target = match spec {
-                Some(spec) => self.resolve(path, spec)?,
-                None => ImportTarget::Unresolved,
+                Some(spec) if !is_rust => self.resolve(path, spec)?,
+                _ => ImportTarget::Unresolved,
             };
             let (from_file, from_other) = target.columns();
             insert.execute(params![id, export.name, export.local, spec, from_file, from_other, there])?;
+        }
+        if is_rust {
+            return Ok((false, kept, hosts, Some(before)));
         }
         let after = self.exports_of(id)?;
         // Exported names are read in name order, so a package row (empty name) comes first. A change or removal of just the package row is included here too.
@@ -2155,7 +2293,7 @@ impl Work<'_> {
         if before != after && (packaged(&before) || packaged(&after)) {
             self.rescope.borrow_mut().extend(path.strip_prefix(self.root).ok().and_then(Path::to_str).map(|rel| parent(rel).to_string()));
         }
-        Ok((before != after, kept, hosts))
+        Ok((before != after, kept, hosts, None))
     }
 
     /// Where `name` exported by `file` is actually defined. Follows re-exports. `seen` prevents cycles.
@@ -2268,8 +2406,10 @@ impl Work<'_> {
     /// - In other folders, only names starting with an uppercase letter are looked up (`imported`).
     /// A file without a package row (another language's `import x from ""`) has no package, so None. The same answer `define` gave for such rows.
     fn scope(&self, path: &str, file: i64, name: &str, local: &str) -> rusqlite::Result<Option<(i64, String)>> {
-        if lang::of(path).is_some_and(|lang| matches!(lang.resolver, lang::Resolver::Java)) {
-            return self.java_scope(path, file, name);
+        match lang::of(path).map(|lang| &lang.resolver) {
+            Some(lang::Resolver::Java) => return self.java_scope(path, file, name),
+            Some(lang::Resolver::Rust) => return self.rust_scope(path, file, name, local),
+            _ => {}
         }
         let folder = parent(path);
         let package = self.package(folder)?;
@@ -2400,6 +2540,26 @@ impl Work<'_> {
             "INSERT INTO import (file, spec, name, local, target, other, def_file, def_name) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
         )?;
         let rel = file.path.strip_prefix(self.root).ok().and_then(Path::to_str).unwrap_or_default();
+        if lang::of(rel).is_some_and(|lang| matches!(lang.resolver, lang::Resolver::Rust)) {
+            let ws = self.rust_workspace()?;
+            let mut explicit_uses: Vec<(String, String, String)> = Vec::new();
+            for import in &file.imports {
+                if import.spec.is_empty() {
+                    let found = ws.resolve_scope(rel, &import.name, &import.local, &explicit_uses);
+                    let (def_file, def_name) = found.unzip();
+                    insert.execute(params![file.id, import.spec, import.name, import.local, None::<i64>, None::<&str>, def_file, def_name])?;
+                } else {
+                    explicit_uses.push((import.spec.clone(), import.name.clone(), import.local.clone()));
+                    let (target, def_file, def_name) = match ws.resolve_full(rel, &import.spec) {
+                        Some((id, Some(exp))) => (Some(id), Some(id), Some(exp)),
+                        Some((id, None)) => (Some(id), None, None),
+                        None => (None, None, None),
+                    };
+                    insert.execute(params![file.id, import.spec, import.name, import.local, target, None::<&str>, def_file, def_name])?;
+                }
+            }
+            return Ok(());
+        }
         let mut resolved: HashMap<&str, ImportTarget> = HashMap::new();
         for import in &file.imports {
             if !resolved.contains_key(import.spec.as_str()) {
@@ -2416,9 +2576,9 @@ impl Work<'_> {
         Ok(())
     }
 
-    /// Resolves every import string again. If `java`, only Java files' ones. Returns the number of changed rows.
+    /// Resolves every import string again according to `filter`. Returns the number of changed rows.
     // ponytail: resolved one at a time in order. If slow on large repositories, split resolving across threads.
-    fn resolve_again(&self, java: bool) -> rusqlite::Result<usize> {
+    fn resolve_again(&self, filter: ResolveFilter) -> rusqlite::Result<usize> {
         let paths: HashMap<i64, String> =
             self.tx.prepare("SELECT id, path FROM file")?.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?.collect::<Result<_, _>>()?;
         let mut updated = 0;
@@ -2444,7 +2604,12 @@ impl Work<'_> {
                 if from != file {
                     file = from;
                     solved.clear();
-                    skip = java && !lang::of(&paths[&from]).is_some_and(|lang| matches!(lang.resolver, lang::Resolver::Java));
+                    skip = match filter {
+                        ResolveFilter::All => false,
+                        ResolveFilter::Java => !lang::of(&paths[&from]).is_some_and(|lang| matches!(lang.resolver, lang::Resolver::Java)),
+                        ResolveFilter::Rust => !lang::of(&paths[&from]).is_some_and(|lang| matches!(lang.resolver, lang::Resolver::Rust)),
+                        ResolveFilter::JavaAndRust => !lang::of(&paths[&from]).is_some_and(|lang| matches!(lang.resolver, lang::Resolver::Java | lang::Resolver::Rust)),
+                    };
                 }
                 if skip {
                     continue;
@@ -2504,6 +2669,19 @@ impl Work<'_> {
         Ok(relinked)
     }
 
+    /// Relinks all import rows (both explicit and empty-spec) of Rust files when any Rust file's exports or Cargo manifests change.
+    fn relink_rust(&self, memo: &mut Memo) -> rusqlite::Result<usize> {
+        let rust_like_f = lang::sql_like("f.path", lang::Resolver::Rust);
+        self.relink(
+            memo,
+            &format!(
+                "SELECT i.rowid, i.target, i.name, i.def_file, i.def_name, i.file, i.other, CASE i.spec WHEN '' THEN f.path END, i.local
+                   FROM import i CROSS JOIN file f ON f.id = i.file WHERE {rust_like_f}"
+            ),
+            [],
+        )
+    }
+
     /// When the exports of file `id` changed, matches again the links of files importing that file and of files importing files that re-export it.
     fn relink_through(&self, memo: &mut Memo, id: i64) -> rusqlite::Result<usize> {
         self.relink(
@@ -2525,11 +2703,35 @@ impl Work<'_> {
         let mut update = self.tx.prepare_cached("UPDATE import SET def_file = ?2, def_name = ?3 WHERE rowid = ?1")?;
         let mut updated = 0;
         let mut holds = self.tx.prepare_cached("SELECT EXISTS (SELECT 1 FROM symbol WHERE file = ?1 AND container = ?2 AND binding = 'member')")?;
+        let mut holds_rust = self.tx.prepare_cached(
+            "SELECT EXISTS (SELECT 1 FROM symbol WHERE file = ?1 AND container = ?2 AND binding IN ('member', 'shared', 'static'))
+                 OR EXISTS (SELECT 1 FROM typed WHERE file = ?1 AND holder = ?2 AND name = '')",
+        )?;
         let mut spec = self.tx.prepare_cached("SELECT spec FROM import WHERE rowid = ?1")?;
+        let mut file_path = self.tx.prepare_cached("SELECT path FROM file WHERE id = ?1")?;
+        let mut rs_paths: HashMap<i64, Option<String>> = HashMap::new();
         for (rowid, target, name, def_file, def_name, file, other, scoped, local) in rows {
-            let found = match &scoped {
-                Some(path) => self.scope(path, file, &name, &local)?,
-                None => match self.define(memo, target, other.as_deref(), &name)? {
+            let rust_rel = if self.has_rust {
+                rs_paths
+                    .entry(file)
+                    .or_insert_with(|| {
+                        let p: String = file_path.query_row([file], |row| row.get(0)).ok()?;
+                        lang::of(&p).is_some_and(|l| matches!(l.resolver, lang::Resolver::Rust)).then_some(p)
+                    })
+                    .as_deref()
+            } else {
+                None
+            };
+            let found = match (&scoped, rust_rel) {
+                (Some(path), _) => self.scope(path, file, &name, &local)?,
+                (None, Some(path)) => {
+                    let raw_spec: String = spec.query_row([rowid], |row| row.get(0))?;
+                    match self.rust_workspace()?.resolve_full(path, &raw_spec) {
+                        Some((id, Some(exp))) => Some((id, exp)),
+                        _ => None,
+                    }
+                }
+                (None, None) => match self.define(memo, target, other.as_deref(), &name)? {
                     Some(found) => Some(found),
                     None if target.is_some() => self.member(target, &spec.query_row([rowid], |row| row.get::<_, String>(0))?, &name)?,
                     None => None,
@@ -2540,8 +2742,10 @@ impl Work<'_> {
                 update.execute(params![rowid, now.0, now.1])?;
                 self.touched.borrow_mut().insert(file);
                 // If the row was finding a method's holder, also widen from the file that defined that type. Calls through that file read this file's methods (`hosts`).
-                if let Some(host) = def_file.filter(|_| scoped.is_some()) {
-                    if holds.query_row(params![file, local], |row| row.get(0))? {
+                if let Some(host) = def_file {
+                    if scoped.is_some() && holds.query_row(params![file, local], |row| row.get(0))? {
+                        self.touched.borrow_mut().insert(host);
+                    } else if rust_rel.is_some() && holds_rust.query_row(params![file, local], |row| row.get(0))? {
                         self.touched.borrow_mut().insert(host);
                     }
                 }
