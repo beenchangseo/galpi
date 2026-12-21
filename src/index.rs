@@ -35,8 +35,8 @@ const STATEMENTS: usize = 64;
 /// Number of calls the index command sorts out in one `settle` on repositories with many calls. No edits are waiting, so it is large and split across cores.
 const SETTLE_LARGE: usize = 100_000;
 /// Repositories with more calls than this are sorted out in large, split batches. On small repositories splitting saves under a second and costs memory for the batch.
-/// On the first index, splitting saved 0.3 to 0.4 seconds on three TypeScript repositories with 100,000 to 110,000 calls, and 2.6 to 3.0 seconds on two Python repositories with 180,000 to 200,000 calls.
-const LARGE: usize = 150_000;
+/// Lowering from 150,000 to 60,000 brings medium Go and Java repositories (`java-junit` 78k, `java-commons-lang` 95k, `go-prometheus` 141k) onto multi-core settling.
+const LARGE: usize = 60_000;
 /// How long to wait for another worktree's writes to finish when copying its index. Past this, that worktree is skipped. The server waits on its way up.
 pub const DONOR_WAIT: Duration = Duration::from_secs(2);
 /// Copy temp files older than this are taken as left by a dead process and removed. A live copy takes seconds.
