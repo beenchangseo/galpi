@@ -1,0 +1,126 @@
+# Lightweight performance and index-parity regression gate (interleaved A/B: PR head vs base on the same runner).
+# Catches first-index/edit/query/RSS regressions and accidental index changes across all four languages.
+# Add the `semantic-change` PR label when a change intentionally alters index rows (switches parity from strict to warn).
+name: perf-gate
+
+on:
+  pull_request:
+    paths:
+      - "src/**"
+      - "rules/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "measure/perf.mjs"
+      - "measure/perf.sh"
+      - "measure/gate.sh"
+      - "measure/gate-check.py"
+      - "measure/same-index.py"
+      - ".github/workflows/perf-gate.yml"
+  workflow_dispatch:
+    inputs:
+      base_ref:
+        description: "Baseline git ref to compare against"
+        default: "main"
+      repos:
+        description: "Space-separated corpus repositories"
+        default: "outline py-django go-prometheus java-junit java-netty"
+      runs:
+        description: "First-index A/B rounds"
+        default: "3"
+      parity:
+        description: "Index parity mode (strict, warn, skip)"
+        default: "strict"
+      mode:
+        description: "Gate mode (fail, warn)"
+        default: "fail"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: perf-gate-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  perf-gate:
+    runs-on: ubuntu-24.04
+    env:
+      GATE_REPOS: ${{ inputs.repos || 'outline py-django go-prometheus java-junit java-netty' }}
+      GATE_RUNS: ${{ inputs.runs || '3' }}
+      GATE_PARITY: ${{ inputs.parity || (contains(github.event.pull_request.labels.*.name, 'semantic-change') && 'warn' || 'strict') }}
+      GATE_MODE: ${{ inputs.mode || 'fail' }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: "24"
+
+      - name: Ensure GNU time is installed
+        run: |
+          if [ ! -x /usr/bin/time ]; then
+            sudo apt-get update && sudo apt-get install -y time
+          fi
+
+      - run: rustup toolchain install stable --profile minimal
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      - name: Cache gate corpus repositories
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: .corpus
+          key: corpus-gate-${{ hashFiles('measure/corpus/*.txt') }}-${{ env.GATE_REPOS }}
+
+      - name: Fetch selected corpus repositories
+        run: |
+          set -eu
+          for list in typescript python go java; do
+            ONLY="$GATE_REPOS" sh measure/fetch-corpus.sh .corpus "measure/corpus/$list.txt"
+          done
+
+      - name: Build head and baseline release binaries
+        env:
+          BASE_REF: ${{ github.event.pull_request.base.sha || inputs.base_ref || 'main' }}
+        run: |
+          set -eu
+          cargo +stable build --release --locked
+          cp target/release/galpi "$RUNNER_TEMP/galpi-head"
+
+          base_sha=$(git rev-parse --verify "$BASE_REF^{commit}" 2>/dev/null || git rev-parse --verify "origin/$BASE_REF^{commit}")
+          git worktree add --detach "$RUNNER_TEMP/base-tree" "$base_sha"
+          trap 'git worktree remove --force "$RUNNER_TEMP/base-tree" || true' EXIT
+          CARGO_TARGET_DIR="$PWD/target" cargo +stable build --release --locked --manifest-path "$RUNNER_TEMP/base-tree/Cargo.toml"
+          cp target/release/galpi "$RUNNER_TEMP/galpi-base"
+
+      - name: Run interleaved performance and parity gate
+        env:
+          # Shared CI runners have slightly higher timing variance than an idle local machine,
+          # especially 3-4 ms scheduling jitter on sub-millisecond queries. Non-overlapping regressions
+          # above these floors, RSS spikes, broken queries, and strict parity mismatches still fail.
+          MAX_INDEX_PCT: "15"
+          MAX_RSS_PCT: "20"
+          MAX_CMD_PCT: "20"
+          MAX_SERVED_PCT: "30"
+          MAX_QUERY_PCT: "35"
+          MIN_QUERY_MS: "5.0"
+          ALLOW_OVERLAP: "1"
+        run: |
+          set -eu
+          # shellcheck disable=SC2086
+          GALPI="$RUNNER_TEMP/galpi-head" \
+          GALPI_BASE="$RUNNER_TEMP/galpi-base" \
+          RUNS="$GATE_RUNS" \
+          CAP=300 \
+          PARITY="$GATE_PARITY" \
+          GATE_MODE="$GATE_MODE" \
+            sh measure/gate.sh "$RUNNER_TEMP/gate-out" $GATE_REPOS
+
+      - name: Publish gate report to step summary
+        if: always()
+        run: |
+          if [ -f "$RUNNER_TEMP/gate-out/gate.md" ]; then
+            cat "$RUNNER_TEMP/gate-out/gate.md" >> "$GITHUB_STEP_SUMMARY"
+          fi
