@@ -1037,7 +1037,8 @@ fn java_a_call_through_a_receiver_links_with_an_unread_ancestor_when_the_receive
 
 /// A Java class that names a superclass may still call a statically imported method by name: every enclosing class and its whole chain are read and none has a method of that name.
 /// A class whose superclass is unread (`extends RuntimeException`) may inherit one, so its call is not linked.
-/// An overload added to the holder (Help.java) drops the link, and so does a method of that name, of any argument count, added to the superclass (Base.java).
+/// An overload added to the holder (Help.java) is still resolved when the argument type selects one (`check("a")`), while an unread argument (`check(o.unknown())`) drops;
+/// a method of that name, of any argument count, added to the superclass (Base.java) shadows the static import and drops both.
 #[test]
 fn java_a_class_declaring_ancestors_links_to_a_static_imported_method_when_no_ancestor_has_the_name() {
     const HELP: &str = "package p;\n\npublic class Help {\n    public static void check(String s) {}\n}\n";
@@ -1045,28 +1046,28 @@ fn java_a_class_declaring_ancestors_links_to_a_static_imported_method_when_no_an
     let mut bench = Bench::new("java-static-past-ancestors");
     let help = bench.write("lib/src/p/Help.java", HELP);
     let base = bench.write("lib/src/p/Base.java", BASE);
-    bench.write("app/src/x/Use.java", "package x;\n\nimport static p.Help.check;\n\nimport p.Base;\n\nclass Use extends Base {\n    class In {\n        void go() {\n            check(\"a\");\n        }\n    }\n}\n");
+    bench.write("app/src/x/Use.java", "package x;\n\nimport static p.Help.check;\n\nimport p.Base;\n\nclass Use extends Base {\n    class In {\n        void go(Object o) {\n            check(\"a\");\n            check(o.unknown());\n        }\n    }\n}\n");
     bench.write("app/src/x/Other.java", "package x;\n\nimport static p.Help.check;\n\nclass Other extends RuntimeException {\n    void go() {\n        check(\"b\");\n    }\n}\n");
     let mut index = bench.open();
-    let linked = vec![edge("app/src/x/Use.java", 10, "lib/src/p/Help.java", "check")];
-    assert_eq!(confirmed_edges(&index), linked);
+    let both = vec![edge("app/src/x/Use.java", 10, "lib/src/p/Help.java", "check"), edge("app/src/x/Use.java", 11, "lib/src/p/Help.java", "check")];
+    let typed_only = vec![edge("app/src/x/Use.java", 10, "lib/src/p/Help.java", "check")];
+    assert_eq!(confirmed_edges(&index), both);
     fs::write(&help, HELP.replace("    public static void check(String s) {}", "    public static void check(String s) {}\n    public static void check(Object o) {}")).unwrap();
     bench.check(&mut index, &[help.clone()], "add an overload to the holder");
-    assert_eq!(confirmed_edges(&index), Vec::<Edge>::new());
+    assert_eq!(confirmed_edges(&index), typed_only, "check(\"a\") resolves by String argument type; check(o.unknown()) drops");
     fs::write(&help, HELP).unwrap();
     bench.check(&mut index, &[help], "remove it");
-    assert_eq!(confirmed_edges(&index), linked);
+    assert_eq!(confirmed_edges(&index), both);
     fs::write(&base, BASE.replace("{\n}", "{\n    void check(int a, int b) {}\n}")).unwrap();
     bench.check(&mut index, &[base.clone()], "add a method of that name to the superclass");
     assert_eq!(confirmed_edges(&index), Vec::<Edge>::new());
     fs::write(&base, BASE).unwrap();
     bench.check(&mut index, &[base], "remove that one");
-    assert_eq!(confirmed_edges(&index), linked);
+    assert_eq!(confirmed_edges(&index), both);
 }
 
-/// A statically imported method whose holder has a superclass links when that superclass is one class in the repository with no superclass of its own and no method of that name fitting the count.
-/// A holder two classes below Object (Deep extends Mid extends Top) is not climbed, so its call is not linked.
-/// A fitting method of that name added to the superclass (Parent.java) drops the link from the untouched Use.java; removing it brings the link back.
+/// A statically imported method whose holder has a superclass links across the repository superclass chain (`Holder extends Parent` and `Deep extends Mid extends Top`).
+/// A fitting method of that name added to the superclass (Parent.java) still resolves calls whose argument type selects one (`make("a")`) while dropping calls with an unread argument (`make(o.unknown())`).
 #[test]
 fn java_when_the_owner_of_a_static_imported_method_declares_ancestors_they_are_searched_too() {
     const PARENT: &str = "package p;\n\npublic class Parent {\n}\n";
@@ -1076,16 +1077,24 @@ fn java_when_the_owner_of_a_static_imported_method_declares_ancestors_they_are_s
     bench.write("lib/src/p/Top.java", "package p;\n\npublic class Top {\n}\n");
     bench.write("lib/src/p/Mid.java", "package p;\n\npublic class Mid extends Top {\n}\n");
     bench.write("lib/src/p/Deep.java", "package p;\n\npublic class Deep extends Mid {\n    public static Deep deep(String s) { return null; }\n}\n");
-    bench.write("app/src/x/Use.java", "package x;\n\nimport static p.Deep.deep;\nimport static p.Holder.make;\n\nclass Use {\n    void go() {\n        make(\"a\");\n        deep(\"b\");\n    }\n}\n");
+    bench.write("app/src/x/Use.java", "package x;\n\nimport static p.Deep.deep;\nimport static p.Holder.make;\n\nclass Use {\n    void go(Object o) {\n        make(\"a\");\n        make(o.unknown());\n        deep(\"b\");\n    }\n}\n");
     let mut index = bench.open();
-    let linked = vec![edge("app/src/x/Use.java", 8, "lib/src/p/Holder.java", "make")];
-    assert_eq!(confirmed_edges(&index), linked);
+    let all = vec![
+        edge("app/src/x/Use.java", 8, "lib/src/p/Holder.java", "make"),
+        edge("app/src/x/Use.java", 9, "lib/src/p/Holder.java", "make"),
+        edge("app/src/x/Use.java", 10, "lib/src/p/Deep.java", "deep"),
+    ];
+    let after_overload = vec![
+        edge("app/src/x/Use.java", 8, "lib/src/p/Holder.java", "make"),
+        edge("app/src/x/Use.java", 10, "lib/src/p/Deep.java", "deep"),
+    ];
+    assert_eq!(confirmed_edges(&index), all);
     fs::write(&parent, PARENT.replace("{\n}", "{\n    public static Parent make(Object o) { return null; }\n}")).unwrap();
     bench.check(&mut index, &[parent.clone()], "add a fitting make to the superclass");
-    assert_eq!(confirmed_edges(&index), Vec::<Edge>::new());
+    assert_eq!(confirmed_edges(&index), after_overload);
     fs::write(&parent, PARENT).unwrap();
     bench.check(&mut index, &[parent], "remove it");
-    assert_eq!(confirmed_edges(&index), linked);
+    assert_eq!(confirmed_edges(&index), all);
 }
 
 /// A Java call through a static field written after a type name (`Codec.STRICT.encode()`) links to a member of that field's written type.
@@ -1278,7 +1287,8 @@ fn java_editing_the_file_declaring_a_static_imported_method_links_its_calls_agai
     bench.write("lib/src/p/D.java", "package p;\n\npublic class D {\n    public static void m() {}\n    public static void n() {}\n}\n");
     bench.write("app/src/x/One.java", "package x;\n\nimport static p.C.m;\n\nclass One {\n    void a() { m(); }\n}\n");
     bench.write("app/src/x/Star.java", "package x;\n\nimport static p.C.*;\nimport static p.D.n;\n\nclass Star {\n    void a() { m(); n(); }\n}\n");
-    bench.write("app/src/x/Two.java", "package x;\n\nimport static p.C.m;\nimport static p.D.*;\n\nclass Two {\n    void a() { m(); }\n}\n");
+    bench.write("app/src/x/Two.java", "package x;\n\nimport static p.C.*;\nimport static p.D.*;\n\nclass Two {\n    void a() { m(); }\n}\n");
+    bench.write("app/src/x/Shadow.java", "package x;\n\nimport static p.C.m;\nimport static p.D.*;\n\nclass Shadow {\n    void a() { m(); }\n}\n");
     bench.write("app/src/x/Out.java", "package x;\n\nimport static p.C.*;\nimport static org.junit.Assert.*;\n\nclass Out {\n    void a() { m(); }\n}\n");
     bench.write("app/src/x/Own.java", "package x;\n\nimport static p.C.m;\n\nclass Own {\n    void m(int x) {}\n    class In { void a() { m(); } }\n}\n");
     let mut index = bench.open();
@@ -1288,9 +1298,14 @@ fn java_editing_the_file_declaring_a_static_imported_method_links_its_calls_agai
         found.sort();
         found
     };
-    let both = ["app/src/x/One.java:6 m>lib/src/p/C.java:4", "app/src/x/Star.java:7 m>lib/src/p/C.java:4", "app/src/x/Star.java:7 n>lib/src/p/D.java:5"];
+    let both = [
+        "app/src/x/One.java:6 m>lib/src/p/C.java:4",
+        "app/src/x/Shadow.java:7 m>lib/src/p/C.java:4",
+        "app/src/x/Star.java:7 m>lib/src/p/C.java:4",
+        "app/src/x/Star.java:7 n>lib/src/p/D.java:5",
+    ];
     let d_only = ["app/src/x/Star.java:7 n>lib/src/p/D.java:5"];
-    assert_eq!(linked(&index), both, "no link for Two (D.* also supplies m), Out (a * outside the repository) or Own (an enclosing type has m)");
+    assert_eq!(linked(&index), both, "no link for Two (C.* and D.* both supply m), Out (a * outside the repository) or Own (an enclosing type has m); Shadow links to C.m (single-static-import shadows D.*)");
 
     for (text, what, want) in [
         // Overloads are told apart by argument count: m(int) does not fit m(), but varargs m(int...) does.
@@ -1298,12 +1313,12 @@ fn java_editing_the_file_declaring_a_static_imported_method_links_its_calls_agai
         // Varargs m(int...) fits m() too; then the argument types choose, and m() applies without varargs (`overload.rs`).
         ("public class C {\n    public static void m() {}\n    public static void m(int... xs) {}\n}", "add a varargs overload that also fits", &both),
         ("public class C {\n    public void m() {}\n}", "drop static", &d_only),
-        // The superclass may supply n too, so Star's n() (which also imports C.*) is unlinked.
-        ("public class C extends Base {\n    public static void m() {}\n}", "add a superclass", &[]),
-        // C no longer has m, so the import of C.m supplies no method. Two's m() is then D's, supplied by D.* alone.
-        ("public class C {\n    public static class Inner { public static void m() {} }\n}", "move into a nested type", &["app/src/x/Star.java:7 n>lib/src/p/D.java:5", "app/src/x/Two.java:7 m>lib/src/p/D.java:4"]),
-        // The file set is unchanged but the imports stop resolving. An unresolved C.* may supply anything, so Star's n() is unlinked too.
-        ("public class E {\n    public static void m() {}\n}", "rename the top-level type", &[]),
+        // The unread superclass on C drops m(), while Star's n() still links because single-static-import D.n shadows C.*.
+        ("public class C extends Base {\n    public static void m() {}\n}", "add a superclass", &d_only),
+        // C no longer has m, so the wildcard import of C.* supplies no m; Two's m() is then D's.
+        ("public class C {\n    public static class Inner { public static void m() {} }\n}", "move into a nested type", &["app/src/x/Shadow.java:7 m>lib/src/p/D.java:4", "app/src/x/Star.java:7 n>lib/src/p/D.java:5", "app/src/x/Two.java:7 m>lib/src/p/D.java:4"]),
+        // The file set is unchanged but C.* stops resolving; Star's n() still links via single-static-import D.n shadowing C.*.
+        ("public class E {\n    public static void m() {}\n}", "rename the top-level type", &d_only),
         ("public class C {\n    public static void m() {}\n}", "restore", &both),
     ] {
         fs::write(&c, format!("package p;\n\n{text}\n")).unwrap();
@@ -1312,7 +1327,7 @@ fn java_editing_the_file_declaring_a_static_imported_method_links_its_calls_agai
     }
     fs::remove_file(&c).unwrap();
     bench.check(&mut index, &[c.clone()], "delete the declaring file");
-    assert_eq!(linked(&index), [] as [&str; 0]);
+    assert_eq!(linked(&index), d_only);
 }
 
 /// Java overloads that fit the argument count alike are chosen by the arguments' types (`overload.rs`, user decision 2026-12-18), and chosen again when only a file the choice reads changes:
@@ -1355,7 +1370,7 @@ fn java_an_overload_chosen_by_argument_types_is_chosen_again_when_an_import_reso
     let bar = bench.write("src/a/Bar.java", BAR);
     bench.write(
         "src/x/Use.java",
-        "package x;\n\nimport a.Bar;\nimport a.Foo;\nimport p.D;\nimport p.E;\n\nclass Use {\n    void go(Foo foo, Bar bar, java.util.List xs) {\n        D.f(foo);\n        D.f(bar);\n        D.f(\"s\");\n        D.f(foo.toString());\n        E.g(xs);\n    }\n}\n",
+        "package x;\n\nimport a.Bar;\nimport a.Foo;\nimport p.D;\nimport p.E;\n\nclass Use {\n    void go(Foo foo, Bar bar, java.util.List xs) {\n        D.f(foo);\n        D.f(bar);\n        D.f(\"s\");\n        D.f(xs.get(0));\n        E.g(xs);\n    }\n}\n",
     );
     let mut index = bench.open();
     // "caller line>line of the linked definition"
@@ -5990,4 +6005,79 @@ fn ts_destructured_exports_nested_destructuring_and_export_forms_link_and_refres
     assert_eq!(callers(&index, "can", "policy.ts"), 0);
     assert_eq!(callers(&index, "Symbols", "cjs.ts"), 0);
     assert_eq!(callers(&index, "insert", "ops.ts"), 0);
+}
+
+#[test]
+fn java_overloads_crtp_static_imports_and_cross_file_args_link_and_refresh() {
+    let mut bench = Bench::new("java-accuracy-pass");
+    // Stub java.lang file must not break java.lang.String / java.lang.Class literals in overload resolution.
+    bench.write("stub/java/lang/Module.java", "package java.lang;\npublic final class Module {}\n");
+    // Static-imported overloaded assertions + Exception subclass + Suppliers + Builder returning CRTP @this.
+    bench.write(
+        "p/Assertions.java",
+        "package p;\nimport java.util.function.Supplier;\npublic class Assertions {\n    public static void fail(String msg) {}\n    public static void fail(Throwable cause) {}\n    public static void fail(Supplier<String> supplier) {}\n    public static void assertTrue(boolean cond) {}\n    public static void assertTrue(Supplier<Boolean> cond) {}\n}\n",
+    );
+    bench.write(
+        "p/MyErr.java",
+        "package p;\npublic class MyErr extends Exception {\n    public static MyErr make(String msg) { return null; }\n    public static MyErr make(int code) { return null; }\n}\n",
+    );
+    bench.write(
+        "p/Selector.java",
+        "package p;\npublic interface Selector {}\n",
+    );
+    bench.write(
+        "p/PkgSelector.java",
+        "package p;\npublic class PkgSelector implements Selector {}\n",
+    );
+    let selectors = bench.write(
+        "p/Selectors.java",
+        "package p;\npublic class Selectors {\n    public static PkgSelector selectPkg(String p) { return null; }\n}\n",
+    );
+    bench.write(
+        "p/BaseBuilder.java",
+        "package p;\nimport java.util.List;\npublic abstract class BaseBuilder<B extends BaseBuilder<B>> {\n    public B with(Selector... ss) { return null; }\n    public B with(List<Selector> ss) { return null; }\n    public void finish() {}\n    protected void check(String msg) {}\n    protected void check(int code) {}\n}\n",
+    );
+    bench.write(
+        "p/SubBuilder.java",
+        "package p;\npublic class SubBuilder extends BaseBuilder<SubBuilder> {\n    public void subOnly() {}\n}\n",
+    );
+    bench.write(
+        "p/Holder.java",
+        "package p;\npublic class Holder {\n    public static final PkgSelector CONST = new PkgSelector();\n    public void pick(Selector s) {}\n    public void pick(String s) {}\n    public void pick(Class<?> c) {}\n    public void ping() {}\n}\n",
+    );
+    bench.write(
+        "q/Use.java",
+        "package q;\nimport p.*;\nimport static p.Assertions.*;\nimport static p.MyErr.make;\nimport static p.Selectors.selectPkg;\nimport java.util.*;\npublic class Use extends BaseBuilder<Use> {\n    void run(Object obj, Holder h) {\n        fail(\"boom\");\n        fail(() -> \"lazy\");\n        assertTrue(1 < 2);\n        assertTrue(() -> true);\n        make(\"err\");\n        check(\"protected-in-subclass\");\n        new SubBuilder().with(selectPkg(\"a\")).subOnly();\n        h.pick(Holder.CONST);\n        h.pick(Integer.TYPE);\n        if (obj instanceof String s) { fail(s); }\n        new Holder() {}.ping();\n        new Holder() { public void ping() {} }.ping();\n        Use.this.finish();\n    }\n}\n",
+    );
+    let mut index = bench.open();
+    settle(&mut index);
+    assert_eq!(index.dump().unwrap(), bench.rebuilt());
+
+    let repo = bench.repo.clone();
+    let callers = |index: &Index, name: &str, file: &str| {
+        let ans = galpi::query::find(
+            index.db(),
+            &repo,
+            &galpi::query::Request { name: Some(name.into()), file: Some(file.into()), limit: 60, cursor: None, source: false, snippets: false },
+            &galpi::query::Pending::default(),
+            || {},
+        )
+        .unwrap();
+        ans["total"]["confirmed_callers"].as_u64().unwrap()
+    };
+    assert_eq!(callers(&index, "fail", "p/Assertions.java"), 3, "fail(String), fail(lambda), fail(instanceof String) via outward static import");
+    assert_eq!(callers(&index, "assertTrue", "p/Assertions.java"), 2, "assertTrue(1 < 2) and assertTrue(lambda)");
+    assert_eq!(callers(&index, "make", "p/MyErr.java"), 1, "statically imported method on Exception subclass");
+    assert_eq!(callers(&index, "check", "p/BaseBuilder.java"), 1, "protected overload across packages in subclass");
+    assert_eq!(callers(&index, "with", "p/BaseBuilder.java"), 1, "cross-file argument call selectPkg -> PkgSelector picks with(Selector...)");
+    assert_eq!(callers(&index, "subOnly", "p/SubBuilder.java"), 1, "CRTP @this preserves SubBuilder across BaseBuilder.with");
+    assert_eq!(callers(&index, "pick", "p/Holder.java"), 2, "static field Holder.CONST and Integer.TYPE pick right overloads");
+    assert_eq!(callers(&index, "ping", "p/Holder.java"), 1, "anonymous class non-overridden links, overridden does not");
+    assert_eq!(callers(&index, "finish", "p/BaseBuilder.java"), 1, "qualified Outer.this links to inherited method");
+
+    // Mutate Selectors.selectPkg return type to String: incremental sync must re-judge q/Use.java and keep parity with a fresh index.
+    fs::write(&selectors, "package p;\npublic class Selectors {\n    public static String selectPkg(String p) { return null; }\n}\n").unwrap();
+    bench.check(&mut index, &[selectors], "change return type of cross-file argument call");
+    assert_eq!(callers(&index, "with", "p/BaseBuilder.java"), 0);
+    assert_eq!(callers(&index, "subOnly", "p/SubBuilder.java"), 0);
 }

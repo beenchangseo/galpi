@@ -190,13 +190,13 @@ const THROUGH_TYPE: &str = "WITH RECURSIVE {bridge}, {need}
         UNION
         SELECT c.id, c.name, c.file, '', c.receiver, NULL, NULL, 0, '', {apart_of_file} FROM {calls} WHERE c.receiver IS NOT NULL AND c.target IS NULL AND c.lexical = 0
         UNION
-        SELECT c.id, c.name, COALESCE(e.file, s.file), COALESCE(e.local, s.returns), c.field, NULL, NULL, 0, '', {apart_of_returns}
+        SELECT c.id, c.name, CASE WHEN s.returns = '@this' THEN s.file ELSE COALESCE(e.file, s.file) END, CASE WHEN s.returns = '@this' THEN s.container ELSE COALESCE(e.local, s.returns) END, c.field, NULL, NULL, 0, '', CASE WHEN s.returns = '@this' THEN 1 ELSE {apart_of_returns} END
           FROM made m
           CROSS JOIN call c ON c.id = m.call
           CROSS JOIN symbol s ON s.id = m.symbol
           LEFT JOIN import i ON i.file = s.file AND i.local = s.returns
           LEFT JOIN export e ON e.file = i.def_file AND e.name = i.def_name AND e.from_name IS NULL AND e.local IS NOT NULL
-         WHERE s.returns IS NOT NULL AND c.target IS NULL
+         WHERE s.returns IS NOT NULL AND (s.returns <> '@this' OR s.container IS NOT NULL) AND c.target IS NULL
         UNION
         SELECT c.id, c.name, COALESCE(e.file, k.file), COALESCE(e.local, k.arg), c.field, NULL, NULL, 0, '', {apart_of_arg}
           FROM made m
@@ -228,7 +228,7 @@ const THROUGH_TYPE: &str = "WITH RECURSIVE {bridge}, {need}
           LEFT JOIN export e ON e.file = i.def_file AND e.name = i.def_name AND e.from_name IS NULL AND e.local IS NOT NULL
          WHERE (w.apart OR (t.name = '' AND {agreed}))
         UNION
-        SELECT c.id, c.name, COALESCE(e.file, s.file), COALESCE(e.local, s.returns), c.field, NULL, NULL, w.far & 1, {took}s.id || ';' END, {apart_of_returns}
+        SELECT c.id, c.name, CASE WHEN s.returns = '@this' THEN COALESCE(w.ofile, w.file) ELSE COALESCE(e.file, s.file) END, CASE WHEN s.returns = '@this' THEN COALESCE(w.oname, w.name) ELSE COALESCE(e.local, s.returns) END, c.field, NULL, NULL, w.far & 1, {took}s.id || ';' END, CASE WHEN s.returns = '@this' THEN 1 ELSE {apart_of_returns} END
           FROM walk w
           CROSS JOIN symbol s ON s.file = w.file AND s.name = w.member AND s.container = w.name AND s.binding IN ('member', 'shared')
           CROSS JOIN call c ON c.value = w.call
@@ -491,10 +491,10 @@ fn through_type(db: &Connection, scope: Scope) -> rusqlite::Result<Vec<Typed>> {
             let (name, given, file, line, types): (String, Option<usize>, i64, usize, Option<String>) = db
                 .prepare_cached("SELECT name, arity, file, line, args FROM call WHERE id = ?1")?
                 .query_row([call], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)))?;
-            steps.push((((ofile, oname.to_string()), name, given), types.map(|types| overload::Args { file, line, types })));
+            steps.push((((ofile, oname.to_string()), name, given), types.map(|types| overload::Args { file, line, types, origin: Some((ofile, oname.to_string())) })));
         }
         let next: Vec<(i64, String)> = steps.iter().skip(1).map(|step| step.0.0.clone()).chain([start.clone()]).collect();
-        let last = args.as_ref().map(|types| overload::Args { file: typed.5, line: typed.4.1, types: types.clone() });
+        let last = args.as_ref().map(|types| overload::Args { file: typed.5, line: typed.4.1, types: types.clone(), origin: Some(start.clone()) });
         for ((key, call), then) in steps.into_iter().zip(next).chain([(((start, typed.4.5.clone(), *given), last), (0, String::new()))]) {
             if !whole {
                 break;
@@ -519,7 +519,12 @@ fn through_type(db: &Connection, scope: Scope) -> rusqlite::Result<Vec<Typed>> {
                 break;
             };
             // The last key is the call this row links: its method must be the one the walk found.
-            whole &= if then.1.is_empty() { pick == typed.1 } else { returned(db, pick)?.contains(&then) };
+            whole &= if then.1.is_empty() {
+                pick == typed.1
+            } else {
+                let ret = returned(db, pick)?;
+                ret.contains(&then) || (ret.iter().any(|(_, n)| n == "@this") && key.0 == then)
+            };
         }
         kept.push(whole);
     }
@@ -642,8 +647,6 @@ fn outward(db: &Connection, scope: Scope, linked: &HashSet<i64>) -> rusqlite::Re
         .prepare_cached(&sql)?
         .query_map(rusqlite::params_from_iter(name), |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?, row.get(6)?, row.get(7)?, row.get(8)?)))?
         .collect::<Result<_, _>>()?;
-    // A call no enclosing class answers may be a statically imported method, under the rule for free calls (`free` is unset when an enclosing class names ancestors).
-    let imported = format!("SELECT DISTINCT s.id FROM {STATIC_IMPORTED} WHERE c.id = ?1 AND {}", STATIC_IMPORTED_ONLY.replace("c.free = 1 AND ", ""));
     let to_typed = |row: &rusqlite::Row| -> rusqlite::Result<Typed> {
         let confirmed = (row.get(4)?, row.get(5)?, row.get(6)?, row.get(7)?, row.get(8)?, row.get(9)?, Some((row.get(10)?, row.get(11)?)));
         Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, confirmed, row.get(12)?, row.get(13)?))
@@ -703,7 +706,7 @@ fn outward(db: &Connection, scope: Scope, linked: &HashSet<i64>) -> rusqlite::Re
             let (mut pick, absent, several) = looked[&key];
             // Several signatures fit the argument count: the argument types may choose one (`overload.rs`).
             if let (None, true, Some(types)) = (pick, several, &args) {
-                let call = overload::Args { file, line, types: types.clone() };
+                let call = overload::Args { file, line, types: types.clone(), origin: Some(key.0.clone()) };
                 pick = inherited(db, lang.implicit, &key.0, &member, given, &mut false, Some(&call), &mut false)?;
             }
             match (pick, absent) {
@@ -724,8 +727,7 @@ fn outward(db: &Connection, scope: Scope, linked: &HashSet<i64>) -> rusqlite::Re
                 if alone {
                     break;
                 }
-                let defs: Vec<i64> = db.prepare_cached(&imported)?.query_map([call], |row| row.get(0))?.collect::<Result<_, _>>()?;
-                if let [def] = defs[..] {
+                if let Some(def) = imported_choose(db, call, file, line, &member, given, args.as_deref(), false)? {
                     out.push(db.prepare_cached(TYPED)?.query_row(params![call, def], to_typed)?);
                 }
                 break;
@@ -736,18 +738,155 @@ fn outward(db: &Connection, scope: Scope, linked: &HashSet<i64>) -> rusqlite::Re
     Ok(out)
 }
 
-/// Java bare calls to a statically imported name that STATIC_IMPORTED_ONLY left unlinked because several static methods of that name fit the argument count.
-/// The argument types may choose one (`overload.rs`) among the static methods of that name in every type a static import of the name supplies (JLS 15.12.2.1),
-/// under the same conditions as STATIC_IMPORTED_ONLY: every such import resolved to a type in the repository that has no superclass and is not an enum.
-/// A chosen signature that two imported types both declare is not one method: no link.
+/// Resolves a Java bare call to a statically imported method when static imports are reached (either directly for `free = 1` calls in `imported_typed`
+/// or after every enclosing class lacks the method in `outward`).
+/// - Single-static-import declarations (`import static A.m`) shadow static-import-on-demand declarations (`import static B.*`, JLS 6.4.1).
+/// - Climbs each supplying class's superclass chain in the repository (static methods of interfaces are not inherited, enums inherit Enum's methods,
+///   and superclasses in `lang::JAVA_STATICS_EMPTY` declare no static methods). Subclass static methods hide superclass methods with equal `params`.
+/// - When one method fits `given`, returns it (for `free_call`, only when `STATIC_IMPORTED_ONLY` did not already handle it so `tied` stays disjoint).
+/// - When several methods fit, uses `overload::choose` on `types` to pick one.
+fn imported_choose(
+    db: &Connection,
+    call: i64,
+    file: i64,
+    line: usize,
+    member: &str,
+    given: Option<usize>,
+    types: Option<&str>,
+    free_call: bool,
+) -> rusqlite::Result<Option<i64>> {
+    const SUPPLIERS: &str = "SELECT j.spec, j.name, j.target FROM import j WHERE j.file = ?1 AND j.spec LIKE 'static %' AND (j.name = ?2 OR j.name = '*')";
+    const KIND: &str = "SELECT kind FROM symbol WHERE file = ?1 AND name = ?2 AND kind IN ('class', 'interface', 'enum', 'record', 'annotation')";
+    const STATICS: &str = "SELECT id, arity, params FROM symbol WHERE file = ?1 AND container = ?2 AND name = ?3 AND kind = 'method' AND binding IN ('static', 'shared')";
+    const SUPER: &str = "SELECT type FROM typed WHERE file = ?1 AND holder = ?2 AND name = '' AND rank = ?3";
+    const SUPER_RESOLVE: &str = "SELECT e.file, e.local FROM import u CROSS JOIN export e ON e.file = u.def_file AND e.name = u.def_name AND e.from_name IS NULL AND e.local IS NOT NULL WHERE u.file = ?1 AND u.local = ?2
+         UNION ALL SELECT d.file, d.name FROM symbol d WHERE d.file = ?1 AND d.name = ?2 AND d.kind = 'class' AND NOT EXISTS (SELECT 1 FROM import u WHERE u.file = ?1 AND u.local = ?2)";
+    const EXPLICIT_IMP: &str = "SELECT spec FROM import WHERE file = ?1 AND local = ?2 AND name <> '*' AND spec NOT LIKE 'static %' AND spec <> ''";
+    const SAME_FILE_TYPE: &str = "SELECT EXISTS (SELECT 1 FROM symbol WHERE file = ?1 AND name = ?2 AND kind IN ('class', 'interface', 'enum', 'record', 'annotation'))";
+    let mut suppliers: Vec<(String, String, Option<i64>)> = db
+        .prepare_cached(SUPPLIERS)?
+        .query_map(params![file, member], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
+        .collect::<Result<_, _>>()?;
+    if suppliers.is_empty() {
+        return Ok(None);
+    }
+    // Single-static-import shadows static-import-on-demand (JLS 6.4.1).
+    let mut shadowed_star = false;
+    if suppliers.iter().any(|(_, name, _)| name == member) {
+        let before = suppliers.len();
+        suppliers.retain(|(_, name, _)| name == member);
+        shadowed_star = suppliers.len() < before;
+    }
+    let mut ids: Vec<i64> = Vec::new();
+    let mut used_super = false;
+    for (spec, _, target) in suppliers {
+        // static a.b.C.m or static a.b.C.*: the holder is C.
+        let holder = spec.rsplit('.').nth(1).map(str::to_string);
+        let (Some(target), Some(holder)) = (target, holder) else { return Ok(None) };
+        let mut at = (target, holder);
+        let mut seen: HashSet<(i64, String)> = HashSet::from([at.clone()]);
+        let mut hidden: HashSet<Option<String>> = HashSet::new();
+        loop {
+            let kinds: Vec<String> = db.prepare_cached(KIND)?.query_map(params![at.0, at.1], |row| row.get(0))?.collect::<Result<_, _>>()?;
+            let [kind] = kinds.as_slice() else { return Ok(None) };
+            if kind == "enum" {
+                return Ok(None);
+            }
+            let statics: Vec<(i64, Option<i64>, Option<String>)> = db
+                .prepare_cached(STATICS)?
+                .query_map(params![at.0, at.1, member], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
+                .collect::<Result<_, _>>()?;
+            let mut level_params: Vec<Option<String>> = Vec::new();
+            for (id, arity, sig) in statics {
+                if fits(arity, given) && (sig.is_none() || !hidden.contains(&sig)) {
+                    ids.push(id);
+                }
+                level_params.push(sig);
+            }
+            for sig in level_params {
+                if sig.is_some() {
+                    hidden.insert(sig);
+                }
+            }
+            let supers: Vec<String> = db.prepare_cached(SUPER)?.query_map(params![at.0, at.1, SUPERCLASS], |row| row.get(0))?.collect::<Result<_, _>>()?;
+            match supers.as_slice() {
+                [] => break,
+                [sup] => {
+                    let resolved: Vec<(i64, String)> = db.prepare_cached(SUPER_RESOLVE)?.query_map(params![at.0, sup], |row| Ok((row.get(0)?, row.get(1)?)))?.collect::<Result<_, _>>()?;
+                    match &resolved[..] {
+                        [next] if seen.insert(next.clone()) => {
+                            used_super = true;
+                            at = next.clone();
+                        }
+                        [next] if seen.contains(next) => break,
+                        [] => {
+                            // Unread superclass: allow only java.lang base classes known to declare zero static methods (`JAVA_STATICS_EMPTY`).
+                            let short = sup.strip_prefix("java.lang.").unwrap_or(sup.as_str());
+                            let empty_base = if sup.contains('.') {
+                                sup.starts_with("java.lang.") && lang::JAVA_STATICS_EMPTY.contains(&short)
+                            } else {
+                                lang::JAVA_STATICS_EMPTY.contains(&short)
+                                    && !db.prepare_cached(SAME_FILE_TYPE)?.query_row(params![at.0, sup], |row| row.get::<_, bool>(0))?
+                                    && db
+                                        .prepare_cached(EXPLICIT_IMP)?
+                                        .query_map(params![at.0, sup], |row| row.get::<_, String>(0))?
+                                        .collect::<Result<Vec<_>, _>>()?
+                                        .iter()
+                                        .all(|s| s == &format!("java.lang.{short}"))
+                            };
+                            if !empty_base {
+                                return Ok(None);
+                            }
+                            used_super = true;
+                            break;
+                        }
+                        _ => return Ok(None),
+                    }
+                }
+                _ => return Ok(None),
+            }
+        }
+    }
+    ids.sort();
+    ids.dedup();
+    if ids.is_empty() {
+        return Ok(None);
+    }
+    if let [only] = ids[..] {
+        if !free_call {
+            return Ok(Some(only));
+        }
+        // Keep `tied` disjoint from `STATIC_IMPORTED_ONLY`: only store a unique match here when `STATIC_IMPORTED_ONLY` did not handle it.
+        if !shadowed_star && !used_super {
+            return Ok(None);
+        }
+        let already: bool = db
+            .prepare_cached(&format!("SELECT EXISTS (SELECT 1 FROM {STATIC_IMPORTED} WHERE c.id = ?1 AND {STATIC_IMPORTED_ONLY})"))?
+            .query_row([call], |row| row.get(0))?;
+        return Ok((!already).then_some(only));
+    }
+    let Some(types) = types else { return Ok(None) };
+    let args = overload::Args { file, line, types: types.to_string(), origin: None };
+    let Some(chosen) = overload::choose(db, &args, &ids, &[])? else { return Ok(None) };
+    let mut picked = Vec::new();
+    for &id in &ids {
+        let params: Option<String> = db.prepare_cached("SELECT params FROM symbol WHERE id = ?1")?.query_row([id], |row| row.get(0))?;
+        if params.as_deref() == Some(chosen.as_str()) {
+            picked.push(id);
+        }
+    }
+    Ok(match picked[..] {
+        [def] => Some(def),
+        _ => None,
+    })
+}
+
+/// Java bare calls to a statically imported name that STATIC_IMPORTED_ONLY left unlinked because several static methods of that name fit the argument count,
+/// or because a single-static-import shadowed a wildcard import or the holder inherits from a class chain.
 fn imported_typed(db: &Connection, scope: Scope) -> rusqlite::Result<Vec<Typed>> {
     // As in `outward`.
     const TYPED: &str = "SELECT c.id, s.id, k.container, k.name, f.path, c.line, c.name, c.lexical, d.path, s.name, s.line, s.end_line, c.file, s.file
            FROM call c CROSS JOIN symbol s ON s.id = ?2 CROSS JOIN file f ON f.id = c.file CROSS JOIN file d ON d.id = s.file LEFT JOIN symbol k ON k.id = c.caller WHERE c.id = ?1";
-    const SUPPLIERS: &str = "SELECT j.spec, j.target FROM import j WHERE j.file = ?1 AND j.spec LIKE 'static %' AND (j.name = ?2 OR j.name = '*')";
-    const CLOSED: &str = "SELECT NOT EXISTS (SELECT 1 FROM typed t WHERE t.file = ?1 AND t.holder = ?2 AND t.name = '' AND t.rank = ?3)
-           AND NOT EXISTS (SELECT 1 FROM symbol t WHERE t.file = ?1 AND t.name = ?2 AND t.kind = 'enum')";
-    const STATICS: &str = "SELECT id, arity FROM symbol WHERE file = ?1 AND container = ?2 AND name = ?3 AND kind = 'method' AND binding IN ('static', 'shared')";
     let (calls, asked) = match scope {
         Scope::Named(_) => ("call c", " AND c.name = ?1"),
         Scope::Everything => ("call c", ""),
@@ -755,51 +894,24 @@ fn imported_typed(db: &Connection, scope: Scope) -> rusqlite::Result<Vec<Typed>>
     };
     let sql = format!(
         "SELECT c.id, c.file, f.path, c.line, c.name, c.arity, c.args FROM {calls} CROSS JOIN file f ON f.id = c.file
-          WHERE c.lexical = 1 AND c.free = 1 AND c.target IS NULL AND c.args IS NOT NULL{asked}
+          WHERE c.lexical = 1 AND c.free = 1 AND c.target IS NULL{asked}
             AND EXISTS (SELECT 1 FROM import j WHERE j.file = c.file AND j.spec LIKE 'static %' AND (j.name = c.name OR j.name = '*'))"
     );
     let name = match scope {
         Scope::Named(name) => Some(name),
         _ => None,
     };
-    type Row = (i64, i64, String, usize, String, Option<usize>, String);
+    type Row = (i64, i64, String, usize, String, Option<usize>, Option<String>);
     let rows: Vec<Row> = db
         .prepare_cached(&sql)?
         .query_map(rusqlite::params_from_iter(name), |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?, row.get(6)?)))?
         .collect::<Result<_, _>>()?;
     let mut out = Vec::new();
-    'calls: for (call, file, path, line, member, given, types) in rows {
+    for (call, file, path, line, member, given, types) in rows {
         if !lang::of(&path).is_some_and(|lang| matches!(lang.resolver, lang::Resolver::Java)) {
             continue;
         }
-        let suppliers: Vec<(String, Option<i64>)> = db.prepare_cached(SUPPLIERS)?.query_map(params![file, member], |row| Ok((row.get(0)?, row.get(1)?)))?.collect::<Result<_, _>>()?;
-        let mut ids: Vec<i64> = Vec::new();
-        for (spec, target) in suppliers {
-            // static a.b.C.m or static a.b.C.*: the holder is C.
-            let holder = spec.rsplit('.').nth(1).map(str::to_string);
-            let (Some(target), Some(holder)) = (target, holder) else { continue 'calls };
-            if !db.prepare_cached(CLOSED)?.query_row(params![target, holder, SUPERCLASS], |row| row.get::<_, bool>(0))? {
-                continue 'calls;
-            }
-            let statics: Vec<(i64, Option<i64>)> = db.prepare_cached(STATICS)?.query_map(params![target, holder, member], |row| Ok((row.get(0)?, row.get(1)?)))?.collect::<Result<_, _>>()?;
-            ids.extend(statics.into_iter().filter(|&(_, arity)| fits(arity, given)).map(|(id, _)| id));
-        }
-        ids.sort();
-        ids.dedup();
-        // One method that fits is STATIC_IMPORTED_ONLY's.
-        if ids.len() < 2 {
-            continue;
-        }
-        let args = overload::Args { file, line, types };
-        let Some(chosen) = overload::choose(db, &args, &ids, &[])? else { continue };
-        let mut picked = Vec::new();
-        for &id in &ids {
-            let params: Option<String> = db.prepare_cached("SELECT params FROM symbol WHERE id = ?1")?.query_row([id], |row| row.get(0))?;
-            if params.as_deref() == Some(chosen.as_str()) {
-                picked.push(id);
-            }
-        }
-        let [def] = picked[..] else { continue };
+        let Some(def) = imported_choose(db, call, file, line, &member, given, types.as_deref(), true)? else { continue };
         out.push(db.prepare_cached(TYPED)?.query_row(params![call, def], |row| {
             let confirmed = (row.get(4)?, row.get(5)?, row.get(6)?, row.get(7)?, row.get(8)?, row.get(9)?, Some((row.get(10)?, row.get(11)?)));
             Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, confirmed, row.get(12)?, row.get(13)?))
@@ -860,7 +972,7 @@ fn holder_typed(db: &Connection, scope: Scope, linked: &HashSet<i64>) -> rusqlit
         if !several[&key] {
             continue;
         }
-        let args = overload::Args { file, line, types };
+        let args = overload::Args { file, line, types, origin: None };
         let Some(def) = inherited(db, lang.implicit, &key.0, &key.1, given, &mut false, Some(&args), &mut false)? else { continue };
         if db.prepare_cached(STATIC_IN)?.query_row(params![def, key.0.0, key.0.1], |row| row.get::<_, bool>(0)).optional()? != Some(true) {
             continue;
@@ -2379,11 +2491,15 @@ mod tests {
         );
         write(
             "q/Competing.java",
-            "package q;\nimport static p.Helper.ev;\nimport static external.Unknown.*;\npublic class Competing { void run() { ev(\"x\"); } }\n",
+            "package q;\nimport static p.Helper.*;\nimport static external.Unknown.*;\npublic class Competing { void run() { ev(\"x\"); } }\n",
+        );
+        write(
+            "q/SingleShadowsWild.java",
+            "package q;\nimport static p.Helper.ev;\nimport static external.Unknown.*;\npublic class SingleShadowsWild { void run() { ev(\"x\"); } }\n",
         );
         write(
             "q/FromBusySub.java",
-            "package q;\nimport static p.BusySub.ev;\npublic class FromBusySub { void run() { ev(\"x\"); } }\n",
+            "package q;\nimport static p.BusySub.ev;\npublic class FromBusySub { void run(Object x) { ev(\"x\"); ev(x.toString()); } }\n",
         );
         let db_path = base.join("index.sqlite");
         let mut idx = crate::index::Index::open(&base, &db_path).unwrap();
@@ -2431,12 +2547,14 @@ mod tests {
             (total, seen)
         };
 
-        // 1. Helper.ev (owner filter + NULL arity at line 6 + varargs + competing unresolved rejected + tight pagination)
+        // 1. Helper.ev (owner filter + NULL arity at line 6 + varargs + competing unresolved wildcard rejected + single-static-import shadows wildcard via tied + tight pagination)
         let helper_ev: i64 = conn
             .query_row("SELECT s.id FROM symbol s JOIN file f ON f.id = s.file WHERE f.path = 'p/Helper.java' AND s.container = 'Helper' AND s.name = 'ev'", [], |r| r.get(0))
             .unwrap();
-        let expected_ev = direct(helper_ev);
-        assert_eq!(expected_ev.len(), 4, "all 4 calls in SingleAndWild (including NULL arity at line 6), excluding Competing");
+        let expected_direct = direct(helper_ev);
+        assert_eq!(expected_direct.len(), 4, "all 4 calls in SingleAndWild (including NULL arity at line 6), excluding Competing and SingleShadowsWild");
+        let mut expected_ev = expected_direct;
+        expected_ev.insert(("q/SingleShadowsWild.java".to_string(), 4));
         let (total_ev, got_ev) = collect_pages("Helper.ev", "p/Helper.java", 2);
         assert_eq!(total_ev, expected_ev.len());
         assert_eq!(got_ev, expected_ev);
@@ -2446,14 +2564,15 @@ mod tests {
         assert_eq!(total_ov, 2);
         assert_eq!(got_ov.len(), 2);
 
-        // 3. BusySub.ev (superclass has ev(int) matching arity 1 -> must NOT link)
+        // 3. BusySub.ev (superclass has ev(int) matching arity 1: direct STATIC_IMPORTED_ONLY skips it,
+        //    overload resolution links ev("x") by String argument type while leaving ev(x.toString()) with unknown arg unlinked)
         let busy_ev: i64 = conn
             .query_row("SELECT s.id FROM symbol s JOIN file f ON f.id = s.file WHERE f.path = 'p/BusySub.java' AND s.name = 'ev'", [], |r| r.get(0))
             .unwrap();
         assert!(direct(busy_ev).is_empty());
         let (total_busy, got_busy) = collect_pages("ev", "p/BusySub.java", 60);
-        assert_eq!(total_busy, 0);
-        assert!(got_busy.is_empty());
+        assert_eq!(total_busy, 1);
+        assert_eq!(got_busy, BTreeSet::from([("q/FromBusySub.java".to_string(), 3)]));
 
         // 4. Stale index still returns the exact same static-imported callers.
         let file_id: i64 = conn.query_row("SELECT id FROM file WHERE path = 'q/SingleAndWild.java'", [], |r| r.get(0)).unwrap();

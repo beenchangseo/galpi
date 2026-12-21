@@ -1513,6 +1513,24 @@ fn structure<'a>(rules: &'a mut Rules, source: &'a str, receiver_type: &str, imp
             _ => {}
         }
     }
+    // CRTP fluent self-return (Java): in `class C<..., U extends C<...>>`, an instance method returning `U` returns the receiver's concrete type (`@this`),
+    // preserving subclass types (`Bootstrap`, `TestSubscriber`) across chained calls.
+    for (function, of) in &mut gives {
+        if let Some(holder) = owner(*function) {
+            let class_name = definitions[holder].name;
+            if let Some(scopes) = generics.get(*of) {
+                let is_crtp = scopes.iter().any(|&scope| {
+                    scope == definitions[holder].whole
+                        && first_bounds.get(&(*of, scope)).and_then(|node| node.utf8_text(text).ok()).is_some_and(|bound| {
+                            bound.split('<').next().unwrap_or(bound).trim() == class_name
+                        })
+                });
+                if is_crtp && first_at.get(function).is_some_and(|&idx| symbols[idx].binding == Some(Binding::Member)) {
+                    *of = "@this";
+                }
+            }
+        }
+    }
     gives.retain(|function, of| !generics.get(of).is_some_and(|scopes| scopes.iter().any(|&(start, end)| start <= function.0 && function.1 <= end)));
     // In languages that mark names binding types, return types are filtered by the same rule. T in func f[T any]() T is a different type at each call.
     if !type_names.is_empty() || !vessels.is_empty() {
@@ -1999,27 +2017,287 @@ fn structure<'a>(rules: &'a mut Rules, source: &'a str, receiver_type: &str, imp
         }
         symbols[index].accepts = Some(format!("{}{}", access.get(&d.whole).map_or(String::new(), char::to_string), accepts.join(";")));
     }
-    // The type of one argument (`Call::args`), or "" when it is not read.
-    let argument = |node: Node| -> String {
-        if let Some(of) = argument_is.get(&span(node)) {
-            return of.to_string();
-        }
-        let written: Option<(Node, bool)> = if let Some(&of) = argument_type.get(&span(node)) {
-            Some((of, false))
-        } else if let Some(&name) = argument_name.get(&span(node)) {
-            match bound_at(name, span(node)) {
-                Some(name_at) => declared_at.get(&name_at).copied(),
-                None => match field_of(node.start_byte(), name) {
-                    Some(Some(holder)) => field_types.get(&(holder, name)).map(|&of| (of, false)),
-                    _ => None,
-                },
+    // The type of one argument (`Call::args`), or "" when it is not read. Unwraps parentheses and evaluates JLS-determined Java expressions recursively.
+    let mut argument = {
+        fn numeric_rank(t: &str) -> Option<u8> {
+            match t {
+                "byte" | "short" | "char" | "int" => Some(0),
+                "long" => Some(1),
+                "float" => Some(2),
+                "double" => Some(3),
+                _ => None,
             }
-        } else {
-            None
-        };
-        written
-            .and_then(|(of, rest)| Some(erased(of.utf8_text(text).ok()?, &variable(of.start_byte()), 0, false)? + if rest { "[]" } else { "" }))
-            .unwrap_or_default()
+        }
+        fn promote_binary(a: &str, b: &str) -> Option<&'static str> {
+            match numeric_rank(a)?.max(numeric_rank(b)?) {
+                3 => Some("double"),
+                2 => Some("float"),
+                1 => Some("long"),
+                _ => Some("int"),
+            }
+        }
+        fn promote_unary(a: &str) -> Option<&'static str> {
+            match a {
+                "byte" | "short" | "char" | "int" => Some("int"),
+                "long" => Some("long"),
+                "float" => Some("float"),
+                "double" => Some("double"),
+                _ => None,
+            }
+        }
+        let own_string = types_named.contains_key("String");
+        let is_string = move |t: &str| t == "java.lang.String" || (t == "String" && !own_string);
+        let types_named_ref = &types_named;
+        move |node: Node| -> String {
+            fn eval<'a, 't>(
+                node: Node<'t>,
+                depth: usize,
+                text: &'a [u8],
+                argument_is: &HashMap<Span, &'a str>,
+                argument_type: &HashMap<Span, Node<'t>>,
+                argument_name: &HashMap<Span, &'a str>,
+                bound_at: &dyn Fn(&str, Span) -> Option<usize>,
+                declared_at: &HashMap<usize, (Node<'t>, bool)>,
+                field_of: &dyn Fn(usize, &str) -> Option<Option<usize>>,
+                field_types: &HashMap<(usize, &'a str), Node<'t>>,
+                this_written: &dyn Fn(usize) -> Option<&'a str>,
+                var_lookup: &dyn Fn(usize, &str) -> Option<(Option<String>, bool)>,
+                is_string: &dyn Fn(&str) -> bool,
+                types_named: &HashMap<&'a str, Vec<(Span, Option<usize>)>>,
+            ) -> String {
+                if depth > 16 {
+                    return String::new();
+                }
+                if let Some(of) = argument_is.get(&span(node)) {
+                    return of.to_string();
+                }
+                if let Some(&of) = argument_type.get(&span(node)) {
+                    let at = of.start_byte();
+                    return of.utf8_text(text).ok().and_then(|s| erased(s, &|n| var_lookup(at, n), 0, false)).unwrap_or_default();
+                }
+                if let Some(&name) = argument_name.get(&span(node)) {
+                    let written: Option<(Node, bool)> = match bound_at(name, span(node)) {
+                        Some(name_at) => declared_at.get(&name_at).copied(),
+                        None => match field_of(node.start_byte(), name) {
+                            Some(Some(holder)) => field_types.get(&(holder, name)).map(|&of| (of, false)),
+                            _ => None,
+                        },
+                    };
+                    return written
+                        .and_then(|(of, rest)| {
+                            let at = of.start_byte();
+                            Some(erased(of.utf8_text(text).ok()?, &|n| var_lookup(at, n), 0, false)? + if rest { "[]" } else { "" })
+                        })
+                        .unwrap_or_default();
+                }
+                match node.kind() {
+                    "parenthesized_expression" => node
+                        .named_child(0)
+                        .map(|inner| eval(inner, depth + 1, text, argument_is, argument_type, argument_name, bound_at, declared_at, field_of, field_types, this_written, var_lookup, is_string, types_named))
+                        .unwrap_or_default(),
+                    "decimal_integer_literal" | "hex_integer_literal" | "octal_integer_literal" | "binary_integer_literal" => {
+                        let s = node.utf8_text(text).unwrap_or("");
+                        if s.ends_with(['l', 'L']) { "long" } else { "int" }.to_string()
+                    }
+                    "decimal_floating_point_literal" | "hex_floating_point_literal" => {
+                        let s = node.utf8_text(text).unwrap_or("");
+                        if s.ends_with(['f', 'F']) { "float" } else { "double" }.to_string()
+                    }
+                    "true" | "false" | "instanceof_expression" => "boolean".to_string(),
+                    "character_literal" => "char".to_string(),
+                    "string_literal" => "java.lang.String".to_string(),
+                    "class_literal" => "java.lang.Class".to_string(),
+                    "null_literal" => "null".to_string(),
+                    "lambda_expression" | "method_reference" => "_func".to_string(),
+                    "this" => this_written(node.start_byte()).unwrap_or("").to_string(),
+                    "object_creation_expression" | "cast_expression" => node
+                        .child_by_field_name("type")
+                        .and_then(|of| {
+                            let at = of.start_byte();
+                            erased(of.utf8_text(text).ok()?, &|n| var_lookup(at, n), 0, false)
+                        })
+                        .unwrap_or_default(),
+                    "array_creation_expression" => {
+                        let Some(of) = node.child_by_field_name("type") else { return String::new() };
+                        let mut dims = 0usize;
+                        let mut w = node.walk();
+                        for child in node.named_children(&mut w) {
+                            match child.kind() {
+                                "dimensions_expr" => dims += 1,
+                                "dimensions" => dims += child.utf8_text(text).unwrap_or("").matches('[').count(),
+                                _ => {}
+                            }
+                        }
+                        if dims == 0 {
+                            return String::new();
+                        }
+                        let at = of.start_byte();
+                        of.utf8_text(text)
+                            .ok()
+                            .and_then(|s| erased(s, &|n| var_lookup(at, n), 0, false))
+                            .map(|base| format!("{base}{}", "[]".repeat(dims)))
+                            .unwrap_or_default()
+                    }
+                    "identifier" => {
+                        let Ok(name) = node.utf8_text(text) else { return String::new() };
+                        let written: Option<(Node, bool)> = match bound_at(name, span(node)) {
+                            Some(name_at) => declared_at.get(&name_at).copied(),
+                            None => match field_of(node.start_byte(), name) {
+                                Some(Some(holder)) => field_types.get(&(holder, name)).map(|&of| (of, false)),
+                                _ => None,
+                            },
+                        };
+                        written
+                            .and_then(|(of, rest)| {
+                                let at = of.start_byte();
+                                Some(erased(of.utf8_text(text).ok()?, &|n| var_lookup(at, n), 0, false)? + if rest { "[]" } else { "" })
+                            })
+                            .unwrap_or_default()
+                    }
+                    "field_access" => {
+                        let (Some(obj), Some(fld)) = (node.child_by_field_name("object"), node.child_by_field_name("field")) else { return String::new() };
+                        if fld.kind() == "this" && obj.kind() == "identifier" {
+                            let at = obj.start_byte();
+                            return obj.utf8_text(text).ok().and_then(|s| erased(s, &|n| var_lookup(at, n), 0, false)).unwrap_or_default();
+                        }
+                        if obj.kind() == "this" && fld.kind() == "identifier" {
+                            let Ok(name) = fld.utf8_text(text) else { return String::new() };
+                            return match field_of(fld.start_byte(), name) {
+                                Some(Some(holder)) => field_types
+                                    .get(&(holder, name))
+                                    .and_then(|&of| {
+                                        let at = of.start_byte();
+                                        erased(of.utf8_text(text).ok()?, &|n| var_lookup(at, n), 0, false)
+                                    })
+                                    .unwrap_or_default(),
+                                _ => String::new(),
+                            };
+                        }
+                        if fld.utf8_text(text).ok() == Some("length") {
+                            let obj_type = eval(obj, depth + 1, text, argument_is, argument_type, argument_name, bound_at, declared_at, field_of, field_types, this_written, var_lookup, is_string, types_named);
+                            if obj_type.ends_with("[]") {
+                                return "int".to_string();
+                            }
+                        }
+                        if obj.kind() == "identifier" && fld.kind() == "identifier" {
+                            if let (Ok(tname), Ok(fname)) = (obj.utf8_text(text), fld.utf8_text(text)) {
+                                if tname.starts_with(|c: char| c.is_ascii_uppercase()) && bound_at(tname, span(obj)).is_none() && field_of(obj.start_byte(), tname).is_none() {
+                                    if fname == "TYPE"
+                                        && matches!(tname, "Boolean" | "Byte" | "Character" | "Short" | "Integer" | "Long" | "Float" | "Double" | "Void")
+                                        && !types_named.contains_key(tname)
+                                    {
+                                        return "java.lang.Class".to_string();
+                                    }
+                                    return format!("&{tname}.{fname}");
+                                }
+                            }
+                        }
+                        String::new()
+                    }
+                    "array_access" => {
+                        let Some(arr) = node.child_by_field_name("array") else { return String::new() };
+                        let arr_type = eval(arr, depth + 1, text, argument_is, argument_type, argument_name, bound_at, declared_at, field_of, field_types, this_written, var_lookup, is_string, types_named);
+                        arr_type.strip_suffix("[]").unwrap_or("").to_string()
+                    }
+                    "update_expression" => node
+                        .named_child(0)
+                        .map(|inner| eval(inner, depth + 1, text, argument_is, argument_type, argument_name, bound_at, declared_at, field_of, field_types, this_written, var_lookup, is_string, types_named))
+                        .filter(|t| numeric_rank(t).is_some())
+                        .unwrap_or_default(),
+                    "unary_expression" => {
+                        let (Some(op), Some(operand)) = (node.child_by_field_name("operator"), node.child_by_field_name("operand")) else { return String::new() };
+                        match op.utf8_text(text).unwrap_or("") {
+                            "!" => "boolean".to_string(),
+                            "+" | "-" => {
+                                let t = eval(operand, depth + 1, text, argument_is, argument_type, argument_name, bound_at, declared_at, field_of, field_types, this_written, var_lookup, is_string, types_named);
+                                promote_unary(&t).unwrap_or("").to_string()
+                            }
+                            "~" => {
+                                let t = eval(operand, depth + 1, text, argument_is, argument_type, argument_name, bound_at, declared_at, field_of, field_types, this_written, var_lookup, is_string, types_named);
+                                match t.as_str() {
+                                    "byte" | "short" | "char" | "int" => "int".to_string(),
+                                    "long" => "long".to_string(),
+                                    _ => String::new(),
+                                }
+                            }
+                            _ => String::new(),
+                        }
+                    }
+                    "binary_expression" => {
+                        let (Some(op), Some(left), Some(right)) = (node.child_by_field_name("operator"), node.child_by_field_name("left"), node.child_by_field_name("right")) else {
+                            return String::new();
+                        };
+                        match op.utf8_text(text).unwrap_or("") {
+                            "<" | "<=" | ">" | ">=" | "==" | "!=" | "&&" | "||" => "boolean".to_string(),
+                            "+" => {
+                                let lt = eval(left, depth + 1, text, argument_is, argument_type, argument_name, bound_at, declared_at, field_of, field_types, this_written, var_lookup, is_string, types_named);
+                                let rt = eval(right, depth + 1, text, argument_is, argument_type, argument_name, bound_at, declared_at, field_of, field_types, this_written, var_lookup, is_string, types_named);
+                                if is_string(&lt) || is_string(&rt) {
+                                    "java.lang.String".to_string()
+                                } else {
+                                    promote_binary(&lt, &rt).unwrap_or("").to_string()
+                                }
+                            }
+                            "-" | "*" | "/" | "%" => {
+                                let lt = eval(left, depth + 1, text, argument_is, argument_type, argument_name, bound_at, declared_at, field_of, field_types, this_written, var_lookup, is_string, types_named);
+                                let rt = eval(right, depth + 1, text, argument_is, argument_type, argument_name, bound_at, declared_at, field_of, field_types, this_written, var_lookup, is_string, types_named);
+                                promote_binary(&lt, &rt).unwrap_or("").to_string()
+                            }
+                            "<<" | ">>" | ">>>" => {
+                                let lt = eval(left, depth + 1, text, argument_is, argument_type, argument_name, bound_at, declared_at, field_of, field_types, this_written, var_lookup, is_string, types_named);
+                                match lt.as_str() {
+                                    "byte" | "short" | "char" | "int" => "int".to_string(),
+                                    "long" => "long".to_string(),
+                                    _ => String::new(),
+                                }
+                            }
+                            "&" | "|" | "^" => {
+                                let lt = eval(left, depth + 1, text, argument_is, argument_type, argument_name, bound_at, declared_at, field_of, field_types, this_written, var_lookup, is_string, types_named);
+                                let rt = eval(right, depth + 1, text, argument_is, argument_type, argument_name, bound_at, declared_at, field_of, field_types, this_written, var_lookup, is_string, types_named);
+                                if lt == "boolean" && rt == "boolean" {
+                                    "boolean".to_string()
+                                } else if matches!(numeric_rank(&lt), Some(0 | 1)) && matches!(numeric_rank(&rt), Some(0 | 1)) {
+                                    if lt == "long" || rt == "long" { "long".to_string() } else { "int".to_string() }
+                                } else {
+                                    String::new()
+                                }
+                            }
+                            _ => String::new(),
+                        }
+                    }
+                    "ternary_expression" => {
+                        let (Some(a), Some(b)) = (node.child_by_field_name("consequence"), node.child_by_field_name("alternative")) else { return String::new() };
+                        let ta = eval(a, depth + 1, text, argument_is, argument_type, argument_name, bound_at, declared_at, field_of, field_types, this_written, var_lookup, is_string, types_named);
+                        if ta.is_empty() || ta == "null" || ta == "_func" {
+                            return String::new();
+                        }
+                        let tb = eval(b, depth + 1, text, argument_is, argument_type, argument_name, bound_at, declared_at, field_of, field_types, this_written, var_lookup, is_string, types_named);
+                        if ta == tb { ta } else { String::new() }
+                    }
+                    "method_invocation" => {
+                        // Object's universal 0-arg methods whose return type cannot be narrowed or changed in any Java subclass (JLS 4.3.2 / String is final, getClass is final, hashCode is int).
+                        if node.child_by_field_name("object").is_some() {
+                            if let (Some(nm), Some(al)) = (node.child_by_field_name("name"), node.child_by_field_name("arguments")) {
+                                let mut w = al.walk();
+                                let argc = al.named_children(&mut w).filter(|n| !n.is_extra()).count();
+                                if argc == 0 {
+                                    match nm.utf8_text(text).unwrap_or("") {
+                                        "toString" => return "java.lang.String".to_string(),
+                                        "hashCode" => return "int".to_string(),
+                                        "getClass" => return "java.lang.Class".to_string(),
+                                        _ => {}
+                                    }
+                                }
+                            }
+                        }
+                        String::new()
+                    }
+                    _ => String::new(),
+                }
+            }
+            let var_lookup = |at: usize, name: &str| variable(at)(name);
+            eval(node, 0, text, &argument_is, &argument_type, &argument_name, &bound_at, &declared_at, &field_of, &field_types, &this_written, &var_lookup, &is_string, types_named_ref)
+        }
     };
     let mut calls = Vec::new();
     // A method call's arguments that are method calls: (the call's name position, argument position, the argument call's name position). Their types are filled below.
@@ -2033,9 +2311,15 @@ fn structure<'a>(rules: &'a mut Rules, source: &'a str, receiver_type: &str, imp
             nodes.sort_by_key(|node| node.start_byte());
             nodes.dedup_by_key(|node| node.start_byte());
             if nodes.len() == count {
-                valued_args.extend(nodes.iter().enumerate().filter(|(_, node)| node.kind() == "method_invocation").filter_map(|(position, node)| Some((reference.at, position, node.child_by_field_name("name")?.start_byte()))));
+                valued_args.extend(nodes.iter().enumerate().filter_map(|(position, node)| {
+                    let mut cur = *node;
+                    while cur.kind() == "parenthesized_expression" {
+                        cur = cur.named_child(0)?;
+                    }
+                    (cur.kind() == "method_invocation").then(|| Some((reference.at, position, cur.child_by_field_name("name")?.start_byte()))).flatten()
+                }));
             }
-            let types: Vec<String> = if nodes.len() == count { nodes.into_iter().map(argument).collect() } else { vec![String::new(); count] };
+            let types: Vec<String> = if nodes.len() == count { nodes.into_iter().map(&mut argument).collect() } else { vec![String::new(); count] };
             wanted_types.extend(types.iter().cloned());
             types.iter().map(|one| if one.is_empty() { "?" } else { one.as_str() }).collect::<Vec<_>>().join(";")
         });
@@ -2104,7 +2388,14 @@ fn structure<'a>(rules: &'a mut Rules, source: &'a str, receiver_type: &str, imp
                 }
                 Some(Base::Super(at)) => via = instance(at).filter(|_| rest.is_empty()).and_then(|holder| base_of.get(&holder).copied()),
                 // What is created from a name bound again in an inner scope (a parameter, a variable) is an instance of something unknown.
-                Some(Base::New(name, at)) => via = Some(name).filter(|_| bound_at(name, (at, at + name.len())).is_none_or(|name_at| symbol_at.contains_key(&name_at))),
+                // For an anonymous class (`new T() { ... }.f()`), skip when the anonymous body itself declares the directly called method `f`.
+                Some(Base::New(name, at)) => {
+                    let overridden = rest.is_empty()
+                        && through.is_some_and(|expr| {
+                            body_of.iter().any(|(body, owner)| *owner == expr && methods_in.contains(&(*body, reference.name)))
+                        });
+                    via = Some(name).filter(|_| !overridden && bound_at(name, (at, at + name.len())).is_none_or(|name_at| symbol_at.contains_key(&name_at)));
+                }
                 Some(Base::Type(name)) => via = Some(name),
                 Some(Base::Name(name, at)) => match bound_at(name, (at, at + name.len())) {
                     // An element of a name written as an array (xs[i]) has the element type.
@@ -2264,19 +2555,33 @@ fn structure<'a>(rules: &'a mut Rules, source: &'a str, receiver_type: &str, imp
     for (call, value) in calls.iter_mut().zip(values) {
         call.value = value.and_then(|name| call_index.get(&name).copied());
     }
-    // An argument that is a call linked to a method of this file has the type that method returns (`Symbol::returns`), named as this file names it.
-    // Not when the written return type has type arguments: `returns` erases them, and an argument type keeps them (`erased`), so List<Foo> would read as a raw List.
+    // An argument that is a call linked to a method of this file has the exact return type written on that method (primitives, arrays, and parameterized types included),
+    // unless that return type mentions a type variable (whose instantiation depends on the call or receiver).
+    // An unlinked call argument (`target.is_none()`) records `@<ordinal>` (its 0-based index in `calls`) so `overload.rs` can read its cross-file return type without ROWID dependence.
     for (at, position, inner) in valued_args {
-        let (Some(&call), Some(target)) = (call_index.get(&at), call_index.get(&inner).and_then(|&inner| calls[inner].target)) else { continue };
-        let Some(of) = symbols[target].returns.as_deref() else { continue };
-        let whole = definitions[target].whole;
-        if tree.root_node().descendant_for_byte_range(whole.0, whole.1).and_then(|node| node.child_by_field_name("type")).is_none_or(|node| node.kind() == "generic_type") {
+        let (Some(&call), Some(&inner_idx)) = (call_index.get(&at), call_index.get(&inner)) else { continue };
+        let Some(args) = &calls[call].args else { continue };
+        let mut types: Vec<String> = args.split(';').map(str::to_string).collect();
+        if types.get(position).map(String::as_str) != Some("?") {
             continue;
         }
-        let Some(args) = &calls[call].args else { continue };
-        let mut types: Vec<&str> = args.split(';').collect();
-        if types.get(position) == Some(&"?") {
+        if let Some(target) = calls[inner_idx].target {
+            let whole = definitions[target].whole;
+            let Some(ret_node) = tree.root_node().descendant_for_byte_range(whole.0, whole.1).and_then(|node| node.child_by_field_name("type")) else { continue };
+            if ret_node.kind() == "void_type" {
+                continue;
+            }
+            let check_var = variable(ret_node.start_byte());
+            let has_type_var = |s: &str| {
+                s.split(|c: char| !(c.is_alphanumeric() || c == '_' || c == '$')).any(|tok| !tok.is_empty() && check_var(tok).is_some())
+            };
+            let Some(ret_text) = ret_node.utf8_text(text).ok().filter(|s| !has_type_var(s)) else { continue };
+            let Some(of) = erased(ret_text, &|_| None, 0, false) else { continue };
+            wanted_types.push(of.clone());
             types[position] = of;
+            calls[call].args = Some(types.join(";"));
+        } else {
+            types[position] = format!("@{inner_idx}");
             calls[call].args = Some(types.join(";"));
         }
     }
@@ -2357,7 +2662,7 @@ fn structure<'a>(rules: &'a mut Rules, source: &'a str, receiver_type: &str, imp
     typed.dedup();
     // Type names written in parameter and argument types are resolved through the same package like other type names (`unbound`).
     for written in &wanted_types {
-        let base = written.trim_start_matches('-').split(['<', '[', '.']).next().unwrap_or("");
+        let base = written.trim_start_matches(['-', '^', '&']).split(['<', '[', '.']).next().unwrap_or("");
         if base.starts_with(|c: char| c.is_ascii_uppercase()) && !types_named.get(base).is_some_and(|found| found.iter().any(|(_, d)| d.is_some())) {
             unbound.insert(base.to_string());
         }
@@ -5379,7 +5684,7 @@ record R(int v) implements Api { void z() { go(); } }
                 (10, "go", base, None, None),
                 (11, "go", base, None, None),
                 (12, "go", api, None, None),
-                (13, "go", None, None, None),
+                (13, "go", child, None, None),
                 (14, "own", child, None, None),
                 (15, "own", child, None, None),
                 (16, "equals", child, None, None),
@@ -5796,6 +6101,7 @@ class C<T> {
         f.next().b();
         new Foo<>().c();
         new Foo() { }.d();
+        new Foo() { void d() {} }.d();
         var x = make();
         x.e();
         (make()).g();
@@ -5825,7 +6131,8 @@ class C<T> {
                 ("v", None),
                 ("n", None),
                 ("ret", Some("Ret")),
-                ("m", None)
+                ("m", None),
+                ("d", None)
             ]
         );
         let name = |at: usize| facts.calls[at].name.as_str();
@@ -5836,8 +6143,9 @@ class C<T> {
                 ("a", None, None, Some("make")),
                 ("next", Some("Foo"), None, None),
                 ("b", None, None, Some("next")),
-                // new T() is a T; an anonymous class is not.
+                // new T() is a T; an anonymous class is a T too unless its body declares the called method.
                 ("c", Some("Foo"), None, None),
+                ("d", Some("Foo"), None, None),
                 ("d", None, None, None),
                 ("e", None, None, Some("make")),
                 ("g", None, None, Some("make")),
@@ -5874,10 +6182,10 @@ class C<T> {
     }
 
     /// Argument types (`Call::args`) and parameter types (`Symbol::accepts`) read for choosing overloads by argument type (`overload.rs`).
-    /// Read: literals, declared names (parameters, locals, fields, `var x = new T()`), new T() and casts. Not read (`?`): a method call's value, a lambda, this, an array element, a field through a value.
+    /// Read: literals, declared names (parameters, locals, fields, `var x = new T()`), new T(), casts, lambdas (`_func`), `this`, array indexing, `this.field`, and primitive/boolean/string expressions.
     #[test]
     fn java_reads_argument_and_parameter_types() {
-        let source = "package p;\n\nclass A<T> {\n    String name;\n    private void f(int x) {}\n    protected void f(T x, java.util.List<? extends T> xs) {}\n    <U> void g(U u, java.util.List<U> us, Class<?> c, String... rest) {}\n    public void h(java.util.List<String> xs, Map<String, ?> m) {}\n    void run(long n, String[] words, T t) {\n        var made = new StringBuilder();\n        int local = 1;\n        f(1, 2L, 3.0f, 4.0, 'c', true, \"s\", A.class, null, -1, 0x1F);\n        f(name, n, words, t, local, made, new A<String>(), (Object) name);\n        f(made.toString(), x -> x, this, words[0], this.name);\n    }\n}\n";
+        let source = "package p;\n\nclass A<T> {\n    String name;\n    private void f(int x) {}\n    protected void f(T x, java.util.List<? extends T> xs) {}\n    <U> void g(U u, java.util.List<U> us, Class<?> c, String... rest) {}\n    public void h(java.util.List<String> xs, Map<String, ?> m) {}\n    void run(long n, String[] words, T t) {\n        var made = new StringBuilder();\n        int local = 1;\n        f(1, 2L, 3.0f, 4.0, 'c', true, \"s\", A.class, null, -1, 0x1F);\n        f(name, n, words, t, local, made, new A<String>(), (Object) name);\n        f(made.toString(), x -> x, this, words[0], this.name);\n        f(1 < 2, !true, \"a\" + local, new int[]{1}, words.length, local + 1, local - n);\n    }\n}\n";
         let facts = read("src/p/A.java", source);
         let accepts: Vec<_> = facts.symbols.iter().filter_map(|s| Some((s.name.as_str(), s.accepts.as_deref()?))).collect();
         assert_eq!(
@@ -5898,17 +6206,20 @@ class C<T> {
             [
                 "int;long;float;double;char;boolean;java.lang.String;java.lang.Class;null;int;int",
                 "String;long;String[];java.lang.Object;int;StringBuilder;A<String>;Object",
-                "?;?;?;?;?",
+                "java.lang.String;_func;A;String;String",
+                "boolean;boolean;java.lang.String;int[];int;int;long",
             ]
         );
     }
 
-    /// A method-call argument whose call links to a method of the same file has the type that method returns. A generic return type, a type variable, an unlinked call and an overload stay unread.
+    /// A method-call argument whose call links to a method of the same file has the exact return type that method writes (including parameterized types).
+    /// A type variable stays unread (`?`), and an unlinked cross-file call records `@<ordinal>` so overload resolution can read its return type.
     #[test]
     fn java_arguments_returned_by_same_file_methods_take_their_return_type() {
-        let source = "package p;\n\nclass A<T> {\n    Foo make() { return null; }\n    java.util.List<Foo> list() { return null; }\n    T held() { return null; }\n    Bar two() { return null; }\n    Bar two(int a) { return null; }\n    void run(Other o) {\n        f(make(), list(), held(), o.other(), two(1), this.make());\n    }\n}\n";
+        let source = "package p;\n\nclass A<T> {\n    Foo make() { return null; }\n    java.util.List<Foo> list() { return null; }\n    T held() { return null; }\n    Bar two() { return null; }\n    Bar two(int a) { return null; }\n    int count() { return 0; }\n    void run(Other o) {\n        f(make(), list(), held(), o.other(), two(1), this.make(), count());\n    }\n}\n";
         let facts = read("src/p/A.java", source);
+        let other_idx = facts.calls.iter().position(|c| c.name == "other").unwrap();
         let args: Vec<_> = facts.calls.iter().filter(|c| c.name == "f").map(|c| c.args.as_deref().unwrap_or("")).collect();
-        assert_eq!(args, ["Foo;?;?;?;Bar;Foo"]);
+        assert_eq!(args, [format!("Foo;java.util.List<Foo>;?;@{other_idx};Bar;Foo;int")]);
     }
 }
