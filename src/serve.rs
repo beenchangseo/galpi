@@ -37,6 +37,33 @@ const QUIET: Duration = Duration::from_millis(30);
 const LONGEST_WAIT: Duration = Duration::from_millis(500);
 /// After applying edits, notifications must stay quiet this long before deferred call settling starts. Edits that arrive while a settling batch runs are applied after that batch ends.
 const REST: Duration = Duration::from_millis(100);
+/// Base and maximum wait before retrying a failed deferred settle batch, and the retry limit before yielding until the next edit or rescan.
+const SETTLE_RETRY_BASE: Duration = Duration::from_millis(200);
+const SETTLE_RETRY_MAX: Duration = Duration::from_secs(10);
+const SETTLE_MAX_FAILURES: u32 = 8;
+
+fn settle_backoff(failures: u32) -> Duration {
+    let shift = failures.saturating_sub(1).min(10);
+    SETTLE_RETRY_BASE.saturating_mul(1u32 << shift).min(SETTLE_RETRY_MAX)
+}
+
+/// Applies one deferred settle attempt and updates `(settled, rested, failures)`.
+fn apply_settle_result(result: Result<bool, impl std::fmt::Display>, settled: &mut bool, rested: &mut bool, failures: &mut u32) {
+    *rested = true;
+    match result {
+        Ok(done) => {
+            *failures = 0;
+            *settled = done;
+        }
+        Err(error) => {
+            *failures += 1;
+            eprintln!("{}: settle failed (attempt {}): {error}", env!("CARGO_PKG_NAME"), *failures);
+            if *failures >= SETTLE_MAX_FAILURES {
+                *settled = true;
+            }
+        }
+    }
+}
 
 const TOOL: &str = "find_symbol";
 
@@ -389,23 +416,21 @@ fn keep_fresh(mut index: Index, pending: Arc<Mutex<Pending>>) {
         let mut began: Option<Instant> = None;
         // While there are no notifications, run deferred call settling one batch at a time. Notifications between batches come first.
         // Wait briefly before starting, so a quick run of edits does not wait for a settling batch to finish.
-        let (mut settled, mut rested) = (false, false);
+        // Transient settle errors back off exponentially while still waking immediately on incoming file events.
+        let (mut settled, mut rested, mut failures) = (false, false, 0u32);
         loop {
             let event = match began {
                 None if !settled => {
-                    let waited = match rested {
-                        true => events.try_recv().map_err(|error| error == mpsc::TryRecvError::Disconnected),
-                        false => events.recv_timeout(REST).map_err(|error| error == mpsc::RecvTimeoutError::Disconnected),
+                    let waited = match (failures > 0, rested) {
+                        (true, _) => events.recv_timeout(settle_backoff(failures)).map_err(|error| error == mpsc::RecvTimeoutError::Disconnected),
+                        (false, true) => events.try_recv().map_err(|error| error == mpsc::TryRecvError::Disconnected),
+                        (false, false) => events.recv_timeout(REST).map_err(|error| error == mpsc::RecvTimeoutError::Disconnected),
                     };
                     match waited {
                         Ok(event) => Some(event),
                         Err(true) => None,
                         Err(false) => {
-                            rested = true;
-                            settled = index.settle(SETTLE, SHARE).unwrap_or_else(|error| {
-                                eprintln!("{}: settle failed: {error}", env!("CARGO_PKG_NAME"));
-                                true
-                            });
+                            apply_settle_result(index.settle(SETTLE, SHARE), &mut settled, &mut rested, &mut failures);
                             continue;
                         }
                     }
@@ -598,5 +623,30 @@ mod tests {
         assert!(kept(&mut filter, "target/tmp/f.js"), "un-ignored path must be kept after .gitignore reload");
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn settle_failures_retry_with_bounded_backoff_and_recover() {
+        assert_eq!(settle_backoff(1), Duration::from_millis(200));
+        assert_eq!(settle_backoff(2), Duration::from_millis(400));
+        assert_eq!(settle_backoff(3), Duration::from_millis(800));
+        assert_eq!(settle_backoff(8), SETTLE_RETRY_MAX);
+
+        // Transient errors keep `settled = false` so the loop retries; a subsequent Ok resets `failures` and finishes.
+        let (mut settled, mut rested, mut failures) = (false, false, 0);
+        apply_settle_result(Err::<bool, _>("database is locked"), &mut settled, &mut rested, &mut failures);
+        assert!(!settled && rested && failures == 1);
+        apply_settle_result(Ok::<bool, &str>(false), &mut settled, &mut rested, &mut failures);
+        assert!(!settled && failures == 0);
+        apply_settle_result(Ok::<bool, &str>(true), &mut settled, &mut rested, &mut failures);
+        assert!(settled && failures == 0);
+
+        // Persistent errors stop retrying once SETTLE_MAX_FAILURES is reached instead of spinning forever.
+        let (mut settled, mut rested, mut failures) = (false, false, 0);
+        for attempt in 1..=SETTLE_MAX_FAILURES {
+            apply_settle_result(Err::<bool, _>("disk I/O error"), &mut settled, &mut rested, &mut failures);
+            assert_eq!(failures, attempt);
+            assert_eq!(settled, attempt == SETTLE_MAX_FAILURES);
+        }
     }
 }
