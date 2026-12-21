@@ -2,6 +2,7 @@
   "name": "galpi",
   "version": "0.1.1",
   "description": "Ask for a name, get that symbol's source and every call site, from a local code graph. Needs the galpi binary on your PATH.",
+  "icon": "./icon.png",
   "author": { "name": "beenchangseo" },
   "homepage": "https://github.com/beenchangseo/galpi",
   "repository": "https://github.com/beenchangseo/galpi",

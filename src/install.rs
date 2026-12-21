@@ -105,21 +105,34 @@ impl Format {
         }
     }
 
-    /// The command and arguments of our entry as written in the config.
-    fn registered(&self, text: &str) -> Option<(String, Vec<String>)> {
+    /// Reads our entry from config text, returning `Err` when the file itself cannot be parsed as JSON/TOML.
+    fn lookup(&self, text: &str) -> Result<Option<(String, Vec<String>)>, String> {
         let strings = |args: Vec<Option<&str>>| args.into_iter().map(|arg| arg.map(str::to_string)).collect::<Option<Vec<String>>>();
         match self {
             Format::Json { servers, .. } => {
-                let root: Value = serde_json::from_str(text).ok()?;
-                let entry = servers.iter().chain([&NAME]).try_fold(&root, |value, key| value.get(key))?;
-                Some((entry["command"].as_str()?.to_string(), strings(entry["args"].as_array()?.iter().map(Value::as_str).collect())?))
+                let root: Value = serde_json::from_str(text).map_err(|error| error.to_string())?;
+                let Some(entry) = servers.iter().chain([&NAME]).try_fold(&root, |value, key| value.get(key)) else { return Ok(None) };
+                let Some(command) = entry["command"].as_str() else { return Ok(None) };
+                let Some(args) = entry["args"].as_array().and_then(|arr| strings(arr.iter().map(Value::as_str).collect())) else { return Ok(None) };
+                Ok(Some((command.to_string(), args)))
             }
             Format::Toml { servers } => {
-                let doc: DocumentMut = text.parse().ok()?;
-                let entry = servers.iter().chain([&NAME]).try_fold(doc.as_table() as &dyn TableLike, |table, key| table.get(key)?.as_table_like())?;
-                Some((entry.get("command")?.as_str()?.to_string(), strings(entry.get("args")?.as_array()?.iter().map(|arg| arg.as_str()).collect())?))
+                let doc: DocumentMut = text.parse().map_err(|error: toml_edit::TomlError| error.to_string())?;
+                let Some(entry) = servers.iter().chain([&NAME]).try_fold(doc.as_table() as &dyn TableLike, |table, key| table.get(key)?.as_table_like()) else {
+                    return Ok(None);
+                };
+                let Some(command) = entry.get("command").and_then(|v| v.as_str()) else { return Ok(None) };
+                let Some(args) = entry.get("args").and_then(|v| v.as_array()).and_then(|arr| strings(arr.iter().map(|arg| arg.as_str()).collect())) else {
+                    return Ok(None);
+                };
+                Ok(Some((command.to_string(), args)))
             }
         }
+    }
+
+    /// The command and arguments of our entry as written in the config.
+    fn registered(&self, text: &str) -> Option<(String, Vec<String>)> {
+        self.lookup(text).ok().flatten()
     }
 }
 
@@ -517,6 +530,79 @@ enum Outcome {
     Same,
     Absent,
     Failed(String),
+}
+
+/// Read-only registration status of one supported agent.
+#[derive(Debug, Clone)]
+pub struct AgentStatus {
+    pub name: &'static str,
+    pub config: PathBuf,
+    /// One of `"registered"`, `"missing_binary"`, `"not_registered"`, `"not_found"`, or `"unreadable"`.
+    pub status: &'static str,
+    pub command: Option<String>,
+    pub args: Option<Vec<String>>,
+    pub matches_current: Option<bool>,
+    pub error: Option<String>,
+}
+
+/// Resolves a registered command to an existing file on disk (either directly or via `PATH`).
+fn resolve_command(command: &str, path_env: Option<&OsString>) -> Option<PathBuf> {
+    let path = Path::new(command);
+    if path.components().count() > 1 || path.is_absolute() {
+        return path.is_file().then(|| path.to_path_buf());
+    }
+    std::env::split_paths(path_env?).map(|dir| dir.join(command)).find(|candidate| candidate.is_file())
+}
+
+/// Read-only inspection of all supported agents. Never creates or modifies any config file.
+pub fn inspect() -> Result<Vec<AgentStatus>, Error> {
+    let home = PathBuf::from(std::env::var_os("HOME").filter(|home| !home.is_empty()).ok_or("HOME is not set")?);
+    let path_env = std::env::var_os("PATH");
+    let current = std::env::current_exe().ok().and_then(|p| fs::canonicalize(p).ok());
+    Ok(AGENTS
+        .iter()
+        .map(|agent| {
+            let (config, marker) = agent.place(&home, &|name| std::env::var_os(name));
+            let mut out = AgentStatus {
+                name: agent.name,
+                config: config.clone(),
+                status: "not_found",
+                command: None,
+                args: None,
+                matches_current: None,
+                error: None,
+            };
+            if !config.exists() {
+                if marker.is_dir() {
+                    out.status = "not_registered";
+                }
+                return out;
+            }
+            let text = match fs::read_to_string(&config) {
+                Ok(text) => text,
+                Err(error) => {
+                    out.status = "unreadable";
+                    out.error = Some(error.to_string());
+                    return out;
+                }
+            };
+            match agent.format.lookup(&text) {
+                Ok(None) => out.status = "not_registered",
+                Ok(Some((command, args))) => {
+                    let resolved = resolve_command(&command, path_env.as_ref());
+                    out.status = if resolved.is_some() { "registered" } else { "missing_binary" };
+                    out.matches_current = resolved.and_then(|p| fs::canonicalize(p).ok()).zip(current.as_ref()).map(|(a, b)| a == *b);
+                    out.command = Some(command);
+                    out.args = Some(args);
+                }
+                Err(error) => {
+                    out.status = "unreadable";
+                    out.error = Some(error);
+                }
+            }
+            out
+        })
+        .collect())
 }
 
 /// `galpi install` and `galpi uninstall`. `project` is the git worktree containing the current folder. `only` is a comma-separated list of agent names.
