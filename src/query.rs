@@ -400,19 +400,24 @@ fn through_type(db: &Connection, scope: Scope) -> rusqlite::Result<Vec<Typed>> {
     // A chunk of files none of which is Java judges as an index without Java. Its calls cannot reach a Java file, so the Java-only parts of the walk below find nothing for them
     // (no gated static method in a file with a package row, `free` is set on Java calls only, and the trail's extra steps are read for Java callers only),
     // and `outward`, `holder_typed` and `imported_typed` keep Java callers only. vscode's two Java fixture files made every chunk judge as Java.
-    let (java_files, many) = match scope {
-        Scope::Chunk => (
-            db.prepare_cached("SELECT f.path FROM temp.chunk q CROSS JOIN file f ON f.id = q.file")?
+    // Similarly, only Go attaches methods to a type from sibling files (`SIBLING`) or declares package type aliases (`RENAMED`/`BRIDGE`).
+    // A chunk with no Go files cannot reach Go types, so those branches and CTE materializations are skipped on pure Java and non-Go chunks.
+    let (java_files, go_files, many) = match scope {
+        Scope::Chunk => {
+            let paths: Vec<String> = db
+                .prepare_cached("SELECT f.path FROM temp.chunk q CROSS JOIN file f ON f.id = q.file")?
                 .query_map([], |row| row.get::<_, String>(0))?
-                .collect::<Result<Vec<_>, _>>()?
-                .iter()
-                .any(|path| lang::of(path).is_some_and(|lang| matches!(lang.resolver, lang::Resolver::Java))),
-            db.prepare_cached(&format!("SELECT count(*) > {GATHER} FROM {CHUNK}"))?.query_row([], |row| row.get(0))?,
-        ),
-        Scope::Everything => (true, true),
-        Scope::Named(_) => (true, false),
+                .collect::<Result<_, _>>()?;
+            let java_files = paths.iter().any(|path| lang::of(path).is_some_and(|lang| matches!(lang.resolver, lang::Resolver::Java)));
+            let go_files = paths.iter().any(|path| lang::of(path).is_some_and(|lang| matches!(lang.resolver, lang::Resolver::Go)));
+            let many = db.prepare_cached(&format!("SELECT count(*) > {GATHER} FROM {CHUNK}"))?.query_row([], |row| row.get(0))?;
+            (java_files, go_files, many)
+        }
+        Scope::Everything => (true, true, true),
+        Scope::Named(_) => (true, true, false),
     };
     let java = java && java_files;
+    let cross_file = packaged && go_files;
     // With Java: a static method that a value came from (`X.f().g()`) passes the overload gate, as in THROUGH_HOLDER_ONLY.
     // Each step from a method's returned value is written into the trail (start, the call that made the value), so `through_type` can check that the method Java chooses there returns the type the walk went on from.
     // The method itself is not written: same-named overloads returning one type then stay one walk row (with it, commons-lang's fluent chains multiplied rows per overload).
@@ -428,18 +433,19 @@ fn through_type(db: &Connection, scope: Scope) -> rusqlite::Result<Vec<Typed>> {
     };
     let took = TOOK.replace("{name}", "w.member");
     let took = if java { took.replacen("THEN w.trail ELSE", "THEN w.trail || COALESCE(w.ofile, w.file) || '|' || COALESCE(w.oname, w.name) || '|' || w.call || ';' ELSE", 1) } else { took };
-    let sibling = SIBLING.replace("{packaged}", if packaged { "" } else { "0 AND " });
-    // SIBLINGS avoids scanning Java's dense same-package empty-spec imports on every walk row.
-    // On Go chunks (no Java files), direct indexed SIBLING lookups via import_by_package are faster than re-materializing SIBLINGS per chunk.
-    let (kept, siblings) = if java && many { (SIBLING_KEPT.to_string(), format!("{SIBLINGS}, ")) } else { (sibling.clone(), String::new()) };
-    let renamed = RENAMED.replace("{packaged}", if packaged { "" } else { "0 AND " });
+    let sibling = SIBLING.replace("{packaged}", if cross_file { "" } else { "0 AND " });
+    // SIBLINGS avoids scanning Java's dense same-package empty-spec imports on every walk row in mixed Go+Java chunks.
+    // On pure Go chunks (no Java files), direct indexed SIBLING lookups via import_by_package are faster; on chunks with no Go files, cross_file is false and the branch is skipped.
+    let (kept, siblings) = if cross_file && java && many { (SIBLING_KEPT.to_string(), format!("{SIBLINGS}, ")) } else { (sibling.clone(), String::new()) };
+    let bridge = if cross_file { BRIDGE.replace("{kept}", "MATERIALIZED") } else { "bridge(file, local, def_file, def_name) AS (SELECT 0, '', 0, '' WHERE 0)".to_string() };
+    let renamed = RENAMED.replace("{packaged}", if cross_file { "" } else { "0 AND " });
     let aliased = format!("{renamed}\n          CROSS JOIN symbol s ON {HELD}");
-    // Before climbing to ancestors, also check whether the member is outside the file that defines the type. In an index without package rows this condition is not written at all, so steps pay nothing for it.
-    let elsewhere = if packaged { format!(" OR EXISTS (SELECT 1 FROM (SELECT 1) {kept}) OR EXISTS (SELECT 1 FROM (SELECT 1) {renamed} WHERE {RENAMED_AGAIN} OR EXISTS (SELECT 1 FROM symbol s WHERE {HELD}))") } else { String::new() };
+    // Before climbing to ancestors, also check whether the member is outside the file that defines the type. In chunks without Go files this condition is not written at all, so steps pay nothing for it.
+    let elsewhere = if cross_file { format!(" OR EXISTS (SELECT 1 FROM (SELECT 1) {kept}) OR EXISTS (SELECT 1 FROM (SELECT 1) {renamed} WHERE {RENAMED_AGAIN} OR EXISTS (SELECT 1 FROM symbol s WHERE {HELD}))") } else { String::new() };
     let (wide, held) = (WIDE.replace("{nested}", &NESTED.to_string()), TOOK.replace("{name}", "t.name"));
     // APART is evaluated once per step row for that row's type (apart). Evaluating it per branch costs as many times as there are branches for every step row.
     let apart_of = |file: &str, name: &str| APART.replace("w.file", file).replace("w.name", name);
-    let sql = THROUGH_TYPE.replace("{bridge}", &format!("{siblings}{}", BRIDGE.replace("{kept}", "MATERIALIZED"))).replace("{held}", &held).replace("{elsewhere}", &elsewhere).replace("{need}", need).replace("{calls}", calls).replace("{first}", FIRST).replace("{onward}", onward).replace("{asked}", asked).replace("{sibling}", &kept).replace("{aliased}", &aliased).replace("{packaged}", if packaged { "" } else { "0 AND " }).replace("{passing}", if passing { "" } else { "0 AND " }).replace("{agreed}", AGREED).replace("{wide}", &wide).replace("{took}", &took).replace("{gated}", &gated).replace("{imported}", &imported)
+    let sql = THROUGH_TYPE.replace("{bridge}", &format!("{siblings}{bridge}")).replace("{held}", &held).replace("{elsewhere}", &elsewhere).replace("{need}", need).replace("{calls}", calls).replace("{first}", FIRST).replace("{onward}", onward).replace("{asked}", asked).replace("{sibling}", &kept).replace("{aliased}", &aliased).replace("{packaged}", if cross_file { "" } else { "0 AND " }).replace("{passing}", if passing { "" } else { "0 AND " }).replace("{agreed}", AGREED).replace("{wide}", &wide).replace("{took}", &took).replace("{gated}", &gated).replace("{imported}", &imported)
         .replace("{apart_of_via}", &apart_of("COALESCE(e.file, c.file)", "COALESCE(e.local, c.via)"))
         .replace("{apart_of_file}", &apart_of("c.file", "''"))
         .replace("{apart_of_returns}", &apart_of("COALESCE(e.file, s.file)", "COALESCE(e.local, s.returns)"))
