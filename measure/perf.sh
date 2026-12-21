@@ -8,7 +8,7 @@
 #   SYMBOLS="name@file name@file" asks those instead of the preset symbols (when measuring one repository). QUERY_ONLY=1 stops after queries and skips edit reflection.
 #   POLL_MS=2 polls a running server for edit reflection at that interval (default 20). If a tool's queries are short, the value depends on which 20ms slot they land in.
 #   Without repository names, six are measured from smallest up. On vscode one tool can use tens of GB of memory and disk.
-# Needs: node 24 (node:sqlite), macOS (/usr/bin/time -l), downloaded repositories (.corpus/ or CORPUS=<folder>). Fetch the tools beforehand; nothing is installed or built.
+# Needs: node 24 (node:sqlite), macOS (/usr/bin/time -l) or Linux (/usr/bin/time -v), downloaded repositories (.corpus/ or CORPUS=<folder>). Fetch the tools beforehand; nothing is installed or built.
 # Nothing is written to the downloaded repositories. Inside the output folder each tool gets a copy (work/) and an empty home folder (h/), and usage telemetry is turned off.
 # Results are <output folder>/perf.md and perf.json. Tool output goes to logs/. Copies and indexes are deleted once a tool is fully measured.
 # Times measured on a machine running other work are not used as results. The load (uptime) at start and end is written into the results.

@@ -8,7 +8,7 @@
 //   query: with the server running, asks "who calls this symbol" ASKS times for each of three symbols, through the path an agent uses (MCP)
 //   edit reflection: from appending a function to one file until that name appears in the graph. Asking a running server and running the update command are measured separately
 // Nothing is written to the downloaded repositories. Each tool indexes its own copy, and each tool's home folder lives separately inside the output folder.
-// ponytail: macOS only (/usr/bin/time -l, cp -c). To measure on Linux, change the time arguments in run() and the RSS unit.
+// Supports macOS (/usr/bin/time -l, cp -Rc) and Linux (/usr/bin/time -v when present, cp -R).
 import assert from 'node:assert/strict';
 import { execFile, execFileSync, spawn } from 'node:child_process';
 import crypto from 'node:crypto';
@@ -149,12 +149,30 @@ const watchRss = (roots) => {
     return () => (clearInterval(timer), peak);
 };
 
-// Runs one command under /usr/bin/time -l. Over the limit, the whole process group is killed and reported as capped.
+// Parses peak RSS (KB) and CPU time (seconds) from `/usr/bin/time -l` (macOS) or `/usr/bin/time -v` (Linux).
+const parseTimeOutput = (text, platform = process.platform) => {
+    if (platform === 'darwin') {
+        const rss = /(\d+)\s+maximum resident set size/.exec(text);
+        const cpu = /([\d.]+) real\s+([\d.]+) user\s+([\d.]+) sys/.exec(text);
+        return { rss_time_kb: rss ? +rss[1] / 1024 : 0, cpu_s: cpu ? +cpu[2] + +cpu[3] : null };
+    }
+    const rss = /Maximum resident set size \(kbytes\):\s*(\d+)/i.exec(text);
+    const user = /User time \(seconds\):\s*([\d.]+)/i.exec(text);
+    const sys = /System time \(seconds\):\s*([\d.]+)/i.exec(text);
+    return { rss_time_kb: rss ? +rss[1] : 0, cpu_s: user && sys ? +user[1] + +sys[1] : null };
+};
+
+const HAS_USR_TIME = fs.existsSync('/usr/bin/time');
+
+// Runs one command under /usr/bin/time (-l on macOS, -v on Linux when installed). Over the limit, the whole process group is killed and reported as capped.
 // Wall clock is from when this process started the command until it learned the command ended. Times the tool reports itself are read separately.
 const run = (cmd, args, { env, cwd, capMs, roots }) => new Promise((resolve) => {
     const started = performance.now();
     const began = Date.now();
-    const child = spawn('/usr/bin/time', ['-l', cmd, ...args], { env, cwd, detached: true, stdio: ['ignore', 'pipe', 'pipe'] });
+    const useTime = HAS_USR_TIME && (process.platform === 'darwin' || process.platform === 'linux');
+    const spawnCmd = useTime ? '/usr/bin/time' : cmd;
+    const spawnArgs = useTime ? [process.platform === 'darwin' ? '-l' : '-v', cmd, ...args] : args;
+    const child = spawn(spawnCmd, spawnArgs, { env, cwd, detached: true, stdio: ['ignore', 'pipe', 'pipe'] });
     groups.add(child.pid);
     let text = '';
     let capped = false;
@@ -172,10 +190,9 @@ const run = (cmd, args, { env, cwd, capMs, roots }) => new Promise((resolve) => 
         clearTimeout(timer);
         // Collect the remaining output. Do not wait long even if a leftover process holds the pipe
         await Promise.race([new Promise((closed) => child.on('close', closed)), sleep(500)]);
-        const rss = /(\d+)\s+maximum resident set size/.exec(text);
         // CPU seconds divided by wall clock shows how many cores were used. Meaningless for Gortex, where the daemon does the work and this is the command's value
-        const cpu = /([\d.]+) real\s+([\d.]+) user\s+([\d.]+) sys/.exec(text);
-        resolve({ exit, signal, capped, wall_ms, began, text, cpu_s: cpu ? +cpu[2] + +cpu[3] : null, rss_time_kb: rss ? +rss[1] / 1024 : 0, rss_tree_kb: stopRss?.() ?? 0 });
+        const { rss_time_kb, cpu_s } = useTime ? parseTimeOutput(text) : { rss_time_kb: 0, cpu_s: null };
+        resolve({ exit, signal, capped, wall_ms, began, text, cpu_s, rss_time_kb, rss_tree_kb: stopRss?.() ?? 0 });
     });
 });
 
@@ -830,6 +847,8 @@ const selfCheck = async () => {
     assert.equal(asked.ok, true);
     assert.equal(asked.returned, 2);
     assert.equal(asked.total, 2);
+    assert.deepEqual(parseTimeOutput('  2.50 real  3.10 user  0.40 sys\n  52428800  maximum resident set size\n', 'darwin'), { rss_time_kb: 51200, cpu_s: 3.5 });
+    assert.deepEqual(parseTimeOutput('\tUser time (seconds): 3.10\n\tSystem time (seconds): 0.40\n\tMaximum resident set size (kbytes): 51200\n', 'linux'), { rss_time_kb: 51200, cpu_s: 3.5 });
     console.log('self-check ok');
 };
 
