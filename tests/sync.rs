@@ -5948,3 +5948,46 @@ fn narrowed_widening_rejudges_only_affected_callers_across_ts_python_and_go() {
         assert_eq!(index.dump().unwrap(), bench.rebuilt());
     }
 }
+
+#[test]
+fn ts_destructured_exports_nested_destructuring_and_export_forms_link_and_refresh() {
+    let mut bench = Bench::new("ts-export-forms");
+    bench.write("policy.ts", "const engine = { can: () => true };\nexport const { can } = engine;\n");
+    bench.write("style.ts", "declare function styled<T>(s: TemplateStringsArray): () => void;\nexport default styled<{ ok?: boolean }>`color: red;`;\n");
+    bench.write("base.ts", "export function flaky() {}\n");
+    bench.write("reexport.ts", "import * as base from './base';\nexport import flaky = base.flaky;\n");
+    bench.write("cjs.ts", "namespace tss {\n  export class Symbols {}\n}\nexport = tss;\n");
+    bench.write("ops.ts", "export interface Ops { insert(): void }\nexport interface Internals { o: Ops }\n");
+    let user = bench.write(
+        "use.ts",
+        "import { can } from './policy';\nimport GlobalStyle from './style';\nimport { flaky } from './reexport';\nimport { Symbols } from './cjs';\nimport { Internals } from './ops';\nexport function run(x: Internals) {\n  can();\n  GlobalStyle();\n  flaky();\n  new Symbols();\n  const { o: { insert } } = x;\n  insert();\n}\nexport function move({ o: { insert } }: Internals) {\n  insert();\n}\n",
+    );
+    let mut index = bench.open();
+    settle(&mut index);
+    assert_eq!(index.dump().unwrap(), bench.rebuilt());
+
+    let repo = bench.repo.clone();
+    let callers = |index: &Index, name: &str, file: &str| {
+        let ans = galpi::query::find(
+            index.db(),
+            &repo,
+            &galpi::query::Request { name: Some(name.into()), file: Some(file.into()), limit: 60, cursor: None, source: false, snippets: false },
+            &galpi::query::Pending::default(),
+            || {},
+        )
+        .unwrap();
+        ans["total"]["confirmed_callers"].as_u64().unwrap()
+    };
+    assert_eq!(callers(&index, "can", "policy.ts"), 1, "destructured export should link");
+    assert_eq!(callers(&index, "default", "style.ts"), 1, "tagged-template export default should link");
+    assert_eq!(callers(&index, "flaky", "base.ts"), 1, "export import alias = ns.member should link");
+    assert_eq!(callers(&index, "Symbols", "cjs.ts"), 1, "namespace + export = should link");
+    assert_eq!(callers(&index, "insert", "ops.ts"), 2, "2-level nested destructuring on param and local should link");
+
+    // Incremental edit removing the calls keeps index equal to a fresh rebuild.
+    fs::write(&user, "export function run() {}\n").unwrap();
+    bench.check(&mut index, &[user], "remove calls to new ts export forms");
+    assert_eq!(callers(&index, "can", "policy.ts"), 0);
+    assert_eq!(callers(&index, "Symbols", "cjs.ts"), 0);
+    assert_eq!(callers(&index, "insert", "ops.ts"), 0);
+}

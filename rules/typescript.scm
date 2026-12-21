@@ -224,9 +224,11 @@
   (method_signature type_parameters: (type_parameters (type_parameter name: (type_identifier) @generic)))
   (abstract_method_signature type_parameters: (type_parameters (type_parameter name: (type_identifier) @generic)))
 ] @generic.scope
-; Names destructured from a typed parameter (function f({ a }: Props)). The name is that type's same-named property ("destructured names" in javascript.scm).
+; Names destructured from a typed parameter (function f({ a }: Props), function f({ o: { a } }: Props)). The name is that type's property (or one nested property deeper) ("destructured names" in javascript.scm).
 (required_parameter pattern: (object_pattern (shorthand_property_identifier_pattern) @split) type: (type_annotation [(type_identifier) @type (generic_type name: (type_identifier) @type) (union_type [(type_identifier) @type (generic_type name: (type_identifier) @type)] (literal_type [(null) (undefined)])) (union_type (union_type [(type_identifier) @type (generic_type name: (type_identifier) @type)] (literal_type [(null) (undefined)])) (literal_type [(null) (undefined)]))]))
 (required_parameter pattern: (object_pattern (pair_pattern key: (property_identifier) @split.key value: (identifier) @split)) type: (type_annotation [(type_identifier) @type (generic_type name: (type_identifier) @type) (union_type [(type_identifier) @type (generic_type name: (type_identifier) @type)] (literal_type [(null) (undefined)])) (union_type (union_type [(type_identifier) @type (generic_type name: (type_identifier) @type)] (literal_type [(null) (undefined)])) (literal_type [(null) (undefined)]))]))
+(required_parameter pattern: (object_pattern (pair_pattern key: (property_identifier) @split.hop value: (object_pattern (shorthand_property_identifier_pattern) @split))) type: (type_annotation [(type_identifier) @type (generic_type name: (type_identifier) @type) (union_type [(type_identifier) @type (generic_type name: (type_identifier) @type)] (literal_type [(null) (undefined)])) (union_type (union_type [(type_identifier) @type (generic_type name: (type_identifier) @type)] (literal_type [(null) (undefined)])) (literal_type [(null) (undefined)]))]))
+(required_parameter pattern: (object_pattern (pair_pattern key: (property_identifier) @split.hop value: (object_pattern (pair_pattern key: (property_identifier) @split.key value: (identifier) @split)))) type: (type_annotation [(type_identifier) @type (generic_type name: (type_identifier) @type) (union_type [(type_identifier) @type (generic_type name: (type_identifier) @type)] (literal_type [(null) (undefined)])) (union_type (union_type [(type_identifier) @type (generic_type name: (type_identifier) @type)] (literal_type [(null) (undefined)])) (literal_type [(null) (undefined)]))]))
 (required_parameter pattern: (identifier) @typed
   type: (type_annotation [(type_identifier) @type (generic_type name: (type_identifier) @type) (union_type [(type_identifier) @type (generic_type name: (type_identifier) @type)] (literal_type [(null) (undefined)])) (union_type (union_type [(type_identifier) @type (generic_type name: (type_identifier) @type)] (literal_type [(null) (undefined)])) (literal_type [(null) (undefined)]))]))
 (optional_parameter pattern: (identifier) @typed
@@ -245,3 +247,30 @@
 ] @extends
 (interface_declaration
   (extends_type_clause type: [(type_identifier) @type (generic_type name: (type_identifier) @type) (union_type [(type_identifier) @type (generic_type name: (type_identifier) @type)] (literal_type [(null) (undefined)])) (union_type (union_type [(type_identifier) @type (generic_type name: (type_identifier) @type)] (literal_type [(null) (undefined)])) (literal_type [(null) (undefined)]))])) @extends
+
+; TypeScript-only anonymous default exports (`export default x as T`, `export default x satisfies T`).
+(export_statement "default" @name @local.declaration value: [(as_expression) (satisfies_expression)]) @definition.variable
+
+; TypeScript CommonJS import (`import x = require("./mod")`), namespace re-export alias (`export import a = ns.b`),
+; and `export = x` assignments (including exported members of a same-named `namespace x`).
+(import_statement (import_require_clause (identifier) @import.alias source: (string (string_fragment) @import.module)))
+(program (export_statement declaration: (import_alias . (identifier) @export.alias (nested_identifier object: (identifier) @export.from property: (property_identifier) @export.member))))
+(program (export_statement "=" (identifier) @export.equals))
+(program [
+  (internal_module name: (identifier) @export.ns body: (statement_block (export_statement declaration: [
+    (class_declaration name: (type_identifier) @export.ns.member)
+    (abstract_class_declaration name: (type_identifier) @export.ns.member)
+    (function_declaration name: (identifier) @export.ns.member)
+    (enum_declaration name: (identifier) @export.ns.member)
+    (lexical_declaration (variable_declarator name: (identifier) @export.ns.member))
+    (variable_declaration (variable_declarator name: (identifier) @export.ns.member))
+  ])))
+  (expression_statement (internal_module name: (identifier) @export.ns body: (statement_block (export_statement declaration: [
+    (class_declaration name: (type_identifier) @export.ns.member)
+    (abstract_class_declaration name: (type_identifier) @export.ns.member)
+    (function_declaration name: (identifier) @export.ns.member)
+    (enum_declaration name: (identifier) @export.ns.member)
+    (lexical_declaration (variable_declarator name: (identifier) @export.ns.member))
+    (variable_declaration (variable_declarator name: (identifier) @export.ns.member))
+  ]))))
+])
