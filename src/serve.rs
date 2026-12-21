@@ -2,12 +2,18 @@
 //!
 //! One server is bound to one worktree. If the folder to bind to is unknown, every query is answered with `no_project`.
 use std::{
-    path::{Path, PathBuf},
+    collections::BTreeSet,
+    fs,
+    path::{Component, Path, PathBuf},
     sync::{Arc, Mutex, mpsc},
     time::{Duration, Instant},
 };
 
-use notify::{RecursiveMode, Watcher};
+use ignore::IncrementalIgnore;
+use notify::{
+    EventKind, RecursiveMode, Watcher,
+    event::{CreateKind, RemoveKind},
+};
 use rmcp::{
     ErrorData, RoleServer, ServerHandler, ServiceExt,
     model::{
@@ -20,7 +26,8 @@ use rusqlite::Connection;
 use serde_json::{Value, json};
 
 use crate::{
-    index::{Error, Index, SETTLE, SHARE, Scan, reader},
+    index::{Error, Index, SETTLE, SHARE, Scan, ignore_matcher, reader},
+    lang,
     query::{self, DEFAULT_LIMIT, MIN_REPLY_LINES, Pending, Request, SEVERAL},
 };
 
@@ -139,10 +146,172 @@ impl ServerHandler for Server {
     }
 }
 
-/// The notified paths that belong in the graph. None if the OS reported missed notifications or the notification failed; then everything is checked again.
-fn changed(event: &notify::Result<notify::Event>) -> Option<impl Iterator<Item = &PathBuf>> {
-    let event = event.as_ref().ok().filter(|event| !event.need_rescan())?;
-    Some(event.paths.iter().filter(|path| !path.components().any(|part| matches!(part.as_os_str().to_str(), Some(".git" | ".galpi")))))
+enum WatchEvent {
+    Paths(Vec<PathBuf>),
+    Rescan,
+}
+
+/// Filters OS file-change notifications once in the watcher callback so ignored build outputs and ordinary
+/// third-party files under `node_modules` neither mark queries `refreshing` nor wake incremental sync.
+struct WatchFilter {
+    root: PathBuf,
+    ignore: IncrementalIgnore,
+    inputs: Arc<Mutex<BTreeSet<String>>>,
+}
+
+impl WatchFilter {
+    fn new(root: PathBuf, inputs: Arc<Mutex<BTreeSet<String>>>) -> Self {
+        let ignore = ignore_matcher(&root);
+        Self { root, ignore, inputs }
+    }
+
+    fn reload(&mut self) {
+        self.ignore = ignore_matcher(&self.root);
+    }
+
+    /// Returns the notified paths that can affect the graph, or `Rescan` when the OS reported missed
+    /// notifications or a watch error. Runs once per event so `note` and `reflected` always see the exact same paths.
+    fn filter(&mut self, event: &notify::Result<notify::Event>) -> WatchEvent {
+        let Ok(event) = event else {
+            self.reload();
+            return WatchEvent::Rescan;
+        };
+        if event.need_rescan() {
+            // macOS FSEvents attaches the specific subdirectory when `MustScanSubDirs` is scoped to one subtree.
+            // If every reported path lies inside an ignored subtree, skip the full-repository rescan.
+            if !event.paths.is_empty() && event.paths.iter().all(|path| self.is_ignored_subtree(path)) {
+                return WatchEvent::Paths(Vec::new());
+            }
+            self.reload();
+            return WatchEvent::Rescan;
+        }
+        let mut paths = Vec::new();
+        for path in &event.paths {
+            if self.relevant(path, &event.kind) {
+                paths.push(path.clone());
+            }
+        }
+        WatchEvent::Paths(paths)
+    }
+
+    fn is_ignored_subtree(&mut self, path: &Path) -> bool {
+        let Ok(rel) = path.strip_prefix(&self.root) else { return false };
+        let Some(rel_str) = rel.to_str() else { return false };
+        let parts: Vec<&str> = rel
+            .components()
+            .filter_map(|component| match component {
+                Component::Normal(part) => part.to_str(),
+                _ => None,
+            })
+            .collect();
+        if parts.is_empty() {
+            return false;
+        }
+        if parts.iter().any(|part| matches!(*part, ".git" | ".galpi")) {
+            return true;
+        }
+        if self.is_tracked_input(rel_str) {
+            return false;
+        }
+        if let Some(skip_idx) = parts.iter().rposition(|part| lang::skips(part)) {
+            let after = &parts[skip_idx + 1..];
+            if after.is_empty() {
+                return false;
+            }
+            let pkg_depth = if after.first().is_some_and(|part| part.starts_with('@')) { 2 } else { 1 };
+            if after.len() < pkg_depth {
+                return false;
+            }
+            let mut pkg_root = self.root.clone();
+            for part in &parts[..=skip_idx + pkg_depth] {
+                pkg_root.push(part);
+            }
+            return fs::symlink_metadata(&pkg_root).is_ok_and(|meta| meta.is_dir() && !meta.file_type().is_symlink());
+        }
+        self.ignore.matched(rel, true).is_ignore()
+    }
+
+    fn relevant(&mut self, path: &Path, kind: &EventKind) -> bool {
+        let Ok(rel) = path.strip_prefix(&self.root) else { return false };
+        let Some(rel_str) = rel.to_str() else { return false };
+        let parts: Vec<&str> = rel
+            .components()
+            .filter_map(|component| match component {
+                Component::Normal(part) => part.to_str(),
+                _ => None,
+            })
+            .collect();
+        if parts.iter().any(|part| matches!(*part, ".git" | ".galpi")) {
+            return false;
+        }
+        let name = parts.last().copied().unwrap_or("");
+        // Changes to ignore files can bring previously ignored files into the index or remove indexed ones.
+        if matches!(name, ".gitignore" | ".ignore") {
+            self.reload();
+            return true;
+        }
+        if let Some(skip_idx) = parts.iter().rposition(|part| lang::skips(part)) {
+            return self.relevant_skipped(path, rel_str, &parts, skip_idx, name);
+        }
+        let is_dir = match fs::symlink_metadata(path) {
+            Ok(meta) => meta.is_dir(),
+            Err(_) => matches!(kind, EventKind::Create(CreateKind::Folder) | EventKind::Remove(RemoveKind::Folder)),
+        };
+        if self.ignore.matched(rel, is_dir).is_ignore() {
+            // Keep config files, indirect TypeScript configs, and Python modules (an ignored .py/.pyi can shadow a sibling project).
+            return lang::is_config(name) || lang::is_module(rel_str) || self.is_tracked_input(rel_str);
+        }
+        true
+    }
+
+    /// Inside skipped package folders (`node_modules`), only workspace symlinks, removed package-root entries,
+    /// tsconfig/jsconfig files, and files recorded in `typescript_input` can change in-repository resolution.
+    fn relevant_skipped(&self, path: &Path, rel_str: &str, parts: &[&str], skip_idx: usize, name: &str) -> bool {
+        let after = &parts[skip_idx + 1..];
+        let meta = fs::symlink_metadata(path).ok();
+        if meta.as_ref().is_some_and(|meta| meta.file_type().is_symlink()) {
+            return true;
+        }
+        if after.is_empty() {
+            // Creating an empty `node_modules` folder changes nothing; deleting it can remove workspace links inside.
+            return meta.is_none();
+        }
+        let pkg_depth = if after.first().is_some_and(|part| part.starts_with('@')) { 2 } else { 1 };
+        // A removed entry at package-root depth may have been a workspace symlink before deletion.
+        if meta.is_none() && after.len() <= pkg_depth {
+            return true;
+        }
+        if is_ts_config_name(name) || self.is_tracked_input(rel_str) {
+            return true;
+        }
+        if after.len() > pkg_depth {
+            let mut pkg_root = self.root.clone();
+            for part in &parts[..=skip_idx + pkg_depth] {
+                pkg_root.push(part);
+            }
+            if fs::symlink_metadata(&pkg_root).is_ok_and(|meta| meta.file_type().is_symlink()) {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn is_tracked_input(&self, rel: &str) -> bool {
+        let inputs = self.inputs.lock().expect("the refresh side has not died");
+        tracked_input(&inputs, rel)
+    }
+}
+
+fn is_ts_config_name(name: &str) -> bool {
+    (name.starts_with("tsconfig") || name.starts_with("jsconfig")) && name.ends_with(".json")
+}
+
+fn tracked_input(inputs: &BTreeSet<String>, rel: &str) -> bool {
+    if inputs.contains(rel) {
+        return true;
+    }
+    let prefix = format!("{rel}/");
+    inputs.range(prefix.clone()..).next().is_some_and(|path| path.starts_with(&prefix))
 }
 
 fn relative<'a>(root: &Path, path: &'a Path) -> Option<&'a str> {
@@ -150,10 +319,9 @@ fn relative<'a>(root: &Path, path: &'a Path) -> Option<&'a str> {
 }
 
 /// Marks the file as "refreshing" when its notification arrives. Notifications that arrive while the refresh side applies or settles calls also appear in answers given meanwhile.
-fn note(pending: &Mutex<Pending>, root: &Path, event: &notify::Result<notify::Event>) {
-    let Some(paths) = changed(event) else { return };
+fn note(pending: &Mutex<Pending>, root: &Path, paths: &[PathBuf]) {
     let mut pending = pending.lock().expect("the query side has not died");
-    for rel in paths.filter_map(|path| relative(root, path)) {
+    for rel in paths.iter().filter_map(|path| relative(root, path)) {
         *pending.files.entry(rel.to_string()).or_default() += 1;
     }
 }
@@ -174,14 +342,20 @@ fn reflected(pending: &Mutex<Pending>, root: &Path, paths: &[PathBuf]) {
 /// Syncs everything first, then only the paths notified as changed. Never returns.
 fn keep_fresh(mut index: Index, pending: Arc<Mutex<Pending>>) {
     let (send, events) = mpsc::channel();
+    let inputs = Arc::new(Mutex::new(index.typescript_inputs().unwrap_or_default()));
     // Start watching first, so files changed during the first index are still notified.
     let (root, noted) = (index.root().to_path_buf(), pending.clone());
+    let mut filter = WatchFilter::new(root.clone(), inputs.clone());
     // Opening and closing files are not taken as notifications. Linux also reports the server's own opens for indexing, so taking them would keep the refresh from ever ending.
     let kinds = notify::Config::default().with_event_kinds(notify::EventKindMask::CORE);
     let watcher = notify::RecommendedWatcher::new(
-        move |event| {
-            note(&noted, &root, &event);
-            drop(send.send(event));
+        move |event| match filter.filter(&event) {
+            WatchEvent::Rescan => drop(send.send(WatchEvent::Rescan)),
+            WatchEvent::Paths(paths) if !paths.is_empty() => {
+                note(&noted, &root, &paths);
+                drop(send.send(WatchEvent::Paths(paths)));
+            }
+            WatchEvent::Paths(_) => {}
         },
         kinds,
     )
@@ -190,12 +364,20 @@ fn keep_fresh(mut index: Index, pending: Arc<Mutex<Pending>>) {
         // Without a watch the graph goes stale. Leave "refreshing" on so answers say so.
         eprintln!("{}: cannot watch {}: {error}", env!("CARGO_PKG_NAME"), index.root().display());
     }
+    let sync_inputs = |index: &Index, inputs: &Mutex<BTreeSet<String>>| {
+        if let Ok(read) = index.typescript_inputs() {
+            *inputs.lock().expect("the watcher has not died") = read;
+        }
+    };
     let mut everything = true;
     loop {
         if everything {
             pending.lock().expect("the query side has not died").all = true;
             match index.sync(Scan::Everything) {
-                Ok(_) => everything = watcher.is_err(),
+                Ok(_) => {
+                    everything = watcher.is_err();
+                    sync_inputs(&index, &inputs);
+                }
                 Err(error) => eprintln!("{}: refresh failed: {error}", env!("CARGO_PKG_NAME")),
             }
             pending.lock().expect("the query side has not died").all = everything;
@@ -238,18 +420,21 @@ fn keep_fresh(mut index: Index, pending: Arc<Mutex<Pending>>) {
                 }
                 break;
             };
-            match changed(&event) {
-                Some(fresh) => paths.extend(fresh.cloned()),
-                None => everything = true,
+            match event {
+                WatchEvent::Paths(fresh) => paths.extend(fresh),
+                WatchEvent::Rescan => everything = true,
             }
             if !paths.is_empty() || everything {
                 began.get_or_insert_with(Instant::now);
             }
         }
         if !everything {
-            if let Err(error) = index.sync(Scan::Paths(&paths)) {
-                eprintln!("{}: refresh failed: {error}", env!("CARGO_PKG_NAME"));
-                everything = true;
+            match index.sync(Scan::Paths(&paths)) {
+                Ok(_) => sync_inputs(&index, &inputs),
+                Err(error) => {
+                    eprintln!("{}: refresh failed: {error}", env!("CARGO_PKG_NAME"));
+                    everything = true;
+                }
             }
         }
         reflected(&pending, index.root(), &paths);
@@ -294,20 +479,124 @@ pub fn run(root: Option<&Path>, db_path: Option<&Path>, limit: Option<usize>) ->
 mod tests {
     use super::*;
 
+    fn temp_root(tag: &str) -> PathBuf {
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("galpi-serve-{tag}-{}-{nanos}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
     #[test]
     fn a_notification_arriving_while_applying_stays_refreshing() {
-        let (pending, root) = (Mutex::new(Pending::default()), Path::new("/repo"));
-        let saved = |path: &str| Ok(notify::Event::new(notify::EventKind::Any).add_path(root.join(path)));
-        note(&pending, root, &saved("a.ts"));
-        note(&pending, root, &saved("a.ts"));
-        note(&pending, root, &saved(".git/index"));
-        note(&pending, root, &saved("b.ts").map(|event| event.set_flag(notify::event::Flag::Rescan)));
-        note(&pending, root, &Err(notify::Error::generic("watch failed")));
+        let root = temp_root("pending");
+        let (pending, inputs) = (Mutex::new(Pending::default()), Arc::new(Mutex::new(BTreeSet::new())));
+        let mut filter = WatchFilter::new(root.clone(), inputs);
+        let saved = |path: &str| Ok(notify::Event::new(EventKind::Any).add_path(root.join(path)));
+        let apply = |filter: &mut WatchFilter, event: &notify::Result<notify::Event>| {
+            if let WatchEvent::Paths(paths) = filter.filter(event)
+                && !paths.is_empty()
+            {
+                note(&pending, &root, &paths);
+            }
+        };
+        apply(&mut filter, &saved("a.ts"));
+        apply(&mut filter, &saved("a.ts"));
+        apply(&mut filter, &saved(".git/index"));
+        apply(&mut filter, &saved("b.ts").map(|event| event.set_flag(notify::event::Flag::Rescan)));
+        apply(&mut filter, &Err(notify::Error::generic("watch failed")));
         let waiting = || pending.lock().unwrap().files.keys().cloned().collect::<Vec<_>>();
         assert_eq!(waiting(), ["a.ts"], "paths outside the repository and rescan notifications are not recorded");
-        reflected(&pending, root, &[root.join("a.ts")]);
+        reflected(&pending, &root, &[root.join("a.ts")]);
         assert_eq!(waiting(), ["a.ts"], "the second notification that arrived while applying remains");
-        reflected(&pending, root, &[root.join("a.ts")]);
+        reflected(&pending, &root, &[root.join("a.ts")]);
         assert!(waiting().is_empty());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn watch_filter_drops_ignored_build_and_nested_node_modules_noise_while_keeping_live_inputs() {
+        let root = temp_root("filter");
+        fs::write(root.join(".gitignore"), "target/\nbuild/\n__pycache__/\nignored.py\n").unwrap();
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::create_dir_all(root.join("target/tmp")).unwrap();
+        fs::create_dir_all(root.join("build/classes")).unwrap();
+        fs::create_dir_all(root.join("__pycache__")).unwrap();
+        fs::create_dir_all(root.join("node_modules/pkg")).unwrap();
+        fs::create_dir_all(root.join("node_modules/@acme/tsconfig")).unwrap();
+        fs::create_dir_all(root.join("packages/core")).unwrap();
+        fs::write(root.join("src/a.ts"), "export const a = 1;\n").unwrap();
+        fs::write(root.join("target/tmp/f.js"), "export const f = 1;\n").unwrap();
+        fs::write(root.join("build/classes/A.class"), b"").unwrap();
+        fs::write(root.join("__pycache__/a.cpython-312.pyc"), b"").unwrap();
+        fs::write(root.join("node_modules/pkg/index.js"), "module.exports = {};\n").unwrap();
+        fs::write(root.join("node_modules/pkg/package.json"), "{}\n").unwrap();
+        fs::write(root.join("node_modules/@acme/tsconfig/base.json"), "{}\n").unwrap();
+        fs::write(root.join("target/tsconfig.local.json"), "{}\n").unwrap();
+        fs::write(root.join("ignored.py"), "def rival(): pass\n").unwrap();
+
+        let inputs = Arc::new(Mutex::new(BTreeSet::from(["node_modules/@acme/tsconfig/base.json".to_string()])));
+        let mut filter = WatchFilter::new(root.clone(), inputs);
+        let kept = |filter: &mut WatchFilter, rel: &str| match filter.filter(&Ok(notify::Event::new(EventKind::Any).add_path(root.join(rel)))) {
+            WatchEvent::Paths(paths) => !paths.is_empty(),
+            WatchEvent::Rescan => panic!("unexpected rescan"),
+        };
+
+        // Noise that cannot affect the graph is dropped before reaching `pending` or `index.sync`.
+        for dropped in [
+            ".git/index",
+            ".galpi/index.sqlite-wal",
+            "target/tmp/f.js",
+            "build/classes/A.class",
+            "__pycache__/a.cpython-312.pyc",
+            "node_modules",
+            "node_modules/pkg",
+            "node_modules/pkg/index.js",
+            "node_modules/pkg/package.json",
+        ] {
+            assert!(!kept(&mut filter, dropped), "{dropped} should be dropped");
+        }
+
+        // Scoped Rescan events on ignored subtrees are dropped; unscoped or live-path Rescan events trigger full rescan.
+        let rescan = |filter: &mut WatchFilter, paths: Vec<PathBuf>| {
+            let mut ev = notify::Event::new(EventKind::Other).set_flag(notify::event::Flag::Rescan);
+            ev.paths = paths;
+            matches!(filter.filter(&Ok(ev)), WatchEvent::Rescan)
+        };
+        assert!(!rescan(&mut filter, vec![root.join(".git/objects")]));
+        assert!(!rescan(&mut filter, vec![root.join("target/tmp")]));
+        assert!(!rescan(&mut filter, vec![root.join("node_modules/pkg")]));
+        assert!(rescan(&mut filter, vec![]), "empty Q_OVERFLOW rescan must rescan all");
+        assert!(rescan(&mut filter, vec![PathBuf::from("/")]), "ancestor rescan outside root must rescan all");
+        assert!(rescan(&mut filter, vec![root.clone()]), "root rescan must rescan all");
+        assert!(rescan(&mut filter, vec![root.join("src")]), "live folder rescan must rescan all");
+        assert!(rescan(&mut filter, vec![root.join("node_modules")]), "node_modules root rescan must rescan all");
+        assert!(rescan(&mut filter, vec![root.join("node_modules/@acme/tsconfig")]), "folder holding typescript_input must rescan all");
+
+        // Source files, ignore files, config files, indirect tsconfig inputs, and ignored Python rival modules stay live.
+        for live in [
+            "src/a.ts",
+            ".gitignore",
+            "node_modules/@acme/tsconfig/base.json",
+            "target/tsconfig.local.json",
+            "ignored.py",
+            "node_modules/removed-workspace-pkg",
+            "node_modules/@acme/removed-pkg",
+        ] {
+            assert!(kept(&mut filter, live), "{live} should be kept");
+        }
+
+        #[cfg(unix)]
+        {
+            fs::create_dir_all(root.join("node_modules/@acme")).unwrap();
+            std::os::unix::fs::symlink(root.join("packages/core"), root.join("node_modules/@acme/core")).unwrap();
+            assert!(kept(&mut filter, "node_modules/@acme/core"), "workspace symlink must be kept");
+        }
+
+        // Editing .gitignore reloads the matcher so un-ignored directories are accepted immediately.
+        fs::write(root.join(".gitignore"), "build/\n").unwrap();
+        assert!(kept(&mut filter, ".gitignore"));
+        assert!(kept(&mut filter, "target/tmp/f.js"), "un-ignored path must be kept after .gitignore reload");
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

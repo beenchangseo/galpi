@@ -13,7 +13,7 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
-use ignore::WalkBuilder;
+use ignore::{IncrementalIgnore, WalkBuilder};
 use rusqlite::{Connection, ErrorCode, OpenFlags, OptionalExtension, Transaction, TransactionBehavior, config::DbConfig, params};
 
 use crate::{
@@ -512,6 +512,13 @@ impl Index {
 
     pub fn db(&self) -> &Connection {
         &self.db
+    }
+
+    /// Config files TypeScript import resolution read in the last sync. Used by the watcher to keep indirect configs live even inside ignored folders.
+    pub(crate) fn typescript_inputs(&self) -> rusqlite::Result<BTreeSet<String>> {
+        let mut stmt = self.db.prepare("SELECT path FROM typescript_input")?;
+        let rows = stmt.query_map([], |row| row.get(0))?;
+        rows.collect()
     }
 
     /// Compiles the rules ahead of time, so a started server does not spend compile time when it reads the first edit.
@@ -1359,13 +1366,20 @@ fn above(folder: &str) -> impl Iterator<Item = &str> {
     std::iter::successors(Some(folder), |folder| (!folder.is_empty()).then(|| parent(folder)))
 }
 
+fn walker(root: &Path) -> WalkBuilder {
+    let mut builder = WalkBuilder::new(root);
+    builder.hidden(false).parents(false).require_git(false).follow_links(false);
+    builder
+}
+
+/// Incremental ignore matcher with the same ignore rules as `walk`.
+pub(crate) fn ignore_matcher(root: &Path) -> IncrementalIgnore {
+    walker(root).build_matchers().into_iter().next().expect("WalkBuilder with one root yields one matcher")
+}
+
 /// Code files to index, project marker files, config files, folders and links. Repository-relative paths. Follows .gitignore and does not follow links.
 fn walk(root: &Path) -> (BTreeSet<String>, Vec<String>, Vec<String>, HashSet<String>) {
-    let walker = WalkBuilder::new(root)
-        .hidden(false)
-        .parents(false)
-        .require_git(false)
-        .follow_links(false)
+    let walker = walker(root)
         .filter_entry(|entry| !entry.file_name().to_str().is_some_and(|name| matches!(name, ".git" | ".galpi") || lang::skips(name)))
         .build();
     let mut found = BTreeSet::new();

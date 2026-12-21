@@ -1045,3 +1045,96 @@ fn the_first_page_of_four_sections_carries_resolved_calls_per_section() {
     }
     let _ = fs::remove_dir_all(dir);
 }
+
+#[test]
+fn ignored_folder_flood_does_not_mark_refreshing_while_real_edits_and_workspace_links_refresh() {
+    let dir = scratch("ignored-flood");
+    committed(
+        &dir,
+        &[
+            (".gitignore", "target/\nbuild/\n"),
+            ("packages/ws/index.ts", "export function wsFn() { return 1; }\n"),
+            ("src/lib.ts", "export function liveTarget() { return 1; }\n"),
+            ("src/use.ts", "import { liveTarget } from './lib';\nimport { wsFn } from '@acme/ws';\nexport function use() { liveTarget(); wsFn(); }\n"),
+        ],
+    );
+    fs::create_dir_all(dir.join(".git/galpi-flood-tmp")).unwrap();
+    fs::create_dir_all(dir.join("node_modules/flood-pkg")).unwrap();
+    fs::create_dir_all(dir.join("target/flood-tmp")).unwrap();
+    fs::create_dir_all(dir.join("build")).unwrap();
+    fs::write(dir.join("build/later.ts"), "export function fromBuild() { return 1; }\n").unwrap();
+
+    let mut client = Client::handshake(&dir, &[]);
+    assert_eq!(lines_of(&client.find_settled(json!({ "name": "liveTarget", "file": "src/lib.ts", "source": false }))), ["src/use.ts:3"]);
+
+    // Flood ignored folders (.git, nested node_modules, gitignored target) while querying.
+    let dirs = [dir.join(".git/galpi-flood-tmp"), dir.join("node_modules/flood-pkg"), dir.join("target/flood-tmp")];
+    for i in 0..120 {
+        fs::write(dirs[i % dirs.len()].join(format!("f_{i}.js")), format!("export const x = {i};\n")).unwrap();
+        if i % 15 == 0 {
+            let (failed, ans) = client.find(json!({ "name": "liveTarget", "file": "src/lib.ts", "source": false }));
+            assert!(!failed && !refreshing(&ans), "ignored flood triggered refreshing: {ans}");
+        }
+    }
+    for i in 0..120 {
+        let _ = fs::remove_file(dirs[i % dirs.len()].join(format!("f_{i}.js")));
+    }
+    for _ in 0..10 {
+        std::thread::sleep(Duration::from_millis(25));
+        let (failed, ans) = client.find(json!({ "name": "liveTarget", "file": "src/lib.ts", "source": false }));
+        assert!(!failed && !refreshing(&ans), "post-flood query saw refreshing: {ans}");
+    }
+
+    // Real source edits still refresh promptly.
+    fs::write(dir.join("src/lib.ts"), "export function liveTarget() { return 1; }\nexport function afterFlood() { return 2; }\n").unwrap();
+    let began = Instant::now();
+    loop {
+        let page = client.find_settled(json!({ "name": "afterFlood", "source": false }));
+        if page.contains("src/lib.ts:2") {
+            break;
+        }
+        assert!(began.elapsed() < Duration::from_secs(3), "real edit not reflected: {page}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    // Workspace symlinks under node_modules still refresh import resolution when created and removed.
+    #[cfg(unix)]
+    {
+        fs::create_dir_all(dir.join("node_modules/@acme")).unwrap();
+        let link = dir.join("node_modules/@acme/ws");
+        std::os::unix::fs::symlink(dir.join("packages/ws"), &link).unwrap();
+        let began = Instant::now();
+        loop {
+            let page = client.find_settled(json!({ "name": "wsFn", "file": "packages/ws/index.ts", "source": false }));
+            if lines_of(&page) == ["src/use.ts:3"] {
+                break;
+            }
+            assert!(began.elapsed() < Duration::from_secs(3), "workspace symlink not reflected: {page}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        fs::remove_file(&link).unwrap();
+        let began = Instant::now();
+        loop {
+            let page = client.find_settled(json!({ "name": "wsFn", "file": "packages/ws/index.ts", "source": false }));
+            if totals(&page).0 == 0 {
+                break;
+            }
+            assert!(began.elapsed() < Duration::from_secs(3), "removed workspace symlink not reflected: {page}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    // Editing .gitignore to un-ignore `build/` brings its files into the index.
+    fs::write(dir.join(".gitignore"), "target/\n").unwrap();
+    let began = Instant::now();
+    loop {
+        let page = client.find_settled(json!({ "name": "fromBuild", "source": false }));
+        if page.contains("build/later.ts:1") {
+            break;
+        }
+        assert!(began.elapsed() < Duration::from_secs(3), "un-ignored build file not reflected: {page}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    let _ = fs::remove_dir_all(dir);
+}
