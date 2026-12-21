@@ -1138,3 +1138,60 @@ fn ignored_folder_flood_does_not_mark_refreshing_while_real_edits_and_workspace_
 
     let _ = fs::remove_dir_all(dir);
 }
+
+#[test]
+fn confirmed_callers_pack_by_actual_file_headers_within_line_limit() {
+    let dir = scratch("pack-callers");
+    // 32 call sites in one file render as 1 worktree + 1 def + 1 callers + 1 path + 32 sites = 36 lines,
+    // which fits inside limit=40 on a single page instead of pessimistically charging 2 lines per call site.
+    repo(&dir, 32);
+    let mut client = Client::handshake(&dir, &[]);
+    let page = client.find_settled(json!({ "name": "target", "source": false, "snippets": false, "limit": 40 }));
+    assert!(page.lines().count() <= 40, "{page}");
+    assert_eq!(lines_of(&page).len(), 32, "{page}");
+    assert!(more(&page).is_none(), "expected all 32 callers on one page: {page}");
+
+    // When a tight limit splits callers across pages, every page stays within limit and concatenates without gaps or duplicates.
+    let mut all = Vec::new();
+    let mut cur = client.find_settled(json!({ "name": "target", "source": false, "snippets": false, "limit": 20 }));
+    loop {
+        assert!(cur.lines().count() <= 20, "{cur}");
+        all.extend(lines_of(&cur));
+        let Some((_, cursor)) = more(&cur) else { break };
+        let (failed, next) = client.find(json!({ "name": "target", "cursor": cursor, "limit": 20 }));
+        assert!(!failed, "{next}");
+        cur = next;
+    }
+    assert_eq!(all, (2..34).map(|line| format!("src/app.ts:{line}")).collect::<Vec<_>>());
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn unindexed_language_file_and_empty_worktree_state_why_nothing_was_found() {
+    let dir = scratch("unindexed-hint");
+    committed(&dir, &[("src/main.rs", "fn main() {}\n")]);
+    let mut client = Client::handshake(&dir, &[]);
+
+    // Pure unsupported-language worktree: empty file table explains why nothing was found on the first turn.
+    let empty_tree = client.find_settled(json!({ "name": "main" }));
+    assert!(empty_tree.contains("no TS/JS, Python, Go or Java files are indexed"), "{empty_tree}");
+
+    // Passing a file whose language is not indexed explicitly states so even when other files are indexed.
+    fs::write(dir.join("src/app.ts"), "export function hello() { return 1; }\n").unwrap();
+    let began = Instant::now();
+    loop {
+        let ready = client.find_settled(json!({ "name": "hello", "source": false }));
+        if ready.contains("src/app.ts:1-1") {
+            break;
+        }
+        assert!(began.elapsed() < Duration::from_secs(3), "{ready}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let rust_file = client.find_settled(json!({ "name": "main", "file": "src/main.rs" }));
+    assert!(rust_file.contains("src/main.rs is not in an indexed language"), "{rust_file}");
+
+    // Unknown symbol in a supported language keeps the clean concise reply.
+    let missing_ts = client.find_settled(json!({ "name": "missingSymbol" }));
+    assert_eq!(body(&missing_ts), ["no definition named \"missingSymbol\""]);
+    let _ = fs::remove_dir_all(dir);
+}

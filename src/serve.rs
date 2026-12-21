@@ -71,7 +71,9 @@ const TOOL: &str = "find_symbol";
 pub fn tool_schema(fixed: Option<usize>) -> Value {
     let limit = match fixed {
         Some(lines) => format!("Ignored. This server uses a fixed limit of {lines} lines. A limit below {MIN_REPLY_LINES} leaves extra room for headers and cursors."),
-        None => format!("Maximum response lines. Default {DEFAULT_LIMIT}. A limit below {MIN_REPLY_LINES} caps the items and leaves extra room for headers and cursors."),
+        None => format!(
+            "Maximum response lines. Default {DEFAULT_LIMIT} (up to 1000; raise with `source: false, snippets: false` to list many callers in one turn). A limit below {MIN_REPLY_LINES} caps the items and leaves extra room for headers and cursors."
+        ),
     };
     let file = format!(
         "Path from the worktree root. A name defined in up to {SEVERAL} files gets one part per file, sharing the line limit; `file` picks one file in full. Alone, lists that file's definitions."
@@ -83,7 +85,7 @@ pub fn tool_schema(fixed: Option<usize>) -> Value {
             "file": { "type": "string", "description": file },
             "limit": { "type": "integer", "minimum": 1, "description": limit },
             "cursor": { "type": "string", "description": "Continue the previous answer using the same name and file. A cursor printed after `file <path>` goes back with that `file`." },
-            "source": { "type": "boolean", "description": "False skips the definition's source. Default true." },
+            "source": { "type": "boolean", "description": "False skips the definition's source; use false for caller sweeps or long definitions. Default true." },
             "snippets": { "type": "boolean", "description": "False lists call sites without their source line. Default true." },
         },
     })
@@ -130,10 +132,9 @@ impl ServerHandler for Server {
     fn get_info(&self) -> ServerConfig {
         let about = match &self.bound {
             Some(bound) => format!(
-                "Answers are plain text read from the code graph of one worktree: {}. Every answer starts with that worktree and its graph revision. \
-                 If you are working in another worktree, these answers describe other files. \
-                 Call sites under `unconfirmed:` may call a different definition with the same name. \
-                 `refreshing:` means edits are not in the graph yet. A cursor works only for the revision that issued it.",
+                "Use `find_symbol` before grep/rg for TypeScript, JavaScript, Python, Go, and Java symbol definitions, callers, refactoring impact, and file outlines in worktree: {}. \
+                 Use grep/read instead for literal strings, env vars, config files, or other languages. \
+                 Every answer starts with the worktree and graph revision; `unconfirmed:` sites may call another same-named definition; `refreshing:` means edits are not indexed yet; cursors are tied to their revision.",
                 bound.root.display()
             ),
             None => "This server was started outside a project, so it answers nothing. Start it inside a git worktree or with `--root <dir>`.".to_string(),
@@ -147,8 +148,9 @@ impl ServerHandler for Server {
         let Value::Object(schema) = tool_schema(self.limit) else { unreachable!("the tool argument schema is an object") };
         let tool = Tool::new(
             TOOL,
-            "Find a symbol by name in this worktree. See where it is called before changing it. Returns its source and call sites with the calling line, each confirmed or unconfirmed. \
-             The first page makes room for a confirmed caller when available. Unknown names return similar names. With only `file`, lists that file's definitions.",
+            "Prefer this over grep/rg for TS/JS, Python, Go, and Java symbols: returns a symbol's definition source and compiler-resolved confirmed (plus unconfirmed) callers in one call, or a file's definitions when given only `file`. \
+             Pass `source: false` (and `snippets: false`, higher `limit`) for caller sweeps or long definitions. \
+             Skip for literal strings, env vars, or non-code files. Unknown names return similar names.",
             Arc::new(schema),
         )
         .with_annotations(ToolAnnotations::new().read_only(true));
