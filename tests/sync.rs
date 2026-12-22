@@ -730,7 +730,7 @@ fn java_changing_a_methods_parameter_count_picks_again_for_calls_in_other_files(
 }
 
 /// Java calls looked up in the enclosing type's ancestors (f(), this.f(), super.f(), f() in an anonymous class) are re-judged when only the file declaring the ancestor changes.
-/// The callers (Child.java, Use.java) stay as they are. A same-named overload in an ancestor, a superclass extending a class outside the repository, or a vanished ancestor means no link.
+/// The callers (Child.java, Use.java) stay as they are. A same-named overload in an ancestor, a superclass extending an unknown class, or a vanished ancestor means no link.
 /// Use.java looks a member up in a type from another file (Child), the same path a call through a declared type (x.f()) takes.
 #[test]
 fn java_calls_to_inherited_methods_are_judged_again_when_the_file_declaring_the_ancestor_changes() {
@@ -784,10 +784,14 @@ fn java_calls_to_inherited_methods_are_judged_again_when_the_file_declaring_the_
     bench.check(&mut index, &[api.clone(), base.clone()], "reverted");
     assert_eq!(confirmed_edges(&index), first);
 
-    // The superclass extends a class outside the repository. Whether that class has a same-named overload is unknown, so nothing links,
-    // except super.go(): its receiver's type is Base itself, which declares exactly one go (the user's "only one" rule).
+    // The superclass extends a class of the JDK, whose methods are listed: none is named like these.
     fs::write(&base, BASE.replace("implements Api", "extends java.util.ArrayList<String> implements Api")).unwrap();
-    bench.check(&mut index, &[base.clone()], "superclass extends a class outside the repository");
+    bench.check(&mut index, &[base.clone()], "superclass extends a listed class");
+    assert_eq!(confirmed_edges(&index), first);
+    // The superclass extends a class nothing here knows. Whether that class has a same-named overload is unknown, so nothing links,
+    // except super.go(): its receiver's type is Base itself, which declares exactly one go (the user's "only one" rule).
+    fs::write(&base, BASE.replace("implements Api", "extends org.ext.Rows<String> implements Api")).unwrap();
+    bench.check(&mut index, &[base.clone()], "superclass extends an unknown class");
     assert_eq!(confirmed_edges(&index), [edge("src/b/Child.java", 9, "src/a/Base.java", "go"), edge("src/b/Use.java", 5, "src/b/Child.java", "Child")]);
     fs::write(&base, BASE).unwrap();
     bench.check(&mut index, &[base.clone()], "reverted");
@@ -1120,11 +1124,11 @@ fn java_super_calls_link_to_the_constructors_of_different_ancestors_per_file() {
     assert_eq!(confirmed_edges(&index), [to_a, to_c]);
 }
 
-/// A Java class whose superclass the repository does not have (`extends Exception`) links a bare call to its own method when it declares exactly one method of that name
+/// A Java class whose superclass is unknown (outside the repository and not in `rules/java-library.txt`) links a bare call to its own method when it declares exactly one method of that name
 /// and the argument count fits (the user's "only one" rule). A second method of that name in the class drops the link; removing it brings the link back.
 #[test]
 fn java_a_bare_call_links_with_an_unread_ancestor_when_the_enclosing_class_has_the_only_method() {
-    const OWN: &str = "package p;\n\nclass Failure extends Exception {\n    private static String format(String fmt) { return fmt; }\n    static String make(String fmt) {\n        return format(fmt);\n    }\n}\n";
+    const OWN: &str = "package p;\n\nclass Failure extends org.ext.Failed {\n    private static String format(String fmt) { return fmt; }\n    static String make(String fmt) {\n        return format(fmt);\n    }\n}\n";
     let mut bench = Bench::new("java-only-one");
     let own = bench.write("src/p/Failure.java", OWN);
     let mut index = bench.open();
@@ -1138,12 +1142,12 @@ fn java_a_bare_call_links_with_an_unread_ancestor_when_the_enclosing_class_has_t
     assert_eq!(confirmed_edges(&index), linked);
 }
 
-/// The "only one" rule holds for a call through a receiver too: `f.format(..)` on a parameter typed `Failure` (whose superclass `Exception` is unread) links to Failure's only format.
+/// The "only one" rule holds for a call through a receiver too: `f.format(..)` on a parameter typed `Failure` (whose superclass is unknown) links to Failure's only format.
 /// A receiver typed `Sub extends Failure` does not: Sub declares no format, and the rule covers only the class the receiver's type names.
 /// A second format in Failure.java drops the link from the untouched Use.java; removing it brings the link back.
 #[test]
 fn java_a_call_through_a_receiver_links_with_an_unread_ancestor_when_the_receiver_type_has_the_only_method() {
-    const OWN: &str = "package p;\n\npublic class Failure extends Exception {\n    public String format(String fmt) { return fmt; }\n}\n";
+    const OWN: &str = "package p;\n\npublic class Failure extends org.ext.Failed {\n    public String format(String fmt) { return fmt; }\n}\n";
     let mut bench = Bench::new("java-only-one-member");
     let own = bench.write("lib/src/p/Failure.java", OWN);
     bench.write("lib/src/p/Sub.java", "package p;\n\npublic class Sub extends Failure {\n}\n");
@@ -1160,7 +1164,7 @@ fn java_a_call_through_a_receiver_links_with_an_unread_ancestor_when_the_receive
 }
 
 /// A Java class that names a superclass may still call a statically imported method by name: every enclosing class and its whole chain are read and none has a method of that name.
-/// A class whose superclass is unread (`extends RuntimeException`) may inherit one, so its call is not linked.
+/// A class whose superclass is unknown (Other) may inherit one, so its call is not linked. RuntimeException is listed and has none (Listed).
 /// An overload added to the holder (Help.java) is still resolved when the argument type selects one (`check("a")`), while an unread argument (`check(o.unknown())`) drops;
 /// an inherited method of that name, of any argument count, added to the superclass (Base.java) shadows the static import and drops both.
 #[test]
@@ -1171,10 +1175,12 @@ fn java_a_class_declaring_ancestors_links_to_a_static_imported_method_when_no_an
     let help = bench.write("lib/src/p/Help.java", HELP);
     let base = bench.write("lib/src/p/Base.java", BASE);
     bench.write("app/src/x/Use.java", "package x;\n\nimport static p.Help.check;\n\nimport p.Base;\n\nclass Use extends Base {\n    class In {\n        void go(Object o) {\n            check(\"a\");\n            check(o.unknown());\n        }\n    }\n}\n");
-    bench.write("app/src/x/Other.java", "package x;\n\nimport static p.Help.check;\n\nclass Other extends RuntimeException {\n    void go() {\n        check(\"b\");\n    }\n}\n");
+    bench.write("app/src/x/Other.java", "package x;\n\nimport static p.Help.check;\n\nclass Other extends org.ext.Failed {\n    void go() {\n        check(\"b\");\n    }\n}\n");
+    bench.write("app/src/x/Listed.java", "package x;\n\nimport static p.Help.check;\n\nclass Listed extends RuntimeException {\n    void go() {\n        check(\"c\");\n    }\n}\n");
     let mut index = bench.open();
-    let both = vec![edge("app/src/x/Use.java", 10, "lib/src/p/Help.java", "check"), edge("app/src/x/Use.java", 11, "lib/src/p/Help.java", "check")];
-    let typed_only = vec![edge("app/src/x/Use.java", 10, "lib/src/p/Help.java", "check")];
+    let listed = edge("app/src/x/Listed.java", 7, "lib/src/p/Help.java", "check");
+    let both = vec![listed.clone(), edge("app/src/x/Use.java", 10, "lib/src/p/Help.java", "check"), edge("app/src/x/Use.java", 11, "lib/src/p/Help.java", "check")];
+    let typed_only = vec![listed.clone(), edge("app/src/x/Use.java", 10, "lib/src/p/Help.java", "check")];
     assert_eq!(confirmed_edges(&index), both);
     fs::write(&help, HELP.replace("    public static void check(String s) {}", "    public static void check(String s) {}\n    public static void check(Object o) {}")).unwrap();
     bench.check(&mut index, &[help.clone()], "add an overload to the holder");
@@ -1184,7 +1190,7 @@ fn java_a_class_declaring_ancestors_links_to_a_static_imported_method_when_no_an
     assert_eq!(confirmed_edges(&index), both);
     fs::write(&base, BASE.replace("{\n}", "{\n    protected void check(int a, int b) {}\n}")).unwrap();
     bench.check(&mut index, &[base.clone()], "add a method of that name to the superclass");
-    assert_eq!(confirmed_edges(&index), Vec::<Edge>::new());
+    assert_eq!(confirmed_edges(&index), [listed]);
     fs::write(&base, BASE).unwrap();
     bench.check(&mut index, &[base], "remove that one");
     assert_eq!(confirmed_edges(&index), both);
@@ -1402,7 +1408,7 @@ fn java_calls_through_an_imported_inner_type_are_judged_again_when_the_file_decl
 
 /// A Java bare method call links to a statically imported method when no enclosing type has the name (STATIC_IMPORTED in query.rs).
 /// Editing the file that declares the method breaks or restores links from files that were not edited, because links are computed at query time
-/// from import rows, definitions and typed rows. No link when several static imports can supply the name, one resolves outside the repository,
+/// from import rows, definitions and typed rows. No link when several static imports can supply the name, one is of an unknown class,
 /// the name has two methods, the holder has a superclass, or an enclosing type has the name.
 #[test]
 fn java_editing_the_file_declaring_a_static_imported_method_links_its_calls_again() {
@@ -1413,7 +1419,7 @@ fn java_editing_the_file_declaring_a_static_imported_method_links_its_calls_agai
     bench.write("app/src/x/Star.java", "package x;\n\nimport static p.C.*;\nimport static p.D.n;\n\nclass Star {\n    void a() { m(); n(); }\n}\n");
     bench.write("app/src/x/Two.java", "package x;\n\nimport static p.C.*;\nimport static p.D.*;\n\nclass Two {\n    void a() { m(); }\n}\n");
     bench.write("app/src/x/Shadow.java", "package x;\n\nimport static p.C.m;\nimport static p.D.*;\n\nclass Shadow {\n    void a() { m(); }\n}\n");
-    bench.write("app/src/x/Out.java", "package x;\n\nimport static p.C.*;\nimport static org.junit.Assert.*;\n\nclass Out {\n    void a() { m(); }\n}\n");
+    bench.write("app/src/x/Out.java", "package x;\n\nimport static p.C.*;\nimport static org.ext.Checks.*;\n\nclass Out {\n    void a() { m(); }\n}\n");
     bench.write("app/src/x/Own.java", "package x;\n\nimport static p.C.m;\n\nclass Own {\n    void m(int x) {}\n    class In { void a() { m(); } }\n}\n");
     let mut index = bench.open();
     // "caller file:line name>definition file:line"
@@ -1429,7 +1435,7 @@ fn java_editing_the_file_declaring_a_static_imported_method_links_its_calls_agai
         "app/src/x/Star.java:7 n>lib/src/p/D.java:5",
     ];
     let d_only = ["app/src/x/Star.java:7 n>lib/src/p/D.java:5"];
-    assert_eq!(linked(&index), both, "no link for Two (C.* and D.* both supply m), Out (a * outside the repository) or Own (an enclosing type has m); Shadow links to C.m (single-static-import shadows D.*)");
+    assert_eq!(linked(&index), both, "no link for Two (C.* and D.* both supply m), Out (a * of an unknown class) or Own (an enclosing type has m); Shadow links to C.m (single-static-import shadows D.*)");
 
     for (text, what, want) in [
         // Overloads are told apart by argument count: m(int) does not fit m(), but varargs m(int...) does.
