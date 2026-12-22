@@ -37,6 +37,19 @@ enum Id {
     Other(Name),
 }
 
+impl Id {
+    /// The name `impl`s are kept under.
+    fn own(&self) -> &str {
+        match self {
+            Id::Repo(_, name) => name,
+            Id::Library("[]") => "",
+            // A type of another crate has the methods the repository's traits give it.
+            Id::Library(name) => last(name),
+            Id::Other(name) => last(name),
+        }
+    }
+}
+
 #[derive(Clone, PartialEq, Debug)]
 enum Ty {
     Unknown,
@@ -363,6 +376,16 @@ fn fit(pattern: &Ty, of: &Ty, filled: &mut Filled) -> bool {
     }
 }
 
+/// Whether `of` is what `pattern` asks for and nothing else could be. A type parameter alone takes too much to tell.
+fn exact(pattern: &Ty, of: &Ty) -> bool {
+    let all = |ones: &[Ty], others: &[Ty]| ones.len() == others.len() && ones.iter().zip(others).all(|(one, other)| matches!(one, Ty::Param(_)) || exact(one, other));
+    match (pattern, of) {
+        (Ty::Named(one, args), Ty::Named(other, given)) => one == other && all(args, given),
+        (Ty::Tuple(ones), Ty::Tuple(others)) => all(ones, others),
+        _ => false,
+    }
+}
+
 impl<'a> Rules<'a> {
     pub(crate) fn new(db: &'a Connection) -> Self {
         Rules {
@@ -471,7 +494,7 @@ impl<'a> Rules<'a> {
         let of = last(outside);
         let known = !outside.contains("::") || of_std(outside) || ALIKE.contains(&of);
         let whole = ["core::", "alloc::"].iter().find_map(|of| outside.strip_prefix(of)).map_or(outside.to_string(), |rest| format!("std::{rest}"));
-        Ok(Some(listed(&whole).or_else(|| listed(of).filter(|_| known)).unwrap_or_else(|| Id::Other(outside.into()))))
+        Ok(Some(listed(&whole).or_else(|| listed(of).filter(|_| known)).unwrap_or_else(|| Id::Other(whole.into()))))
     }
 
     fn info(&mut self, id: &Id) -> Read<Option<Rc<Info>>> {
@@ -1124,13 +1147,7 @@ impl<'a> Rules<'a> {
             }
             Ty::Named(id, args) => {
                 let mut fits: Vec<(Rc<Method>, Filled, bool)> = Vec::new();
-                let own = match id {
-                    Id::Repo(_, name) => &**name,
-                    Id::Library("[]") => "",
-                    Id::Library(name) => last(name),
-                    // A type of another crate has the methods the repository's traits give it.
-                    Id::Other(name) => last(name),
-                };
+                let own = id.own();
                 // The library's own methods come first.
                 if let Id::Library(library_name) = id {
                     match (*library_name, name) {
@@ -1457,7 +1474,7 @@ impl<'a> Rules<'a> {
         let found = match on.strip_prefix("P(").and_then(|path| path.strip_suffix(')')) {
             Some(path) => match row.target {
                 Some(target) => self.linked(row, path, target)?,
-                None => self.function(row, path)?,
+                None => self.function(row, path, &split(&row.expr, '|')[1..])?,
             },
             None => {
                 let of = self.value(on, row)?;
@@ -1477,7 +1494,7 @@ impl<'a> Rules<'a> {
     }
 
     /// The function a path names.
-    fn function(&mut self, row: &Row, path: &str) -> Read<Option<Choice>> {
+    fn function(&mut self, row: &Row, path: &str, given: &[&str]) -> Read<Option<Choice>> {
         let cut = split(path, ':');
         let (prefix, name) = match cut.len() {
             1 => ("", path),
@@ -1520,9 +1537,43 @@ impl<'a> Rules<'a> {
         let of = self.fill(&of, &Vec::new())?;
         // A library type has more functions of its own than `LIBRARY` lists (`Arc::from_raw`).
         let listed = matches!(&of, Ty::Named(id @ Id::Library(_), _) if !foreign(id));
-        Ok(match self.look(&of, name, row, true)? {
+        match self.look(&of, name, row, true)? {
             // Which `impl From<..>` is meant depends on the argument, and macros and derives write more of them.
-            Look::Found(choice) if choice.id.is_none() || !listed && !choice.signature.of.as_ref().is_some_and(|of| matches!(of.id, Id::Other(_)) && !of.args.is_empty()) => Some(choice),
+            Look::Found(choice) if choice.id.is_none() || !listed && !choice.signature.of.as_ref().is_some_and(|of| matches!(of.id, Id::Other(_)) && !of.args.is_empty()) => Ok(Some(choice)),
+            _ => given.first().map_or(Ok(None), |piece| self.by_argument(&of, name, piece, row)),
+        }
+    }
+
+    /// `X::from(a)` where X has several `impl From<A>`: for the type of a there is at most one. `Display::fmt(&x, f)`: the one for the type of x.
+    fn by_argument(&mut self, of: &Ty, name: &str, piece: &str, row: &Row) -> Read<Option<Choice>> {
+        let Ty::Named(id, wanted) = of else { return Ok(None) };
+        let methods = self.named_methods(name)?;
+        let first = self.value(piece, row)?;
+        // `Ord::cmp(a, b)` with a `&&X` is the one of `&X`.
+        let placed = !piece.starts_with("f(") && !piece.starts_with("v(") || self.placed;
+        let Ty::Named(first_id, _) = &first else { return Ok(None) };
+        let mut fits = Vec::new();
+        for method in methods.of_types.get(id.own()).into_iter().flatten() {
+            let signature = self.signature(method)?;
+            let by_trait = signature.of.as_ref().is_some_and(|of| !of.args.is_empty()) && !signature.method;
+            if by_trait && matches!(&signature.this, Ty::Named(known, _) if known == id) && signature.params.first().is_some_and(|param| exact(param, &first)) {
+                fits.push((method.clone(), of.clone()));
+            }
+        }
+        if placed && matches!(id, Id::Other(_)) {
+            for method in methods.of_types.get(first_id.own()).into_iter().flatten() {
+                let signature = self.signature(method)?;
+                let of_trait = signature.of.as_ref().is_some_and(|of| of.id == *id && (wanted.is_empty() || of.args.iter().zip(wanted.iter()).all(|(one, other)| exact(one, other))));
+                if of_trait && signature.method && exact(&signature.this, &first) {
+                    fits.push((method.clone(), first.clone()));
+                }
+            }
+        }
+        let [(method, this)] = &fits[..] else { return Ok(None) };
+        let mut filled = Vec::new();
+        fit(&self.signature(method)?.this, this, &mut filled);
+        Ok(match self.found(method, this, filled)? {
+            Look::Found(choice) => Some(choice),
             _ => None,
         })
     }
@@ -1642,7 +1693,7 @@ impl<'a> Rules<'a> {
 
     /// A function given by its path (`.map(Point::new)`), and what it returns.
     fn passed(&mut self, path: &str, row: &Row) -> Read<Ty> {
-        let returns = match self.function(row, path)? {
+        let returns = match self.function(row, path, &[])? {
             Some(choice) => {
                 let mut filled = choice.filled.clone();
                 if !filled.iter().any(|(name, _)| **name == *"Self") {
@@ -1716,7 +1767,10 @@ impl<'a> Rules<'a> {
         let (mut of, projected) = projected(of.clone());
         for _ in 0..8 {
             match &of {
-                Ty::Tuple(parts) => return Ok(name.parse::<usize>().ok().and_then(|at| parts.get(at).cloned()).unwrap_or(Ty::Unknown)),
+                Ty::Tuple(parts) => {
+                    self.placed = false;
+                    return Ok(name.parse::<usize>().ok().and_then(|at| parts.get(at).cloned()).unwrap_or(Ty::Unknown));
+                }
                 Ty::Named(id @ Id::Repo(..), args) => {
                     if let Some(found) = self.held(id, args, name, projected)? {
                         return Ok(found);
@@ -1732,7 +1786,7 @@ impl<'a> Rules<'a> {
         Ok(Ty::Unknown)
     }
 
-    /// A field's type, or what `project()` gives for it. `placed` says whether it is written as a value, not a reference.
+    /// A field's type, or what `project()` gives for it. `placed` says whether it is known to be written as a value, not a reference.
     fn held(&mut self, id: &Id, args: &Rc<[Ty]>, name: &str, projected: bool) -> Read<Option<Ty>> {
         let Id::Repo(file, _) = id else { return Ok(None) };
         let Some(info) = self.info(id)?.filter(|info| info.kind == 'S') else { return Ok(None) };
@@ -1740,10 +1794,10 @@ impl<'a> Rules<'a> {
         let written = |key: String| fields.iter().find_map(|field| field.strip_prefix(&key));
         let pinned = if projected { written(format!("{name}!:")) } else { None };
         let Some(written) = pinned.or_else(|| written(format!("{name}:"))) else { return Ok(None) };
-        self.placed = !projected && !written.starts_with('&');
         let vars = info.vars.iter().enumerate().map(|(at, (name, _))| (name.clone(), args.get(at).cloned().unwrap_or(Ty::Unknown))).collect();
         let found = self.parse(written, &Scope { file: *file, vars, this: Some(Ty::Named(id.clone(), args.clone())) })?;
         let found = self.fill(&found, &Vec::new())?;
+        self.placed = !projected && !written.starts_with('&');
         // `project()` gives a reference to the field, which is one itself.
         Ok(Some(if projected && written.starts_with('&') { named("&", vec![found]) } else { found }))
     }
@@ -1797,7 +1851,9 @@ impl<'a> Rules<'a> {
                     if let Some(signature) = made {
                         let mut filled = Vec::new();
                         fit(&signature.returns, &of, &mut filled);
-                        return self.fill(parts[2].parse().ok().and_then(|at: usize| signature.params.get(at)).unwrap_or(&Ty::Unknown), &filled);
+                        let found = self.fill(parts[2].parse().ok().and_then(|at: usize| signature.params.get(at)).unwrap_or(&Ty::Unknown), &filled)?;
+                        self.placed = true;
+                        return Ok(found);
                     }
                 }
                 if matches!(parts[1], "Some" | "Ok" | "Err") {

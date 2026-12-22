@@ -8833,3 +8833,50 @@ fn rust_a_matches_with_a_guard_binds_its_pattern() {
     bench.check(&mut index, &[used], "the guard is gone");
     assert_eq!(found(&index, "used"), [(8, 4), (8, 4), (9, 4)]);
 }
+
+#[test]
+fn rust_an_argument_says_which_impl_of_a_trait_is_meant() {
+    let mut bench = Bench::new("rust-impl-by-argument");
+    bench.write("Cargo.toml", "[package]\nname = \"p\"\nversion = \"0.1.0\"\nedition = \"2021\"\n");
+    let lib = bench.write(
+        "src/lib.rs",
+        "use std::fmt;\n\
+         pub struct Cat;\n\
+         pub struct Dog;\n\
+         pub struct Cow;\n\
+         pub struct Any;\n\
+         impl From<Cat> for Any { fn from(_: Cat) -> Any { Any } }\n\
+         impl From<Dog> for Any { fn from(_: Dog) -> Any { Any } }\n\
+         impl From<Vec<Cat>> for Any { fn from(_: Vec<Cat>) -> Any { Any } }\n\
+         impl core::fmt::Display for Cat { fn fmt(&self, _: &mut fmt::Formatter<'_>) -> fmt::Result { Ok(()) } }\n\
+         impl fmt::Display for Dog { fn fmt(&self, _: &mut fmt::Formatter<'_>) -> fmt::Result { Ok(()) } }\n\
+         impl fmt::Debug for Dog { fn fmt(&self, _: &mut fmt::Formatter<'_>) -> fmt::Result { Ok(()) } }\n\
+         impl Ord for Cat { fn cmp(&self, _: &Self) -> std::cmp::Ordering { todo!() } }\n\
+         struct Home<'a> { cat: Cat, dog: Dog, guest: &'a Cat }\n\
+         impl fmt::Display for Home<'_> {\n\
+         \x20   fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {\n\
+         \x20       fmt::Display::fmt(&self.cat, f)?;\n\
+         \x20       fmt::Display::fmt(&self.dog, f)?;\n\
+         \x20       fmt::Display::fmt(&self.guest, f)\n\
+         \x20   }\n\
+         }\n\
+         fn makes(cat: Cat, dog: Dog, cats: Vec<Cat>) { Any::from(cat); Any::from(dog); Any::from(cats); }\n\
+         fn others(cow: Cow, dogs: Vec<Dog>) { Any::from(cow); Any::from(dogs); Any::from(elsewhere::cat()); }\n\
+         fn pairs(mut pairs: Vec<(&Cat, u8)>) { pairs.sort_by(|(a, _), (b, _)| Ord::cmp(a, b)); }\n\
+         fn alone(a: &Cat, b: &Cat) { Ord::cmp(a, b); }\n",
+    );
+    let mut index = bench.open();
+    settle(&mut index);
+    // (line of the call, line of the definition)
+    let found = |index: &Index| -> Vec<(usize, usize)> {
+        let mut found: Vec<_> = confirmed(index.db()).unwrap().into_iter().filter(|(_, _, name, ..)| ["from", "fmt", "cmp"].contains(&name.as_str())).filter_map(|(_, line, .., at)| Some((line, at?.0))).collect();
+        found.sort();
+        found
+    };
+    // The guest is a reference, so its line shows by the `impl` for references. So does a reference in a pair behind another.
+    assert_eq!(found(&index), [(16, 9), (17, 10), (21, 6), (21, 7), (21, 8), (24, 12)]);
+    let text = fs::read_to_string(&lib).unwrap();
+    fs::write(&lib, text.replace("impl From<Dog> for Any { fn from(_: Dog)", "impl From<Cow> for Any { fn from(_: Cow)")).unwrap();
+    bench.check(&mut index, &[lib], "another type is taken");
+    assert_eq!(found(&index), [(16, 9), (17, 10), (21, 6), (21, 8), (22, 7), (24, 12)]);
+}
