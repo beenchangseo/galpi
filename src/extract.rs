@@ -297,6 +297,11 @@ enum Role {
     ExtendsNested,
     ExtendsSame,
     ExtendsClass,
+    /// A type argument written in the extends clause of a class, and the argument list holding it (`class C<T> extends B<X, T>`). Each argument is written as a row
+    /// (C, '<k>', its type) for position k, its type being '<j>' when it is C's own type parameter at position j. In a language with these rules, a member returning a type parameter
+    /// of its class returns '<j>' (`FILLED`) instead of nothing, and the walk fills it from those rows along the classes it climbed (query.rs).
+    ExtendsArg,
+    ExtendsArgs,
     /// Where this is defined anew.
     ThisScope,
     /// Where the type of this is written separately. this inside it is not the holder.
@@ -388,6 +393,8 @@ const EACH: &str = "[]";
 const SENT: &str = "<-";
 /// A step that calls a value. The value of calling a name written with a function type (`f()`) is the value through this step from that function type.
 const CALLED: &str = "()";
+/// What a member returning its class's type parameter at position k returns (`Role::ExtendsArg`). Not a type name, so no walk step takes it as one.
+const FILLED: [&str; 8] = ["<0>", "<1>", "<2>", "<3>", "<4>", "<5>", "<6>", "<7>"];
 
 /// Capture names the engine does not read. Rules naming a capture that is neither here nor a role are not compiled, so a misspelled role name is not silently dropped.
 /// Names used only in predicates (`#eq?` and the like) need not be listed here if they start with `_`.
@@ -517,6 +524,8 @@ impl Rules {
                 "extends.nested" => Role::ExtendsNested,
                 "extends.same" => Role::ExtendsSame,
                 "extends.class" => Role::ExtendsClass,
+                "extends.arg" => Role::ExtendsArg,
+                "extends.args" => Role::ExtendsArgs,
                 "inherits" => Role::Inherits,
                 "inherits.super" => Role::InheritsSuper,
                 "inherits.qualified" => Role::InheritsQualified,
@@ -966,6 +975,10 @@ fn structure<'a>(rules: &'a Rules, tree: &tree_sitter::Tree, source: &'a str, re
     };
     // Type parameter name -> nodes that declare it
     let mut generics: HashMap<&str, Vec<Span>> = HashMap::new();
+    // Type parameters per declaring node, with where each is written: their order is their position.
+    let mut generic_order: HashMap<Span, Vec<(usize, &str)>> = HashMap::new();
+    // Type arguments written in extends clauses: (the argument list, the argument's name).
+    let mut extends_args: Vec<(Node, Node)> = Vec::new();
     // Counted list → (count, has a syntax error). Lists with varargs, and per list the number of parameters not counted.
     let mut lists: HashMap<Span, (usize, bool)> = HashMap::new();
     // Argument types (Java, `Call::args`): argument list → its arguments; argument → a literal's type, a written type (new T(), a cast), a name.
@@ -1017,6 +1030,7 @@ fn structure<'a>(rules: &'a Rules, tree: &tree_sitter::Tree, source: &'a str, re
         let mut module_name: Option<Node> = None;
         let (mut arity, mut seek) = (None, None);
         let (mut bounded, mut bound): (Option<Node>, Option<&str>) = (None, None);
+        let (mut extends_arg, mut extends_list, mut generic_at) = (None, None, None);
         let (bound_before, mut after) = (bindings.len(), None);
         let (mut argument_typed, mut argument_written, mut declared, mut declared_type, mut bound_of, mut first_bound) = (None, None, None, None, None, None);
         for capture in found.captures() {
@@ -1088,7 +1102,9 @@ fn structure<'a>(rules: &'a Rules, tree: &tree_sitter::Tree, source: &'a str, re
                 Role::SplitKey => split_key = node.utf8_text(text).ok(),
                 Role::SplitFrom => split_from = Some(node),
                 Role::Parameter => parameter = Some(node),
-                Role::Generic => generic = node.utf8_text(text).ok(),
+                Role::Generic => (generic, generic_at) = (node.utf8_text(text).ok(), Some(node.start_byte())),
+                Role::ExtendsArg => extends_arg = Some(node),
+                Role::ExtendsArgs => extends_list = Some(node),
                 Role::GenericScope => generic_scope = Some(node),
                 Role::Bounded => bounded = Some(node),
                 Role::Bound => bound = node.utf8_text(text).ok(),
@@ -1285,6 +1301,10 @@ fn structure<'a>(rules: &'a Rules, tree: &tree_sitter::Tree, source: &'a str, re
         }
         if let (Some(name), Some(scope)) = (generic, generic_scope) {
             generics.entry(name).or_default().push(span(scope));
+            generic_order.entry(span(scope)).or_default().extend(generic_at.map(|at| (at, name)));
+        }
+        if let (Some(arg), Some(list)) = (extends_arg, extends_list) {
+            extends_args.push((list, arg));
         }
         if let (Some(name), Some(of)) = (bounded, bound) {
             bounds.insert(name.start_byte(), of);
@@ -1693,6 +1713,28 @@ fn structure<'a>(rules: &'a Rules, tree: &tree_sitter::Tree, source: &'a str, re
             }
         }
     }
+    // The position of type parameter `name` among those the node at `scope` declares.
+    let position_in = |scope: Span, name: &str| {
+        let mut names = generic_order.get(&scope)?.clone();
+        names.sort_unstable();
+        names.dedup();
+        names.iter().position(|&(_, known)| known == name)
+    };
+    // A member returning a type parameter of its class (`get(): T` in `class Store<T>`) returns that parameter's position, which subclasses fill (`Role::ExtendsArg`).
+    let filled = roles.contains(&Role::ExtendsArg);
+    if filled {
+        for (function, of) in &mut gives {
+            let Some(scopes) = generics.get(*of) else { continue };
+            let Some(&definition) = first_at.get(function).or_else(|| first_at.get(function_parent.get(function)?)) else { continue };
+            let Some(class) = owner(definitions[definition].whole).filter(|_| symbols[definition].binding == Some(Binding::Member)) else { continue };
+            let whole = definitions[class].whole;
+            // The class's own parameter: the method or a function around it does not declare one of that name.
+            let innermost = scopes.iter().filter(|&&(start, end)| start <= function.0 && function.1 <= end).min_by_key(|&&(start, end)| end - start);
+            if let Some(&position) = innermost.filter(|&&scope| scope == whole).and_then(|_| position_in(whole, of)).as_ref().filter(|&&position| position < FILLED.len()) {
+                *of = FILLED[position];
+            }
+        }
+    }
     gives.retain(|function, of| !generics.get(of).is_some_and(|scopes| scopes.iter().any(|&(start, end)| start <= function.0 && function.1 <= end)));
     // In languages that mark names binding types, return types are filtered by the same rule. T in func f[T any]() T is a different type at each call.
     if !type_names.is_empty() || !vessels.is_empty() {
@@ -1793,6 +1835,16 @@ fn structure<'a>(rules: &'a Rules, tree: &tree_sitter::Tree, source: &'a str, re
             *rank += u32::from(ordered);
             write(definitions[holder].name, "", of, if fixed != 0 { fixed } else { *rank });
         }
+    }
+    // Type arguments a class passes to the class it extends (`Role::ExtendsArg`): (class, '<k>', the argument's type, or '<j>' for the class's own parameter j).
+    for &(list, arg) in &extends_args {
+        let Some(class) = std::iter::successors(list.parent(), |node| node.parent()).find_map(|node| first_at.get(&span(node)).copied()) else { continue };
+        let mut cursor = list.walk();
+        let inside = |child: &Node| child.start_byte() <= arg.start_byte() && arg.end_byte() <= child.end_byte();
+        let (Some(position), Ok(name)) = (list.named_children(&mut cursor).filter(|child| !child.is_extra()).position(|child| inside(&child)), arg.utf8_text(text)) else { continue };
+        let whole = definitions[class].whole;
+        let own = generics.get(name).filter(|scopes| scopes.contains(&whole)).and_then(|_| position_in(whole, name));
+        write(definitions[class].name, &format!("<{position}>"), &own.map_or_else(|| name.to_string(), |own| format!("<{own}>")), 0);
     }
     // Local class/interface definitions that share their name with another class/interface in this file (rejected by APART at query time).
     // Resolving direct calls on such local classes by climbing single-base local chains within the file restores visibility without changing schema.
@@ -2974,7 +3026,10 @@ fn structure<'a>(rules: &'a Rules, tree: &tree_sitter::Tree, source: &'a str, re
                 let mut agreed: Option<&str> = *fixed_of;
                 let mut ok = true;
                 for &call in call_ids {
-                    let Some(of) = calls[call].target.and_then(|target| symbols[target].returns.as_deref()) else {
+                    // A class's type parameter (`FILLED`) means the same only in a member of that class.
+                    let same_class = |target: usize| symbols[target].container == symbols[*definition].container && symbols[*definition].binding == Some(Binding::Member);
+                    let returned = |target: usize| symbols[target].returns.as_deref().filter(|of| !filled || !of.starts_with('<') || same_class(target));
+                    let Some(of) = calls[call].target.and_then(returned) else {
                         ok = false;
                         break;
                     };
@@ -3813,6 +3868,23 @@ mod tests {
     }
 
     #[test]
+    fn class_type_parameters_returned_by_members_are_positions_that_extends_arguments_fill() {
+        let facts = read(
+            "a.ts",
+            "class Store<T, K> { get(): T { return this.x; } key(): K | null { return null; } own<T>(): T { return this.y; } wrap() { return this.get(); } static make(): T { return 1 as any; } }\n\
+             class Sub<V> extends Store<Doc<V>, V> { first() { return this.get(); } }\n\
+             function loose<T>(): T { return undefined as any; }\n",
+        );
+        let returns: Vec<_> = facts.symbols.iter().filter(|s| s.returns.is_some()).map(|s| (s.name.as_str(), s.returns.as_deref().unwrap())).collect();
+        // Members return the position of their class's parameter; a member returning one only through another member of the class too.
+        // A method's own type parameter, a static member and a function's type parameter differ at each call. A subclass's member does not take its ancestor's position.
+        assert_eq!(returns, vec![("get", "<0>"), ("key", "<1>"), ("wrap", "<0>")]);
+        let typed: Vec<_> = facts.typed.iter().map(|t| (t.holder.as_str(), t.name.as_str(), t.of.as_str())).collect();
+        // The arguments Sub passes: a type written there, and Sub's own parameter at position 0.
+        assert_eq!(typed, vec![("Sub", "", "Store"), ("Sub", "<0>", "Doc"), ("Sub", "<1>", "<0>")]);
+    }
+
+    #[test]
     fn reads_return_types_of_functions_returning_this_or_another_call() {
         let facts = read(
             "a.ts",
@@ -4342,14 +4414,14 @@ mod tests {
                 ("many", None),
                 ("loose", None),
                 ("maybe", Some("Repo")),
-                // Type parameters differ at each call. Ones declared on the class (K) too.
+                // Type parameters differ at each call. One declared on the class (K) is its position, which subclasses fill (`FILLED`).
                 ("same", None),
                 ("arrow", Some("Repo")),
                 // Built-in types that take their members from the first type argument are read as that argument.
                 ("part", Some("Repo")),
                 ("Box", None),
                 ("open", Some("Box")),
-                ("key", None),
+                ("key", Some("<0>")),
                 ("of", Some("Box")),
                 ("use", None),
                 // If overloads return different types, the arguments decide which one. If all the same, it is that type.

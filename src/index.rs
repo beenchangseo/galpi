@@ -54,6 +54,7 @@ CREATE TABLE file (id INTEGER PRIMARY KEY AUTOINCREMENT, path TEXT NOT NULL UNIQ
 -- Definitions. binding is where the name is bound: module (file top level), local (inside a function or block),
 -- member (a member called on instances of container), static (a member called directly on the container name), shared (both; Python methods). NULL for definitions not reachable by name.
 -- returns is the name of the type a function or method returns. As written; at query time it is followed through this file's imports to the defining file.
+--   '<k>' is a member returning its class's type parameter at position k, which the walk fills from the classes it climbed (FILLED in query.rs).
 -- passes is 1 for a function that returns the same type as its first argument (add<T>(o: T): T). The type of the argument value is that call's arg.
 -- arity is the argument count a method takes, in languages that tell overloads apart by count (Java). With varargs it is the parameter count negated (accepts one fewer and up).
 --   NULL when the parameter list could not be read (accepts any count), and for other languages and definitions.
@@ -88,6 +89,8 @@ CREATE INDEX call_by_target ON call (target);
 CREATE INDEX call_by_value ON call (value) WHERE value IS NOT NULL;
 -- Types written in the source. type is the type name written on property name of class holder. A property whose type is not written as one name has type ''.
 -- If name is '', it is an ancestor holder names with extends.
+-- A name '<k>' is the type argument at position k that class holder passes to the class it extends. Its type '<j>' is holder's own type parameter at position j.
+-- A name starting with ':' is a static property of class holder (TypeScript, JavaScript): C.p.f() reads it, instances do not.
 -- Names are as written. At query time they are followed through this file's imports to the defining file.
 -- rank is the order in which an ancestor (name '') is named. Written from 1 only in languages that look up members in order (Python); otherwise 0.
 CREATE TABLE typed (file INTEGER NOT NULL, holder TEXT NOT NULL, name TEXT NOT NULL, type TEXT NOT NULL, rank INTEGER NOT NULL);

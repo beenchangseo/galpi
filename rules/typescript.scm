@@ -277,6 +277,8 @@
   (abstract_class_declaration (class_heritage (extends_clause value: (identifier) @type)))
   (class (class_heritage (extends_clause value: (identifier) @type)))
 ] @extends
+; Type arguments a class passes to the class it extends (class C<T> extends B<X, T>). A member of B returning B's type parameter returns, called through C, what C passes there.
+(class_heritage (extends_clause type_arguments: (type_arguments [(type_identifier) @extends.arg (generic_type name: (type_identifier) @extends.arg)]) @extends.args))
 (interface_declaration
   (extends_type_clause type: [(type_identifier) @type (generic_type name: (type_identifier) @type) (union_type [(type_identifier) @type (generic_type name: (type_identifier) @type)] (literal_type [(null) (undefined)])) (union_type (union_type [(type_identifier) @type (generic_type name: (type_identifier) @type)] (literal_type [(null) (undefined)])) (literal_type [(null) (undefined)]))])) @extends
 

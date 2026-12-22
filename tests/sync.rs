@@ -5577,6 +5577,41 @@ fn getters_and_static_properties_are_followed_through_their_written_types() {
     assert_eq!(callers_of(&index, "send", "lib/client.ts"), ["app/use.ts:2 confirmed", "app/use.ts:2 unconfirmed"]);
 }
 
+/// A method returning its class's type parameter returns, called through a subclass, the type argument the classes on the way pass in their extends clauses.
+#[test]
+fn a_type_parameter_returned_by_an_ancestor_is_filled_from_the_extends_clauses_climbed() {
+    let mut bench = Bench::new("filled");
+    bench.write("lib/model.ts", "export class Model { save() {} }\nexport class Doc extends Model { publish() {} }\n");
+    let store = "import { Model } from './model';\n\
+                 export abstract class Store<T extends Model> {\n\
+                   get(id: string): T | undefined { return undefined; }\n\
+                   add = (item: T): T => item;\n\
+                   pick<T>(id: string): T { return undefined as any; }\n\
+                 }\n";
+    bench.write("lib/store.ts", &format!("{store}export abstract class Indexed<T extends Model, K = string> extends Store<T> {{}}\n"));
+    bench.write(
+        "app/docs.ts",
+        "import { Indexed, Store } from '../lib/store';\nimport { Doc, Model } from '../lib/model';\n\
+         export class Docs extends Indexed<Doc> {}\nexport class Models extends Store<Model> {}\n\
+         export function use(docs: Docs, models: Models, store: Store<Doc>) {\n\
+           const d = docs.get('a'); d.publish();\n\
+           docs.add(new Doc()).save();\n\
+           docs.pick('x').publish(); models.get('m').save(); store.get('s').publish();\n\
+         }\n",
+    );
+    let mut index = bench.open();
+    let at = |index: &Index, name: &str, file: &str| callers_of(index, name, file).into_iter().filter(|caller| caller.ends_with(" confirmed")).collect::<Vec<_>>();
+    // Docs passes Doc to Indexed, which passes its own T on to Store. Models passes Model straight to Store.
+    // A method's own type parameter (pick<T>) and a type argument written on a parameter's type (Store<Doc>) are not filled.
+    assert_eq!(at(&index, "publish", "lib/model.ts"), ["app/docs.ts:6 confirmed"]);
+    assert_eq!(at(&index, "save", "lib/model.ts"), ["app/docs.ts:7 confirmed", "app/docs.ts:8 confirmed"]);
+    // Indexed now passes its second parameter, which Docs does not give.
+    let edited = bench.write("lib/store.ts", &format!("{store}export abstract class Indexed<K, T extends Model = Model> extends Store<T> {{}}\n"));
+    bench.check(&mut index, &[edited], "the type argument an intermediate class passes changed");
+    assert_eq!(at(&index, "publish", "lib/model.ts"), Vec::<String>::new());
+    assert_eq!(at(&index, "save", "lib/model.ts"), ["app/docs.ts:8 confirmed"]);
+}
+
 /// When the receiver is a value a function returned, the member is looked up in the return type of the definition the producing call linked to, and confirmed.
 #[test]
 fn python_imports_and_types_are_followed_through_to_members() {
