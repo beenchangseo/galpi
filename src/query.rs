@@ -18,7 +18,7 @@ use serde_json::{Value, json};
 use crate::{
     extract::{EITHER, MADE, NESTED, SAME, SUPERCLASS, fits},
     index::{View, fingerprint, view},
-    lang, overload, rust_types,
+    java_types, lang, rust_types,
 };
 
 /// Default number of answer lines given at once.
@@ -254,7 +254,7 @@ const THROUGH_TYPE: &str = "WITH RECURSIVE {bridge}, {need}
           LEFT JOIN export e ON e.file = i.def_file AND e.name = i.def_name AND e.from_name IS NULL AND e.local IS NOT NULL
          WHERE w.field IS NULL AND (w.far & 18) = 0 AND w.apart AND c.target IS NULL{onward}{passing_walk}
     )
-    SELECT c.id, s.id, f.path, c.line, k.container, k.name, c.name, d.path, s.name, s.line, s.end_line, c.lexical, c.file, s.file, w.ofile, w.oname, w.name, w.far, w.trail, c.arity, c.args
+    SELECT c.id, s.id, f.path, c.line, k.container, k.name, c.name, d.path, s.name, s.line, s.end_line, c.lexical, c.file, s.file, w.ofile, w.oname, w.name, w.far, w.trail, c.arity
       FROM walk w
       -- From the step go to the definition, then the call, then the file. Without a fixed order it scans the whole definition or call table, or scans the steps again per file.
       -- Java calls static methods on instances too (inherited f(), x.f()). Among languages with package rows, only Java has static (Go has none).
@@ -268,7 +268,7 @@ const THROUGH_TYPE: &str = "WITH RECURSIVE {bridge}, {need}
 /// Judging a chunk walks twice when it has Python files: SQLite opens every table of every branch at each step, and the branches of HELD_VALUE are needed only after a step that stands at the path of a value.
 /// The first walk leaves them out and also gives the rows standing at a path; the second starts from those rows with every branch. A walk only adds rows, so both together give what one walk with every branch gives.
 const OPENED: &str = "\n    UNION ALL
-    SELECT w.call, NULL, NULL, NULL, w.field, NULL, w.member, NULL, NULL, NULL, NULL, NULL, NULL, w.file, w.ofile, w.oname, w.name, w.far, w.trail, w.apart, NULL
+    SELECT w.call, NULL, NULL, NULL, w.field, NULL, w.member, NULL, NULL, NULL, NULL, NULL, NULL, w.file, w.ofile, w.oname, w.name, w.far, w.trail, w.apart
       FROM walk w WHERE instr(w.name, '/') > 0 OR instr({first}, '()') > 0";
 
 /// Python `super()` / `super(Cls, obj)` seed branch in `THROUGH_TYPE` (omitted completely on non-Python chunks).
@@ -316,7 +316,7 @@ const STATIC_CLASS: &str = "\n        UNION
 
 /// A call of a property written as a name alone (`factory.asset()` with `const factory = { asset }`): the top-level definition that name is in the file of the object, or the one it imports. See STATIC_CLASS.
 const NAMED_SELECT: &str = "\n    UNION ALL
-    SELECT c.id, s.id, f.path, c.line, k.container, k.name, c.name, d.path, s.name, s.line, s.end_line, c.lexical, c.file, s.file, w.ofile, w.oname, w.name, w.far, w.trail, c.arity, c.args
+    SELECT c.id, s.id, f.path, c.line, k.container, k.name, c.name, d.path, s.name, s.line, s.end_line, c.lexical, c.file, s.file, w.ofile, w.oname, w.name, w.far, w.trail, c.arity
       FROM walk w
       CROSS JOIN typed t ON t.file = w.file AND t.holder = w.name AND t.name = ':' || w.member AND t.type = '.' || w.member
       CROSS JOIN symbol s ON s.id IN (SELECT n.id FROM symbol n WHERE n.file = t.file AND n.name = w.member AND n.binding = 'module'
@@ -526,7 +526,6 @@ const MADE_SEED: &str = "\n        UNION
 
 
 
-
 /// Go cross-file method and type-alias branches (omitted completely on non-Go chunks).
 const CROSS_WALK: &str = "\n        UNION
         SELECT c.id, c.name, COALESCE(e.file, s.file), COALESCE(e.local, s.returns), c.field, NULL, NULL, 1 | (w.far & 4), {took}s.id || ';' END, {apart_of_returns}
@@ -538,14 +537,14 @@ const CROSS_WALK: &str = "\n        UNION
          WHERE w.field IS NULL AND w.apart AND s.returns IS NOT NULL AND c.target IS NULL{onward}";
 
 const CROSS_SELECT: &str = "\n    UNION ALL
-    SELECT c.id, s.id, f.path, c.line, k.container, k.name, c.name, d.path, s.name, s.line, s.end_line, c.lexical, c.file, s.file, w.ofile, w.oname, w.name, w.far | 1, w.trail, c.arity, c.args
+    SELECT c.id, s.id, f.path, c.line, k.container, k.name, c.name, d.path, s.name, s.line, s.end_line, c.lexical, c.file, s.file, w.ofile, w.oname, w.name, w.far | 1, w.trail, c.arity
       FROM walk w
       {sibling}
       CROSS JOIN call c ON c.id = w.call
       CROSS JOIN file f ON f.id = c.file CROSS JOIN file d ON d.id = s.file LEFT JOIN symbol k ON k.id = c.caller
      WHERE w.field IS NULL AND w.apart{asked}
     UNION ALL
-    SELECT c.id, s.id, f.path, c.line, k.container, k.name, c.name, d.path, s.name, s.line, s.end_line, c.lexical, c.file, s.file, w.ofile, w.oname, w.name, w.far | 1, w.trail, c.arity, c.args
+    SELECT c.id, s.id, f.path, c.line, k.container, k.name, c.name, d.path, s.name, s.line, s.end_line, c.lexical, c.file, s.file, w.ofile, w.oname, w.name, w.far | 1, w.trail, c.arity
       FROM walk w
       {aliased}
       CROSS JOIN call c ON c.id = w.call
@@ -645,8 +644,7 @@ const CHUNK: &str = "temp.chunk q CROSS JOIN call c ON c.file = q.file";
 
 /// Calls settled by following written types.
 fn through_type(db: &Connection, scope: Scope) -> rusqlite::Result<Vec<Typed>> {
-    // Every overload choice and class chain below reads this snapshot; types read by an earlier call may be stale.
-    overload::forget();
+    // Every class chain below reads this snapshot; types read by an earlier call may be stale.
     READ.with(|read| read.take());
     // Calls without a written object (most bare calls) cannot start a walk. If they are not dropped up front, every branch that picks starting points reads them again.
     const NEED: &str = "need(id) AS (
@@ -674,7 +672,7 @@ fn through_type(db: &Connection, scope: Scope) -> rusqlite::Result<Vec<Typed>> {
     };
     // A chunk of files none of which is Java judges as an index without Java. Its calls cannot reach a Java file, so the Java-only parts of the walk below find nothing for them
     // (no gated static method in a file with a package row, `free` is set on Java calls only, and the trail's extra steps are read for Java callers only),
-    // and `outward`, `holder_typed` and `imported_typed` keep Java callers only. vscode's two Java fixture files made every chunk judge as Java.
+    // and `java_typed` takes Java callers only. vscode's two Java fixture files made every chunk judge as Java.
     // Similarly, only Go attaches methods to a type from sibling files (`SIBLING`) or declares package type aliases (`RENAMED`/`BRIDGE`).
     // A chunk with no Go files cannot reach Go types, so those branches and CTE materializations are skipped on pure Java and non-Go chunks.
     let (java_files, go_files, py_files, ts_files, rust_files, many) = match scope {
@@ -941,14 +939,14 @@ fn through_type(db: &Connection, scope: Scope) -> rusqlite::Result<Vec<Typed>> {
     };
     // (settled call, class the climb started from, class where the member was found, the step's mark (far), what was taken as shallowest on the way (trail))
     // The first bit of the mark means a member found outside the file defining the type, or a value such a member returned; the second bit means a climb from a type with two or more embedded ancestors.
-    // The last items are the call's argument count (Java's overload gate in `inherited`) and argument types (`overload.rs`).
-    type Climbed = (Typed, Option<(i64, String)>, String, i64, Option<String>, Option<usize>, Option<String>);
+    // The last item is the call's argument count (Java's overload gate in `inherited`).
+    type Climbed = (Typed, Option<(i64, String)>, String, i64, Option<String>, Option<usize>);
     let climbed = |row: &rusqlite::Row| -> rusqlite::Result<Climbed> {
         let lines: (usize, usize) = (row.get(9)?, row.get(10)?);
         let confirmed = (row.get(2)?, row.get(3)?, row.get(6)?, row.get(11)?, row.get(7)?, row.get(8)?, Some(lines));
         let origin: Option<i64> = row.get(14)?;
         let typed = (row.get(0)?, row.get(1)?, row.get(4)?, row.get(5)?, confirmed, row.get(12)?, row.get(13)?);
-        Ok((typed, origin.zip(row.get::<_, Option<String>>(15)?), row.get(16)?, row.get(17)?, row.get(18)?, row.get(19)?, row.get(20)?))
+        Ok((typed, origin.zip(row.get::<_, Option<String>>(15)?), row.get(16)?, row.get(17)?, row.get(18)?, row.get(19)?))
     };
     let mut rows: Vec<Climbed> = Vec::new();
     if twice {
@@ -976,18 +974,16 @@ fn through_type(db: &Connection, scope: Scope) -> rusqlite::Result<Vec<Typed>> {
     }
     // For Java methods, keep only the one definition chosen by Java's rules (`inherited`), not what the walk found. With no type the climb started from, it started at the type the member was found in.
     let mut java: HashMap<i64, Option<&lang::Lang>> = HashMap::new();
-    let mut picked: HashMap<((i64, String), String, Option<usize>), (Option<i64>, bool)> = HashMap::new();
-    let mut typed_pick: HashMap<(((i64, String), String, Option<usize>), i64, usize, String), Option<i64>> = HashMap::new();
+    let mut picked: HashMap<((i64, String), String, Option<usize>), Option<i64>> = HashMap::new();
     let mut kept = Vec::with_capacity(rows.len());
-    for (typed, origin, class, _, trail, given, args) in &rows {
+    for (typed, origin, class, _, trail, given) in &rows {
         let Some(lang) = *java.entry(typed.6).or_insert_with(|| lang::of(&typed.4.4).filter(|lang| matches!(lang.resolver, lang::Resolver::Java))) else {
             kept.push(true);
             continue;
         };
         let start = origin.clone().unwrap_or_else(|| (typed.6, class.clone()));
         // Each step the walk took from a method's returned value (`{took}`, oldest first): the method Java chooses for the call that made the value must return the type the walk went on from.
-        // Each step carries its call's argument types (file, line, types), for the choice below.
-        let mut steps: Vec<(((i64, String), String, Option<usize>), Option<overload::Args>)> = Vec::new();
+        let mut steps: Vec<((i64, String), String, Option<usize>)> = Vec::new();
         let mut next: Vec<(i64, String)> = Vec::new();
         let mut whole = true;
         for step in trail.iter().flat_map(|trail| trail.split_terminator(';')) {
@@ -997,32 +993,18 @@ fn through_type(db: &Connection, scope: Scope) -> rusqlite::Result<Vec<Typed>> {
                 continue;
             };
             next.push((rfile, rname.to_string()));
-            let (name, given, file, line, types): (String, Option<usize>, i64, usize, Option<String>) = db
-                .prepare_cached("SELECT name, arity, file, line, args FROM call WHERE id = ?1")?
-                .query_row([call], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)))?;
-            steps.push((((ofile, oname.to_string()), name, given), types.map(|types| overload::Args { file, line, types, origin: Some((ofile, oname.to_string())) })));
+            let (name, given): (String, Option<usize>) = db.prepare_cached("SELECT name, arity FROM call WHERE id = ?1")?.query_row([call], |row| Ok((row.get(0)?, row.get(1)?)))?;
+            steps.push(((ofile, oname.to_string()), name, given));
         }
-        let last = args.as_ref().map(|types| overload::Args { file: typed.5, line: typed.4.1, types: types.clone(), origin: Some(start.clone()) });
-        for ((key, call), then) in steps.into_iter().zip(next).chain([(((start.clone(), typed.4.5.clone(), *given), last), (0, String::new()))]) {
+        for (key, then) in steps.into_iter().zip(next).chain([((start.clone(), typed.4.5.clone(), *given), (0, String::new()))]) {
             if !whole {
                 break;
             }
             if !picked.contains_key(&key) {
-                let mut several = false;
-                let pick = inherited(db, lang.implicit, &key.0, &key.1, key.2, &mut false, None, &mut several)?;
-                picked.insert(key.clone(), (pick, several));
+                let pick = inherited(db, lang.implicit, &key.0, &key.1, key.2)?;
+                picked.insert(key.clone(), pick);
             }
-            let mut pick = picked[&key].0;
-            // Several signatures fit the argument count: the argument types may choose one (`overload.rs`). Chosen per call, since the types are the call's.
-            if let ((None, true), Some(call)) = (picked[&key], call) {
-                let again = (key.clone(), call.file, call.line, call.types.clone());
-                if !typed_pick.contains_key(&again) {
-                    let chosen = inherited(db, lang.implicit, &key.0, &key.1, key.2, &mut false, Some(&call), &mut false)?;
-                    typed_pick.insert(again.clone(), chosen);
-                }
-                pick = typed_pick[&again];
-            }
-            let Some(pick) = pick else {
+            let Some(pick) = picked[&key] else {
                 whole = false;
                 break;
             };
@@ -1180,11 +1162,7 @@ fn through_type(db: &Connection, scope: Scope) -> rusqlite::Result<Vec<Typed>> {
     };
     let linked: HashSet<i64> = settled.iter().map(|typed| typed.0).collect();
     if java_files {
-        settled.extend(outward(db, scope, &linked)?);
-        settled.extend(holder_typed(db, scope, &linked)?);
-        settled.extend(imported_typed(db, scope)?);
-        let linked: HashSet<i64> = settled.iter().map(|typed| typed.0).collect();
-        settled.extend(valued(db, scope, &linked)?);
+        settled.extend(java_typed(db, scope, &linked)?);
     }
     if rust_files {
         settled.retain(|typed| !lang::of(&typed.4.0).is_some_and(|lang| matches!(lang.resolver, lang::Resolver::Rust)));
@@ -1197,6 +1175,7 @@ fn through_type(db: &Connection, scope: Scope) -> rusqlite::Result<Vec<Typed>> {
 fn rust_typed(db: &Connection, scope: Scope) -> rusqlite::Result<Vec<Typed>> {
     const TYPED: &str = "SELECT c.id, s.id, k.container, k.name, f.path, c.line, c.name, c.lexical, d.path, s.name, s.line, s.end_line, c.file, s.file
            FROM call c CROSS JOIN symbol s ON s.id = ?2 CROSS JOIN file f ON f.id = c.file CROSS JOIN file d ON d.id = s.file LEFT JOIN symbol k ON k.id = c.caller WHERE c.id = ?1";
+    let ours = written_in(&scope, lang::Resolver::Rust);
     let (calls, asked, name) = match scope {
         Scope::Named(name) => ("call c", " AND c.name = ?1", Some(name)),
         Scope::Everything => ("call c", "", None),
@@ -1204,7 +1183,7 @@ fn rust_typed(db: &Connection, scope: Scope) -> rusqlite::Result<Vec<Typed>> {
     };
     // Calls other queries link through an imported name are theirs.
     let rows: Vec<(i64, String)> = db
-        .prepare_cached(&format!("SELECT c.id, c.name FROM {calls} WHERE c.target IS NULL AND (substr(c.expr, 1, 2) <> 'P(' OR instr(c.expr, '::')) AND c.lexical = 0{asked} AND NOT {}", receiver_settled()))?
+        .prepare_cached(&format!("SELECT c.id, c.name FROM {calls} WHERE c.target IS NULL AND (substr(c.expr, 1, 2) <> 'P(' OR instr(c.expr, '::')) AND c.lexical = 0{asked}{ours} AND NOT {}", receiver_settled()))?
         .query_map(rusqlite::params_from_iter(name), |row| Ok((row.get(0)?, row.get(1)?)))?
         .collect::<Result<_, _>>()?;
     let mut rules = rust_types::Rules::new(db);
@@ -1246,43 +1225,52 @@ fn either(db: &Connection, holder: &(i64, String), member: &str) -> rusqlite::Re
     Ok(agreed)
 }
 
-/// Java calls made on another call's value (`T.f().g()`, `f().g()`, `f().x.g()`) that nothing above linked. The walk starts only from values whose method it settles itself,
-/// so a value whose method only an overload choice by argument types, a lookup in an enclosing class's ancestors or a static import settles stops it.
-/// The value's type is read from the call that makes it as `overload.rs` reads argument types (`value_type`), and the method is the one Java's rules choose there (`inherited`),
-/// by argument types when several fit the count. These read only rows, so the answer does not depend on which calls are judged together.
-fn valued(db: &Connection, scope: Scope, linked: &HashSet<i64>) -> rusqlite::Result<Vec<Typed>> {
-    // As in `outward`.
+/// Keeps to the calls of one language where a scope is not a chunk, whose files are of one language (`judge_some` in index.rs): Java and Rust both keep what a call is made on in `expr`, each in its own format.
+fn written_in(scope: &Scope, resolver: lang::Resolver) -> String {
+    match scope {
+        Scope::Chunk => String::new(),
+        Scope::Named(_) | Scope::Everything => format!(" AND EXISTS (SELECT 1 FROM file o WHERE o.id = c.file AND {})", lang::sql_like("o.path", resolver)),
+    }
+}
+
+/// Java calls nothing above linked, by the types of their receivers and arguments with type arguments (`java_types.rs`).
+fn java_typed(db: &Connection, scope: Scope, linked: &HashSet<i64>) -> rusqlite::Result<Vec<Typed>> {
     const TYPED: &str = "SELECT c.id, s.id, k.container, k.name, f.path, c.line, c.name, c.lexical, d.path, s.name, s.line, s.end_line, c.file, s.file
            FROM call c CROSS JOIN symbol s ON s.id = ?2 CROSS JOIN file f ON f.id = c.file CROSS JOIN file d ON d.id = s.file LEFT JOIN symbol k ON k.id = c.caller WHERE c.id = ?1";
+    let ours = written_in(&scope, lang::Resolver::Java);
     let (calls, asked, name) = match scope {
         Scope::Named(name) => ("call c", " AND c.name = ?1", Some(name)),
         Scope::Everything => ("call c", "", None),
         Scope::Chunk => (CHUNK, "", None),
     };
-    let sql = format!(
-        "SELECT c.id, c.file, f.path, c.line, c.value, c.field, c.name, c.arity, c.args FROM {calls} CROSS JOIN file f ON f.id = c.file
-          WHERE c.lexical = 0 AND c.target IS NULL AND c.value IS NOT NULL AND c.receiver IS NULL AND c.via IS NULL{asked}"
-    );
-    type Row = (i64, i64, String, usize, i64, Option<String>, String, Option<usize>, Option<String>);
-    let rows: Vec<Row> = db
-        .prepare_cached(&sql)?
-        .query_map(rusqlite::params_from_iter(name), |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?, row.get(6)?, row.get(7)?, row.get(8)?)))?
+    /// The columns of a call that `settled_sql` below reads.
+    type Asked = (i64, String, Option<String>, Option<i64>, Option<i64>);
+    let rows: Vec<(i64, Asked)> = db
+        .prepare_cached(&format!("SELECT c.id, c.file, c.name, c.receiver, c.arity, c.free FROM {calls} WHERE c.target IS NULL AND c.expr IS NOT NULL{asked}{ours}"))?
+        .query_map(rusqlite::params_from_iter(name), |row| Ok((row.get(0)?, (row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?))))?
         .collect::<Result<_, _>>()?;
-    let mut java: HashMap<i64, Option<&lang::Lang>> = HashMap::new();
+    // Calls other queries link (THROUGH_HOLDER, STATIC_IMPORTED) are theirs.
+    let settled_sql = format!("SELECT {} OR EXISTS (SELECT 1 FROM import i JOIN symbol s ON s.file = i.target AND s.name = c.name AND substr(i.spec, -length('.' || s.container || '.' || i.name)) = '.' || s.container || '.' || i.name
+           WHERE i.file = c.file AND (c.name = i.name OR i.name = '*') AND {STATIC_IMPORTED_ONLY}) FROM call c WHERE c.id = ?1", receiver_settled());
+    let mut rules = java_types::Rules::new(db);
+    let mut settled: HashMap<Asked, bool> = HashMap::new();
     let mut out = Vec::new();
-    for (call, file, path, line, value, field, member, given, types) in rows {
-        if linked.contains(&call) {
+    for (call, asked) in rows {
+        if linked.contains(&call) || !rules.has_method(&asked.1)? {
             continue;
         }
-        let Some(lang) = *java.entry(file).or_insert_with(|| lang::of(&path).filter(|lang| matches!(lang.resolver, lang::Resolver::Java))) else { continue };
-        let Some(origin) = overload::value_type(db, file, value, field.as_deref())? else { continue };
-        let mut several = false;
-        let mut def = inherited(db, lang.implicit, &origin, &member, given, &mut false, None, &mut several)?;
-        if let (None, true, Some(types)) = (def, several, types) {
-            let args = overload::Args { file, line, types, origin: Some(origin.clone()) };
-            def = inherited(db, lang.implicit, &origin, &member, given, &mut false, Some(&args), &mut false)?;
+        let Some(def) = rules.link(call)? else { continue };
+        let theirs = match settled.get(&asked) {
+            Some(&known) => known,
+            None => {
+                let found = db.prepare_cached(&settled_sql)?.query_row([call], |row| row.get(0))?;
+                settled.insert(asked, found);
+                found
+            }
+        };
+        if theirs {
+            continue;
         }
-        let Some(def) = def else { continue };
         out.push(db.prepare_cached(TYPED)?.query_row(params![call, def], |row| {
             let confirmed = (row.get(4)?, row.get(5)?, row.get(6)?, row.get(7)?, row.get(8)?, row.get(9)?, Some((row.get(10)?, row.get(11)?)));
             Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, confirmed, row.get(12)?, row.get(13)?))
@@ -1301,374 +1289,6 @@ fn returned(db: &Connection, id: i64) -> rusqlite::Result<Vec<(i64, String)>> {
     )?
     .query_map([id], |row| Ok((row.get(0)?, row.get(1)?)))?
     .collect()
-}
-
-/// Java bare calls the walk left unlinked whose method is an enclosing class's. Java looks in the innermost class that has a method of that name, inherited ones included (JLS 15.12.1).
-/// The extraction walk stopped at the first enclosing class with ancestors (the call's `via`). When `inherited` reads that class's whole chain and finds no method of that name, look in the class around it, and so on outward.
-/// An unread class in the chain on the way means no link, as in `inherited`.
-fn outward(db: &Connection, scope: Scope, linked: &HashSet<i64>) -> rusqlite::Result<Vec<Typed>> {
-    const AROUND: &str = "SELECT container FROM symbol WHERE file = ?1 AND name = ?2 AND kind IN ('class', 'interface', 'enum', 'record', 'annotation') AND line <= ?3 AND end_line >= ?3";
-    const ONLY: &str = "SELECT id FROM symbol WHERE file = ?1 AND container = ?2 AND name = ?3 AND kind = 'method'";
-    // The type a name written in a file means: a type that file declares, or the one its import row resolves to. Two or more rows: not known.
-    const ANONYMOUS: &str = "SELECT file, name FROM symbol WHERE file = ?1 AND name = ?2 AND kind IN ('class', 'interface', 'enum', 'record', 'annotation')
-         UNION ALL SELECT e.file, e.local FROM import i CROSS JOIN export e ON e.file = i.def_file AND e.name = i.def_name AND e.from_name IS NULL AND e.local IS NOT NULL WHERE i.file = ?1 AND i.local = ?2";
-    const TYPED: &str = "SELECT c.id, s.id, k.container, k.name, f.path, c.line, c.name, c.lexical, d.path, s.name, s.line, s.end_line, c.file, s.file
-           FROM call c CROSS JOIN symbol s ON s.id = ?2 CROSS JOIN file f ON f.id = c.file CROSS JOIN file d ON d.id = s.file LEFT JOIN symbol k ON k.id = c.caller WHERE c.id = ?1";
-    let (calls, asked) = match scope {
-        Scope::Named(_) => ("call c", " AND c.name = ?1"),
-        Scope::Everything => ("call c", ""),
-        Scope::Chunk => (CHUNK, ""),
-    };
-    let sql = format!(
-        "SELECT c.id, c.file, f.path, c.line, c.via, c.name, c.arity, c.args, c.outer FROM {calls} CROSS JOIN file f ON f.id = c.file
-          WHERE c.lexical = 1 AND c.target IS NULL AND c.receiver IS NULL AND c.via IS NOT NULL AND c.field IS NULL AND c.value IS NULL{asked}"
-    );
-    let name = match scope {
-        Scope::Named(name) => Some(name),
-        _ => None,
-    };
-    type Candidate = (i64, i64, String, usize, String, String, Option<usize>, Option<String>, Option<String>);
-    let candidates: Vec<Candidate> = db
-        .prepare_cached(&sql)?
-        .query_map(rusqlite::params_from_iter(name), |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?, row.get(6)?, row.get(7)?, row.get(8)?)))?
-        .collect::<Result<_, _>>()?;
-    let to_typed = |row: &rusqlite::Row| -> rusqlite::Result<Typed> {
-        let confirmed = (row.get(4)?, row.get(5)?, row.get(6)?, row.get(7)?, row.get(8)?, row.get(9)?, Some((row.get(10)?, row.get(11)?)));
-        Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, confirmed, row.get(12)?, row.get(13)?))
-    };
-    let mut java: HashMap<i64, Option<&lang::Lang>> = HashMap::new();
-    let mut looked: HashMap<((i64, String), String, Option<usize>), (Option<i64>, bool, bool)> = HashMap::new();
-    let mut out = Vec::new();
-    for (call, file, path, line, via, member, given, args, outer) in candidates {
-        if linked.contains(&call) {
-            continue;
-        }
-        let Some(lang) = *java.entry(file).or_insert_with(|| lang::of(&path).filter(|lang| matches!(lang.resolver, lang::Resolver::Java))) else { continue };
-        // `via` must be a class around the call (a bare call's walk stops at one); a super(...) call names its superclass there.
-        let mut at = via;
-        // In an anonymous class body `via` is its T, resolved from this file. When T and all its ancestors were read and none has the name, Java looks in `outer` next.
-        // An unread T (JDK, libraries) may have the name. The user's "only one" exception applies past it: link only to a method the class that has it declares alone under that name.
-        // A name Object has is always the anonymous class's own.
-        // `outer` lists the T of each further anonymous class around, then the class around the outermost one.
-        let mut alone = false;
-        if let Some(outer) = outer {
-            let mut levels: Vec<String> = outer.split(' ').map(str::to_string).collect();
-            let Some(class) = levels.pop() else { continue };
-            let mut known = true;
-            for of in std::iter::once(&at).chain(&levels) {
-                let origins: Vec<(i64, String)> = db.prepare_cached(ANONYMOUS)?.query_map(params![file, of], |row| Ok((row.get(0)?, row.get(1)?)))?.collect::<Result<_, _>>()?;
-                known &= match &origins[..] {
-                    [] if !lang.implicit.iter().any(|&(of, called, _)| of.is_empty() && called == member) => {
-                        alone = true;
-                        true
-                    }
-                    [origin] => {
-                        let key = (origin.clone(), member.clone(), given);
-                        if !looked.contains_key(&key) {
-                            let (mut absent, mut several) = (false, false);
-                            let pick = inherited(db, lang.implicit, &key.0, &member, given, &mut absent, None, &mut several)?;
-                            looked.insert(key.clone(), (pick, absent, several));
-                        }
-                        matches!(looked[&key], (None, true, _))
-                    }
-                    _ => false,
-                };
-            }
-            if !known {
-                continue;
-            }
-            at = class;
-        }
-        loop {
-            let around: Vec<Option<String>> = db.prepare_cached(AROUND)?.query_map(params![file, at, line], |row| row.get(0))?.collect::<Result<_, _>>()?;
-            let [up] = &around[..] else { break };
-            let key = ((file, at.clone()), member.clone(), given);
-            if !looked.contains_key(&key) {
-                let (mut absent, mut several) = (false, false);
-                let pick = inherited(db, lang.implicit, &key.0, &member, given, &mut absent, None, &mut several)?;
-                looked.insert(key.clone(), (pick, absent, several));
-            }
-            let (mut pick, absent, several) = looked[&key];
-            // Several signatures fit the argument count: the argument types may choose one (`overload.rs`).
-            if let (None, true, Some(types)) = (pick, several, &args) {
-                let call = overload::Args { file, line, types: types.clone(), origin: Some(key.0.clone()) };
-                pick = inherited(db, lang.implicit, &key.0, &member, given, &mut false, Some(&call), &mut false)?;
-            }
-            match (pick, absent) {
-                // At the class the walk stopped at, the walk has answered, unless it could not climb to the definition: an ancestor named by a member type it inherits (`inherited_type`).
-                (Some(def), _) => {
-                    if alone && db.prepare_cached(ONLY)?.query_map(params![file, at, member], |row| row.get::<_, i64>(0))?.collect::<Result<Vec<_>, _>>()? != [def] {
-                        break;
-                    }
-                    out.push(db.prepare_cached(TYPED)?.query_row(params![call, def], to_typed)?);
-                    break;
-                }
-                (None, false) => break,
-                (None, true) => {}
-            }
-            // Every class out to the top-level one was read and has no method of that name, whatever its argument count (JLS 15.12.1): static imports are next.
-            // Not past an unread anonymous T (`alone`): the "only one" exception needs a class that declares the method.
-            let Some(up) = up else {
-                if alone {
-                    break;
-                }
-                if let Some(def) = imported_choose(db, call, file, line, &member, given, args.as_deref(), false)? {
-                    out.push(db.prepare_cached(TYPED)?.query_row(params![call, def], to_typed)?);
-                }
-                break;
-            };
-            at = up.clone();
-        }
-    }
-    Ok(out)
-}
-
-/// Resolves a Java bare call to a statically imported method when static imports are reached (either directly for `free = 1` calls in `imported_typed`
-/// or after every enclosing class lacks the method in `outward`).
-/// - Single-static-import declarations (`import static A.m`) shadow static-import-on-demand declarations (`import static B.*`, JLS 6.4.1).
-/// - Climbs each supplying class's superclass chain in the repository (static methods of interfaces are not inherited, enums inherit Enum's methods,
-///   and superclasses in `lang::JAVA_STATICS_EMPTY` declare no static methods). Subclass static methods hide superclass methods with equal `params`.
-/// - When one method fits `given`, returns it (for `free_call`, only when `STATIC_IMPORTED_ONLY` did not already handle it so `tied` stays disjoint).
-/// - When several methods fit, uses `overload::choose` on `types` to pick one.
-fn imported_choose(
-    db: &Connection,
-    call: i64,
-    file: i64,
-    line: usize,
-    member: &str,
-    given: Option<usize>,
-    types: Option<&str>,
-    free_call: bool,
-) -> rusqlite::Result<Option<i64>> {
-    const SUPPLIERS: &str = "SELECT j.spec, j.name, j.target FROM import j WHERE j.file = ?1 AND j.spec LIKE 'static %' AND (j.name = ?2 OR j.name = '*')";
-    const KIND: &str = "SELECT kind FROM symbol WHERE file = ?1 AND name = ?2 AND kind IN ('class', 'interface', 'enum', 'record', 'annotation')";
-    const STATICS: &str = "SELECT id, arity, params FROM symbol WHERE file = ?1 AND container = ?2 AND name = ?3 AND kind = 'method' AND binding IN ('static', 'shared')";
-    const SUPER: &str = "SELECT type FROM typed WHERE file = ?1 AND holder = ?2 AND name = '' AND rank = ?3";
-    const SUPER_RESOLVE: &str = "SELECT e.file, e.local FROM import u CROSS JOIN export e ON e.file = u.def_file AND e.name = u.def_name AND e.from_name IS NULL AND e.local IS NOT NULL WHERE u.file = ?1 AND u.local = ?2
-         UNION ALL SELECT d.file, d.name FROM symbol d WHERE d.file = ?1 AND d.name = ?2 AND d.kind = 'class' AND NOT EXISTS (SELECT 1 FROM import u WHERE u.file = ?1 AND u.local = ?2)";
-    const EXPLICIT_IMP: &str = "SELECT spec FROM import WHERE file = ?1 AND local = ?2 AND name <> '*' AND spec NOT LIKE 'static %' AND spec <> ''";
-    const SAME_FILE_TYPE: &str = "SELECT EXISTS (SELECT 1 FROM symbol WHERE file = ?1 AND name = ?2 AND kind IN ('class', 'interface', 'enum', 'record', 'annotation'))";
-    let mut suppliers: Vec<(String, String, Option<i64>)> = db
-        .prepare_cached(SUPPLIERS)?
-        .query_map(params![file, member], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
-        .collect::<Result<_, _>>()?;
-    if suppliers.is_empty() {
-        return Ok(None);
-    }
-    // Single-static-import shadows static-import-on-demand (JLS 6.4.1).
-    let mut shadowed_star = false;
-    if suppliers.iter().any(|(_, name, _)| name == member) {
-        let before = suppliers.len();
-        suppliers.retain(|(_, name, _)| name == member);
-        shadowed_star = suppliers.len() < before;
-    }
-    let mut ids: Vec<i64> = Vec::new();
-    let mut used_super = false;
-    for (spec, _, target) in suppliers {
-        // static a.b.C.m or static a.b.C.*: the holder is C.
-        let holder = spec.rsplit('.').nth(1).map(str::to_string);
-        let (Some(target), Some(holder)) = (target, holder) else { return Ok(None) };
-        let mut at = (target, holder);
-        let mut seen: HashSet<(i64, String)> = HashSet::from([at.clone()]);
-        let mut hidden: HashSet<Option<String>> = HashSet::new();
-        loop {
-            let kinds: Vec<String> = db.prepare_cached(KIND)?.query_map(params![at.0, at.1], |row| row.get(0))?.collect::<Result<_, _>>()?;
-            let [kind] = kinds.as_slice() else { return Ok(None) };
-            if kind == "enum" {
-                return Ok(None);
-            }
-            let statics: Vec<(i64, Option<i64>, Option<String>)> = db
-                .prepare_cached(STATICS)?
-                .query_map(params![at.0, at.1, member], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
-                .collect::<Result<_, _>>()?;
-            let mut level_params: Vec<Option<String>> = Vec::new();
-            for (id, arity, sig) in statics {
-                if fits(arity, given) && (sig.is_none() || !hidden.contains(&sig)) {
-                    ids.push(id);
-                }
-                level_params.push(sig);
-            }
-            for sig in level_params {
-                if sig.is_some() {
-                    hidden.insert(sig);
-                }
-            }
-            let supers: Vec<String> = db.prepare_cached(SUPER)?.query_map(params![at.0, at.1, SUPERCLASS], |row| row.get(0))?.collect::<Result<_, _>>()?;
-            match supers.as_slice() {
-                [] => break,
-                [sup] => {
-                    let resolved: Vec<(i64, String)> = db.prepare_cached(SUPER_RESOLVE)?.query_map(params![at.0, sup], |row| Ok((row.get(0)?, row.get(1)?)))?.collect::<Result<_, _>>()?;
-                    match &resolved[..] {
-                        [next] if seen.insert(next.clone()) => {
-                            used_super = true;
-                            at = next.clone();
-                        }
-                        [next] if seen.contains(next) => break,
-                        [] => {
-                            // Unread superclass: allow only java.lang base classes known to declare zero static methods (`JAVA_STATICS_EMPTY`).
-                            let short = sup.strip_prefix("java.lang.").unwrap_or(sup.as_str());
-                            let empty_base = if sup.contains('.') {
-                                sup.starts_with("java.lang.") && lang::JAVA_STATICS_EMPTY.contains(&short)
-                            } else {
-                                lang::JAVA_STATICS_EMPTY.contains(&short)
-                                    && !db.prepare_cached(SAME_FILE_TYPE)?.query_row(params![at.0, sup], |row| row.get::<_, bool>(0))?
-                                    && db
-                                        .prepare_cached(EXPLICIT_IMP)?
-                                        .query_map(params![at.0, sup], |row| row.get::<_, String>(0))?
-                                        .collect::<Result<Vec<_>, _>>()?
-                                        .iter()
-                                        .all(|s| s == &format!("java.lang.{short}"))
-                            };
-                            if !empty_base {
-                                return Ok(None);
-                            }
-                            used_super = true;
-                            break;
-                        }
-                        _ => return Ok(None),
-                    }
-                }
-                _ => return Ok(None),
-            }
-        }
-    }
-    ids.sort();
-    ids.dedup();
-    if ids.is_empty() {
-        return Ok(None);
-    }
-    if let [only] = ids[..] {
-        if !free_call {
-            return Ok(Some(only));
-        }
-        // Keep `tied` disjoint from `STATIC_IMPORTED_ONLY`: only store a unique match here when `STATIC_IMPORTED_ONLY` did not handle it.
-        if !shadowed_star && !used_super {
-            return Ok(None);
-        }
-        let already: bool = db
-            .prepare_cached(&format!("SELECT EXISTS (SELECT 1 FROM {STATIC_IMPORTED} WHERE c.id = ?1 AND {STATIC_IMPORTED_ONLY})"))?
-            .query_row([call], |row| row.get(0))?;
-        return Ok((!already).then_some(only));
-    }
-    let Some(types) = types else { return Ok(None) };
-    let args = overload::Args { file, line, types: types.to_string(), origin: None };
-    let Some(chosen) = overload::choose(db, &args, &ids, &[])? else { return Ok(None) };
-    let mut picked = Vec::new();
-    for &id in &ids {
-        let params: Option<String> = db.prepare_cached("SELECT params FROM symbol WHERE id = ?1")?.query_row([id], |row| row.get(0))?;
-        if params.as_deref() == Some(chosen.as_str()) {
-            picked.push(id);
-        }
-    }
-    Ok(match picked[..] {
-        [def] => Some(def),
-        _ => None,
-    })
-}
-
-/// Java bare calls to a statically imported name that STATIC_IMPORTED_ONLY left unlinked because several static methods of that name fit the argument count,
-/// or because a single-static-import shadowed a wildcard import or the holder inherits from a class chain.
-fn imported_typed(db: &Connection, scope: Scope) -> rusqlite::Result<Vec<Typed>> {
-    // As in `outward`.
-    const TYPED: &str = "SELECT c.id, s.id, k.container, k.name, f.path, c.line, c.name, c.lexical, d.path, s.name, s.line, s.end_line, c.file, s.file
-           FROM call c CROSS JOIN symbol s ON s.id = ?2 CROSS JOIN file f ON f.id = c.file CROSS JOIN file d ON d.id = s.file LEFT JOIN symbol k ON k.id = c.caller WHERE c.id = ?1";
-    let (calls, asked) = match scope {
-        Scope::Named(_) => ("call c", " AND c.name = ?1"),
-        Scope::Everything => ("call c", ""),
-        Scope::Chunk => (CHUNK, ""),
-    };
-    let sql = format!(
-        "SELECT c.id, c.file, f.path, c.line, c.name, c.arity, c.args FROM {calls} CROSS JOIN file f ON f.id = c.file
-          WHERE c.lexical = 1 AND c.free = 1 AND c.target IS NULL{asked}
-            AND EXISTS (SELECT 1 FROM import j WHERE j.file = c.file AND j.spec LIKE 'static %' AND (j.name = c.name OR j.name = '*'))"
-    );
-    let name = match scope {
-        Scope::Named(name) => Some(name),
-        _ => None,
-    };
-    type Row = (i64, i64, String, usize, String, Option<usize>, Option<String>);
-    let rows: Vec<Row> = db
-        .prepare_cached(&sql)?
-        .query_map(rusqlite::params_from_iter(name), |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?, row.get(6)?)))?
-        .collect::<Result<_, _>>()?;
-    let mut out = Vec::new();
-    for (call, file, path, line, member, given, types) in rows {
-        if !lang::of(&path).is_some_and(|lang| matches!(lang.resolver, lang::Resolver::Java)) {
-            continue;
-        }
-        let Some(def) = imported_choose(db, call, file, line, &member, given, types.as_deref(), true)? else { continue };
-        out.push(db.prepare_cached(TYPED)?.query_row(params![call, def], |row| {
-            let confirmed = (row.get(4)?, row.get(5)?, row.get(6)?, row.get(7)?, row.get(8)?, row.get(9)?, Some((row.get(10)?, row.get(11)?)));
-            Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, confirmed, row.get(12)?, row.get(13)?))
-        })?);
-    }
-    Ok(out)
-}
-
-/// Java `T.f()` through a type the file imports (THROUGH_HOLDER) that the overload gate left unlinked: several methods of T fit the argument count.
-/// The argument types may choose one (`overload.rs`) among the methods of T's class chain, as `inherited` collects them. Static methods of interfaces are not inherited,
-/// so a choice that is an interface's method links only when that interface is T. The choice must be static: an instance method chosen here is code javac rejects (JLS 15.12.3).
-fn holder_typed(db: &Connection, scope: Scope, linked: &HashSet<i64>) -> rusqlite::Result<Vec<Typed>> {
-    // As in `outward`.
-    const TYPED: &str = "SELECT c.id, s.id, k.container, k.name, f.path, c.line, c.name, c.lexical, d.path, s.name, s.line, s.end_line, c.file, s.file
-           FROM call c CROSS JOIN symbol s ON s.id = ?2 CROSS JOIN file f ON f.id = c.file CROSS JOIN file d ON d.id = s.file LEFT JOIN symbol k ON k.id = c.caller WHERE c.id = ?1";
-    const STATIC_IN: &str = "SELECT s.binding IN ('static', 'shared') AND (t.kind <> 'interface' OR s.file = ?2 AND s.container = ?3)
-           FROM symbol s CROSS JOIN symbol t ON t.file = s.file AND t.name = s.container AND t.kind IN ('class', 'interface', 'enum', 'record', 'annotation') WHERE s.id = ?1";
-    let (calls, asked) = match scope {
-        Scope::Named(_) => ("call c", " AND c.name = ?1"),
-        Scope::Everything => ("call c", ""),
-        Scope::Chunk => (CHUNK, ""),
-    };
-    let settled_sql = receiver_settled();
-    let sql = format!(
-        "SELECT DISTINCT c.id, c.file, f.path, c.line, e.file, e.local, c.name, c.arity, c.args FROM {calls} CROSS JOIN file f ON f.id = c.file
-           CROSS JOIN import i ON i.file = c.file AND i.local = c.receiver
-           CROSS JOIN export e ON e.file = i.def_file AND e.name = i.def_name AND e.from_name IS NULL AND e.local IS NOT NULL
-          WHERE c.lexical = 0 AND c.target IS NULL AND c.args IS NOT NULL{asked}
-            AND EXISTS (SELECT 1 FROM symbol s WHERE s.file = e.file AND s.container = e.local AND s.name = c.name AND s.binding IN ('static', 'shared')) AND NOT {settled_sql}"
-    );
-    let name = match scope {
-        Scope::Named(name) => Some(name),
-        _ => None,
-    };
-    type Row = (i64, i64, String, usize, i64, String, String, Option<usize>, String);
-    let rows: Vec<Row> = db
-        .prepare_cached(&sql)?
-        .query_map(rusqlite::params_from_iter(name), |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?, row.get(6)?, row.get(7)?, row.get(8)?)))?
-        .collect::<Result<_, _>>()?;
-    let mut java: HashMap<i64, Option<&lang::Lang>> = HashMap::new();
-    let mut several: HashMap<((i64, String), String, Option<usize>), bool> = HashMap::new();
-    let mut out = Vec::new();
-    // A receiver name that two import rows give two types is not one holder.
-    let mut holders: HashMap<i64, usize> = HashMap::new();
-    for row in &rows {
-        *holders.entry(row.0).or_default() += 1;
-    }
-    for (call, file, path, line, holder, local, member, given, types) in rows {
-        if linked.contains(&call) || holders[&call] > 1 {
-            continue;
-        }
-        let Some(lang) = *java.entry(file).or_insert_with(|| lang::of(&path).filter(|lang| matches!(lang.resolver, lang::Resolver::Java))) else { continue };
-        let key = ((holder, local), member, given);
-        if !several.contains_key(&key) {
-            let mut many = false;
-            let pick = inherited(db, lang.implicit, &key.0, &key.1, given, &mut false, None, &mut many)?;
-            several.insert(key.clone(), pick.is_none() && many);
-        }
-        if !several[&key] {
-            continue;
-        }
-        let args = overload::Args { file, line, types, origin: None };
-        let Some(def) = inherited(db, lang.implicit, &key.0, &key.1, given, &mut false, Some(&args), &mut false)? else { continue };
-        if db.prepare_cached(STATIC_IN)?.query_row(params![def, key.0.0, key.0.1], |row| row.get::<_, bool>(0)).optional()? != Some(true) {
-            continue;
-        }
-        out.push(db.prepare_cached(TYPED)?.query_row(params![call, def], |row| {
-            let confirmed = (row.get(4)?, row.get(5)?, row.get(6)?, row.get(7)?, row.get(8)?, row.get(9)?, Some((row.get(10)?, row.get(11)?)));
-            Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, confirmed, row.get(12)?, row.get(13)?))
-        })?);
-    }
-    Ok(out)
 }
 
 /// What the name `member`, found by climbing embedded ancestors from type `origin`, points to: the type that has it and, for a method, its definitions (empty for a field). None if it points to nothing.
@@ -1771,27 +1391,17 @@ fn shallowest(db: &Connection, origin: &(i64, String), member: &str, sibling: &s
 /// - A record has a compiler-made method per component. Starting at a record, link only methods the record declares.
 /// - A name that is two or more types in one file is ambiguous: no link.
 /// Rows read from other files (ancestors, parameter types of same-named methods, kinds of types) are all part of `shape` in index.rs.
-/// - Java (user decision 2026-12-18): when two or more signatures fit the count, `several` is set, and with the call's argument types (`args`) `overload.rs` may choose one of them.
+/// - Calls it leaves unlinked, two or more fitting signatures among them, go to `java_types.rs`.
 /// Ancestor rows of a type as `inherited` reads them: (is superclass, the type read, is outside the repository).
 type Above = Vec<(bool, Option<(i64, String)>, bool)>;
 
 thread_local! {
-    /// What `inherited` read per type (its kind, its ancestor rows), kept on the thread until the next `through_type` starts, as `overload` keeps its types.
+    /// What `inherited` read per type (its kind, its ancestor rows), kept on the thread until the next `through_type` starts.
     /// The rows they come from do not change while calls are judged, and the same types are read for call after call.
     static READ: std::cell::RefCell<(HashMap<(i64, String), Option<String>>, HashMap<(i64, String), Above>)> = Default::default();
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn inherited(
-    db: &Connection,
-    implicit: &[(&str, &str, i64)],
-    origin: &(i64, String),
-    member: &str,
-    given: Option<usize>,
-    absent: &mut bool,
-    args: Option<&overload::Args>,
-    several: &mut bool,
-) -> rusqlite::Result<Option<i64>> {
+fn inherited(db: &Connection, implicit: &[(&str, &str, i64)], origin: &(i64, String), member: &str, given: Option<usize>) -> rusqlite::Result<Option<i64>> {
     // A dotted name (Outer.Inner) resolves its first segment like a plain name; the remaining segments are types nested in it (`NESTED_IN`).
     const ABOVE: &str = "SELECT t.rowid, t.rank, COALESCE(e.file, t.file), COALESCE(e.local, t.first), t.rest
            FROM (SELECT rowid, rank, file, type,
@@ -1914,18 +1524,17 @@ pub(crate) fn inherited(
     }
     // (in chain, type, definition, signature)
     let mut found: Vec<(bool, (i64, String), i64, Option<String>)> = Vec::new();
-    let (mut enumerated, mut named) = (false, false);
+    let mut enumerated = false;
     for (in_chain, at) in chain.iter().map(|at| (true, at)).chain(interfaces.iter().map(|at| (false, at))) {
         enumerated |= kind(at)?.as_deref() == Some("enum");
         let methods: Vec<(i64, Option<String>, Option<i64>)> = db.prepare_cached(METHODS)?.query_map(params![at.0, at.1, member], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?.collect::<Result<_, _>>()?;
-        named |= !methods.is_empty();
         found.extend(methods.into_iter().filter(|(.., arity)| fits(*arity, given)).map(|(id, params, _)| (in_chain, at.clone(), id, params)));
     }
     // Two methods of one type with equal written parameter types differ in their type variables' bounds (their erasures): they are not one signature.
     if found.iter().enumerate().any(|(at, one)| found[..at].iter().any(|other| other.1 == one.1 && other.3 == one.3)) {
         return Ok(None);
     }
-    let mut made: Vec<Option<&str>> = implicit
+    let made: Vec<Option<&str>> = implicit
         .iter()
         .filter(|&&(of, called, arity)| called == member && (of.is_empty() || (of == "enum" && enumerated)) && fits(Some(arity), given))
         .map(|&(_, _, arity)| match (member, arity) {
@@ -1939,24 +1548,11 @@ pub(crate) fn inherited(
             _ => None,
         })
         .collect();
-    let distinct: HashSet<Option<&str>> = found.iter().map(|(.., params)| params.as_deref()).chain(made.iter().copied()).collect();
-    if distinct.len() > 1 {
-        *several = true;
-        let ids: Vec<i64> = found.iter().map(|(_, _, id, _)| *id).collect();
-        if let Some(chosen) = args.map(|args| overload::choose(db, args, &ids, &made)).transpose()?.flatten() {
-            found.retain(|(.., params)| params.as_deref() == Some(chosen.as_str()));
-            made.retain(|signature| *signature == Some(chosen.as_str()));
-        }
-    }
     let mut signatures: Vec<Option<&str>> = found.iter().map(|(.., params)| params.as_deref()).chain(made.iter().copied()).collect();
     signatures.sort();
     signatures.dedup();
     // An unread parameter list (None) differs from everything.
     if !matches!(signatures[..], [Some(_)]) {
-        // No type in the chain or its interfaces has a method of that name, whatever its argument count, and every class in the chain was read.
-        // A record's accessors are not written as methods, so a record never counts as having none.
-        named |= implicit.iter().any(|&(of, called, _)| called == member && (of.is_empty() || (of == "enum" && enumerated)));
-        *absent = !named && origin_kind != "record";
         return Ok(None);
     }
     // Object's methods reached from an interface are not linked. In an anonymous class, super.f() is Object's when T is an interface.

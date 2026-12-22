@@ -1,0 +1,881 @@
+//! Java: the types, methods and call expressions of a file as written, for the type rules in `java_types.rs`.
+//!
+//! `read` walks the syntax tree once. It writes `Symbol::written` on types, methods and constructors, and `Call::expr` on calls.
+//!
+//! Types are written without whitespace and annotations. `%T` is a type variable of a class, `^T` one of a method, `?`, `?+B` (extends) and `?-B` (super) are wildcards,
+//! `<*>` are type arguments not written (`new C<>()`), and `*` is a type not read. In an expression a type variable carries its bound: `%T{Foo}`, or `%T{}` without one.
+//! - A type: `<T:Bound,U>+Super<%T>;Interface|field Type|*component Type`. `+` marks the superclass. An enum's constants are fields of the enum's type.
+//! - A method: `!<R:Bound>Return(Param;Param...)`. `!` marks a method without a body. A constructor returns nothing.
+//!
+//! `Call::expr` is what the call is made on, then `|` and one piece per argument (after a `<A,B>` piece when type arguments are written). What it is made on is an expression, `b(LEVELS)` for a bare call,
+//! or `k(Type)` for a constructor. LEVELS are the classes around the place, innermost first, that may have the name: `C:Name`, `A:Type` for an anonymous class of Type, `R:Type` when an anonymous class
+//! declares a method of that name returning Type. An expression is one of:
+//! - `t(Type)` a value, `s(Type)` a type name, `c(N)` the value of the file's Nth call, `f(E;name)` a field, `a(E)` an array's element, `e(E)` what a for loop takes from E, `x(E)` E's superclass (super)
+//! - `n(name;LEVELS;E)` a name no scope around declares, looked up in LEVELS first and then E if there is one
+//! - `l(KIND;COUNT;i|x;E...)` a lambda: v returns nothing, r returns a value, b fits both; its parameter count; parameters without types (i) or with; the values it returns
+//! - `m(E;name)` a method reference, `q(E;E)` a conditional, `o(+|-;E;E)` an operator, `p(N;I;J)` parameter J of the lambda that is argument I of call N, `z(E;J)` parameter J of a lambda made for type E, `u()` not read
+use std::collections::{BTreeSet, HashMap};
+
+use tree_sitter::Node;
+
+use crate::extract::{Call, Symbol};
+
+/// Deeper code than this is not read. It guards the stack.
+const DEEPEST: usize = 300;
+/// A longer expression is not kept.
+const LONGEST: usize = 2000;
+
+/// A class around the place being read.
+struct Level {
+    /// The class's name, or an anonymous class's written type.
+    of: String,
+    anonymous: bool,
+    /// Whether it names an ancestor, which may have members this file does not show.
+    open: bool,
+    fields: HashMap<String, String>,
+    /// Method name → the return type when the class declares one method of that name.
+    methods: HashMap<String, Option<String>>,
+    /// How many local names were in scope where the class starts.
+    locals: usize,
+}
+
+/// What a lambda is made for.
+#[derive(Clone)]
+enum Target {
+    Argument(usize, usize),
+    Typed(String),
+}
+
+struct Reader<'a, 't> {
+    text: &'t str,
+    call_index: &'a HashMap<usize, usize>,
+    symbol_at: &'a HashMap<usize, usize>,
+    locals: Vec<(&'t str, String)>,
+    /// Type variables in scope: name, `%` or `^`, bound.
+    generics: Vec<(&'t str, char, String)>,
+    levels: Vec<Level>,
+    /// The values the lambdas around return, innermost last. None for a method body.
+    returns: Vec<Option<Vec<String>>>,
+    /// The return type of the method around, for a returned lambda.
+    result: Option<String>,
+    written: Vec<(usize, String)>,
+    exprs: Vec<(usize, String)>,
+    wanted: BTreeSet<String>,
+    depth: usize,
+}
+
+const NONE: &str = "u()";
+const BOOLEAN: &str = "t(boolean)";
+const STRING: &str = "t(java.lang.String)";
+
+fn children<'t>(node: Node<'t>) -> Vec<Node<'t>> {
+    let mut cursor = node.walk();
+    node.named_children(&mut cursor).filter(|child| !child.is_extra()).collect()
+}
+
+fn child<'t>(node: Node<'t>, kind: &str) -> Option<Node<'t>> {
+    children(node).into_iter().find(|child| child.kind() == kind)
+}
+
+/// Fills `Symbol::written` and `Call::expr`, and returns the type names they write: simple ones, and whole ones that start with a package. `symbol_at` and `call_index` give a definition and a call by where its name starts.
+pub(crate) fn read(root: Node, text: &str, symbol_at: &HashMap<usize, usize>, call_index: &HashMap<usize, usize>, symbols: &mut [Symbol], calls: &mut [Call]) -> BTreeSet<String> {
+    let mut reader = Reader {
+        text,
+        call_index,
+        symbol_at,
+        locals: Vec::new(),
+        generics: Vec::new(),
+        levels: Vec::new(),
+        returns: Vec::new(),
+        result: None,
+        written: Vec::new(),
+        exprs: Vec::new(),
+        wanted: BTreeSet::new(),
+        depth: 0,
+    };
+    reader.visit(root);
+    for (index, written) in reader.written {
+        symbols[index].written = Some(written);
+    }
+    for (index, expr) in reader.exprs {
+        calls[index].expr = Some(expr).filter(|expr| expr.len() <= LONGEST);
+    }
+    reader.wanted
+}
+
+impl<'t> Reader<'_, 't> {
+    fn text(&self, node: Node<'t>) -> &'t str {
+        &self.text[node.byte_range()]
+    }
+
+    /// Notes a dotted type name: the type it starts with, or all of it when it starts with a package.
+    fn want(&mut self, name: &str) {
+        let first = name.split('.').next().unwrap_or("");
+        self.wanted.insert(if first.starts_with(|c: char| c.is_ascii_lowercase()) { name } else { first }.to_string());
+    }
+
+    fn dims(&self, node: Option<Node<'t>>) -> String {
+        "[]".repeat(node.map_or(0, |node| self.text(node).matches('[').count()))
+    }
+
+    /// A written type. With `bounds`, type variables carry their bounds.
+    fn ty(&mut self, node: Node<'t>, bounds: bool) -> String {
+        match node.kind() {
+            "type_identifier" | "identifier" => {
+                let name = self.text(node);
+                if let Some((_, mark, bound)) = self.generics.iter().rev().find(|(of, ..)| *of == name) {
+                    return if bounds { format!("{mark}{name}{{{bound}}}") } else { format!("{mark}{name}") };
+                }
+                self.wanted.insert(name.to_string());
+                name.to_string()
+            }
+            "scoped_type_identifier" => {
+                let mut name = String::new();
+                for part in children(node) {
+                    let one = match part.kind() {
+                        "type_identifier" | "identifier" => self.text(part).to_string(),
+                        "scoped_type_identifier" => self.ty(part, false),
+                        // Outer<A>.Inner: Outer's arguments are dropped.
+                        "generic_type" => self.ty(part, false).split('<').next().unwrap_or("").to_string(),
+                        _ => continue,
+                    };
+                    name = if name.is_empty() { one } else { format!("{name}.{one}") };
+                }
+                self.want(&name);
+                name
+            }
+            "generic_type" => {
+                let parts = children(node);
+                let Some(&base) = parts.first() else { return "*".to_string() };
+                let name = self.ty(base, bounds);
+                let args: Vec<String> = parts.iter().skip(1).filter(|part| part.kind() == "type_arguments").flat_map(|part| children(*part)).map(|arg| self.ty(arg, bounds)).collect();
+                format!("{name}<{}>", if args.is_empty() { "*".to_string() } else { args.join(",") })
+            }
+            "array_type" => {
+                let element = node.child_by_field_name("element").map_or_else(|| "*".to_string(), |element| self.ty(element, bounds));
+                format!("{element}{}", self.dims(node.child_by_field_name("dimensions")))
+            }
+            "annotated_type" => children(node).into_iter().rfind(|part| !part.kind().ends_with("annotation")).map_or_else(|| "*".to_string(), |part| self.ty(part, bounds)),
+            "wildcard" => {
+                let mut cursor = node.walk();
+                let mut mark = None;
+                for part in node.children(&mut cursor) {
+                    match part.kind() {
+                        "extends" => mark = Some('+'),
+                        "super" => mark = Some('-'),
+                        kind if part.is_named() && !kind.ends_with("annotation") => return format!("?{}{}", mark.unwrap_or('+'), self.ty(part, bounds)),
+                        _ => {}
+                    }
+                }
+                "?".to_string()
+            }
+            "integral_type" | "floating_point_type" | "boolean_type" | "void_type" => self.text(node).to_string(),
+            _ => "*".to_string(),
+        }
+    }
+
+    /// Puts a declaration's type parameters in scope and returns them as written (`<T:Bound,U>`).
+    fn generic(&mut self, node: Node<'t>, mark: char) -> String {
+        let Some(list) = node.child_by_field_name("type_parameters").or_else(|| child(node, "type_parameters")) else { return String::new() };
+        let from = self.generics.len();
+        let mut bounds = Vec::new();
+        for one in children(list) {
+            let Some(name) = child(one, "type_identifier").or_else(|| child(one, "identifier")) else { continue };
+            self.generics.push((self.text(name), mark, "*".to_string()));
+            bounds.push(child(one, "type_bound"));
+        }
+        for (index, bound) in bounds.into_iter().enumerate() {
+            // T extends A & B is not read.
+            self.generics[from + index].2 = match bound.map(children).as_deref() {
+                None => String::new(),
+                Some([one]) => self.ty(*one, false),
+                Some(_) => "*".to_string(),
+            };
+        }
+        let written: Vec<String> = self.generics[from..].iter().map(|(name, _, bound)| if bound.is_empty() { name.to_string() } else { format!("{name}:{bound}") }).collect();
+        format!("<{}>", written.join(","))
+    }
+
+    /// The type of a declared name: its written type with the dimensions written after the name.
+    fn declared(&mut self, of: Node<'t>, declarator: Node<'t>, bounds: bool) -> String {
+        format!("{}{}", self.ty(of, bounds), self.dims(declarator.child_by_field_name("dimensions")))
+    }
+
+    /// A type a class header names. A member type of the class is not in scope there (JLS 6.3): its name is what the file imports, else the package's type, written with the package.
+    fn ancestor(&mut self, of: Node<'t>, body: Option<Node<'t>>) -> String {
+        let written = self.ty(of, false);
+        let end = written.find('<').unwrap_or(written.len());
+        let name = &written[..end];
+        let member = |one: &Node<'t>| one.kind().ends_with("_declaration") && one.child_by_field_name("name").is_some_and(|at| self.text(at) == name) && !matches!(one.kind(), "method_declaration" | "constructor_declaration");
+        if !body.map(children).unwrap_or_default().iter().any(member) {
+            return written;
+        }
+        let mut root = of;
+        while let Some(up) = root.parent() {
+            root = up;
+        }
+        let path = |one: Node<'t>| child(one, "scoped_identifier").or_else(|| child(one, "identifier")).map_or("", |path| self.text(path)).to_string();
+        let mut full = None;
+        for one in children(root) {
+            match (one.kind(), path(one)) {
+                ("package_declaration", package) => full = full.or(Some(format!("{package}.{name}"))),
+                ("import_declaration", spec) if spec.rsplit('.').next() == Some(name) => full = Some(spec),
+                _ => {}
+            }
+        }
+        let Some(full) = full else { return "*".to_string() };
+        self.want(&full);
+        format!("{full}{}", &written[end..])
+    }
+
+    fn class(&mut self, node: Node<'t>) {
+        let Some(name) = node.child_by_field_name("name") else { return };
+        let generics = self.generics.len();
+        let vars = self.generic(node, '%');
+        let named = self.text(name).to_string();
+        let mut above: Vec<String> = Vec::new();
+        let body = node.child_by_field_name("body");
+        if let Some(of) = node.child_by_field_name("superclass").and_then(|list| children(list).into_iter().next()) {
+            above.push(format!("+{}", self.ancestor(of, body)));
+        }
+        for list in node.child_by_field_name("interfaces").into_iter().chain(child(node, "extends_interfaces")).filter_map(|list| child(list, "type_list")) {
+            for of in children(list) {
+                above.push(self.ancestor(of, body));
+            }
+        }
+        let mut fields: Vec<(String, String, String)> = Vec::new();
+        if let Some(components) = node.child_by_field_name("parameters") {
+            for one in children(components) {
+                if let (Some(of), Some(at)) = (one.child_by_field_name("type"), one.child_by_field_name("name")) {
+                    fields.push((format!("*{}", self.text(at)), self.declared(of, one, false), self.declared(of, one, true)));
+                } else if let Some(at) = child(one, "variable_declarator").and_then(|declarator| declarator.child_by_field_name("name")) {
+                    fields.push((format!("*{}", self.text(at)), "*".to_string(), "*".to_string()));
+                }
+            }
+        }
+        self.fields(body, &named, &mut fields);
+        let rows: Vec<String> = std::iter::once(format!("{vars}{}", above.join(";"))).chain(fields.iter().map(|(name, of, _)| format!("{name} {of}"))).collect();
+        if let Some(&index) = self.symbol_at.get(&name.start_byte()) {
+            self.written.push((index, rows.join("|")));
+        }
+        let mut methods = self.methods(body);
+        let fields: HashMap<String, String> = fields
+            .into_iter()
+            .map(|(name, _, of)| match name.strip_prefix('*') {
+                Some(component) => {
+                    methods.entry(component.to_string()).or_insert(None);
+                    (component.to_string(), of)
+                }
+                None => (name, of),
+            })
+            .collect();
+        let open = !above.is_empty() || matches!(node.kind(), "enum_declaration" | "record_declaration" | "annotation_type_declaration");
+        self.levels.push(Level { of: named, anonymous: false, open, fields, methods, locals: self.locals.len() });
+        self.body(body);
+        self.levels.pop();
+        self.generics.truncate(generics);
+    }
+
+    /// Reads the members of a class body.
+    fn body(&mut self, body: Option<Node<'t>>) {
+        let (locals, result) = (self.locals.len(), self.result.take());
+        self.returns.push(None);
+        for member in body.map(children).unwrap_or_default() {
+            self.visit(member);
+        }
+        self.returns.pop();
+        self.locals.truncate(locals);
+        self.result = result;
+    }
+
+    fn members(body: Option<Node<'t>>) -> Vec<Node<'t>> {
+        body.map(children).unwrap_or_default().into_iter().flat_map(|member| if member.kind() == "enum_body_declarations" { children(member) } else { vec![member] }).collect()
+    }
+
+    /// The fields a body declares: (name, type, type with bounds).
+    fn fields(&mut self, body: Option<Node<'t>>, class: &str, out: &mut Vec<(String, String, String)>) {
+        for member in Self::members(body) {
+            match member.kind() {
+                "enum_constant" => {
+                    if let Some(name) = member.child_by_field_name("name") {
+                        out.push((self.text(name).to_string(), class.to_string(), class.to_string()));
+                    }
+                }
+                "field_declaration" | "constant_declaration" => {
+                    let Some(of) = member.child_by_field_name("type") else { continue };
+                    for declarator in children(member).into_iter().filter(|one| one.kind() == "variable_declarator") {
+                        if let Some(name) = declarator.child_by_field_name("name") {
+                            out.push((self.text(name).to_string(), self.declared(of, declarator, false), self.declared(of, declarator, true)));
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn methods(&mut self, body: Option<Node<'t>>) -> HashMap<String, Option<String>> {
+        let mut out: HashMap<String, Option<String>> = HashMap::new();
+        for member in Self::members(body) {
+            if !matches!(member.kind(), "method_declaration" | "annotation_type_element_declaration") {
+                continue;
+            }
+            let (Some(name), Some(of)) = (member.child_by_field_name("name"), member.child_by_field_name("type")) else { continue };
+            let name = self.text(name).to_string();
+            let generic = member.child_by_field_name("type_parameters").is_some();
+            let of = if generic || out.contains_key(&name) { None } else { Some(self.declared(of, member, true)) };
+            out.insert(name, of);
+        }
+        out
+    }
+
+    fn method(&mut self, node: Node<'t>) {
+        let (generics, locals) = (self.generics.len(), self.locals.len());
+        let vars = self.generic(node, '^');
+        let body = node.child_by_field_name("body");
+        let of = node.child_by_field_name("type");
+        let mut params: Vec<String> = Vec::new();
+        let mut whole = true;
+        if let Some(list) = node.child_by_field_name("parameters") {
+            whole = !list.has_error();
+            params = self.parameters(list);
+        }
+        if let Some(index) = node.child_by_field_name("name").and_then(|name| self.symbol_at.get(&name.start_byte())).filter(|_| (whole || of.is_some()) && node.kind() != "compact_constructor_declaration") {
+            let returned = of.map_or(String::new(), |of| self.declared(of, node, false));
+            let bare = if body.is_none() && of.is_some() { "!" } else { "" };
+            // A parameter list the grammar cannot read is left out.
+            let params = if whole { format!("({})", params.join(";")) } else { String::new() };
+            self.written.push((*index, format!("{bare}{vars}{returned}{params}")));
+        }
+        let result = std::mem::replace(&mut self.result, None);
+        self.result = of.map(|of| format!("t({})", self.declared(of, node, true)));
+        self.returns.push(None);
+        if let Some(body) = body {
+            self.visit(body);
+        }
+        self.returns.pop();
+        self.result = result;
+        self.locals.truncate(locals);
+        self.generics.truncate(generics);
+    }
+
+    /// Puts written parameters in scope and returns their types.
+    fn parameters(&mut self, list: Node<'t>) -> Vec<String> {
+        let mut params = Vec::new();
+        for one in children(list) {
+            match one.kind() {
+                "formal_parameter" => {
+                    let (Some(of), Some(name)) = (one.child_by_field_name("type"), one.child_by_field_name("name")) else { continue };
+                    params.push(self.declared(of, one, false));
+                    let of = self.declared(of, one, true);
+                    self.locals.push((self.text(name), format!("t({of})")));
+                }
+                "spread_parameter" => {
+                    let parts = children(one);
+                    let of = parts.iter().find(|part| !matches!(part.kind(), "modifiers" | "variable_declarator") && !part.kind().ends_with("annotation"));
+                    let name = parts.iter().find(|part| part.kind() == "variable_declarator").and_then(|declarator| declarator.child_by_field_name("name"));
+                    let (Some(&of), Some(name)) = (of, name) else { continue };
+                    params.push(format!("{}...", self.ty(of, false)));
+                    let of = self.ty(of, true);
+                    self.locals.push((self.text(name), format!("t({of}[])")));
+                }
+                _ => {}
+            }
+        }
+        params
+    }
+
+    fn scoped(&mut self, nodes: Vec<Node<'t>>) {
+        let locals = self.locals.len();
+        for node in nodes {
+            self.visit(node);
+        }
+        self.locals.truncate(locals);
+    }
+
+    /// Reads a declaration or a statement.
+    fn visit(&mut self, node: Node<'t>) {
+        if self.depth > DEEPEST {
+            return;
+        }
+        self.depth += 1;
+        match node.kind() {
+            "class_declaration" | "interface_declaration" | "enum_declaration" | "record_declaration" | "annotation_type_declaration" => self.class(node),
+            "method_declaration" | "constructor_declaration" | "compact_constructor_declaration" | "annotation_type_element_declaration" => self.method(node),
+            "enum_constant" => {
+                // RED("r") { ... }: the body is an anonymous class of the enum.
+                let of = self.levels.last().map(|level| level.of.clone()).unwrap_or_default();
+                if let Some(list) = node.child_by_field_name("arguments") {
+                    children(list).into_iter().for_each(|one| drop(self.expr(one, None)));
+                }
+                if let Some(body) = node.child_by_field_name("body") {
+                    self.anonymous(of, body);
+                }
+            }
+            "marker_annotation" | "annotation" | "modifiers" | "import_declaration" | "package_declaration" => {}
+            "field_declaration" | "constant_declaration" | "local_variable_declaration" => {
+                let Some(of) = node.child_by_field_name("type") else { return self.depth -= 1 };
+                let field = node.kind() != "local_variable_declaration";
+                for declarator in children(node).into_iter().filter(|one| one.kind() == "variable_declarator") {
+                    let var = self.text(of) == "var";
+                    let of = if var { String::new() } else { format!("t({})", self.declared(of, declarator, true)) };
+                    let value = declarator.child_by_field_name("value").map(|value| self.expr(value, Some(Target::Typed(of.clone())).filter(|_| !var)));
+                    if let Some(name) = declarator.child_by_field_name("name").filter(|_| !field) {
+                        self.locals.push((self.text(name), if var { value.unwrap_or_else(|| NONE.to_string()) } else { of }));
+                    }
+                }
+            }
+            "for_statement" | "switch_block_statement_group" | "switch_rule" | "block" | "constructor_body" | "try_statement" => self.scoped(children(node)),
+            "try_with_resources_statement" => self.scoped(children(node)),
+            "resource" => {
+                let value = node.child_by_field_name("value").map(|value| self.expr(value, None));
+                match (node.child_by_field_name("type"), node.child_by_field_name("name")) {
+                    (Some(of), Some(name)) => {
+                        let of = if self.text(of) == "var" { value.unwrap_or_else(|| NONE.to_string()) } else { format!("t({})", self.declared(of, node, true)) };
+                        self.locals.push((self.text(name), of));
+                    }
+                    _ => children(node).into_iter().filter(|_| value.is_none()).for_each(|one| self.visit(one)),
+                }
+            }
+            "enhanced_for_statement" => {
+                let locals = self.locals.len();
+                let value = node.child_by_field_name("value").map_or_else(|| NONE.to_string(), |value| self.expr(value, None));
+                if let (Some(of), Some(name)) = (node.child_by_field_name("type"), node.child_by_field_name("name")) {
+                    let of = if self.text(of) == "var" { format!("e({value})") } else { format!("t({})", self.declared(of, node, true)) };
+                    self.locals.push((self.text(name), of));
+                }
+                if let Some(body) = node.child_by_field_name("body") {
+                    self.visit(body);
+                }
+                self.locals.truncate(locals);
+            }
+            "catch_clause" => {
+                let locals = self.locals.len();
+                if let Some(one) = child(node, "catch_formal_parameter") {
+                    let types: Vec<Node> = child(one, "catch_type").map(children).unwrap_or_default();
+                    if let Some(name) = one.child_by_field_name("name") {
+                        let of = if let [only] = types[..] { format!("t({})", self.ty(only, true)) } else { NONE.to_string() };
+                        self.locals.push((self.text(name), of));
+                    }
+                }
+                if let Some(body) = node.child_by_field_name("body") {
+                    self.visit(body);
+                }
+                self.locals.truncate(locals);
+            }
+            "if_statement" | "while_statement" => {
+                let locals = self.locals.len();
+                if let Some(condition) = node.child_by_field_name("condition") {
+                    self.visit(condition);
+                    for part in ["consequence", "alternative", "body"].iter().filter_map(|part| node.child_by_field_name(part)) {
+                        self.visit(part);
+                    }
+                    // `if (!(o instanceof T t)) return;` leaves t in scope after the statement.
+                    if !self.text(condition).contains('!') {
+                        self.locals.truncate(locals);
+                    }
+                }
+            }
+            "return_statement" => {
+                if let Some(value) = children(node).into_iter().next() {
+                    let inside = matches!(self.returns.last(), Some(Some(_)));
+                    let target = self.result.clone().filter(|_| !inside).map(Target::Typed);
+                    let value = self.expr(value, target);
+                    if let Some(Some(values)) = self.returns.last_mut() {
+                        values.push(value);
+                    }
+                }
+            }
+            "type_pattern" => {
+                let parts = children(node);
+                if let [.., of, name] = parts[..] {
+                    let of = format!("t({})", self.ty(of, true));
+                    self.locals.push((self.text(name), of));
+                }
+            }
+            "record_pattern_component" => {
+                let parts = children(node);
+                if let [.., of, name] = parts[..] {
+                    let of = if self.text(of) == "var" { NONE.to_string() } else { format!("t({})", self.ty(of, true)) };
+                    self.locals.push((self.text(name), of));
+                }
+            }
+            kind if kind.ends_with("_statement") || kind.ends_with("_block") || kind.ends_with("_clause") || kind.ends_with("_body") || kind.ends_with("_declarations") || kind.ends_with("pattern") || matches!(kind, "program" | "pattern" | "switch_label" | "resource_specification" | "static_initializer" | "guard" | "record_pattern_body" | "ERROR") => {
+                children(node).into_iter().for_each(|one| self.visit(one));
+            }
+            _ => drop(self.expr(node, None)),
+        }
+        self.depth -= 1;
+    }
+
+    fn anonymous(&mut self, of: String, body: Node<'t>) {
+        let mut fields = Vec::new();
+        self.fields(Some(body), "*", &mut fields);
+        let methods = self.methods(Some(body));
+        self.levels.push(Level { of, anonymous: true, open: true, fields: fields.into_iter().map(|(name, _, of)| (name, of)).collect(), methods, locals: self.locals.len() });
+        self.body(Some(body));
+        self.levels.pop();
+    }
+
+    /// The instance `this` of the innermost class, or of the class around named `of`.
+    fn this(&self, of: Option<&str>) -> Option<String> {
+        let level = self.levels.iter().rev().find(|level| of.is_none_or(|of| !level.anonymous && level.of == of))?;
+        if level.anonymous {
+            return Some(level.of.clone());
+        }
+        // Only the innermost class's own type variables are told apart from those of the classes around it by the query, which reads the class's list.
+        Some(format!("{}<@>", level.of))
+    }
+
+    /// The expression of a name: a local, a field of a class around, or a name to look up.
+    fn name(&mut self, name: &str) -> String {
+        let mut until = self.locals.len();
+        let mut levels: Vec<String> = Vec::new();
+        let mut found = None;
+        for level in self.levels.iter().rev() {
+            if let Some((_, of)) = self.locals[level.locals.min(until)..until].iter().rev().find(|(local, _)| *local == name) {
+                found = Some(of.clone());
+                break;
+            }
+            until = level.locals.min(until);
+            if let Some(of) = level.fields.get(name) {
+                found = Some(format!("t({of})"));
+                break;
+            }
+            if level.open {
+                levels.push(format!("{}:{}", if level.anonymous { 'A' } else { 'C' }, level.of));
+            }
+        }
+        match found {
+            Some(of) if levels.is_empty() => of,
+            Some(of) => format!("n({name};{};{of})", levels.join(";")),
+            None => {
+                self.wanted.insert(name.to_string());
+                format!("n({name}{})", levels.iter().map(|level| format!(";{level}")).collect::<String>())
+            }
+        }
+    }
+
+    fn bound(&self, name: &str) -> bool {
+        self.locals.iter().any(|(local, _)| *local == name) || self.levels.iter().any(|level| level.fields.contains_key(name))
+    }
+
+    /// Reads an expression, records the calls in it, and returns what the query needs to know its type.
+    fn expr(&mut self, node: Node<'t>, target: Option<Target>) -> String {
+        if self.depth > DEEPEST {
+            return NONE.to_string();
+        }
+        self.depth += 1;
+        let found = self.expr_read(node, target);
+        self.depth -= 1;
+        if found.len() > LONGEST { NONE.to_string() } else { found }
+    }
+
+    fn expr_read(&mut self, node: Node<'t>, target: Option<Target>) -> String {
+        let field = |name: &str| node.child_by_field_name(name);
+        match node.kind() {
+            "parenthesized_expression" => children(node).into_iter().next().map_or_else(|| NONE.to_string(), |inner| self.expr(inner, target)),
+            "decimal_integer_literal" | "hex_integer_literal" | "octal_integer_literal" | "binary_integer_literal" => if self.text(node).ends_with(['l', 'L']) { "t(long)" } else { "t(int)" }.to_string(),
+            "decimal_floating_point_literal" | "hex_floating_point_literal" => if self.text(node).ends_with(['f', 'F']) { "t(float)" } else { "t(double)" }.to_string(),
+            "true" | "false" => BOOLEAN.to_string(),
+            "character_literal" => "t(char)".to_string(),
+            "string_literal" => STRING.to_string(),
+            "null_literal" => "t(null)".to_string(),
+            "class_literal" => {
+                let of = children(node).into_iter().next().map_or_else(|| "*".to_string(), |of| self.ty(of, true));
+                let boxed = crate::lang::JAVA_BOXES.iter().find(|(primitive, _)| *primitive == of).map(|(_, boxed)| boxed.to_string());
+                format!("t(java.lang.Class<{}>)", boxed.unwrap_or(of))
+            }
+            "identifier" => self.name(self.text(node)),
+            "this" => self.this(None).map_or_else(|| NONE.to_string(), |of| format!("t({of})")),
+            "field_access" => {
+                let (Some(object), Some(name)) = (field("object"), field("field")) else { return NONE.to_string() };
+                if name.kind() == "this" {
+                    return self.this(Some(self.text(object))).map_or_else(|| NONE.to_string(), |of| format!("t({of})"));
+                }
+                let named = self.text(name);
+                if let Some(dotted) = self.dotted(object) {
+                    // a.b.C.X: a package-qualified type. No name around is a.
+                    let first = dotted.split('.').next().unwrap_or("");
+                    if first.starts_with(|c: char| c.is_ascii_lowercase()) && !self.bound(first) {
+                        self.want(&format!("{dotted}.{named}"));
+                        return format!("s({dotted}.{named})");
+                    }
+                }
+                if object.kind() == "super" {
+                    return self.this(None).map_or_else(|| NONE.to_string(), |of| format!("f(t({of});{named})"));
+                }
+                let object = self.expr(object, None);
+                match object.strip_prefix("s(").and_then(|of| of.strip_suffix(')')).filter(|of| of.rsplit('.').next().is_some_and(|last| last.starts_with(|c: char| c.is_ascii_lowercase()))) {
+                    Some(package) => format!("s({package}.{named})"),
+                    None => format!("f({object};{named})"),
+                }
+            }
+            "array_access" => {
+                let array = field("array").map_or_else(|| NONE.to_string(), |array| self.expr(array, None));
+                field("index").into_iter().for_each(|index| drop(self.expr(index, None)));
+                format!("a({array})")
+            }
+            "method_invocation" => self.invocation(node),
+            "object_creation_expression" => self.creation(node),
+            "array_creation_expression" => {
+                let of = field("type").map_or_else(|| "*".to_string(), |of| self.ty(of, true));
+                let mut dims = 0;
+                for part in children(node) {
+                    match part.kind() {
+                        "dimensions_expr" => {
+                            dims += 1;
+                            children(part).into_iter().for_each(|one| self.visit(one));
+                        }
+                        "dimensions" => dims += self.text(part).matches('[').count(),
+                        "array_initializer" => self.visit(part),
+                        _ => {}
+                    }
+                }
+                format!("t({of}{})", "[]".repeat(dims))
+            }
+            "cast_expression" => {
+                let types: Vec<Node> = {
+                    let mut cursor = node.walk();
+                    node.children_by_field_name("type", &mut cursor).collect()
+                };
+                let of = types.first().map_or_else(|| "*".to_string(), |of| self.ty(*of, true));
+                let of = if types.len() > 1 { NONE.to_string() } else { format!("t({of})") };
+                field("value").into_iter().for_each(|value| drop(self.expr(value, Some(Target::Typed(of.clone())))));
+                of
+            }
+            "instanceof_expression" => {
+                field("left").into_iter().for_each(|left| drop(self.expr(left, None)));
+                if let Some(pattern) = field("pattern") {
+                    self.visit(pattern);
+                }
+                if let (Some(of), Some(name)) = (field("right"), field("name")) {
+                    let of = format!("t({})", self.ty(of, true));
+                    self.locals.push((self.text(name), of));
+                }
+                BOOLEAN.to_string()
+            }
+            "lambda_expression" => self.lambda(node, target),
+            "method_reference" => {
+                let parts = children(node);
+                let Some(&first) = parts.first() else { return NONE.to_string() };
+                let made = self.text(node).ends_with("new");
+                let of = match first.kind() {
+                    "super" => NONE.to_string(),
+                    "type_identifier" | "scoped_type_identifier" | "generic_type" | "array_type" | "integral_type" | "floating_point_type" | "boolean_type" => format!("s({})", self.ty(first, true)),
+                    _ => self.expr(first, None),
+                };
+                let name = if made { Some("new") } else { parts.last().filter(|last| parts.len() > 1 && last.kind() == "identifier").map(|last| self.text(*last)) };
+                name.map_or_else(|| NONE.to_string(), |name| format!("m({of};{name})"))
+            }
+            "ternary_expression" => {
+                field("condition").into_iter().for_each(|condition| drop(self.expr(condition, None)));
+                let one = field("consequence").map_or_else(|| NONE.to_string(), |one| self.expr(one, target.clone()));
+                let other = field("alternative").map_or_else(|| NONE.to_string(), |other| self.expr(other, target));
+                if one == other { one } else { format!("q({one};{other})") }
+            }
+            "assignment_expression" => {
+                let left = field("left").map_or_else(|| NONE.to_string(), |left| self.expr(left, None));
+                field("right").into_iter().for_each(|right| drop(self.expr(right, Some(Target::Typed(left.clone())))));
+                left
+            }
+            "update_expression" => children(node).into_iter().next().map_or_else(|| NONE.to_string(), |operand| self.expr(operand, None)),
+            "unary_expression" => {
+                let operand = field("operand").map_or_else(|| NONE.to_string(), |operand| self.expr(operand, None));
+                if field("operator").is_some_and(|operator| self.text(operator) == "!") { BOOLEAN.to_string() } else { operated("-", operand, "t(int)".to_string()) }
+            }
+            "binary_expression" => {
+                // a + b + c + ... nests on the left: walk it without going deeper.
+                let (mut spine, mut left) = (Vec::new(), node);
+                while left.kind() == "binary_expression" {
+                    spine.push(left);
+                    let Some(next) = left.child_by_field_name("left") else { return NONE.to_string() };
+                    left = next;
+                }
+                let mut value = self.expr(left, None);
+                for one in spine.into_iter().rev() {
+                    let right = one.child_by_field_name("right").map_or_else(|| NONE.to_string(), |right| self.expr(right, None));
+                    let operator = one.child_by_field_name("operator").map_or("", |operator| self.text(operator));
+                    value = match operator {
+                        "&&" | "||" | "==" | "!=" | "<" | ">" | "<=" | ">=" => BOOLEAN.to_string(),
+                        "<<" | ">>" | ">>>" => operated("-", value, "t(int)".to_string()),
+                        "+" => operated("+", value, right),
+                        _ => operated("-", value, right),
+                    };
+                }
+                value
+            }
+            _ => {
+                children(node).into_iter().for_each(|one| self.visit(one));
+                NONE.to_string()
+            }
+        }
+    }
+
+    fn dotted(&self, node: Node<'t>) -> Option<String> {
+        match node.kind() {
+            "identifier" => Some(self.text(node).to_string()),
+            "field_access" => Some(format!("{}.{}", self.dotted(node.child_by_field_name("object")?)?, node.child_by_field_name("field").filter(|field| field.kind() == "identifier").map(|field| self.text(field))?)),
+            _ => None,
+        }
+    }
+
+    fn arguments(&mut self, list: Option<Node<'t>>, call: Option<usize>, out: &mut String) {
+        for (index, one) in list.map(children).unwrap_or_default().into_iter().enumerate() {
+            let one = self.expr(one, call.map(|call| Target::Argument(call, index)));
+            out.push('|');
+            out.push_str(&one);
+        }
+    }
+
+    fn invocation(&mut self, node: Node<'t>) -> String {
+        let Some(name) = node.child_by_field_name("name") else { return NONE.to_string() };
+        let call = self.call_index.get(&name.start_byte()).copied();
+        let called = self.text(name);
+        let object = node.child_by_field_name("object");
+        let mut cursor = node.walk();
+        let above = node.children(&mut cursor).any(|part| part.kind() == "super");
+        let mut out = match object {
+            // super.f(), and T.super.f(), which is not read.
+            Some(object) if above => match self.levels.last() {
+                Some(level) if object.kind() == "super" && level.anonymous => format!("t({})", level.of),
+                Some(_) if object.kind() == "super" => format!("x(t({}))", self.this(None).unwrap_or_default()),
+                _ => NONE.to_string(),
+            },
+            // An anonymous class's own method is not found through its type.
+            Some(object) if object.kind() == "this" && self.levels.last().is_some_and(|level| level.anonymous && level.methods.contains_key(called)) => NONE.to_string(),
+            Some(object) => self.expr(object, None),
+            None => {
+                let mut levels: Vec<String> = Vec::new();
+                for level in self.levels.iter().rev() {
+                    let has = level.methods.get(called);
+                    match (level.anonymous, has) {
+                        (true, Some(of)) => levels.push(format!("R:{}", of.as_deref().unwrap_or("*"))),
+                        (true, None) => levels.push(format!("A:{}", level.of)),
+                        (false, Some(_)) => levels.push(format!("C:{}", level.of)),
+                        (false, None) if level.open => levels.push(format!("C:{}", level.of)),
+                        _ => {}
+                    }
+                    if has.is_some() {
+                        break;
+                    }
+                }
+                format!("b({})", levels.join(";"))
+            }
+        };
+        if let Some(types) = node.child_by_field_name("type_arguments").or_else(|| child(node, "type_arguments")) {
+            let types: Vec<String> = children(types).into_iter().map(|of| self.ty(of, true)).collect();
+            out.push_str(&format!("|<{}>", types.join(",")));
+        }
+        self.arguments(node.child_by_field_name("arguments"), call, &mut out);
+        let Some(call) = call else { return NONE.to_string() };
+        self.exprs.push((call, out));
+        format!("c({call})")
+    }
+
+    fn creation(&mut self, node: Node<'t>) -> String {
+        let Some(of) = node.child_by_field_name("type") else { return NONE.to_string() };
+        // outer.new T()
+        children(node).into_iter().take_while(|part| part.id() != of.id()).filter(|part| !part.kind().ends_with("annotation") && part.kind() != "type_arguments").for_each(|part| self.visit(part));
+        let written = self.ty(of, true);
+        let mut last = of;
+        while !matches!(last.kind(), "type_identifier" | "identifier") {
+            let parts = children(last);
+            let Some(next) = (if last.kind() == "generic_type" { parts.first() } else { parts.last() }) else { break };
+            last = *next;
+        }
+        let call = self.call_index.get(&last.start_byte()).copied();
+        let mut out = format!("k({written})");
+        self.arguments(node.child_by_field_name("arguments"), call, &mut out);
+        if let Some(call) = call {
+            self.exprs.push((call, out));
+        }
+        if let Some(body) = child(node, "class_body") {
+            // A method called on `new T() { }` right away may be one the body declares.
+            let methods = self.methods(Some(body));
+            self.anonymous(written.clone(), body);
+            let called = node.parent().filter(|parent| parent.kind() == "method_invocation").and_then(|parent| parent.child_by_field_name("name")).map(|name| self.text(name));
+            if called.is_some_and(|called| methods.contains_key(called)) {
+                return NONE.to_string();
+            }
+        }
+        format!("t({written})")
+    }
+
+    fn lambda(&mut self, node: Node<'t>, target: Option<Target>) -> String {
+        let locals = self.locals.len();
+        let made = |index: usize| match &target {
+            Some(Target::Argument(call, argument)) => format!("p({call};{argument};{index})"),
+            Some(Target::Typed(of)) => format!("z({of};{index})"),
+            None => NONE.to_string(),
+        };
+        let (mut count, mut typed) = (0, true);
+        if let Some(params) = node.child_by_field_name("parameters") {
+            match params.kind() {
+                "identifier" => {
+                    self.locals.push((self.text(params), made(0)));
+                    (count, typed) = (1, false);
+                }
+                "inferred_parameters" => {
+                    for (index, one) in children(params).into_iter().enumerate() {
+                        self.locals.push((self.text(one), made(index)));
+                        (count, typed) = (index + 1, false);
+                    }
+                }
+                _ => {
+                    count = self.parameters(params).len();
+                    // (var x, var y) -> ...
+                    for (index, one) in children(params).into_iter().enumerate() {
+                        if one.child_by_field_name("type").is_some_and(|of| self.text(of) == "var") {
+                            self.locals[locals + index].1 = made(index);
+                            typed = false;
+                        }
+                    }
+                }
+            }
+        }
+        let Some(body) = node.child_by_field_name("body") else { return NONE.to_string() };
+        let (kind, values) = if body.kind() == "block" {
+            self.returns.push(Some(Vec::new()));
+            self.visit(body);
+            let values = self.returns.pop().flatten().unwrap_or_default();
+            let thrown = children(body).last().is_some_and(|last| last.kind() == "throw_statement");
+            (if !values.is_empty() { 'r' } else if thrown { 'b' } else { 'v' }, values)
+        } else {
+            let value = self.expr(body, None);
+            (if matches!(body.kind(), "method_invocation" | "object_creation_expression" | "assignment_expression" | "update_expression") { 'b' } else { 'r' }, vec![value])
+        };
+        self.locals.truncate(locals);
+        format!("l({kind};{count};{}{})", if typed { 'x' } else { 'i' }, values.iter().map(|value| format!(";{value}")).collect::<String>())
+    }
+}
+
+/// The type of a string concatenation or a numeric operator, when both operands show it (JLS 15.18.1, 5.6).
+fn operated(operator: &str, left: String, right: String) -> String {
+    if operator == "+" && (left == STRING || right == STRING) {
+        return STRING.to_string();
+    }
+    fn primitive(of: &str) -> Option<&str> {
+        of.strip_prefix("t(")?.strip_suffix(')').filter(|of| crate::lang::JAVA_BOXES.iter().any(|(primitive, _)| primitive == of))
+    }
+    match (primitive(&left), primitive(&right)) {
+        (Some(one), Some(other)) => format!("t({})", promoted(one, other)),
+        _ => format!("o({operator};{left};{right})"),
+    }
+}
+
+/// Binary numeric promotion (JLS 5.6), and boolean for two booleans.
+pub(crate) fn promoted(one: &str, other: &str) -> &'static str {
+    let either = |of: &str| one == of || other == of;
+    if either("boolean") {
+        "boolean"
+    } else if either("double") {
+        "double"
+    } else if either("float") {
+        "float"
+    } else if either("long") {
+        "long"
+    } else {
+        "int"
+    }
+}
