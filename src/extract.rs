@@ -191,7 +191,7 @@ enum Role {
     Valued,
     /// A name that is an element of a held value (x in `for (const x of xs)`).
     ValuedElement,
-    /// A name on the left of a declaration taking several values from one call (Go's `a, b := f()`). It is the value at its position among those names (`NTH`) of the held value.
+    /// A name on the left of a declaration taking several values from one call (Go's `a, b := f()`). It is the value at its position among those names (`NTH`) of the held value. The first name is the held value itself.
     ValuedNth,
     /// A name that is the value of calling a member of the held value. The rule file writes it as `valued.via.<member>` (Python's `with f() as x` is `f().__enter__()`).
     /// The text it holds is in the form written in a property path (`<member>()`).
@@ -388,9 +388,10 @@ const EACH: &str = "[]";
 const SENT: &str = "<-";
 /// A step that calls a value. The value of calling a name written with a function type (`f()`) is the value through this step from that function type.
 const CALLED: &str = "()";
-/// Steps that take the value at one position out of a list of values: the results of a call that returns several (`a, b := f()`). `#0` is the first.
+/// Steps that take the value at one position out of a list of values: the results of a call that returns several (`a, b := f()`). `#1` is the second.
 /// A function returning several values has the written result list as its return type, and one row per readable result takes it out by position. Positions past the last step are not read.
-const NTH: [&str; 16] = ["#0", "#1", "#2", "#3", "#4", "#5", "#6", "#7", "#8", "#9", "#10", "#11", "#12", "#13", "#14", "#15"];
+/// The first value has no step: the list's row for it has an empty name, the row of an ancestor, so the list is its first value wherever no later one is taken out (`x, err := f()`, and `f().m()` in code being edited).
+const NTH: [&str; 16] = ["", "#1", "#2", "#3", "#4", "#5", "#6", "#7", "#8", "#9", "#10", "#11", "#12", "#13", "#14", "#15"];
 
 /// The position step of `node` among the entries of `list`. Entries are the named children that are not comments; a child declaring several names (field `name`, as in `a, b T`) counts once per name.
 /// `node` is an entry or one of those names. None when it is in neither place or past the last step.
@@ -1075,10 +1076,11 @@ fn structure<'a>(rules: &'a Rules, tree: &tree_sitter::Tree, source: &'a str, re
                     valued = Some((node, false));
                     entered_at.insert(node.start_byte(), member.as_str());
                 }
+                // The first name takes the value as is, the list being its first value.
                 Role::ValuedNth => {
                     if let Some(at) = node.parent().and_then(|list| nth(list, node)) {
                         valued = Some((node, false));
-                        entered_at.insert(node.start_byte(), at);
+                        entered_at.extend(Some((node.start_byte(), at)).filter(|_| !at.is_empty()));
                     }
                 }
                 Role::Value => value = Some(node),
@@ -2719,9 +2721,17 @@ fn structure<'a>(rules: &'a Rules, tree: &tree_sitter::Tree, source: &'a str, re
                         target = target.or_else(|| inline_member.get(&(*inline_at.get(&name_at).filter(|_| rest.is_empty())?, reference.name)).copied());
                         via = typed_at.get(&name_at).copied().filter(|_| target.is_none());
                         // Elements taken out of names written as containers are resolved here. The element type is written on that container. The container itself has no members.
-                        while let (Some(steps), Some(&Some(key))) = (via.and_then(|of| inside.get(of)), rest.first()) {
-                            let Some(&(_, inner)) = steps.iter().find(|step| step.0 == key) else { break };
-                            (via, rest) = (Some(inner), &rest[1..]);
+                        loop {
+                            while let (Some(steps), Some(&Some(key))) = (via.and_then(|of| inside.get(of)), rest.first()) {
+                                let Some(&(_, inner)) = steps.iter().find(|step| step.0 == key) else { break };
+                                (via, rest) = (Some(inner), &rest[1..]);
+                            }
+                            // A list of values is its first value unless a later one is taken out by position.
+                            let first = via.and_then(|of| inside.get(of)).and_then(|steps| steps.iter().find(|step| step.0.is_empty()));
+                            match first {
+                                Some(&(_, of)) if !rest.first().is_some_and(|key| key.is_some_and(|key| NTH.contains(&key))) => via = Some(of),
+                                _ => break,
+                            }
                         }
                         via = via.filter(|of| !vessels.contains(of) && !inside.contains_key(of));
                         // For a class in a language that calls instance members on the class name too (Python's C.f()), members not in this class are ancestors'.
@@ -5016,14 +5026,15 @@ func more(c *Box[int], i int) {
             // A single result, alone or in parentheses, then several results: first, named, written with grouped names, and second. Once each on a function, a method, and a method written on an interface.
             // Several results return the list's text when one of them is read. A function type is read as a result in a list: the row of its text gives the value of calling it.
             let in_list = read_as.or(Some(written).filter(|written| written.starts_with("func")));
-            let lists = [(format!("({written}, error)"), vec!["#0"]), (format!("(x {written}, err error)"), vec!["#0"]), (format!("(a, b {written})"), vec!["#0", "#1"]), (format!("(error, {written})"), vec!["#1"])];
+            // The first result's row has an empty name: the list is its first value.
+            let lists = [(format!("({written}, error)"), vec![""]), (format!("(x {written}, err error)"), vec![""]), (format!("(a, b {written})"), vec!["", "#1"]), (format!("(error, {written})"), vec!["#1"])];
             let results = [(written.to_string(), read_as, vec![]), (format!("({written})"), read_as, vec![])].into_iter().chain(lists.into_iter().map(|(list, at)| (list, in_list, at)));
             for (result, of, at) in results {
                 let source = format!("package p\n\nfunc f() {result} {{ return }}\nfunc (r R) m(i int) {result} {{ return }}\ntype I interface {{\n\tn() {result}\n}}\n");
                 let returned = of.map(|of| if at.is_empty() { of } else { result.as_str() });
                 let (returns, asked) = seen("a.go", &source);
                 assert_eq!(returns, [gives("f", returned), gives("m", returned), gives("n", returned)], "{result}");
-                let rows: Vec<_> = go_typed(&source).into_iter().filter(|row| row.0 == result && row.1.starts_with('#')).map(|row| (row.1, row.2)).collect();
+                let rows: Vec<_> = go_typed(&source).into_iter().filter(|row| row.0 == result && (row.1.is_empty() || row.1.starts_with('#'))).map(|row| (row.1, row.2)).collect();
                 assert_eq!(rows, at.iter().map(|at| (at.to_string(), of.unwrap_or_default().to_string())).filter(|_| of.is_some()).collect::<Vec<_>>(), "{result}");
                 // The return type name and the method's holder are looked up in the package, never the list's text. Files dropped from the build do not look them up.
                 assert_eq!(asked, [Some("R"), of.and_then(|of| of.rsplit([']', ' ']).next())].into_iter().flatten().collect::<Vec<_>>(), "{result}");
@@ -5043,7 +5054,7 @@ func more(c *Box[int], i int) {
     }
 
     /// A variable declared from one call, and a call directly through the value a call returned, record the producing call. The type comes at query time from the return type of the definition that call links to.
-    /// With several names on the left, each name is the result at its position (`#0`, `#1`), the step that takes it out of the definition's list of results.
+    /// With several names on the left, each later name is the result at its position (`#1`, `#2`), the step that takes it out of the definition's list of results. The first name is the list, which is its first result.
     #[test]
     fn go_variables_declared_from_a_call_are_its_results() {
         // (name, via, name of the producing call) of the last call.
@@ -5065,10 +5076,10 @@ func more(c *Box[int], i int) {
         assert_eq!(calls, [call("M", Some("T"), None), call("N", None, Some("M")), call("Do", None, Some("N")), call("F", None, None), call("Do", None, Some("F")), call("g", None, None), call("Do", None, Some("g"))]);
         // Calls through values do not write rows to look up in the package. There are only rows for the producing calls (q.F, g), the type name (T), and the object name not imported (q).
         assert_eq!(asked, ["q.F", "T", "g", "q"]);
-        // The step after the producing call is the name's position. A single name takes the value as is.
+        // The step after the producing call is the name's position. A single name and the first name take the value as is.
         let field = |written: &str| read("a.go", &format!("package p\n\nfunc h() {{\n\t{written}\n\tx.Do()\n}}\n")).calls.pop().and_then(|call| call.field);
         let at = |step: &str| Some(step.to_string());
-        assert_eq!([field("x := f()"), field("x, err := f()"), field("a, x := f()"), field("var a, b, x = f()"), field("a, x := f[K, V](1)")], [None, at("#0"), at("#1"), at("#2"), at("#1")]);
+        assert_eq!([field("x := f()"), field("x, err := f()"), field("a, x := f()"), field("var a, b, x = f()"), field("a, x := f[K, V](1)")], [None, None, at("#1"), at("#2"), at("#1")]);
         // Forms not read: a declaration with two values, a parenthesized call, a call through an address, and the value of calling a function a call returned.
         let unread = ["x, a := f(), g()", "x := (f())", "x := *f()", "x := f()()", "x := &f().v"];
         for written in unread {
@@ -5681,7 +5692,7 @@ func more(c *Box[int], i int) {
         // The value of calling a field records the producing call, and its type comes from the holder's `name()` row. A named function type records its text as the ancestor, and the row with that text as holder records the call step and the result.
         assert_eq!(last("func a(s S) {\n\ts.f().Do()\n}"), got(None, None, Some("f"), None));
         let row = |holder: &str, name: &str, of: &str| (holder.to_string(), name.to_string(), of.to_string(), 0);
-        let rows = [row("(q.T, error)", "#0", "q.T"), row("F", "", "func() *K"), row("S", "f", ""), row("S", "f()", "T"), row("S", "g", ""), row("S", "g()", "(q.T, error)"), row("S", "h", ""), row("S", "n", "F"), row("func() *K", "()", "K")];
+        let rows = [row("(q.T, error)", "", "q.T"), row("F", "", "func() *K"), row("S", "f", ""), row("S", "f()", "T"), row("S", "g", ""), row("S", "g()", "(q.T, error)"), row("S", "h", ""), row("S", "n", "F"), row("func() *K", "()", "K")];
         assert_eq!(go_typed(HEAD), rows);
         // Fields whose result is a type parameter do not write a row for the called value.
         assert_eq!(go_typed("package p\n\ntype B[T any] struct {\n\tf func() T\n}\n"), [row("B", "f", "")]);

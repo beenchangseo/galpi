@@ -414,6 +414,7 @@
   (method_elem result: [(slice_type) @type.held (array_type) @type.held (map_type) @type.held (channel_type) @type.held (parameter_list . (parameter_declaration type: [(slice_type) (array_type) (map_type) (channel_type)] @type.held) @_one .)])
 ] @returns (#not-match? @_one "^\\w+\\s*,"))
 ; Several results ((*T, error), (a, b T)) are one list of values taken by position. The definition returns the list's text, and each result whose type is read is a row taking it out by its position (@type.nth).
+; The first result's row is the list's ancestor: the list is its first value where no later one is taken out.
 ; A list is several results when it has two or more declarations or its first declaration groups two or more names. Results of function literals held in one name, of sync.OnceValues, of function types and of function-typed fields work the same way.
 ; A name taking several values from one call (a, b := f(), var a, b = f()) takes the value at its position (@valued.nth), so each name follows its own result.
 [
@@ -456,17 +457,18 @@
     (slice_type) @type.held (array_type) @type.held (map_type) @type.held (channel_type) @type.held (function_type) @type.held
   ]) @type.nth) @type.part)
   (#match? @type "^\\w+(\\.\\w+)?$") (#not-any-of? @type "any" "bool" "byte" "comparable" "complex128" "complex64" "error" "float32" "float64" "int" "int16" "int32" "int64" "int8" "rune" "string" "uint" "uint16" "uint32" "uint64" "uint8" "uintptr"))
-; A variable declared from a single call is the value that call returns (x := f(), var x = f()). With several names on the left (x, err := f()) each name is the result at its position.
+; A variable declared from a single call is the value that call returns (x := f(), x, err := f(), var x = f()). The first name on the left is that value; with several results it is the list of them, which is its first result.
+; Later names are the results at their positions (@valued.nth).
 ; Declarations with two or more values (a, b := f(), g()) and vars with a written type are not read here; a written type takes precedence.
 ; Assignments (x = f()) are not declarations and are not read. A variable's type stays as declared.
-(short_var_declaration left: (expression_list . (identifier) @valued .) right: (expression_list . (call_expression) @value .))
+(short_var_declaration left: (expression_list . (identifier) @valued) right: (expression_list . (call_expression) @value .))
 ((short_var_declaration left: (expression_list (identifier) @valued.nth) @_left right: (expression_list . (call_expression) @value .)) (#match? @_left ","))
-((var_declaration (var_spec . name: (identifier) @valued . value: (expression_list . (call_expression) @value .) !type)) @_in (#has-parent? @_in "statement_list"))
-((var_declaration (var_spec_list (var_spec . name: (identifier) @valued . value: (expression_list . (call_expression) @value .) !type))) @_in (#has-parent? @_in "statement_list"))
+((var_declaration (var_spec . name: (identifier) @valued !type value: (expression_list . (call_expression) @value .))) @_in (#has-parent? @_in "statement_list"))
+((var_declaration (var_spec_list (var_spec . name: (identifier) @valued !type value: (expression_list . (call_expression) @value .)))) @_in (#has-parent? @_in "statement_list"))
 ; Package-level variables declared from a single call (var x = f()) work the same way. Only calls through that name in the same file are followed; no type is written for other files to read.
 ((var_declaration [
-  (var_spec . name: (identifier) @valued . value: (expression_list . (call_expression) @value .) !type)
-  (var_spec_list (var_spec . name: (identifier) @valued . value: (expression_list . (call_expression) @value .) !type))
+  (var_spec . name: (identifier) @valued !type value: (expression_list . (call_expression) @value .))
+  (var_spec_list (var_spec . name: (identifier) @valued !type value: (expression_list . (call_expression) @value .)))
 ]) @_in (#has-parent? @_in "source_file"))
 ((var_spec name: (identifier) @valued.nth !type value: (expression_list . (call_expression) @value .)) @_spec (#match? @_spec "^\\w+\\s*,"))
 ; A variable declared holding a single field is that field (x := s.f, var x = s.f). Calls through that name read as calls through f on s's type.
@@ -619,9 +621,9 @@
 ; If the name is not a function (an element call fs[i](), a conversion Vec[int](x)), the linked definition has no return type and nothing is followed. Shapes not recorded as calls above find no value-producing call.
 (call_expression function: (index_expression operand: [(identifier) @chain.name (selector_expression field: (field_identifier) @chain.name)])) @chain.call
 (type_conversion_expression type: (generic_type type: [(type_identifier) @chain.name (qualified_type name: (type_identifier) @chain.name)])) @chain.call
-(short_var_declaration left: (expression_list . (identifier) @valued .) right: (expression_list . (type_conversion_expression type: (generic_type)) @value .))
+(short_var_declaration left: (expression_list . (identifier) @valued) right: (expression_list . (type_conversion_expression type: (generic_type)) @value .))
 ((short_var_declaration left: (expression_list (identifier) @valued.nth) @_left right: (expression_list . (type_conversion_expression type: (generic_type)) @value .)) (#match? @_left ","))
-((var_declaration (var_spec . name: (identifier) @valued . value: (expression_list . (type_conversion_expression type: (generic_type)) @value .) !type)) @_in (#has-parent? @_in "statement_list"))
+((var_declaration (var_spec . name: (identifier) @valued !type value: (expression_list . (type_conversion_expression type: (generic_type)) @value .))) @_in (#has-parent? @_in "statement_list"))
 ((var_spec name: (identifier) @valued.nth !type value: (expression_list . (type_conversion_expression type: (generic_type)) @value .)) @_spec (#match? @_spec "^\\w+\\s*,"))
 (call_expression function: (selector_expression operand: (type_conversion_expression type: (generic_type)) @receiver field: (field_identifier) @name)) @reference.call
 ; Grammar 0.25.0 does not know Go 1.26's new(expression). It reads new(T(1)) as calling the value new(T) returns, new(a.f()) as an error after new(a.f),
