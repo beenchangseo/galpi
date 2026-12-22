@@ -253,6 +253,11 @@
 ; A slice expression (xs[a:b]) has the same element as before slicing. Slices and named slices keep their type; slicing an array keeps only the element. It is skipped only where an element is taken.
 (slice_expression operand: (_) @chain.of) @chain.same
 (slice_expression operand: (identifier) @base.name)
+; An address (&x), what a pointer points to (*p) and a parenthesized value ((x)) have the same methods as the value inside.
+(unary_expression operator: ["&" "*"] operand: (_) @chain.of) @chain.same
+(unary_expression operator: ["&" "*"] operand: (identifier) @base.name)
+(parenthesized_expression (_) @chain.of) @chain.same
+(parenthesized_expression (identifier) @base.name)
 (index_expression operand: (_) @hop.of) @hop.each
 (index_expression operand: (identifier) @base.name)
 (call_expression function: (selector_expression operand: (index_expression) @receiver field: (field_identifier) @name)) @reference.call
@@ -478,10 +483,13 @@
 ]) @_in (#has-parent? @_in "source_file"))
 ((var_spec name: (identifier) @valued.nth !type value: (expression_list . (call_expression) @value .)) @_spec (#match? @_spec "^\\w+\\s*,"))
 ; A variable declared holding a single field is that field (x := s.f, var x = s.f). Calls through that name read as calls through f on s's type.
-; Addresses (&s.f), elements (s.fs[0]) and parenthesized forms are not read.
-(short_var_declaration left: (expression_list . (identifier) @valued .) right: (expression_list . (selector_expression) @value .))
-((var_declaration (var_spec . name: (identifier) @valued !type value: (expression_list . (selector_expression) @value .))) @_in (#has-parent? @_in "statement_list"))
-((var_declaration (var_spec_list (var_spec . name: (identifier) @valued !type value: (expression_list . (selector_expression) @value .)))) @_in (#has-parent? @_in "statement_list"))
+; A copy of another name, its address, what a pointer points to, a slice of it and a parenthesized value (x := y, &y, &s.f, &xs[i], *p, y[a:b], (y)) are that value the same way.
+; Go calls the methods of T and *T alike through both, so & and * keep the type (below). A name alone on the right is where its chain starts.
+(short_var_declaration left: (expression_list . (identifier) .) right: (expression_list . (identifier) @base.name .))
+(var_spec . name: (identifier) !type value: (expression_list . (identifier) @base.name .))
+(short_var_declaration left: (expression_list . (identifier) @valued .) right: (expression_list . [(selector_expression) (identifier) (unary_expression operator: ["&" "*"]) (slice_expression) (parenthesized_expression)] @value .))
+((var_declaration (var_spec . name: (identifier) @valued !type value: (expression_list . [(selector_expression) (identifier) (unary_expression operator: ["&" "*"]) (slice_expression) (parenthesized_expression)] @value .))) @_in (#has-parent? @_in "statement_list"))
+((var_declaration (var_spec_list (var_spec . name: (identifier) @valued !type value: (expression_list . [(selector_expression) (identifier) (unary_expression operator: ["&" "*"]) (slice_expression) (parenthesized_expression)] @value .)))) @_in (#has-parent? @_in "statement_list"))
 
 ; Fields of named structs. Only structs declared at package level are read. The walk points at types by (file, name), and a type declared inside a function can share its name with a package type.
 ; The node holding the fields (@members) is the one whose parent is the definition node: for an ungrouped declaration the line with type is the definition; for a grouped one, the line inside.

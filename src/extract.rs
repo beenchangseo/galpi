@@ -4986,12 +4986,14 @@ func more(c *Box[int], i int) {
         // Forms not read: literals of slices, arrays, maps and anonymous structs, make, conversions, new(*T), pointers to pointers, two values on one line, cases with several types, and var without a written type.
         let unread = [
             "x := []T{}", "x := [2]T{}", "x := [...]T{}", "x := map[string]T{}", "x := struct{}{}", "x := &[]T{}", "x := make([]T, 1)", "x := T(y)", "x := new(*T)", "x := new([]T)",
-            "var x **T", "var x []T", "var x func() T", "x := y.([]T)", "x := y.(**T)", "x, w := T{}, T{}", "w, x := T{}, T{}", "var x = 1", "x := y", "x := *y.(*T)",
+            "var x **T", "var x []T", "var x func() T", "x := y.([]T)", "x := y.(**T)", "x, w := T{}, T{}", "w, x := T{}, T{}", "var x = 1", "x := *y.(*T)",
             "var x = []T{}", "var x = &[]T{}", "var x = new(*T)", "var x, w = T{}, T{}", "var w, x = T{}, T{}", "var x = y.(T)",
         ];
         for form in unread {
             assert_eq!(vias(&body(form)).last(), Some(&via("Do", None)), "{form}");
         }
+        // A copy of a name (x := y) is that name, with the type written on it.
+        assert_eq!(vias(&body("x := y")).last(), Some(&via("Do", Some("any"))));
         assert_eq!(vias("package p\n\nfunc f(y any) {\n\tswitch x := y.(type) {\n\tcase T, U:\n\t\tx.Do()\n\t}\n}\n"), [via("Do", None)]);
         // A case with a comment between types also has several types. Forms with a colon after a comment are left unread.
         for written in ["case T /* c */, U:", "case T, /* c */ U:", "case T /* c */ :", "case /* c */ T, U:", "case interface{ Do() } /* c */, U:"] {
@@ -5014,8 +5016,8 @@ func more(c *Box[int], i int) {
                 assert!(!asked.contains(&"T".to_string()), "{hidden} {form}");
             }
         }
-        // Even if a variable name equals a type name, the type is read. A name written on the right side of the declaration is not that variable yet.
-        assert_eq!(vias(&body("client := client{}\n\tclient.Get()\n\tx := &client")), [via("Get", Some("client")), via("Do", None)]);
+        // Even if a variable name equals a type name, the type is read. A name written on the right side of the declaration is not that variable yet. Afterwards it is (x := &client).
+        assert_eq!(vias(&body("client := client{}\n\tclient.Get()\n\tx := &client")), [via("Get", Some("client")), via("Do", Some("client"))]);
     }
 
     /// Records on definitions the type of the value functions, methods and methods written on interfaces return. Several results return the list's text, and rows take each result out by position.
@@ -5096,8 +5098,12 @@ func more(c *Box[int], i int) {
         let field = |written: &str| read("a.go", &format!("package p\n\nfunc h() {{\n\t{written}\n\tx.Do()\n}}\n")).calls.pop().and_then(|call| call.field);
         let at = |step: &str| Some(step.to_string());
         assert_eq!([field("x := f()"), field("x, err := f()"), field("a, x := f()"), field("var a, b, x = f()"), field("a, x := f[K, V](1)")], [None, None, at("#1"), at("#2"), at("#1")]);
-        // Forms not read: a declaration with two values, a parenthesized call, a call through an address, and the value of calling a function a call returned.
-        let unread = ["x, a := f(), g()", "x := (f())", "x := *f()", "x := f()()", "x := &f().v"];
+        // A parenthesized call, what a returned pointer points to, and the address of a field of the value are that value.
+        for written in ["x := (f())", "x := *f()", "x := &f().v"] {
+            assert_eq!(last(&format!("{written}\n\tx.Do()")), call("Do", None, Some("f")), "{written}");
+        }
+        // Forms not read: a declaration with two values and the value of calling a function a call returned.
+        let unread = ["x, a := f(), g()", "x := f()()"];
         for written in unread {
             assert_eq!(last(&format!("{written}\n\tx.Do()")), call("Do", None, None), "{written}");
         }
@@ -5266,6 +5272,8 @@ func more(c *Box[int], i int) {
         let through = [
             ("s.a.Do()", "a"), ("s.a.b.Do()", "a.b"), ("x := s.a\n\tx.Do()", "a"), ("var x = s.a\n\tx.Do()", "a"), ("var (\n\t\tx = s.a.b\n\t)\n\tx.Do()", "a.b"),
             ("x := s.a\n\ty := x.b\n\ty.Do()", "a.b"), ("x := s.a\n\tx.b.Do()", "a.b"),
+            // A copy, an address, what a pointer points to and a parenthesized value are the value itself.
+            ("x := &s.a\n\tx.Do()", "a"), ("x := *s.a\n\tx.Do()", "a"), ("x := (s.a)\n\tx.Do()", "a"), ("y := s\n\tx := &y.a\n\tx.Do()", "a"), ("var y = *s\n\ty.a.Do()", "a"),
         ];
         for (written, path) in through {
             assert_eq!(last(written), call(Some("S"), Some(path), None), "{written}");
@@ -5280,8 +5288,12 @@ func more(c *Box[int], i int) {
         // An element taken from a field has the taking step as one segment of the path. Elements of parameters written as containers are resolved here, and the element type is via.
         assert_eq!((last("s.fs[0].Do()"), last("s.fs[0].a.Do()")), (call(Some("S"), Some("fs.[]"), None), call(Some("S"), Some("fs.[].a"), None)));
         assert_eq!((last("xs[0].Do()"), last("xs[0].a.Do()")), (call(Some("S"), None, None), call(Some("S"), Some("a"), None)));
-        // Forms not read: parenthesized ones, ones with the address taken, dereferenced ones, and paths starting directly from a container.
-        for written in ["(s.a).Do()", "x := &s.a\n\tx.Do()", "x := *s.a\n\tx.Do()", "x := (s.a)\n\tx.Do()", "xs.a.Do()", "x, y := s.a, s.b\n\tx.Do()"] {
+        // A copy of a container keeps its elements, and so does a slice of it.
+        for written in ["ys := xs\n\tys[0].Do()", "ys := xs[1:]\n\tys[0].Do()", "y := &xs[0]\n\ty.Do()"] {
+            assert_eq!(last(written), call(Some("S"), None, None), "{written}");
+        }
+        // Forms not read: calls written directly on a parenthesized value, paths starting directly from a container, and two values on one line.
+        for written in ["(s.a).Do()", "xs.a.Do()", "x, y := s.a, s.b\n\tx.Do()"] {
             assert_eq!(last(written), call(None, None, None), "{written}");
         }
         // Calls through fields do not write rows under field names to look up in the package. Only the first name's type (S) is looked up.
