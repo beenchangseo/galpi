@@ -1,6 +1,6 @@
 //! The MCP server. Talks to the agent over stdio and keeps the graph in step with file changes in the background.
 //!
-//! One server is bound to one worktree. If the folder to bind to is unknown, every query is answered with `no_project`.
+//! One server is bound to one worktree. If the folder to bind to is unknown, a query is answered with `no_project`. A query can name another worktree itself (`others.rs`).
 use std::{
     collections::BTreeSet,
     fs,
@@ -28,6 +28,7 @@ use serde_json::{Value, json};
 use crate::{
     index::{Error, Index, SETTLE, SHARE, Scan, ignore_matcher, reader},
     lang,
+    others::Others,
     query::{self, DEFAULT_LIMIT, MIN_REPLY_LINES, Pending, Request, SEVERAL, Show},
 };
 
@@ -70,9 +71,9 @@ const TOOL: &str = "find_symbol";
 /// Arguments the query tool takes. `fixed` is the page size fixed when the server started.
 pub fn tool_schema(fixed: Option<usize>) -> Value {
     let limit = match fixed {
-        Some(lines) => format!("Ignored. This server uses a fixed limit of {lines} lines. A limit below {MIN_REPLY_LINES} leaves extra room for headers and cursors."),
+        Some(lines) => format!("Ignored. This server uses a fixed limit of {lines} lines. Below {MIN_REPLY_LINES}, headers and cursors come on top."),
         None => format!(
-            "Maximum response lines. Default {DEFAULT_LIMIT} (up to 1000; raise with `source: false, snippets: false` to list many callers in one turn). A limit below {MIN_REPLY_LINES} caps the items and leaves extra room for headers and cursors."
+            "Maximum response lines. Default {DEFAULT_LIMIT}, up to 1000. Below {MIN_REPLY_LINES} it caps the items; headers and cursors come on top."
         ),
     };
     let file = format!(
@@ -85,6 +86,7 @@ pub fn tool_schema(fixed: Option<usize>) -> Value {
             "file": { "type": "string", "description": file },
             "show": { "type": "string", "enum": Show::ALL.map(|(name, _)| name), "description": "What to tell about `name`, or about a `file` alone. `callers` (default): source and callers. `calls`: where everything it calls is defined, with signatures. `impact`: callers of callers, before changing it. `tests`: test files that reach it. `cycles`: import cycles, of everything or through a `file`." },
             "diff": { "type": "string", "description": "Instead of `name`: a commit or branch (`HEAD`, `main`). Tells which definitions differ from it on disk, with their callers; with `show`, what that reaches and which tests to run." },
+            "root": { "type": "string", "description": "Ask about another git worktree or indexed repository: its absolute path." },
             "limit": { "type": "integer", "minimum": 1, "description": limit },
             "cursor": { "type": "string", "description": "Continue the previous answer using the same arguments. A cursor printed after `name <name>` or `file <path>` goes back with those." },
             "source": { "type": "boolean", "description": "False skips the definition's source; use false for caller sweeps or long definitions. Default true." },
@@ -125,14 +127,33 @@ pub fn request(arguments: &JsonObject, fixed: Option<usize>) -> Result<Request, 
     Ok(Request { name, file, limit, cursor: text("cursor")?, source: flag("source")?, snippets: flag("snippets")?, show, diff })
 }
 
-struct Bound {
-    root: PathBuf,
+/// A worktree with its index, which a thread keeps fresh.
+pub(crate) struct Bound {
+    pub root: PathBuf,
     db: Mutex<Connection>,
-    pending: Arc<Mutex<Pending>>,
+    pub pending: Arc<Mutex<Pending>>,
+}
+
+impl Bound {
+    pub fn open(root: &Path, db_path: &Path) -> Result<Bound, Error> {
+        let index = Index::open(root, db_path)?;
+        if index.db().path() == Some("") {
+            return Err("galpi serve needs a file-backed index".into());
+        }
+        let bound = Bound {
+            root: index.root().to_path_buf(),
+            db: Mutex::new(reader(db_path)?),
+            pending: Arc::new(Mutex::new(Pending { all: true, ..Pending::default() })),
+        };
+        let pending = bound.pending.clone();
+        std::thread::spawn(move || keep_fresh(index, pending));
+        Ok(bound)
+    }
 }
 
 struct Server {
-    bound: Option<Bound>,
+    bound: Option<Arc<Bound>>,
+    others: Others,
     /// Page size fixed at startup. If set, every answer uses this size.
     limit: Option<usize>,
 }
@@ -143,10 +164,11 @@ impl ServerHandler for Server {
             Some(bound) => format!(
                 "Use `find_symbol` before grep/rg for TypeScript, JavaScript, Python, Go, Java, and Rust symbol definitions, callers, refactoring impact, and file outlines in worktree: {}. \
                  Use grep/read instead for literal strings, env vars, config files, or other languages. \
-                 Every answer starts with the worktree and graph revision; `unconfirmed:` sites may call another same-named definition; `refreshing:` means edits are not indexed yet; cursors are tied to their revision.",
+                 Every answer starts with the worktree and graph revision; `unconfirmed:` sites may call another same-named definition; `refreshing:` means edits are not indexed yet; cursors are tied to their revision. \
+                 If you work in another worktree, pass it as `root`.",
                 bound.root.display()
             ),
-            None => "This server was started outside a project, so it answers nothing. Start it inside a git worktree or with `--root <dir>`.".to_string(),
+            None => "This server was started outside a project. Name one with `root` in every question, or start the server inside a git worktree or with `--root <dir>`.".to_string(),
         };
         ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
             .with_server_info(Implementation::new(env!("CARGO_PKG_NAME"), env!("CARGO_PKG_VERSION")))
@@ -170,11 +192,21 @@ impl ServerHandler for Server {
         if call.name != TOOL {
             return Err(ErrorData::invalid_params(format!("unknown tool: {}", call.name), None));
         }
-        let Some(bound) = &self.bound else {
-            let refusal = json!({ "error": "no_project", "message": "Started outside a project. Start the server inside a git worktree or with `--root <dir>`." });
-            return Ok(CallToolResult::error(vec![ContentBlock::text(query::render(&refusal))]).into());
+        let refuse = |error: &str, message: &str| Ok(CallToolResult::error(vec![ContentBlock::text(query::render(&json!({ "error": error, "message": message })))]).into());
+        let arguments = call.arguments.unwrap_or_default();
+        // Read all of the question first, so that a wrong one opens no index.
+        let request = request(&arguments, self.limit).map_err(|message| ErrorData::invalid_params(message, None))?;
+        let bound = match arguments.get("root") {
+            Some(Value::String(root)) if !root.is_empty() => match self.others.open(self.bound.as_ref(), root) {
+                Ok(bound) => bound,
+                Err(message) => return refuse("bad_root", &message),
+            },
+            None | Some(Value::Null | Value::String(_)) => match &self.bound {
+                Some(bound) => bound.clone(),
+                None => return refuse("no_project", "Started outside a project. Name one with `root`, or start the server inside a git worktree or with `--root <dir>`."),
+            },
+            Some(_) => return Err(ErrorData::invalid_params("`root` must be a string", None)),
         };
-        let request = request(&call.arguments.unwrap_or_default(), self.limit).map_err(|message| ErrorData::invalid_params(message, None))?;
         // Read the in-progress set first. A refresh that ends after this read stays "refreshing", which is not wrong; the reverse order could miss one.
         let pending = bound.pending.lock().expect("the refresh side has not died").clone();
         let db = bound.db.lock().expect("one query at a time");
@@ -485,23 +517,12 @@ pub fn run(root: Option<&Path>, db_path: Option<&Path>, limit: Option<usize>) ->
                 Some(path) => path.to_path_buf(),
                 None => crate::index::default_db(root)?,
             };
-            let index = Index::open(root, &db_path)?;
-            if index.db().path() == Some("") {
-                return Err("galpi serve needs a file-backed index".into());
-            }
-            let bound = Bound {
-                root: index.root().to_path_buf(),
-                db: Mutex::new(reader(&db_path)?),
-                pending: Arc::new(Mutex::new(Pending { all: true, ..Pending::default() })),
-            };
-            let pending = bound.pending.clone();
-            std::thread::spawn(move || keep_fresh(index, pending));
-            Some(bound)
+            Some(Arc::new(Bound::open(root, &db_path)?))
         }
         None => None,
     };
     tokio::runtime::Builder::new_current_thread().enable_all().build()?.block_on(async {
-        match (Server { bound, limit }).serve(rmcp::transport::stdio()).await {
+        match (Server { bound, others: Others::default(), limit }).serve(rmcp::transport::stdio()).await {
             Ok(running) => drop(running.waiting().await?),
             // Input closed before writing. Some agents only ask what the server is and close. Not an error.
             Err(rmcp::service::ServerInitializeError::ConnectionClosed(_)) => {}

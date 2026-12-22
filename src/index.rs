@@ -367,10 +367,8 @@ fn seed(root: &Path, db: &Path) -> Result<Option<PathBuf>, Error> {
         return Err(format!("{} is in the way", beside(db, "-wal").display()).into());
     }
     let root = fs::canonicalize(root)?;
-    let listed = Command::new("git").arg("-C").arg(&root).args(["worktree", "list", "--porcelain"]).output();
-    let Some(listed) = listed.ok().filter(|listed| listed.status.success()) else { return Ok(None) };
-    let found = worktrees(&String::from_utf8_lossy(&listed.stdout)).into_iter().filter_map(|(path, head)| Some((fs::canonicalize(path).ok()?, head)));
-    let Some(donors) = donors(&root, found.collect()) else { return Ok(None) };
+    let Some(found) = listed(&root) else { return Ok(None) };
+    let Some(donors) = donors(&root, found) else { return Ok(None) };
     let staged = db.with_file_name(format!("{STAGED}{}", std::process::id()));
     let mut skipped = Vec::new();
     for donor in donors {
@@ -387,6 +385,17 @@ fn seed(root: &Path, db: &Path) -> Result<Option<PathBuf>, Error> {
         }
     }
     if skipped.is_empty() { Ok(None) } else { Err(skipped.join("; ").into()) }
+}
+
+/// The worktrees of the repository `root` is a worktree of, by canonical path. None if git does not say.
+fn listed(root: &Path) -> Option<Vec<(PathBuf, Option<String>)>> {
+    let listed = Command::new("git").arg("-C").arg(root).args(["worktree", "list", "--porcelain"]).output().ok().filter(|listed| listed.status.success())?;
+    Some(worktrees(&String::from_utf8_lossy(&listed.stdout)).into_iter().filter_map(|(path, head)| Some((fs::canonicalize(path).ok()?, head))).collect())
+}
+
+/// Whether both folders are worktrees of one repository. Both are canonical.
+pub(crate) fn siblings(ours: &Path, other: &Path) -> bool {
+    listed(ours).is_some_and(|found| found.iter().any(|(path, _)| path == ours) && found.iter().any(|(path, _)| path == other))
 }
 
 /// (folder, checked-out commit) from `git worktree list --porcelain`. Repository-only entries (bare) are left out.

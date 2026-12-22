@@ -346,6 +346,47 @@ fn a_server_reads_only_the_graph_of_the_worktree_it_started_in() {
 }
 
 #[test]
+fn a_question_that_names_another_worktree_is_answered_from_its_files_as_they_are_now() {
+    let dir = scratch("root");
+    let (main, other, apart) = (dir.join("main"), dir.join("other"), dir.join("apart"));
+    for (repository, callers) in [(&main, 2), (&apart, 3)] {
+        fs::create_dir_all(repository).unwrap();
+        repo(repository, callers);
+    }
+    git(&main, &["worktree", "add", "-q", "-b", "feature", other.to_str().unwrap()]);
+    fs::write(other.join("src/app.ts"), "import { target } from './lib';\nexport const only = () => target();\n").unwrap();
+    let mut client = Client::handshake(&main, &[]);
+    let own = client.find_settled(json!({ "name": "target" }));
+
+    // The first question waits until the index fits the files, so it is not refused and nothing is marked as refreshing.
+    let (failed, there) = client.find(json!({ "name": "target", "root": other }));
+    assert!(!failed && !refreshing(&there), "{there}");
+    assert_eq!((head(&there).0, totals(&there).0), (other.to_str().unwrap(), 1));
+    // Edits there are followed. A folder inside names the same worktree.
+    fs::write(other.join("src/more.ts"), "import { target } from './lib';\nexport const more = () => target();\n").unwrap();
+    let began = Instant::now();
+    while totals(&client.find_settled(json!({ "name": "target", "root": other.join("src") }))).0 != 2 {
+        assert!(began.elapsed() < WAIT, "the edit is not followed");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(client.find_settled(json!({ "name": "target", "root": "src" })), own, "the server's own worktree is answered from its own index");
+
+    // A repository without an index is refused and left as it is, until someone makes one.
+    let (failed, refused) = client.find(json!({ "name": "target", "root": apart }));
+    assert!(failed && error(&refused) == Some("bad_root") && refused.contains(&format!("index --root {}", apart.display())), "{refused}");
+    assert!(!apart.join(".galpi").exists());
+    assert!(Command::new(env!("CARGO_BIN_EXE_galpi")).args(["index", "--root", apart.to_str().unwrap()]).output().unwrap().status.success());
+    assert_eq!(totals(&client.find_settled(json!({ "name": "target", "root": apart }))).0, 3);
+    let (failed, refused) = client.find(json!({ "name": "target", "root": dir.join("none") }));
+    assert!(failed && error(&refused) == Some("bad_root"), "{refused}");
+
+    // A server without a project of its own still answers about one that is named.
+    let mut unbound = Client::handshake(&dir, &[]);
+    assert_eq!(totals(&unbound.find_settled(json!({ "name": "target", "root": other }))).0, 2);
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
 fn a_server_seeded_from_a_sibling_worktree_index_answers_only_from_its_own_files() {
     let dir = scratch("seeded");
     let (main, other) = (dir.join("main"), dir.join("other"));
