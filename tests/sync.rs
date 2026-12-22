@@ -5913,6 +5913,29 @@ fn a_property_written_as_a_name_in_an_exported_object_links_to_what_the_name_is(
     assert_eq!(at(&index, "user", "lib/common.ts"), ["app/a.ts:4 confirmed"]);
 }
 
+/// A function that only returns the value of a call its own file cannot settle gives that call's value, and one returning a call on an instance of a class of the file gives that method's type.
+#[test]
+fn a_function_returning_an_imported_functions_value_is_followed_to_it() {
+    let mut bench = Bench::new("relayed");
+    let made = |of: &str| {
+        format!(
+            "export class Context {{ user() {{}} }}\nexport class Other {{}}\nexport const make = () => {{ const ctx = new {of}(); return {{ ctx }}; }};\n\
+             export class Builder {{ static of() {{ return new Builder().add(); }} add() {{ return this; }} done() {{}} }}\n"
+        )
+    };
+    bench.write("lib/made.ts", &made("Context"));
+    bench.write(
+        "app/a.ts",
+        "import { make, Builder } from '../lib/made';\nconst setup = () => { return make(); };\nconst again = () => setup();\nexport function a() {\n const { ctx } = setup();\n ctx.user();\n again().ctx.user();\n Builder.of().done();\n}\n",
+    );
+    let mut index = bench.open();
+    assert_eq!(callers_of(&index, "user", "lib/made.ts"), ["app/a.ts:6 confirmed", "app/a.ts:7 confirmed"]);
+    assert_eq!(callers_of(&index, "done", "lib/made.ts"), ["app/a.ts:8 confirmed"]);
+    let edited = bench.write("lib/made.ts", &made("Other"));
+    bench.check(&mut index, &[edited], "the returned object holds another class");
+    assert_eq!(callers_of(&index, "user", "lib/made.ts"), ["app/a.ts:6 unconfirmed", "app/a.ts:7 unconfirmed"]);
+}
+
 /// When the receiver is a value a function returned, the member is looked up in the return type of the definition the producing call linked to, and confirmed.
 #[test]
 fn python_imports_and_types_are_followed_through_to_members() {

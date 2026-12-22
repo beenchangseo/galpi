@@ -3215,6 +3215,14 @@ fn structure<'a>(rules: &'a Rules, tree: &tree_sitter::Tree, source: &'a str, re
             Some((definition, fixed_of, call_ids?))
         })
         .collect();
+    // A call on an instance of a class of this file (`new C().m()`, `via` C) is that class's own m. The class is the file's only type of that name, at its top level.
+    let own_member = |call: &Call| -> Option<usize> {
+        let of = call.via.as_deref().filter(|_| call.target.is_none() && call.field.is_none())?;
+        let mut named = definitions.iter().enumerate().filter(|(_, d)| d.name == of && matches!(d.kind, "class" | "interface" | "type"));
+        let (holder, d) = named.next().filter(|_| named.next().is_none())?;
+        member.get(&(holder, false, call.name.as_str())).copied().filter(|_| scope_of.get(&d.name_at) == Some(&None))
+    };
+    let made_by: HashMap<usize, usize> = passes.iter().flat_map(|(_, _, calls)| calls).filter_map(|&call| Some((call, calls[call].target.or_else(|| own_member(&calls[call]))?))).collect();
     let mut changed = true;
     while changed {
         changed = false;
@@ -3226,7 +3234,7 @@ fn structure<'a>(rules: &'a Rules, tree: &tree_sitter::Tree, source: &'a str, re
                     // A class's type parameter (`FILLED`) means the same only in a member of that class.
                     let same_class = |target: usize| symbols[target].container == symbols[*definition].container && symbols[*definition].binding == Some(Binding::Member);
                     let returned = |target: usize| symbols[target].returns.as_deref().filter(|of| !filled || !of.starts_with('<') || same_class(target));
-                    let Some(of) = calls[call].target.and_then(returned) else {
+                    let Some(of) = made_by.get(&call).copied().and_then(returned) else {
                         ok = false;
                         break;
                     };
@@ -3245,6 +3253,18 @@ fn structure<'a>(rules: &'a Rules, tree: &tree_sitter::Tree, source: &'a str, re
                         changed = true;
                     }
                 }
+            }
+        }
+    }
+    // The value of a function in this file that only returns the value of a call whose type is not known here (an imported function, a member of an imported class) is that call's value: `make().f()` with
+    // `make = () => made()` goes on from `made()` (query.rs follows it like any producing call).
+    let relayed: HashMap<usize, usize> = passes.iter().filter(|(definition, fixed_of, calls)| symbols[*definition].returns.is_none() && fixed_of.is_none() && calls.len() == 1).map(|(definition, _, calls)| (*definition, calls[0])).collect();
+    if !relayed.is_empty() {
+        for index in 0..calls.len() {
+            // Functions returning each other's calls would go round. ponytail: eight deep, like `settle`.
+            for _ in 0..8 {
+                let Some(&inner) = calls[index].value.and_then(|value| calls[value].target).and_then(|target| relayed.get(&target)) else { break };
+                calls[index].value = Some(inner);
             }
         }
     }
