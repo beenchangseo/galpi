@@ -2876,7 +2876,7 @@ fn content_py(dice: &mut Dice) -> String {
     let held = ["mk9()", "k9", "H9().first()", "C9()", "maker()", "self.left"];
     lines.push(format!(
         "class H({}):\n    def __init__(self):\n        self.left, self.right = self.both()\n        self.kept = {}\n    def both(self): return {}, {}\n    def first(self):\n        v = {}\n        return v\n    @contextmanager\n    def held(self): yield {}\n    def __getattr__(self, name) -> C9: ...\n    def __call__(self) -> {}: ...",
-        ["", "H9"][dice.roll(2)],
+        ["", "H9", "C9"][dice.roll(3)],
         dice.pick(&held),
         dice.pick(&held),
         dice.pick(&held),
@@ -2887,8 +2887,8 @@ fn content_py(dice: &mut Dice) -> String {
     lines.push(format!("def pair(): return {}, {}", dice.pick(&held[..5]), dice.pick(&held[..5])));
     lines.push("g9 = None".to_string());
     lines.push(format!(
-        "def taken():\n    global g9\n    g9 = mk9()\n    one, two = pair9(); one.{}(); two.{}()\n    h = H9(); h.left.{}(); h.right.{}(); h.kept.{}(); h.first().{}()\n    with h.held() as v: v.{}()\n    g9.{}()\n    h.other.{}(); h.asked(1).{}(); h().{}()",
-        name(dice), name(dice), name(dice), name(dice), name(dice), name(dice), name(dice), name(dice), name(dice), name(dice), name(dice)
+        "def taken():\n    global g9\n    g9 = mk9()\n    one, two = pair9(); one.{}(); two.{}()\n    h = H9(); h.left.{}(); h.right.{}(); h.kept.{}(); h.first().{}()\n    with h.held() as v: v.{}()\n    g9.{}()\n    h.{}.{}(); h.{}(1).{}(); h().{}()",
+        name(dice), name(dice), name(dice), name(dice), name(dice), name(dice), name(dice), name(dice), name(dice), name(dice), name(dice), name(dice), name(dice)
     ));
     // A name assigned again, one bound by two with statements, and positions of a written list.
     lines.push(format!(
@@ -6081,12 +6081,14 @@ fn python_attributes_a_class_lacks_and_calls_of_its_values_are_followed() {
 #[test]
 fn python_names_assigned_again_and_members_of_several_ancestors_give_one_value() {
     let bench = Bench::new("python-again");
+    bench.write("lib/__init__.py", "");
+    bench.write("lib/plain.py", "class Compiled:\n    def params(self): ...\n");
     bench.write(
         "lib/kinds.py",
-        "from typing import List, Tuple\nclass A:\n    def __enter__(self): return self\n    def run(self): ...\n    def next(self) -> \"B\": ...\n\
+        "from typing import List, Tuple; from .plain import Compiled\nclass A:\n    def __enter__(self): return self\n    def run(self): ...\n    def next(self) -> \"B\": ...\n\
          class B:\n    def __enter__(self): return self\n    def run(self): ...\n\
          def parts() -> Tuple[A, List[int], B]: ...\ndef decorate(f): return f\n\
-         class Compiled:\n    def params(self): ...\nclass Full(Compiled):\n    def params(self): ...\n\
+         \n\nclass Full(Compiled):\n    def params(self): ...\n\
          class Element:\n    def compile(self) -> Compiled: ...\nclass Query(Element):\n    def compile(self) -> Full: ...\n\
          class Rows(Query): ...\nclass Insert(Rows, Element): ...\n",
     );
@@ -6113,6 +6115,8 @@ fn python_names_assigned_again_and_members_of_several_ancestors_give_one_value()
     assert_eq!(lines("step").iter().map(|found| found.0).collect::<Vec<_>>(), [19]);
     // compile is Query's before Element's, so params is Full's (line 14) alone.
     assert_eq!(lines("params"), [(21, 14)]);
+    // An answer worked out during the query drops Compiled's params as well.
+    both_ways(&index, "members of several ancestors");
 }
 
 #[test]

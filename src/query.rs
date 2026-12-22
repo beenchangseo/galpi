@@ -715,6 +715,8 @@ fn through_type(db: &Connection, scope: Scope) -> rusqlite::Result<Vec<Typed>> {
     };
     let java = java && java_files;
     let passing = passing && ts_files;
+    // Whether a call is dropped with the ancestor its value came from (`gone` below) is read from the rows of the call that made the value, so with Python files the asked name is picked out after that.
+    let asked = if named_scope && db.prepare_cached(&format!("SELECT EXISTS (SELECT 1 FROM file WHERE {})", lang::sql_like("path", lang::Resolver::Python)))?.query_row([], |row| row.get(0))? { "" } else { asked };
     let cross_file = packaged && go_files;
     // Only pay for Python multi-return `@overload` checks, dotted wildcard imports, and uppercase factory functions when present.
     // On single-symbol queries (`Scope::Named`), skip whole-table scans and use inline/NOT MATERIALIZED lookups over the small `need` set instead.
@@ -1140,7 +1142,7 @@ fn through_type(db: &Connection, scope: Scope) -> rusqlite::Result<Vec<Typed>> {
         }
         gone = next;
     }
-    let kept: Vec<&Climbed> = rows.iter().zip(&stays).filter(|(_, stays)| **stays).map(|(row, _)| row).collect();
+    let kept: Vec<&Climbed> = rows.iter().zip(&stays).filter(|(row, stays)| **stays && name.is_none_or(|name| row.0.4.2 == name)).map(|(row, _)| row).collect();
     // - Sibling/aliased Go calls (`far & 1 != 0`) are dropped when > 1 definition is reached (build-tag files).
     // - Rust calls reaching > 1 definition (generic impl specialization, `#[cfg]`, or overlapping trait impls) are dropped.
     // - Go calls (overlapping embedded interfaces) and calls stepping through multi-return-type Python `@overload` (`far & 4 != 0`)
