@@ -16,7 +16,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
 
 use crate::{
-    diff,
+    cycles, diff,
     extract::{EITHER, MADE, NESTED, SAME, SUPERCLASS, fits},
     index::{View, fingerprint, view},
     java_types, lang, links, overview, rust_types, several, walk, words,
@@ -1849,11 +1849,13 @@ pub enum Show {
     Impact,
     /// The test files that reach it.
     Tests,
+    /// Files that import each other.
+    Cycles,
 }
 
 impl Show {
     /// The values the tool takes, in the order it lists them.
-    pub const ALL: [(&'static str, Show); 4] = [("callers", Show::Callers), ("calls", Show::Calls), ("impact", Show::Impact), ("tests", Show::Tests)];
+    pub const ALL: [(&'static str, Show); 5] = [("callers", Show::Callers), ("calls", Show::Calls), ("impact", Show::Impact), ("tests", Show::Tests), ("cycles", Show::Cycles)];
 }
 
 #[derive(Default)]
@@ -2100,6 +2102,7 @@ pub(crate) fn one_name(tx: &Connection, root: &Path, request: &Request, offset: 
             .query_row([path], |row| Ok((row.get(0)?, row.get(1)?)))
             .optional()?;
         let list = match file {
+            _ if request.show == Show::Cycles => cycles::listing(tx, root, path)?,
             None => overview::folder(tx, path, request.show)?,
             Some(_) if request.show == Show::Callers => None,
             Some((id, _)) => Some(overview::file(tx, id, path, request.show)?),
@@ -2235,6 +2238,7 @@ fn describe((_, _, path, kind, container, _, line, end_line, _): &Found) -> Valu
 fn section(tx: &Connection, root: &Path, show: Show, name: &str, named: &[Found], found: &[&Found], mut window: Window, answer: &mut Value) -> rusqlite::Result<PageEnd> {
     let list = match show {
         Show::Callers => return one_file(tx, root, name, named, found, window, answer),
+        Show::Cycles => cycles::listing(tx, root, found[0].2.as_str())?.unwrap_or_default(),
         Show::Calls => links::listing(tx, found)?,
         Show::Impact => walk::callers(tx, found, &HashSet::new())?.impact(walk::importing(tx, found, name)?),
         Show::Tests => walk::callers(tx, found, &HashSet::new())?.tests(walk::importing(tx, found, name)?, &BTreeSet::new()),

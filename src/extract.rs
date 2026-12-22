@@ -25,6 +25,24 @@ pub struct Facts {
     pub typed: Vec<Typed>,
     pub imports: Vec<Import>,
     pub exports: Vec<Export>,
+    pub late: Late,
+}
+
+/// Imports (string, name) that do not load the other file when this one loads. What is not listed does.
+pub type Late = BTreeMap<(String, String), u8>;
+
+/// Only for types (`import type`, `if TYPE_CHECKING:`), or run later (inside a function, `import()`). Also in a Go file that others do not get with its package.
+pub const NEVER: u8 = 1;
+/// Written like any import, but the name is used only as a type or not at all: the TypeScript compiler drops it, unless told to keep every import.
+pub const DROPPED: u8 = 2;
+/// The same, but the type is written where decorator metadata reads it.
+pub const DECORATED: u8 = 3;
+pub const LOADED: u8 = 4;
+
+/// Notes how one import of a file loads. Of several imports of one name the one that loads soonest counts.
+fn load(late: &mut Late, spec: &str, name: &str, how: u8) {
+    let known = late.entry((spec.to_string(), name.to_string())).or_insert(how);
+    *known = how.max(*known);
 }
 
 /// One definition.
@@ -471,6 +489,8 @@ enum Role {
     ImportName,
     ImportAlias,
     ImportStar,
+    /// A block only a type checker reads. What it imports is not loaded.
+    ImportApart,
     /// TypeScript `export = x`, `export import a = ns.b`, and `namespace x { export ... }` members promoted by `export = x`.
     ExportEquals,
     ExportAlias,
@@ -737,6 +757,7 @@ impl Rules {
                 "import.name" => Role::ImportName,
                 "import.alias" => Role::ImportAlias,
                 "import.star" => Role::ImportStar,
+                "import.apart" => Role::ImportApart,
                 "export.equals" => Role::ExportEquals,
                 "export.alias" => Role::ExportAlias,
                 "export.from" => Role::ExportFrom,
@@ -855,7 +876,7 @@ impl Extractor {
             Imports::Packages => {
                 let file = path.file_name().and_then(|file| file.to_str()).unwrap_or_default();
                 let aside = lang.build.as_ref().is_some_and(|build| build.excludes(file, source, read.imports.iter().map(|import| import.module.as_str())));
-                return package_facts(read, aside);
+                return package_facts(read, aside, crate::walk::is_test(file, None));
             }
             Imports::Types => {
                 let written = crate::java::read(tree.root_node(), source, &read.named_at.0, &read.named_at.1, &mut read.symbols, &mut read.calls);
@@ -874,14 +895,13 @@ impl Extractor {
                     symbols: read.symbols,
                     calls,
                     typed: read.typed,
-                    imports: Vec::new(),
-                    exports: Vec::new(),
+                    ..Facts::default()
                 };
                 return crate::rust::enrich(facts, &called, &tree, source, original);
             }
             Imports::ModuleRecord => read,
         };
-        let (unreadable, mut imports, mut exports) = modules(path, source);
+        let (unreadable, mut imports, mut exports, mut late) = modules(path, source, tree.root_node());
         // Merge TypeScript `import x = require("./mod")` statements captured by rules/typescript.scm.
         for item in ts_imports {
             if let Some(local) = item.alias {
@@ -934,7 +954,8 @@ impl Extractor {
             exports.sort();
             exports.dedup();
         }
-        Facts { unreadable, symbols, calls, typed, imports, exports }
+        late.retain(|_, how| *how < LOADED);
+        Facts { unreadable, symbols, calls, typed, imports, exports, late }
     }
 }
 
@@ -1018,6 +1039,8 @@ struct Imported {
     alias: Option<String>,
     /// Imported at the file's top level. The name becomes the module's name and other files can import it again.
     top: bool,
+    /// Written where only a type checker reads it (`if TYPE_CHECKING:`).
+    apart: bool,
 }
 
 fn structure<'a>(rules: &'a Rules, tree: &tree_sitter::Tree, source: &'a str, receiver_type: &str, implicit: &[(&str, &str, i64)]) -> Structure {
@@ -1076,6 +1099,8 @@ fn structure<'a>(rules: &'a Rules, tree: &tree_sitter::Tree, source: &'a str, re
     let mut shared_class: HashSet<Span> = HashSet::new();
     // Import statements: (statement span, module, imported name, alias, place of the bound name)
     let mut imported: Vec<(Span, &str, Option<&str>, Option<&str>, usize)> = Vec::new();
+    // Blocks only a type checker reads.
+    let mut unread: Vec<Span> = Vec::new();
     // (name, name position, bound in the scope enclosing this span)
     let mut bindings: Vec<(&str, usize, Span)> = Vec::new();
     // Position of a bound name -> where that name starts being visible. If absent, it is visible anywhere in the scope.
@@ -1481,6 +1506,7 @@ fn structure<'a>(rules: &'a Rules, tree: &tree_sitter::Tree, source: &'a str, re
                 Role::ImportModule | Role::ImportFrom => import_module = Some(node),
                 Role::ImportName => import_name = Some((node.utf8_text(text).unwrap_or(""), node.start_byte())),
                 Role::ImportStar => import_name = Some(("*", node.start_byte())),
+                Role::ImportApart => unread.push(span(node)),
                 Role::ImportAlias => import_alias = Some((node.utf8_text(text).unwrap_or(""), node.start_byte())),
                 Role::Members => drop((members.insert(span(node)), node.parent().map(|holder| body_of.insert(span(node), span(holder))))),
                 Role::MembersStatic => drop((members.insert(span(node)), statics.insert(span(node)))),
@@ -1769,7 +1795,7 @@ fn structure<'a>(rules: &'a Rules, tree: &tree_sitter::Tree, source: &'a str, re
             }
             carried.insert(at);
         }
-        imports.push(Imported { module: module.split_whitespace().collect(), name: name.map(str::to_string), alias: alias.map(str::to_string), top });
+        imports.push(Imported { module: module.split_whitespace().collect(), name: name.map(str::to_string), alias: alias.map(str::to_string), top, apart: unread.iter().any(|&(start, end)| start <= statement.0 && statement.1 <= end) });
     }
     // (scope, name) -> (where it starts being visible, position of the bound name). If one scope binds the same name several times, the one visible earliest, and among equals the one read first.
     let mut bound: HashMap<(Option<usize>, &str), (usize, usize)> = HashMap::new();
@@ -3673,8 +3699,10 @@ fn python_facts(read: Structure) -> Facts {
     let mut modules: HashMap<String, String> = HashMap::new();
     let below = |module: &str, name: &str| if module.ends_with('.') { format!("{module}{name}") } else { format!("{module}.{name}") };
     let again = |name: &str, spec: &str, there: &str| Export { name: name.to_string(), local: None, from: Some((spec.to_string(), there.to_string())) };
+    let mut late = Late::new();
     for import in read {
-        let Imported { module, name, alias, top } = import;
+        let Imported { module, name, alias, top, apart } = import;
+        load(&mut late, &module, name.as_deref().unwrap_or("*"), if top && !apart { LOADED } else { NEVER });
         match (name.as_deref(), alias) {
             (None, Some(alias)) => {
                 exports.extend(top.then(|| again(&alias, &module, "*")));
@@ -3703,6 +3731,7 @@ fn python_facts(read: Structure) -> Facts {
             }
         }
     }
+    late.retain(|_, how| *how < LOADED);
     exports.extend(outermost(&symbols));
     // In a dotted name (`a.b.f`), find the longest matching imported name, read the remaining words as submodules, and record the last word as imported from that module under its name.
     let mut dotted: BTreeSet<String> = BTreeSet::new();
@@ -3735,7 +3764,7 @@ fn python_facts(read: Structure) -> Facts {
     imports.dedup();
     exports.sort();
     exports.dedup();
-    Facts { unreadable: broken, symbols, calls, typed, imports, exports }
+    Facts { unreadable: broken, symbols, calls, typed, imports, exports, late }
 }
 
 /// One export row per definition bound at the file's top level.
@@ -3761,7 +3790,8 @@ fn outermost(symbols: &[Symbol]) -> impl Iterator<Item = Export> + '_ {
 ///   If files defining the same name are split by build constraints (`x_linux`, `x_windows`), links go to the one file left in that build.
 ///   Empty-path imports are not written either. In the build that includes that file (windows), the name may belong to another file (`x_windows`), but writing it would link to the file left in the build the index reads (`x_linux`).
 ///   Definitions and calls, whole-package rows, and links to definitions in the same file are written as is.
-fn package_facts(read: Structure, aside: bool) -> Facts {
+/// - What such a file or a `test` imports is not loaded with the package: whoever imports the folder gets neither.
+fn package_facts(read: Structure, aside: bool, test: bool) -> Facts {
     let Structure { mut symbols, mut calls, typed, imports: read, package, broken, .. } = read;
     // The type written on a variable is not the type of the value of calling that variable. The value of calling a variable of a named function type (type F func() *T) is T, not F.
     // What is left on variables without written types was read separately by the rules as the type of the called value, so it stays (@returns.imported in rules).
@@ -3790,6 +3820,7 @@ fn package_facts(read: Structure, aside: bool) -> Facts {
             _ => call.field = Some(path),
         }
     }
+    let late: Late = read.iter().filter(|_| aside || test).map(|import| ((import.module.clone(), "*".to_string()), NEVER)).collect();
     let mut imports: Vec<Import> = read.into_iter().map(|import| Import { spec: import.module, name: "*".to_string(), local: import.alias.unwrap_or_default() }).collect();
     imports.sort();
     imports.dedup();
@@ -3825,7 +3856,7 @@ fn package_facts(read: Structure, aside: bool) -> Facts {
     let mut exports: Vec<Export> = package.map(|package| Export { name: String::new(), local: Some(package), from: None }).into_iter().chain(outermost(&symbols).filter(|_| !aside)).collect();
     exports.sort();
     exports.dedup();
-    Facts { unreadable: broken, symbols, calls, typed, imports, exports }
+    Facts { unreadable: broken, symbols, calls, typed, imports, exports, late }
 }
 
 /// Turns what was read from one file of a language where one import brings in one type or one package (Java) into the form that goes into the graph.
@@ -3926,12 +3957,13 @@ fn type_facts(read: Structure) -> Facts {
     let mut exports: Vec<Export> = package.map(|package| Export { name: String::new(), local: Some(package), from: None }).into_iter().chain(outer).chain(members).collect();
     exports.sort();
     exports.dedup();
-    Facts { unreadable: broken, symbols, calls, typed, imports, exports }
+    Facts { unreadable: broken, symbols, calls, typed, imports, exports, ..Facts::default() }
 }
 
-/// Reads imports and exports. Returns (whether there was a syntax error, imports, exports).
-fn modules(path: &Path, source: &str) -> (bool, Vec<Import>, Vec<Export>) {
-    let Ok(source_type) = SourceType::from_path(path) else { return (true, Vec::new(), Vec::new()) };
+/// Reads imports and exports. Returns (whether there was a syntax error, imports, exports, how each import loads). `root` is the other parser's tree of the same source.
+fn modules(path: &Path, source: &str, root: Node) -> (bool, Vec<Import>, Vec<Export>, Late) {
+    let mut late = Late::new();
+    let Ok(source_type) = SourceType::from_path(path) else { return (true, Vec::new(), Vec::new(), late) };
     let allocator = Allocator::default();
     let parsed = oxc_parser::Parser::new(&allocator, source, source_type).parse();
     let record = &parsed.module_record;
@@ -3945,6 +3977,12 @@ fn modules(path: &Path, source: &str) -> (bool, Vec<Import>, Vec<Export>) {
                 ImportImportName::Default(_) => "default",
                 _ => "*",
             };
+            let how = match (entry.is_type, source_type.is_typescript()) {
+                (true, _) => NEVER,
+                (_, true) => crate::typescript::used(root, source, &entry.local_name.name),
+                _ => LOADED,
+            };
+            load(&mut late, &entry.module_request.name, name, how);
             Import { spec: entry.module_request.name.to_string(), name: name.to_string(), local: entry.local_name.name.to_string() }
         })
         .collect();
@@ -3958,6 +3996,7 @@ fn modules(path: &Path, source: &str) -> (bool, Vec<Import>, Vec<Export>) {
     for dynamic in &record.dynamic_imports {
         let written = dynamic.module_request.source_text(source);
         if let Some(spec) = written.strip_prefix(['\'', '"']).and_then(|rest| rest.strip_suffix(['\'', '"'])) {
+            load(&mut late, spec, "*", NEVER);
             imports.push(file_only(spec, "*"));
         }
     }
@@ -3996,10 +4035,12 @@ fn modules(path: &Path, source: &str) -> (bool, Vec<Import>, Vec<Export>) {
             ExportImportName::Name(name) => name.name.to_string(),
             _ => "*".to_string(),
         };
+        load(&mut late, &request.name, &there, if entry.is_type { NEVER } else { LOADED });
         exports.push(Export { name, local: None, from: Some((request.name.to_string(), there)) });
     }
     for entry in &record.star_export_entries {
         if let Some(request) = &entry.module_request {
+            load(&mut late, &request.name, "*", if entry.is_type { NEVER } else { LOADED });
             exports.push(Export { name: "*".to_string(), local: None, from: Some((request.name.to_string(), "*".to_string())) });
         }
     }
@@ -4007,7 +4048,7 @@ fn modules(path: &Path, source: &str) -> (bool, Vec<Import>, Vec<Export>) {
     imports.dedup();
     exports.sort();
     exports.dedup();
-    (!parsed.diagnostics.is_empty(), imports, exports)
+    (!parsed.diagnostics.is_empty(), imports, exports, late)
 }
 
 #[cfg(test)]

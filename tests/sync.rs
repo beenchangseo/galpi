@@ -120,7 +120,9 @@ fn answers(index: &Index) -> Vec<String> {
         .unwrap()
         .collect::<Result<_, _>>()
         .unwrap();
-    let mut pages = Vec::new();
+    // Import cycles go through every import row.
+    let cycles = Request { show: Show::Cycles, limit: 1000, ..Default::default() };
+    let mut pages = vec![find(db, index.root(), &cycles, &Pending::default(), || {}).unwrap().to_string()];
     for (file, name) in definitions {
         // Following callers of callers reads what was judged ahead in its own way.
         let request = Request { name: Some(name.clone()), file: Some(file.clone()), limit: 1000, show: Show::Impact, ..Default::default() };
@@ -493,6 +495,41 @@ fn in_python_too_when_a_line_other_files_read_changes_files_going_through_it_are
     fs::write(&mid, format!("# moved\n{WHOLE}    helper()\n")).unwrap();
     bench.check(&mut index, &[mid.clone()], "body only");
     assert_eq!(bench.marked, [], "body only");
+}
+
+#[test]
+fn an_edit_that_changes_only_how_an_import_loads_changes_the_cycles() {
+    let mut bench = Bench::new("late");
+    let a = bench.write("a.ts", "import type { B } from './b';\nexport class A {}\nexport const b = null as B | null;\n");
+    bench.write("b.ts", "import { A } from './a';\nexport class B extends A {}\n");
+    let x = bench.write("x.py", "def f():\n    from y import g\n    return g()\n");
+    bench.write("y.py", "from x import f\ndef g():\n    return f\n");
+    let config = bench.write("tsconfig.json", "{}");
+    let mut index = bench.open();
+    let first = |index: &Index| {
+        let request = Request { show: Show::Cycles, limit: 60, ..Default::default() };
+        render(&find(index.db(), index.root(), &request, &Pending::default(), || {}).unwrap()).lines().nth(1).unwrap().split(',').next().unwrap().to_string()
+    };
+    assert_eq!(first(&index), "no import cycles");
+
+    fs::write(&x, "from y import g\ndef f():\n    return g()\n").unwrap();
+    bench.check(&mut index, &[x.clone()], "an import moved out of a function");
+    assert_eq!(first(&index), "import cycles: 1");
+    fs::write(&x, "if TYPE_CHECKING:\n    from y import g\ndef f():\n    return g()\n").unwrap();
+    bench.check(&mut index, &[x], "an import moved under a type check");
+    assert_eq!(first(&index), "no import cycles");
+
+    // The name is still used only as a type.
+    fs::write(&a, "import { B } from './b';\nexport class A {}\nexport const b = null as B | null;\n").unwrap();
+    bench.check(&mut index, &[a.clone()], "type taken out of an import");
+    assert_eq!(first(&index), "no import cycles");
+    // The project's settings decide about such an import. They are not part of the graph.
+    fs::write(&config, "{ \"compilerOptions\": { \"verbatimModuleSyntax\": true } }").unwrap();
+    assert_eq!(first(&index), "import cycles: 1");
+    fs::write(&config, "{}").unwrap();
+    fs::write(&a, "import { B } from './b';\nexport class A {}\nexport const b = () => new B();\n").unwrap();
+    bench.check(&mut index, &[a], "a type used as a value");
+    assert_eq!(first(&index), "import cycles: 1");
 }
 
 #[test]

@@ -1468,6 +1468,65 @@ fn words_find_names_in_any_order_best_match_first() {
 }
 
 #[test]
+fn import_cycles_are_those_that_load_together() {
+    let dir = scratch("cycles");
+    git(&dir, &["init", "-q"]);
+    for (path, text) in [
+        ("web/tsconfig.json", "{ \"compilerOptions\": { \"emitDecoratorMetadata\": true } }"),
+        // A cycle of three, one of whose steps is a re-export, and a shorter one inside it.
+        ("web/shop/cart.ts", "import { price } from './index';\nimport Tax from './tax';\nexport const cart = () => price() + Tax();\n"),
+        ("web/shop/index.ts", "export * from './price';\n"),
+        ("web/shop/price.ts", "import { cart } from './cart';\nexport const price = () => cart();\n"),
+        ("web/shop/tax.ts", "import { cart } from './cart';\nexport default function tax() {\n  return cart();\n}\n"),
+        // Broken by a type import, by names used only as types, and by an import that runs later.
+        ("web/a.ts", "import type { B } from './b';\nexport class A {\n  b?: B;\n}\n"),
+        ("web/b.ts", "import { A } from './a';\nimport * as c from './c';\nexport class B extends A {\n  c?: typeof c.C | c.T;\n}\n"),
+        ("web/c.ts", "import { B } from './b';\nexport type T = 1;\nexport class C extends B {}\nexport const d = () => import('./d');\n"),
+        ("web/d.ts", "import { C } from './c';\nexport class D extends C {}\n"),
+        // Decorator metadata keeps the type of a constructor's parameter.
+        ("web/cat.ts", "import { Dog } from './dog';\n@Injectable()\nexport class Cat {\n  constructor(private dog: Dog) {}\n}\n"),
+        ("web/dog.ts", "import { Cat } from './cat';\nexport class Dog {\n  constructor(private cat: Cat) {}\n}\nexport const cats = [Cat];\n"),
+        ("py/pkg/__init__.py", "from .one import first\n"),
+        ("py/pkg/one.py", "from . import two\nimport pkg.three\ndef first():\n    return two.two()\n"),
+        ("py/pkg/two.py", "from typing import TYPE_CHECKING\nif TYPE_CHECKING:\n    from .one import first\ndef two():\n    from pkg.one import first\n    return first()\n"),
+        // The module is meant, not the package around it.
+        ("py/pkg/three.py", "from pkg import one\n"),
+        // Tests of two packages may each import the other package.
+        ("go/go.mod", "module x.io/m\n"),
+        ("go/p/p.go", "package p\n\nfunc P() {}\n"),
+        ("go/p/p_test.go", "package p\n\nimport \"x.io/m/q\"\n\nfunc t() { q.Q() }\n"),
+        ("go/q/q.go", "package q\n\nfunc Q() {}\n"),
+        ("go/q/q_test.go", "package q\n\nimport \"x.io/m/p\"\n\nfunc t() { p.P() }\n"),
+    ] {
+        fs::create_dir_all(dir.join(path).parent().unwrap()).unwrap();
+        fs::write(dir.join(path), text).unwrap();
+    }
+    let mut client = Client::handshake(&dir, &[]);
+    let legend = "`a (x) > b (y)`: a imports x from b, b imports y from a";
+    let left_out = "not counted: imports of types only, or run later (inside a function, `import()`); with those";
+    let all = client.find_settled(json!({ "show": "cycles" }));
+    assert_eq!(
+        body(&all),
+        [
+            &format!("import cycles: 4, in 3 groups of files that import each other, 8 files. {legend}"),
+            &format!("{left_out} 4 groups, 13 files"),
+            "4 files in web/shop/",
+            "  cart.ts (Tax) > tax.ts (cart)",
+            "  cart.ts (price) > index.ts (*) > price.ts (cart)",
+            "2 files in py/pkg/",
+            "  one.py (*) > three.py (one)",
+            "2 files in web/",
+            "  cat.ts (Dog) > dog.ts (Cat)",
+        ]
+    );
+    let one = client.find_settled(json!({ "file": "web/shop/price.ts", "show": "cycles" }));
+    assert_eq!(body(&one), [&format!("import cycles through web/shop/price.ts: 1, in 1 group of files that import each other, 4 files. {legend}"), "4 files in web/shop/", "  cart.ts (price) > index.ts (*) > price.ts (cart)"]);
+    assert_eq!(body(&client.find_settled(json!({ "file": "web/d.ts", "show": "cycles" }))), ["no import cycles through web/d.ts", &format!("{left_out} 1 group, 4 files")]);
+    assert_eq!(body(&client.find_settled(json!({ "file": "go", "show": "cycles" }))), ["no import cycles through go"]);
+    assert_eq!(body(&client.find_settled(json!({ "file": "web/none.ts", "show": "cycles" }))), ["web/none.ts is not in the index"]);
+}
+
+#[test]
 fn a_change_since_a_commit_is_told_by_definition_with_what_calls_it() {
     let dir = scratch("diff");
     committed(

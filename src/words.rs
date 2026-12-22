@@ -8,7 +8,7 @@ use crate::{
     walk::is_test,
 };
 
-// The numbers below hardly matter: halving or doubling each moves how often the wanted definition is among the first ten by at most two points (720 questions in six repositories).
+// The numbers below hardly matter: halving or doubling each moves how often the wanted definition is among the first ten by at most two points (720 questions in six repositories). Only TEST does: at 0.9 it costs four points for words of a comment.
 /// Words of a question that say little about a name. They count for less if there are others.
 const EMPTY: &[&str] = &[
     "a", "an", "and", "are", "as", "at", "be", "by", "can", "do", "does", "find", "for", "from", "function", "how", "if", "in", "is", "it", "its", "method", "of", "on", "or", "that", "the", "this", "to", "what", "when", "where", "which", "with",
