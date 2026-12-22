@@ -6004,6 +6004,24 @@ fn a_call_with_the_fewest_arguments_picks_the_overloads_that_need_no_more() {
     assert_eq!(callers_of(&index, "listen", "lib/factory.ts"), ["app/a.ts:4 unconfirmed", "app/a.ts:6 unconfirmed", "app/a.ts:10 unconfirmed"]);
 }
 
+/// A method written in an object a function returns is a member of that function's value, called from another file too. One that a spread after it may overwrite is not.
+#[test]
+fn a_method_written_in_a_returned_object_is_followed_from_another_file() {
+    let mut bench = Bench::new("returned_own");
+    let lib = |rest: &str| format!("export function makeBuffer(rest: object) {{\n return {{ push(item: string) {{}}, read: () => 1{rest} }};\n}}\n\
+             export const typed: Outside = () => {{\n return {{ close() {{}} }};\n}};\n");
+    bench.write("lib/buffer.ts", &lib(""));
+    bench.write("app/a.ts", "import { makeBuffer, typed } from '../lib/buffer';\nexport function a() {\n const buffer = makeBuffer({});\n buffer.push('a');\n buffer.read();\n typed().close();\n}\n");
+    let mut index = bench.open();
+    assert_eq!(callers_of(&index, "push", "lib/buffer.ts"), ["app/a.ts:4 confirmed"]);
+    assert_eq!(callers_of(&index, "read", "lib/buffer.ts"), ["app/a.ts:5 confirmed"]);
+    // The type written on the variable holding the function comes first.
+    assert_eq!(callers_of(&index, "close", "lib/buffer.ts"), ["app/a.ts:6 unconfirmed"]);
+    let edited = bench.write("lib/buffer.ts", &lib(", ...rest"));
+    bench.check(&mut index, &[edited], "a spread follows the methods");
+    assert_eq!(callers_of(&index, "push", "lib/buffer.ts"), ["app/a.ts:4 unconfirmed"]);
+}
+
 /// Fields and methods with private names (`#user`) are read like the others.
 #[test]
 fn private_names_are_followed_like_other_members() {

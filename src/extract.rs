@@ -2325,8 +2325,15 @@ fn structure<'a>(rules: &'a Rules, tree: &tree_sitter::Tree, source: &'a str, re
     let mut named: HashSet<usize> = HashSet::new();
     for (&(made, key), found) in &hands {
         let (d, Some((name_at, word))) = (&definitions[made], *found) else { continue };
-        // A property that is itself a definition is not a name to follow types through.
-        if name_at == word || held_by(d.whole, d.above).is_some() || same_name.get(d.name) != Some(&1) || symbols[made].returns.is_some() {
+        if held_by(d.whole, d.above).is_some() || same_name.get(d.name) != Some(&1) || symbols[made].returns.is_some() {
+            continue;
+        }
+        // A property that is itself a definition is not a name to follow types through. It is a member of the returned object, unless the function is held in a variable with a written type, which comes first.
+        if name_at == word {
+            if let Some(&own) = symbol_at.get(&name_at).filter(|&&own| symbols[own].container.as_deref() == Some(d.name) && !typed_at.contains_key(&d.name_at)) {
+                symbols[own].binding = Some(Binding::Member);
+                named.insert(made);
+            }
             continue;
         }
         let of = match settle(Some(Base::Name(key, word)), None, Vec::new(), None) {
@@ -4691,10 +4698,10 @@ mod tests {
                under({}).g();\n\
              }\n",
         );
-        // A function that has an interface of the same name (Api), and properties followed by a spread value (f and ctx of over), are not recorded as holders.
+        // A function that has an interface of the same name (Api), and properties followed by a spread value (f and ctx of over), are not recorded as holders. A method written in the returned object (onClick of mk) is that object's own member, so mk returns the type of its own name, but no row follows onClick further.
         assert_eq!(facts.typed.iter().filter(|t| ["Api", "over", "under", "mk"].contains(&t.holder.as_str()) && t.name != "get").count(), 0);
         let returns: Vec<_> = facts.symbols.iter().filter(|s| s.kind == "function").filter_map(|s| Some((s.name.as_str(), s.returns.as_deref()?))).collect();
-        assert_eq!(returns, vec![]);
+        assert_eq!(returns, vec![("mk", "mk")]);
         let name = |index: usize| facts.calls[index].name.as_str();
         let target = |index: usize| facts.symbols[index].name.as_str();
         let found: Vec<_> = facts.calls.iter().filter(|c| c.line >= 10 && !c.lexical).map(|c| (c.line, c.name.as_str(), c.target.map(target), c.via.as_deref(), c.value.map(name))).collect();
