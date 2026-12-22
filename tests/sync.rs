@@ -8541,3 +8541,31 @@ fn rust_values_of_calls_a_macros_rule_writes() {
     bench.check(&mut index, &[lib], "the function a rule calls gives another type");
     assert_eq!(found(&index), [(10, 4), (12, 6), (17, 6)]);
 }
+
+#[test]
+fn rust_a_macro_given_one_function_writes_it() {
+    let mut bench = Bench::new("rust-one-function");
+    bench.write("Cargo.toml", "[package]\nname = \"p\"\nversion = \"0.1.0\"\nedition = \"2021\"\n");
+    let lib = bench.write(
+        "src/lib.rs",
+        "macro_rules! with { ($($item:item)*) => { $(#[inline] $item)* }; }\n\
+         with! { pub fn one() {} }\n\
+         macro_rules! twice { ($($item:item)*) => { mod a { $($item)* } mod b { $($item)* } }; }\n\
+         twice! { pub fn two() {} }\n\
+         fn call() { one(); }\n",
+    );
+    let mut index = bench.open();
+    settle(&mut index);
+    let found = |index: &Index| -> Vec<(String, usize)> {
+        let mut rows = index.db().prepare("SELECT name, line FROM symbol WHERE kind = 'function' ORDER BY line, name").unwrap();
+        let found = rows.query_map([], |row| Ok((row.get(0)?, row.get(1)?))).unwrap().collect::<Result<_, _>>().unwrap();
+        found
+    };
+    // Written into two modules, `two` is still one function of the file.
+    assert_eq!(found(&index), [("one".to_string(), 2), ("two".to_string(), 4), ("call".to_string(), 5)]);
+    assert_eq!(confirmed(index.db()).unwrap().iter().map(|(_, line, name, ..)| (*line as i64, name.as_str())).collect::<Vec<_>>(), [(5, "one")]);
+    let text = fs::read_to_string(&lib).unwrap();
+    fs::write(&lib, text.replace("pub fn one() {}", "pub fn one() {} pub fn more() {}")).unwrap();
+    bench.check(&mut index, &[lib], "the macro is given a second function");
+    assert_eq!(found(&index).len(), 4);
+}

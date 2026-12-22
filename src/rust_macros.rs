@@ -800,7 +800,8 @@ impl Writer<'_> {
                     if many.iter().any(|(_, all)| all.len() != times) {
                         return None;
                     }
-                    if self.again(&many, text) {
+                    let functions = Self::functions(&many, text);
+                    if functions.is_some_and(|span| self.used.contains(&span)) {
                         continue;
                     }
                     let mut inner = names.clone();
@@ -812,11 +813,13 @@ impl Writer<'_> {
                         inner.extend(many.iter().map(|(name, all)| (*name, &all[nth])));
                         self.all(inside, &inner)?;
                     }
+                    self.used.extend(functions);
                 }
                 Part::Given(name) => match names.get(name)? {
                     Bound::One(start, end, ..) if start == end => {}
                     Bound::One(start, end, kind, several) => {
-                        if holds_function(&text[*start..*end]) && !self.used.insert((*start, *end)) {
+                        let functions = holds_function(&text[*start..*end]).then_some((*start, *end));
+                        if functions.is_some_and(|span| self.used.contains(&span)) {
                             continue;
                         }
                         // An expression given to a macro stays one: `$e.f()` with `a + b`.
@@ -828,6 +831,7 @@ impl Writer<'_> {
                         if wrapped {
                             self.word(")");
                         }
+                        self.used.extend(functions);
                     }
                     Bound::Many(_) => return None,
                 },
@@ -836,8 +840,8 @@ impl Writer<'_> {
         Some(())
     }
 
-    /// Whether these repetitions give functions that were written before. A macro that repeats tests for each of its settings gives the same ones each time.
-    fn again(&mut self, many: &[(&str, &Vec<Bound>)], text: &str) -> bool {
+    /// The piece these repetitions give, if it holds functions. A macro that repeats tests for each of its settings gives the same ones each time; they are written once.
+    fn functions(many: &[(&str, &Vec<Bound>)], text: &str) -> Option<(usize, usize)> {
         fn ends(of: &Bound, span: &mut (usize, usize)) {
             match of {
                 Bound::One(start, end, ..) if start < end => *span = (span.0.min(*start), span.1.max(*end)),
@@ -847,7 +851,7 @@ impl Writer<'_> {
         }
         let mut span = (usize::MAX, 0);
         many.iter().flat_map(|(_, all)| all.iter()).for_each(|of| ends(of, &mut span));
-        span.0 < span.1 && holds_function(&text[span.0..span.1]) && !self.used.insert(span)
+        (span.0 < span.1 && holds_function(&text[span.0..span.1])).then_some(span)
     }
 
     fn before(&mut self, word: &str) {
