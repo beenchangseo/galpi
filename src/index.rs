@@ -919,8 +919,9 @@ impl Index {
         report.modified = rewritten.len() - report.added.min(rewritten.len());
 
         // Resolve Rust `pub use` / `pub mod` export links once every rewritten file's export/mod metadata is in SQLite.
+        let mut rust_names = Some(HashSet::new());
         if rewritten.iter().any(|file| file.exports_before.is_some()) {
-            work.resolve_rust_exports(&mut rewritten)?;
+            rust_names = work.resolve_rust_exports(&mut rewritten)?;
         }
 
         // For each folder whose package row or exported names changed, look up again the names unedited files found in the package.
@@ -960,16 +961,18 @@ impl Index {
             }
         }
         // Where a Rust path leads follows from the export rows, the set of Rust files and the manifests alone. If none of them changed since the links were last matched, in this process or another, no link did.
-        rust_moved |= rewritten.iter().any(|file| file.exports_changed && rust_path(&file.path));
-        if self.rust_configs.is_some() && (structural || rust_moved) {
+        if self.rust_configs.is_some() && structural {
             let manifests = Some(crate::rust::fingerprint(work.rust_manifests()));
-            let manifests_moved = meta(&tx, "rust_manifests")? != manifests;
-            if rust_moved || manifests_moved {
-                report.relinked += work.relink_rust(&rewritten)?;
-            }
-            if manifests_moved {
+            if meta(&tx, "rust_manifests")? != manifests {
                 tx.execute("INSERT OR REPLACE INTO meta (key, value) VALUES ('rust_manifests', ?1)", [manifests])?;
+                rust_moved = true;
             }
+        }
+        if rust_moved {
+            rust_names = None;
+        }
+        if rust_names.as_ref().is_none_or(|names| !names.is_empty()) {
+            report.relinked += work.relink_rust(&rewritten, rust_names)?;
         }
 
         // 6. Files whose content changed and files whose imports were matched again must have their calls sorted out again. The sorting is done by 7 below or by `settle`.
@@ -2323,7 +2326,9 @@ impl Work<'_> {
 
     /// Resolves `from_file` on rewritten Rust files' re-exports once every file's export/mod metadata is written,
     /// then updates `exports_changed` against each file's pre-rewrite exports.
-    fn resolve_rust_exports(&self, rewritten: &mut [Rewritten]) -> rusqlite::Result<()> {
+    /// Returns the names whose rows changed, or `None` if a changed row can bring any name (`rust::named`).
+    fn resolve_rust_exports(&self, rewritten: &mut [Rewritten]) -> rusqlite::Result<Option<HashSet<String>>> {
+        let mut names = Some(HashSet::new());
         let ws = self.rust_workspace()?;
         let mut read_re = self.tx.prepare_cached("SELECT rowid, from_spec FROM export WHERE file = ?1 AND from_spec IS NOT NULL")?;
         let mut upd = self.tx.prepare_cached("UPDATE export SET from_file = ?2 WHERE rowid = ?1")?;
@@ -2336,9 +2341,21 @@ impl Work<'_> {
                     upd.execute(params![rowid, target])?;
                 }
             }
-            file.exports_changed = self.exports_of(file.id)? != before;
+            let after = self.exports_of(file.id)?;
+            file.exports_changed = after != before;
+            if !file.exports_changed {
+                continue;
+            }
+            // shortcut: every row is compared with every other. Sort both lists first if files with tens of thousands of top-level items show up.
+            for row in before.iter().filter(|row| !after.contains(row)).chain(after.iter().filter(|row| !before.contains(row))) {
+                let Some(known) = &mut names else { break };
+                match &row[0] {
+                    rusqlite::types::Value::Text(name) if let Some(name) = crate::rust::named(name) => drop(known.insert(name.to_string())),
+                    _ => names = None,
+                }
+            }
         }
-        Ok(())
+        Ok(names)
     }
 
     fn exports_of(&self, id: i64) -> rusqlite::Result<Vec<[rusqlite::types::Value; 6]>> {
@@ -2572,9 +2589,8 @@ impl Work<'_> {
     /// - In other folders, only names starting with an uppercase letter are looked up (`imported`).
     /// A file without a package row (another language's `import x from ""`) has no package, so None. The same answer `define` gave for such rows.
     fn scope(&self, path: &str, file: i64, name: &str, local: &str) -> rusqlite::Result<Option<(i64, String)>> {
-        match lang::of(path).map(|lang| &lang.resolver) {
-            Some(lang::Resolver::Java) => return self.java_scope(path, file, name),
-            _ => {}
+        if let Some(lang::Resolver::Java) = lang::of(path).map(|lang| &lang.resolver) {
+            return self.java_scope(path, file, name);
         }
         let folder = parent(path);
         let package = self.package(folder)?;
@@ -2819,7 +2835,8 @@ impl Work<'_> {
     }
 
     /// Links the imports and re-exports of the Rust files that were not rewritten again. Those of `rewritten` have just been linked by the same workspace. Returns the number of changed rows.
-    fn relink_rust(&self, rewritten: &[Rewritten]) -> rusqlite::Result<usize> {
+    /// With `names`, only what can lead through a name of them (`RustWorkspace::reached`): imports by whole files, since a path may start at a name another import of the file binds.
+    fn relink_rust(&self, rewritten: &[Rewritten], names: Option<HashSet<String>>) -> rusqlite::Result<usize> {
         let rust = lang::sql_like("path", lang::Resolver::Rust);
         let mut files: BTreeMap<i64, String> =
             self.tx.prepare(&format!("SELECT id, path FROM file WHERE {rust}"))?.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?.collect::<Result<_, _>>()?;
@@ -2827,13 +2844,25 @@ impl Work<'_> {
         if files.is_empty() {
             return Ok(0);
         }
+        let ws = self.rust_workspace()?;
+        let names = names.and_then(|names| ws.reached(names));
+        let led = |path: &str| names.as_ref().is_none_or(|names| crate::rust::mentions(path, names));
+        // The files are picked first: reading the rows twice costs less than copying the text of all of them.
+        let mut reached: HashSet<i64> = HashSet::new();
+        let mut statement = self.tx.prepare("SELECT file, spec, name, local FROM import")?;
+        let mut rows = statement.query([])?;
+        while let Some(row) = rows.next()? {
+            if led(row.get_ref(1)?.as_str()?) || led(row.get_ref(2)?.as_str()?) || led(row.get_ref(3)?.as_str()?) {
+                reached.insert(row.get(0)?);
+            }
+        }
         // Rows are read in one pass and put together per file: a lookup per file would seek every row by itself.
         let mut imports: HashMap<i64, (Vec<Import>, Vec<(i64, RustLink)>)> = HashMap::new();
         let mut statement = self.tx.prepare("SELECT file, spec, name, local, rowid, target, def_file, def_name FROM import ORDER BY rowid")?;
         let mut rows = statement.query([])?;
         while let Some(row) = rows.next()? {
             let file = row.get(0)?;
-            if files.contains_key(&file) {
+            if reached.contains(&file) && files.contains_key(&file) {
                 let (written, before) = imports.entry(file).or_default();
                 written.push(Import { spec: row.get(1)?, name: row.get(2)?, local: row.get(3)? });
                 before.push((row.get(4)?, (row.get(5)?, row.get(6)?, row.get(7)?)));
@@ -2862,7 +2891,6 @@ impl Work<'_> {
                 }
             }
         }
-        let ws = self.rust_workspace()?;
         let again: Vec<(i64, i64, String, Option<i64>)> = self
             .tx
             .prepare("SELECT rowid, file, from_spec, from_file FROM export WHERE from_spec IS NOT NULL")?
@@ -2870,7 +2898,7 @@ impl Work<'_> {
             .collect::<Result<_, _>>()?;
         let mut update = self.tx.prepare_cached("UPDATE export SET from_file = ?2 WHERE rowid = ?1")?;
         for (rowid, file, spec, before) in again {
-            let Some(path) = files.get(&file) else { continue };
+            let Some(path) = files.get(&file).filter(|_| led(&spec)) else { continue };
             let now = ws.resolve_spec(path, &spec);
             if now != before {
                 update.execute(params![rowid, now])?;
