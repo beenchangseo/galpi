@@ -8258,14 +8258,15 @@ fn rust_macros_of_the_same_file_are_written_out() {
          macro_rules! raw {\n\
          \x20   ($name:ident, $of:ty) => { impl $name { pub fn raw(&self) -> &$of { self.seen(); &self.0 } fn seen(&self) {} } };\n\
          }\n\
-         use _ids as ids;\n\
          pub struct Name;\n\
          impl Name { pub fn shout(&self) {} }\n\
          #[rustfmt::skip]\n\
          ids! {\n\
          \x20   UserId(Name),\n\
          \x20   #[derive(Clone)] PostId(Vec<Vec<Name>>),\n\
-         }\n",
+         }\n\
+         mod far { ids!(FarId(super::Name)); }\n\
+         use _ids as ids;\n",
     );
     bench.write(
         "src/lib.rs",
@@ -8278,22 +8279,22 @@ fn rust_macros_of_the_same_file_are_written_out() {
     settle(&mut index);
     assert_eq!(callers_of(&index, "raw", "src/ids.rs"), ["src/lib.rs:3 confirmed", "src/lib.rs:4 confirmed"]);
     assert_eq!(callers_of(&index, "shout", "src/ids.rs"), ["src/lib.rs:3 confirmed"]);
-    // Calls the macro writes are written in no place of their own.
+    // Calls the macro writes are written in no place of their own. The module `far` does not see the name the `use` gives the file.
     assert_eq!(callers_of(&index, "seen", "src/ids.rs"), [""; 0]);
     let lines = |index: &Index| -> Vec<(String, usize, usize)> {
         let mut rows = index.db().prepare("SELECT s.name, s.line, s.end_line FROM symbol s JOIN file f ON f.id = s.file WHERE f.path = 'src/ids.rs' AND s.name IN ('UserId', 'PostId', 'raw') ORDER BY s.line, s.id").unwrap();
         rows.query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?))).unwrap().collect::<Result<_, _>>().unwrap()
     };
     let at = |name: &str, line, end_line| (name.to_string(), line, end_line);
-    assert_eq!(lines(&index), [at("raw", 14, 18), at("raw", 14, 18), at("UserId", 16, 16), at("PostId", 17, 17)]);
+    assert_eq!(lines(&index), [at("raw", 13, 17), at("raw", 13, 17), at("UserId", 15, 15), at("PostId", 16, 16)]);
 
     let text = fs::read_to_string(&ids).unwrap();
     fs::write(&ids, text.replace("ids! {\n", "ids! {\n    NoteId(Name),\n").replace("pub fn raw(&self)", "pub fn raw(self: &Self)")).unwrap();
     bench.check(&mut index, std::slice::from_ref(&ids), "one more is given");
-    assert_eq!(lines(&index), [at("raw", 14, 19), at("raw", 14, 19), at("raw", 14, 19), at("UserId", 17, 17), at("PostId", 18, 18)]);
+    assert_eq!(lines(&index), [at("raw", 13, 18), at("raw", 13, 18), at("raw", 13, 18), at("UserId", 16, 16), at("PostId", 17, 17)]);
     fs::write(&ids, text.replace("macro_rules! raw {", "macro_rules! other {")).unwrap();
     bench.check(&mut index, &[ids], "no macro here is named raw");
-    assert_eq!(lines(&index), [at("UserId", 16, 16), at("PostId", 17, 17)]);
+    assert_eq!(lines(&index), [at("UserId", 15, 15), at("PostId", 16, 16)]);
 }
 
 /// Macros in the code of a function: an argument is used as the macro uses it, but the macro's own names stay its own. A macro of another file stays closed.

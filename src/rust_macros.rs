@@ -235,7 +235,7 @@ struct Made<'t> {
     span: (usize, usize),
 }
 
-/// The calls whose macro is defined before them in the block or module around, in order.
+/// The calls whose macro is defined before them in the block or module around, or used there by a `use`, in order.
 fn calls<'t>(tree: &'t Tree, text: &'t str) -> Vec<Call<'t>> {
     struct Rules<'t> {
         name: &'t str,
@@ -245,7 +245,7 @@ fn calls<'t>(tree: &'t Tree, text: &'t str) -> Vec<Call<'t>> {
         holds: Option<bool>,
     }
     let of = |node: Node<'t>| node.utf8_text(text.as_bytes()).unwrap_or("");
-    let (mut rules, mut names, mut found): (Vec<Rules>, HashMap<&str, &str>, Vec<(Node, Node, Node, usize)>) = (Vec::new(), HashMap::new(), Vec::new());
+    let (mut rules, mut names, mut found): (Vec<Rules>, Vec<(&str, &str, Node)>, Vec<(Node, Node, Node, usize)>) = (Vec::new(), Vec::new(), Vec::new());
     let mut cursor = tree.walk();
     let mut above: Vec<Node> = Vec::new();
     let mut down = true;
@@ -266,15 +266,14 @@ fn calls<'t>(tree: &'t Tree, text: &'t str) -> Vec<Call<'t>> {
                 [.., outer, statement] if statement.kind() == "expression_statement" => found.push((node, node, statement, outer.end_byte())),
                 _ => found.push((node, node, *around, around.end_byte())),
             },
-            // `use _ids as ids;` gives the macro another name.
-            ("use_as_clause", _) => {
-                if let (Some(path), Some(alias)) = (node.child_by_field_name("path"), node.child_by_field_name("alias")) {
-                    names.insert(of(alias), of(path));
-                }
+            // `use ids;` and `use _ids as ids;` give the whole module the macro by that name, before its definition too.
+            ("use_declaration", Some(around)) => {
+                let named = node.child_by_field_name("argument").into_iter().flat_map(|one| if one.kind() == "use_list" { children(one) } else { vec![one] });
+                names.extend(named.filter(|one| matches!(one.kind(), "identifier" | "use_as_clause")).map(|one| (of(one.child_by_field_name("alias").unwrap_or(one)), of(one.child_by_field_name("path").unwrap_or(one)), *around)));
             }
             _ => {}
         }
-        if down && !matches!(kind, "macro_definition" | "macro_invocation" | "token_tree" | "attribute_item") && cursor.goto_first_child() {
+        if down && !matches!(kind, "macro_definition" | "macro_invocation" | "token_tree" | "attribute_item" | "use_declaration") && cursor.goto_first_child() {
             above.push(node);
             continue;
         }
@@ -300,7 +299,9 @@ fn calls<'t>(tree: &'t Tree, text: &'t str) -> Vec<Call<'t>> {
         let name = of(path);
         let mut known = seen(name);
         if known.is_empty() {
-            known = names.get(name).map(|name| seen(name)).unwrap_or_default();
+            let module = std::iter::successors(node.parent(), |up| up.parent()).find(|up| up.kind() == "declaration_list" && up.parent().is_some_and(|up| up.kind() == "mod_item")).map_or(0, |module| module.start_byte());
+            let used = names.iter().filter(|(given, _, around)| *given == name && (module..=start).contains(&around.start_byte()) && start < around.end_byte());
+            known = used.flat_map(|(_, path, _)| rules.iter().filter(|one| one.name == *path && one.holds != Some(false))).collect();
         }
         // The last one written counts, unless features choose between them.
         let rules = match known[..] {
