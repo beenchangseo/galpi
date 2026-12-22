@@ -212,13 +212,13 @@
   type_arguments: (_))
 (call_expression
   function: [
-    (await_expression (member_expression object: (_) @receiver property: [(property_identifier) (private_property_identifier)] @name))
-    (unary_expression argument: (member_expression object: (_) @receiver property: [(property_identifier) (private_property_identifier)] @name))
+    (await_expression (member_expression object: (_) @receiver property: (_) @name))
+    (unary_expression argument: (member_expression object: (_) @receiver property: (_) @name))
   ]
   type_arguments: (_)
   arguments: (_) @reference.call)
 (call_expression
-  function: (await_expression [(identifier) @chain.name (member_expression property: [(property_identifier) (private_property_identifier)] @chain.name)])
+  function: (await_expression [(identifier) @chain.name (member_expression property: (_) @chain.name)])
   type_arguments: (_)) @chain.call
 ; The value of x as T is an instance of T, and the value of x as typeof C is C itself (the start of the "operand chain" in javascript.scm).
 (as_expression [(type_identifier) @base.type (generic_type name: (type_identifier) @base.type)] .) @base.at
@@ -254,9 +254,8 @@
 (function_signature parameters: (formal_parameters) @signature)
 (method_signature parameters: (formal_parameters [(optional_parameter) (required_parameter pattern: [(rest_pattern) (this)])] @arity.skip))
 (function_signature parameters: (formal_parameters [(optional_parameter) (required_parameter pattern: [(rest_pattern) (this)])] @arity.skip))
-(arguments (spread_element) @arity.rest)
-(call_expression type_arguments: (type_arguments . (_) @arg.written)) @arg
-(call_expression type_arguments: (type_arguments . [(type_identifier) @arg.type (generic_type name: (type_identifier) @arg.type)])) @arg
+(spread_element) @arity.rest
+(call_expression type_arguments: (type_arguments . [(type_identifier) @arg.type (generic_type name: (type_identifier) @arg.type) (_)] @arg.written)) @arg
 ; An interface at the file's top level is one type with a class or another interface of that name there (declaration merging).
 (program [
   (interface_declaration name: (type_identifier) @top.type)
@@ -318,9 +317,9 @@
   name: [(property_identifier) (private_property_identifier)] @field.instance
   type: (type_annotation (generic_type name: (type_identifier) @_instance type_arguments: (type_arguments . (type_identifier) @field.instance.of .)))
   (#eq? @_instance "InstanceType"))
-(_ type_parameters: (type_parameters) body: (class_body (method_definition
+((method_definition
   name: (property_identifier) @_made
-  parameters: (formal_parameters . (required_parameter type: (type_annotation (type_identifier) @made.first)))) @made.with)
+  parameters: (formal_parameters . (required_parameter type: (type_annotation (type_identifier) @made.first)))) @made.with
   (#eq? @_made "constructor"))
 (interface_declaration
   (extends_type_clause type: [(type_identifier) @type (generic_type name: (type_identifier) @type) (union_type [(type_identifier) @type (generic_type name: (type_identifier) @type)] (literal_type [(null) (undefined)])) (union_type (union_type [(type_identifier) @type (generic_type name: (type_identifier) @type)] (literal_type [(null) (undefined)])) (literal_type [(null) (undefined)]))])) @extends

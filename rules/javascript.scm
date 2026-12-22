@@ -62,14 +62,14 @@
 
 ; Calls through an operand. The operand (a in a.f()) is read by the "operand chain" below.
 (call_expression
-  function: (member_expression object: (_) @receiver property: [(property_identifier) (private_property_identifier)] @name)
+  function: (member_expression object: (_) @receiver property: (_) @name)
   arguments: (_) @reference.call)
 (new_expression
   constructor: (member_expression object: (identifier) @receiver) @name) @reference.class
 ; Operand chain. The operand of a.b.c.f() is the value reached from a through properties b and c in turn; a[i] is an element of a.
 ; A chain starts with this, super, a single name, new T(), or a function's result ("value-producing calls" below). Any other expression cannot be known without types.
 ; Property types, element types and ancestors are followed by their written names ("written types" in typescript.scm).
-(member_expression object: (_) @hop.of property: [(property_identifier) (private_property_identifier)] @hop.key) @hop
+(member_expression object: (_) @hop.of property: (_) @hop.key) @hop
 (subscript_expression object: (_) @hop.of) @hop
 (_ object: (this) @base.this)
 (_ object: (super) @base.super)
@@ -137,7 +137,7 @@
 
 ; Value-producing calls: the call node and the call's name. await and parentheses equal the value inside.
 ; An awaited value is the T of Promise<T>. Written return types read Promise<T> as T, so it is the same type.
-(call_expression function: [(identifier) @chain.name (member_expression property: [(property_identifier) (private_property_identifier)] @chain.name)]) @chain.call
+(call_expression function: [(identifier) @chain.name (member_expression property: (_) @chain.name)]) @chain.call
 (await_expression (_) @chain.of) @chain.same
 (parenthesized_expression (_) @chain.of) @chain.same
 ; A conditional with null or undefined in one branch equals the other branch, as T | null reads as T.
