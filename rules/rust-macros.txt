@@ -55,3 +55,11 @@ mod pin_project_lite {
         };
     }
 }
+
+// These need no path.
+mod std {
+    // Without a guard it is opened where it stands, which takes less.
+    macro_rules! matches {
+        ($value:expr, $pattern:pat if $guard:expr $(,)?) => { match $value { $pattern if $guard => true, _ => false } };
+    }
+}

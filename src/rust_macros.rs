@@ -118,7 +118,13 @@ struct Listed {
     rules: Option<Vec<Rule<'static>>>,
 }
 
-/// The macros of `LISTED` whose path this file writes.
+impl Listed {
+    fn standard(&self) -> bool {
+        self.path.starts_with("std::")
+    }
+}
+
+/// The macros of `LISTED` this file may call: it writes the path of one, or the name of one of the standard library.
 fn listed(text: &str) -> impl Iterator<Item = &'static Listed> {
     static READ: LazyLock<Vec<Listed>> = LazyLock::new(|| {
         let mut parser = Parser::new();
@@ -134,7 +140,18 @@ fn listed(text: &str) -> impl Iterator<Item = &'static Listed> {
             })
             .collect()
     });
-    READ.iter().filter(|one| text.contains(&one.path))
+    // The only one of the standard library asks for a guard. Looking for that first saves walking the tree of most files.
+    let guarded = |name: &str| {
+        text.match_indices(name).filter_map(|(at, _)| text[at + name.len()..].strip_prefix("!(")).any(|rest| {
+            let mut depth = 1;
+            let end = rest.find(|c| {
+                depth += i32::from(c == '(') - i32::from(c == ')');
+                depth == 0
+            });
+            rest[..end.unwrap_or(0)].contains(" if ")
+        })
+    };
+    READ.iter().filter(move |one| if one.standard() { guarded(one.name) } else { text.contains(&one.path) })
 }
 
 /// The names macros defined in this file are called by there. `use _ids as ids;` gives one another name. Those of `LISTED` that it uses count as defined.
@@ -352,7 +369,7 @@ fn calls<'t>(tree: &'t Tree, text: &'t str) -> Vec<Call<'t>> {
         let rules = match known[..] {
             [only] => Ok(only.node),
             [.., last] if last.holds == Some(true) => Ok(last.node),
-            [] => match listed.iter().find(|one| one.path == name || used.contains(&one.path.as_str())) {
+            [] => match listed.iter().find(|one| one.path == name || used.contains(&one.path.as_str()) || one.standard() && one.name == name) {
                 Some(one) => Err(*one),
                 None => continue,
             },

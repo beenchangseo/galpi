@@ -8792,3 +8792,44 @@ fn rust_braces_of_a_macro_are_read_as_a_block() {
     bench.check(&mut index, &[lib], "the code is not quoted any more");
     assert_eq!(found(&index), [&read[..], &[row(9, "go", 5)], &closed[..]].concat());
 }
+
+#[test]
+fn rust_a_matches_with_a_guard_binds_its_pattern() {
+    let mut bench = Bench::new("rust-matches-guard");
+    bench.write("Cargo.toml", "[package]\nname = \"p\"\nversion = \"0.1.0\"\nedition = \"2021\"\n");
+    bench.write("src/lib.rs", "mod own;\nmod used;\n");
+    let used = bench.write(
+        "src/used.rs",
+        "struct One;\n\
+         impl One { fn go(&self) -> bool { true } }\n\
+         struct Two;\n\
+         impl Two { fn go(&self) -> bool { true } }\n\
+         enum Kind { A(One), B { of: Two }, C }\n\
+         fn guards(of: Kind, one: Two) -> bool {\n\
+         \x20   matches!(of, Kind::A(one) if one.go())\n\
+         \x20       || matches!(&of, Kind::B { of } if of.go() && one.go())\n\
+         \x20       || matches!(of, Kind::C) && one.go()\n\
+         }\n",
+    );
+    bench.write(
+        "src/own.rs",
+        "struct One;\n\
+         impl One { fn go(&self) -> bool { true } }\n\
+         macro_rules! matches { ($value:expr, $name:ident if $guard:expr) => { false }; }\n\
+         fn guards(of: One) -> bool { matches!(1, of if of.go()) }\n",
+    );
+    let mut index = bench.open();
+    settle(&mut index);
+    let found = |index: &Index, of: &str| -> Vec<(i64, usize)> {
+        let mut found: Vec<_> = confirmed(index.db()).unwrap().into_iter().filter(|(from, _, name, ..)| *from == format!("src/{of}.rs") && name == "go").filter_map(|(_, line, .., at)| Some((line as i64, at?.0))).collect();
+        found.sort();
+        found
+    };
+    assert_eq!(found(&index, "used"), [(7, 2), (8, 4), (8, 4), (9, 4)]);
+    // Its own `matches!` drops the guard.
+    assert_eq!(found(&index, "own"), []);
+    let text = fs::read_to_string(&used).unwrap();
+    fs::write(&used, text.replace("Kind::A(one) if one.go()", "Kind::A(one)")).unwrap();
+    bench.check(&mut index, &[used], "the guard is gone");
+    assert_eq!(found(&index, "used"), [(8, 4), (8, 4), (9, 4)]);
+}
