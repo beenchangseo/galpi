@@ -2451,11 +2451,14 @@ fn one_file(tx: &Connection, root: &Path, name: &str, named: &[Found], found: &[
             first_rem..end
         }
     };
-    // On the page the confirmed calls end on, the first uses that are not calls. They are no part of the paged list.
+    // On the page the confirmed calls end on, the first uses that are not calls. They are no part of the paged list,
+    // so they leave room for an unconfirmed call (`unknown_page` below): a page without anything of the list would end in the cursor it began with.
     let uses = uses::of(tx, name, found)?;
+    let remaining_unconfirmed = if skip_unconfirmed { 0 } else { callers_unconfirmed };
     if let Some(uses) = uses.as_ref().filter(|_| !pagination.full && start <= definitions + lead + callers_confirmed) {
+        let next = usize::from(remaining_unconfirmed > 0);
         // One line more than there is: this list needs none for a cursor.
-        let few = Window { source, snippets, offset: 0, limit: pagination.limit.min(FIRST_USES), lines: pagination.lines + 1, skip_unconfirmed };
+        let few = Window { source, snippets, offset: 0, limit: pagination.limit.saturating_sub(next).min(FIRST_USES), lines: (pagination.lines + 1).saturating_sub(4 * next), skip_unconfirmed };
         let (lines, shown) = uses.first(tx, root, &few)?;
         pagination.limit -= shown;
         pagination.lines -= lines.len();
@@ -2469,7 +2472,6 @@ fn one_file(tx: &Connection, root: &Path, name: &str, named: &[Found], found: &[
     let (candidate_count, mut listed) = if callers_unconfirmed > 0 { candidates(tx, name, &same_f)? } else { (0, Vec::new()) };
     // One unconfirmed site needs at least four lines: description, candidates, file path, call. If the candidates do not fit, use a cursor.
     let shown_candidates = listed.len().min(pagination.lines.saturating_sub(3)).max(usize::from(!listed.is_empty()));
-    let remaining_unconfirmed = if skip_unconfirmed { 0 } else { callers_unconfirmed };
     let unknown_page = pagination.take(remaining_unconfirmed, 2, 1 + shown_candidates);
     if !unknown_page.is_empty() {
         listed.truncate(shown_candidates);

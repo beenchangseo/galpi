@@ -1332,6 +1332,28 @@ fn every_language_counts_the_uses_of_a_constant_a_type_and_a_function_passed_on(
 }
 
 #[test]
+fn a_page_with_other_uses_also_goes_on_to_the_next_unconfirmed_call() {
+    let app = "import { run } from './base';\nexport const a = [run];\nexport const b = [run];\nexport const c = [run];\nexport function go(x: any) {\n  x.run();\n  x.run();\n}\n";
+    let dir = scratch("uses-pages");
+    committed(&dir, &[("src/base.ts", "export function run() {}\n"), ("src/app.ts", app)]);
+    let mut client = Client::handshake(&dir, &[]);
+    client.find_settled(json!({ "name": "run" }));
+    for limit in 1..8 {
+        let (mut calls, mut pages, mut asked) = (0, 0, json!({ "name": "run", "file": "src/base.ts", "limit": limit }));
+        loop {
+            let (_, answer) = client.find(asked.clone());
+            calls += answer.matches("| x.run();").count();
+            pages += 1;
+            assert!(pages < 5, "limit {limit} does not move on: {answer}");
+            let Some(next) = answer.lines().last().and_then(|line| line.split_once("cursor ")) else { break };
+            asked["cursor"] = json!(next.1);
+        }
+        assert_eq!(calls, 2, "limit {limit}");
+    }
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn all_other_uses_are_listed_on_request_and_continue_with_the_cursor() {
     let reads: String = (0..30).map(|n| format!("export const v{n} = LIMIT;\n")).collect();
     let app = format!("import {{ LIMIT }} from './base';\nexport const f = () => LIMIT();\n{reads}");
