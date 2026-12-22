@@ -4,23 +4,34 @@
 
 # galpi
 
-Galpi is a local MCP server for finding symbol definitions and callers.
-
-[Quick start](#quick-start) &nbsp; [Benchmarks](measure/README.md) &nbsp; [한국어](README.ko.md)
+Find function definitions and confirmed callers in Claude Code and Codex, using a local index of your Git worktree.
 
 <a href="#example"><img src="docs/find-symbol.png" width="780" alt="Galpi looks up Greeter.greet and shows its definition, one confirmed caller, and the candidates for one unresolved call."></a>
+
+[Quick start](#quick-start) &nbsp; [Benchmarks](measure/README.md) &nbsp; [한국어](README.ko.md)
 
 </div>
 
 ## Quick start
 
-Run this from the Git worktree you want to index. The installer supports macOS and Linux on arm64 and x86_64.
+With Codex installed, run these commands from the Git worktree you want to index. Galpi supports macOS and Linux on arm64 and x86_64.
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/beenchangseo/galpi/main/install.sh | sh
+codex "Use Galpi to show a function definition and its confirmed callers."
 ```
 
-The installer registers Galpi with the agents it detects and checks the connection. Restart any running agent from this worktree.
+For Claude Code, replace `codex` with `claude` on the second line. The installer registers Galpi with the agents it detects and checks the connection. Restart any running agent from this worktree.
+
+## Code graph tools
+
+| Tool | Where the index lives | Typical use |
+| --- | --- | --- |
+| Galpi | SQLite in each Git worktree | Look up a definition, its direct callers, and candidates for unresolved calls. |
+| [CodeGraph](https://github.com/colbymchenry/codegraph#how-it-works) | SQLite in the local project | Explore source, call paths, and change impact in a local project. |
+| [SpannerCG](https://github.com/cloudspannerecosystem/spannercg#get-started) | Shared Cloud Spanner or local Spanner Omni | Query call paths and change impact across indexed repositories. |
+
+## Agent setup
 
 ### Claude Code plugin
 
@@ -42,10 +53,6 @@ codex mcp get galpi
 ```
 
 If the entry is missing, [register Galpi with Codex](docs/installation.md#register-with-codex-only). Start Codex from this worktree and check for `galpi` in `/mcp`.
-
-In either agent, ask about a symbol in your code.
-
-> Use Galpi to find where `Greeter.greet` is defined and what calls it.
 
 ## Example
 

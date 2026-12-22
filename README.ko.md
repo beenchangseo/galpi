@@ -4,23 +4,34 @@
 
 # galpi
 
-Galpi는 심볼 이름으로 정의와 호출 위치를 찾는 로컬 MCP 서버입니다.
-
-[빠른 시작](#빠른-시작) &nbsp; [벤치마크](measure/README.md) &nbsp; [English](README.md)
+Claude Code와 Codex에서 지금 작업 중인 Git 워크트리의 함수 정의와 확정 호출 위치를 로컬 색인으로 찾습니다.
 
 <a href="#조회-예시"><img src="docs/find-symbol.png" width="780" alt="Greeter.greet의 정의, 확정 호출 1건, 미확정 호출 1건의 후보를 보여 주는 Galpi 조회 결과"></a>
+
+[빠른 시작](#빠른-시작) &nbsp; [벤치마크](measure/README.md) &nbsp; [English](README.md)
 
 </div>
 
 ## 빠른 시작
 
-색인할 Git 워크트리에서 다음 명령을 실행합니다. 설치 프로그램은 macOS와 Linux의 arm64, x86_64를 지원합니다.
+Codex가 설치돼 있다면 색인할 Git 워크트리에서 아래 두 줄을 실행합니다. Galpi는 macOS와 Linux의 arm64, x86_64를 지원합니다.
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/beenchangseo/galpi/main/install.sh | sh
+codex "Galpi를 사용해서 함수 하나의 정의와 확정 호출 위치를 보여 주세요."
 ```
 
-설치 프로그램은 감지한 에이전트에 Galpi를 등록하고 연결을 확인합니다. 실행 중인 에이전트는 이 워크트리에서 다시 시작합니다.
+Claude Code를 쓰는 경우 둘째 줄의 `codex`를 `claude`로 바꿉니다. 설치 프로그램은 감지한 에이전트에 Galpi를 등록하고 연결을 확인합니다. 실행 중인 에이전트는 이 워크트리에서 다시 시작합니다.
+
+## 코드 그래프 도구 비교
+
+| 도구 | 색인 위치 | 대표 용도 |
+| --- | --- | --- |
+| Galpi | Git 워크트리별 SQLite | 정의와 직접 호출 위치를 찾고, 대상이 미확정인 호출의 후보를 확인합니다. |
+| [CodeGraph](https://github.com/colbymchenry/codegraph#how-it-works) | 로컬 프로젝트의 SQLite | 로컬 프로젝트의 소스, 호출 경로, 변경 영향을 살펴봅니다. |
+| [SpannerCG](https://github.com/cloudspannerecosystem/spannercg#get-started) | 공유 Cloud Spanner 또는 로컬 Spanner Omni | 색인한 여러 저장소의 호출 경로와 변경 영향을 조회합니다. |
+
+## 에이전트 설정
 
 ### Claude Code 플러그인
 
@@ -42,10 +53,6 @@ codex mcp get galpi
 ```
 
 `galpi` 항목이 없다면 [Codex에만 등록하는 방법(영문)](docs/installation.md#register-with-codex-only)을 따릅니다. 이 워크트리에서 Codex를 시작하고 `/mcp`에 `galpi`가 표시되는지 확인합니다.
-
-에이전트에게 코드에 있는 심볼을 찾아 달라고 요청합니다.
-
-> Galpi를 사용해 `Greeter.greet`의 정의와 호출 위치를 찾아 주세요.
 
 ## 조회 예시
 
