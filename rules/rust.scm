@@ -88,6 +88,9 @@
   (mut_pattern (identifier) @local.definition)
   (tuple_pattern (identifier) @local.definition)
   (tuple_pattern (mut_pattern (identifier) @local.definition))
+  (tuple_struct_pattern (identifier) @local.definition)
+  (tuple_struct_pattern (mut_pattern (identifier) @local.definition))
+  (tuple_struct_pattern (ref_pattern (identifier) @local.definition))
 ]) @local.after @local.shadows
 (let_condition pattern: [
   (identifier) @local.definition
@@ -257,12 +260,14 @@
 ; Local variables holding call results, field reads, `if let Some(x) = ...`, or for-loop elements.
 (let_declaration pattern: [(identifier) @valued (mut_pattern (identifier) @valued)] !type value: (_) @value)
 (for_expression pattern: [(identifier) @valued.each (mut_pattern (identifier) @valued.each)] value: (_) @value)
-((let_condition pattern: (tuple_struct_pattern type: (identifier) @_unwrap [(identifier) @valued (mut_pattern (identifier) @valued) (ref_pattern (identifier) @valued)]) value: (_) @value)
+([(let_condition pattern: (tuple_struct_pattern type: (identifier) @_unwrap [(identifier) @valued (mut_pattern (identifier) @valued) (ref_pattern (identifier) @valued)]) value: (_) @value)
+  (let_declaration pattern: (tuple_struct_pattern type: (identifier) @_unwrap [(identifier) @valued (mut_pattern (identifier) @valued) (ref_pattern (identifier) @valued)]) value: (_) @value)]
   (#any-of? @_unwrap "Some" "Ok"))
-; `Expr::Lit(x)` in a `match` arm or `if let`: x is the field the variant `Lit` holds in the enum the path names (`Expr`).
+; `Expr::Lit(x)` in a `match` arm, `if let` or `let .. else`: x is the field the variant `Lit` holds in the enum the path names (`Expr`).
 ((match_arm pattern: (match_pattern (tuple_struct_pattern type: (scoped_identifier path: [(identifier) (scoped_identifier)] @type name: (identifier) @split.key) . [(identifier) @split (mut_pattern (identifier) @split) (ref_pattern (identifier) @split)]) @_one))
   (#not-match? @_one ","))
-((let_condition pattern: (tuple_struct_pattern type: (scoped_identifier path: [(identifier) (scoped_identifier)] @type name: (identifier) @split.key) . [(identifier) @split (mut_pattern (identifier) @split) (ref_pattern (identifier) @split)]) @_one)
+([(let_condition pattern: (tuple_struct_pattern type: (scoped_identifier path: [(identifier) (scoped_identifier)] @type name: (identifier) @split.key) . [(identifier) @split (mut_pattern (identifier) @split) (ref_pattern (identifier) @split)]) @_one)
+  (let_declaration pattern: (tuple_struct_pattern type: (scoped_identifier path: [(identifier) (scoped_identifier)] @type name: (identifier) @split.key) . [(identifier) @split (mut_pattern (identifier) @split) (ref_pattern (identifier) @split)]) @_one)]
   (#not-match? @_one ","))
 ; `match x { Some(y) => .. }` and `Ok(y)`: y is the value x holds (the written Option and Result are not kept in a type).
 ((match_expression value: (_) @value body: (match_block (match_arm pattern: (match_pattern (tuple_struct_pattern type: (identifier) @_unwrap [

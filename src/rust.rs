@@ -3170,12 +3170,14 @@ pub fn run(e: Expr, o: Option<Literal>) {
     if let Some(l) = o {
         l.token();
     }
+    let Expr::Lit(lit) = e else { return };
+    lit.token();
 }
 "#;
         let facts = extract_rs(src);
         let token: Vec<_> = facts.calls.iter().filter(|c| c.name == "token").map(|c| (c.via.as_deref(), c.field.as_deref())).collect();
         // A variant with two fields is not read; `Some(l)` is the value the Option holds, as before.
-        assert_eq!(token, [(Some("Expr"), Some("Lit")), (None, None), (Some("Expr"), Some("Lit")), (Some("Literal"), None)]);
+        assert_eq!(token, [(Some("Expr"), Some("Lit")), (None, None), (Some("Expr"), Some("Lit")), (Some("Literal"), None), (Some("Expr"), Some("Lit"))]);
         let lit = facts.typed.iter().find(|t| t.holder == "Expr" && t.name == "Lit").map(|t| t.of.as_str());
         assert_eq!(lit, Some("Literal"));
         let boxed = facts.typed.iter().find(|t| t.holder == "Expr" && t.name == "Boxed").map(|t| t.of.as_str());
