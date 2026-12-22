@@ -5,13 +5,13 @@
 //! Types are Rust source without whitespace, comments, lifetimes and array lengths. The parts of a definition are joined with `|`:
 //! - A struct or enum: `S|<T:Bound>|field:Type;Variant.0:Type`. An alias: `A|<T>|Type`. A trait: `T|<T>|Super+Super|Item:Bound=Default;...`. A constant: `C|Type`.
 //! - A function: `KIND|<T:Bound>|Trait|Self type|where|<U:Bound>|self;Param type;...|Return type|where`, the first where and what is before it from the `impl` or `trait` around.
-//!   A `self: Pin<..>` is written `self:Pin`. KIND is `f` (no `impl` around), `i` (in an `impl`), `t` (in a trait), then `p` when an `impl` does not make it `pub` or `pub(crate)`, and `a` when it is async.
+//!   A `self` by value is written `self:own` and a `self: Pin<..>` `self:Pin`. KIND is `f` (no `impl` around), `i` (in an `impl`), `t` (in a trait), then `p` when an `impl` does not make it `pub` or `pub(crate)`, and `a` when it is async.
 //! - An `impl` row: `<T:Bound>|Trait|Self type|where|Item=Type;...`. Its holder is the type, or for a type parameter (`impl<N: Node> Ext for N`) the trait, with rank 1.
 //!
 //! `Call::expr` is what the call is made on, a `<A,B>` piece when type arguments are written, and one piece per argument, joined with `|`. What it is made on is an expression, or `P(path)` for `path(..)`. An expression is one of:
 //! - `t(Type)` a value of a type, `s()` self, `g(path)` a constant, `c(N)` the value of the file's Nth call, `k(path;E...)` a value made by `Some(E)` and the like, `T(E;E)` a tuple, `A(E)` an array
 //! - `f(E;name)` a field, `v(E;path;name)` a field of a variant or struct a pattern names, `i(E)` an element by index, `e(E)` what a for loop takes from E
-//! - `d(E)` `*E` (`*self` of a `&self` is `s()`), `q(E)` `E?`, `w(E)` `E.await`, `b(E;E)` branches of one type, `l(COUNT;E)` a closure and its value, `p(N;I;J)` parameter J of the closure that is argument I of call N, and nothing for what is not read
+//! - `d(E)` `*E` (`*self` of a `&self` is `s()`), `q(E)` `E?`, `w(E)` `E.await`, `o(E)` what calling E gives, `b(E;E)` branches of one type, `l(COUNT;E)` a closure and its value, `p(N;I;J)` parameter J of the closure that is argument I of call N, and nothing for what is not read
 use std::collections::{BTreeSet, HashMap};
 use std::rc::Rc;
 use std::sync::LazyLock;
@@ -126,6 +126,15 @@ pub(crate) fn read(
     for (at, expr) in reader.exprs {
         calls[at].expr = Some(expr);
     }
+    // Calls in macros that stay closed are no part of the tree. The scan of their words noted the type or call they are made on.
+    for call in calls.iter_mut().filter(|call| call.expr.is_none() && !call.lexical && call.target.is_none() && call.receiver.is_none() && call.arg.is_none()) {
+        let on = match (&call.via, call.value) {
+            (Some(of), None) => format!("t({of})"),
+            (None, Some(at)) => format!("c({at})"),
+            _ => continue,
+        };
+        call.expr = Some(call.field.iter().flat_map(|path| path.split('.')).fold(on, |on, name| format!("f({on};{name})")));
+    }
     (reader.impls, reader.wanted)
 }
 
@@ -201,7 +210,7 @@ impl<'t> Reader<'_, 't> {
         }
         let head = path.split("::").next().unwrap_or("");
         let line = node.start_position().row + 1;
-        match self.block_uses.iter().rev().find(|one| one.clear && one.local == head && (one.lines.0..=one.lines.1).contains(&line)) {
+        match self.block_uses.iter().find(|one| one.clear && one.local == head && (one.lines.0..=one.lines.1).contains(&line)) {
             Some(one) => format!("{}{}", one.spec, &path[head.len()..]),
             None => path,
         }
@@ -271,7 +280,7 @@ impl<'t> Reader<'_, 't> {
             match param.kind() {
                 "self_parameter" => {
                     self.borrowed = self.text(param).starts_with('&');
-                    params.push("self".to_string());
+                    params.push(if self.borrowed { "self" } else { "self:own" }.to_string());
                 }
                 "parameter" => {
                     let of = self.part(param.child_by_field_id(FIELDS.of_type));
@@ -396,7 +405,7 @@ impl<'t> Reader<'_, 't> {
         self.over(letter, inner)
     }
 
-    /// `pin!(x)` makes x the pinned one from there on.
+    /// The statement `pin!(x);` makes x the pinned one from there on.
     fn pin(&mut self, given: &'t str) {
         let name = given.trim_matches(|c: char| !(c.is_alphanumeric() || c == '_'));
         if let Some((_, of)) = self.locals.iter().rev().find(|(of, value)| *of == name && !value.is_empty()) {
@@ -547,7 +556,8 @@ impl<'t> Reader<'_, 't> {
                 if of == NONE { of } else { format!("k(async;{of})") }
             }
             "macro_invocation" => {
-                if let Some((_, given)) = self.text(node).split_once('!').filter(|(name, _)| matches!(last(name), "pin" | "pin_mut")) {
+                let stands = node.parent().is_some_and(|around| matches!(around.kind(), "expression_statement" | "block"));
+                if let Some((_, given)) = self.text(node).split_once('!').filter(|(name, _)| stands && matches!(last(name), "pin" | "pin_mut")) {
                     self.pin(given);
                 }
                 NONE.to_string()
@@ -594,14 +604,7 @@ impl<'t> Reader<'_, 't> {
         }
         let (on, name) = match func.kind() {
             "field_expression" => (func.child_by_field_id(FIELDS.value).map_or(NONE.to_string(), |value| self.value(value)), func.child_by_field_id(FIELDS.field)),
-            "identifier" if self.locals.iter().any(|(of, _)| *of == self.text(func)) => {
-                // `let f = |x| ..; f(1)` gives what the closure does.
-                let of = self.value(func);
-                let gives = of.strip_prefix("l(").and_then(|of| of.strip_suffix(')')).and_then(|of| of.split_once(';')).map_or(NONE, |(_, of)| of).to_string();
-                arguments.into_iter().for_each(|argument| drop(self.value(argument)));
-                return gives;
-            }
-            "identifier" => (format!("P({})", self.text(func)), Some(func)),
+            "identifier" if !self.locals.iter().any(|(of, _)| *of == self.text(func)) => (format!("P({})", self.text(func)), Some(func)),
             "scoped_identifier" => {
                 let path = self.part(Some(func));
                 if let Some((of, _)) = path.rsplit_once("::") {
@@ -609,11 +612,17 @@ impl<'t> Reader<'_, 't> {
                 }
                 (format!("P({path})"), func.child_by_field_id(FIELDS.name))
             }
-            _ => (self.value(func), None),
+            // A local or a field that holds a function. A closure written in the file gives what its body does.
+            _ => match self.value(func) {
+                of if of == NONE => (of, None),
+                of => (of.strip_prefix("l(").and_then(|of| of.strip_suffix(')')?.split_once(';')).map_or_else(|| format!("o({of})"), |(_, gives)| gives.to_string()), None),
+            },
         };
         let id = name.and_then(|name| self.call_at.get(&name.start_byte()).copied());
         let mut pieces = Vec::new();
         for (at, argument) in arguments.into_iter().enumerate() {
+            // `&|x| ..` is given where `&dyn Fn(X)` is asked for.
+            let argument = if argument.kind() == "reference_expression" { argument.child_by_field_id(FIELDS.value).unwrap_or(argument) } else { argument };
             pieces.push(match argument.kind() {
                 "closure_expression" => self.closure(argument, id.map(|id| (id, at))),
                 _ => self.value(argument),
@@ -621,11 +630,12 @@ impl<'t> Reader<'_, 't> {
         }
         let Some(id) = id else {
             // `Some(x)` and the like are no calls of the graph.
-            if matches!(self.text(func), "pin" | "pin_mut") {
+            if matches!(last(self.text(func)), "pin" | "pin_mut") && node.parent().is_some_and(|around| around.kind() == "expression_statement") {
                 self.pin(node.child_by_field_id(FIELDS.arguments).map_or("", |given| self.text(given)));
             }
             return match on.strip_prefix("P(").and_then(|path| path.strip_suffix(')')) {
                 Some(path) => format!("k({path};{})", pieces.join(";")),
+                None if name.is_none() => on,
                 None => NONE.to_string(),
             };
         };
