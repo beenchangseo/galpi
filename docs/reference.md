@@ -43,7 +43,7 @@ From the worktree, run `galpi find Greeter.greet`. The typed receiver in `greetU
 | `galpi find <name>` | Refresh the index and look up a symbol. Use `--file <path>` to select one file or use it on its own to list that file's definitions. |
 | `galpi index` | Build or refresh the index. A running MCP server watches files and keeps its index current. |
 | `galpi serve` | Start the MCP server over stdio. |
-| `galpi status` | Inspect binary version, worktree index health, and agent registrations read-only (`--json` for machine output). |
+| `galpi status` | Inspect binary version, worktree index health, and agent registrations read-only (`--json` for machine output). Registrations are read from each agent's user-level config only; a plugin or a project `.mcp.json` that serves galpi is not shown. |
 | `galpi install`, `galpi uninstall` | Change agent registration. See [installation](installation.md). |
 | `galpi edges`, `galpi calls` | Dump import edges or definitions and calls as JSON Lines for measurement. |
 | `galpi --version` | Print the binary version. |

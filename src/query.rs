@@ -348,7 +348,8 @@ const RUST_TYPE: &str = "\n        UNION
           CROSS JOIN file rf ON rf.id = s.file AND {rust_like_rf}
          WHERE w.name = '' AND instr(w.field, '.') = 0 AND NOT EXISTS (SELECT 1 FROM symbol m WHERE m.file = s.file AND m.container = s.name AND m.name = w.member AND m.binding IN ('static', 'shared'))";
 
-const RUST_ELSEWHERE: &str = " OR EXISTS (SELECT 1 FROM symbol s WHERE s.file = w.file AND s.name = w.member AND s.container = w.name AND s.binding = 'static') OR EXISTS (SELECT 1 FROM import j CROSS JOIN symbol s ON s.file = j.file AND s.name = w.member AND s.container = j.local AND s.binding IN ('member', 'shared') WHERE j.def_file = w.file AND j.def_name = w.name AND j.file <> w.file)";
+// Only a Rust type stops the climb here. A TypeScript class with a static member of the same name still inherits the instance method (`StringEdit.compose` in vscode).
+const RUST_ELSEWHERE: &str = " OR (EXISTS (SELECT 1 FROM file rf WHERE rf.id = w.file AND {rust_like_rf}) AND (EXISTS (SELECT 1 FROM symbol s WHERE s.file = w.file AND s.name = w.member AND s.container = w.name AND s.binding = 'static') OR EXISTS (SELECT 1 FROM import j CROSS JOIN symbol s ON s.file = j.file AND s.name = w.member AND s.container = j.local AND s.binding IN ('member', 'shared') WHERE j.def_file = w.file AND j.def_name = w.name AND j.file <> w.file)))";
 
 const RUST_WALK: &str = "\n        UNION
         SELECT w.call, w.member, COALESCE(e.file, rb.file), COALESCE(e.local, rb.type), w.field, COALESCE(w.ofile, w.file), COALESCE(w.oname, w.name), w.far, w.trail, {apart_of_rb_type}
@@ -640,12 +641,12 @@ fn through_type(db: &Connection, scope: Scope) -> rusqlite::Result<Vec<Typed>> {
             RUST_CTES.replace("{rust_like_f}", &rust_like_f),
             RUST_MADE,
             RUST_TYPE.replace("{rust_like_rf}", &rust_like_rf),
-            RUST_ELSEWHERE,
+            RUST_ELSEWHERE.replace("{rust_like_rf}", &rust_like_rf),
             RUST_WALK,
             RUST_SELECT,
         )
     } else {
-        (String::new(), "", String::new(), "", "", "")
+        (String::new(), "", String::new(), String::new(), "", "")
     };
     let (wide, held) = (WIDE.replace("{nested}", &NESTED.to_string()), TOOK.replace("{name}", "t.name"));
     // APART is evaluated once per step row for that row's type (apart). Evaluating it per branch costs as many times as there are branches for every step row.
@@ -668,7 +669,7 @@ fn through_type(db: &Connection, scope: Scope) -> rusqlite::Result<Vec<Typed>> {
         .replace("{cross_select}", cross_select)
         .replace("{rust_made}", rust_made)
         .replace("{rust_type}", &rust_type)
-        .replace("{rust_elsewhere}", rust_elsewhere)
+        .replace("{rust_elsewhere}", &rust_elsewhere)
         .replace("{rust_walk}", rust_walk)
         .replace("{rust_select}", rust_select)
         .replace("{bridge}", &format!("{factories_cte}{dotted_star_cte}{siblings}{rust_ctes}{bridge}"))
@@ -2173,6 +2174,9 @@ struct PageEnd {
 /// Writes the answer for the definitions in one file (`found`) into `answer`: definitions, source, call sites, counts. `named` is every definition of that name.
 // ponytail: in a per-file answer, what belongs to the name (unconfirmed count and candidates, sorting out calls not sorted at index time) is computed again for each section. If answers on a graph that was not sorted ahead are slow, compute once and pass it to the sections.
 fn one_file(tx: &Connection, root: &Path, name: &str, named: &[Found], found: &[&Found], window: Window, answer: &mut Value) -> rusqlite::Result<PageEnd> {
+    // A call can only reach a definition in its own language (TypeScript and JavaScript are one). Unconfirmed calls and candidates in other languages are left out.
+    let family = |column: &str| lang::of(&found[0].2).map_or_else(|| "1".to_string(), |lang| lang::sql_like(column, lang.resolver));
+    let (same_path, same_f) = (family("path"), family("f.path"));
     let Window { source, snippets, offset, limit, lines: line_limit, skip_unconfirmed } = window;
     let (file_id, path, hash) = (found[0].1, found[0].2.clone(), found[0].8);
     let ids: Vec<i64> = found.iter().map(|row| row.0).collect();
@@ -2260,7 +2264,7 @@ fn one_file(tx: &Connection, root: &Path, name: &str, named: &[Found], found: &[
     // Sorted confirmed calls record only the file of the definition. If a holder picked only some of that file's definitions, they cannot be split by that, so sort here.
     let whole = named.iter().filter(|row| row.1 == file_id).count() == found.len();
     let kept: Option<usize> = match whole && tx.prepare_cached("SELECT NOT EXISTS (SELECT 1 FROM stale)")?.query_row([], |row| row.get(0))? {
-        true => Some(tx.prepare_cached("SELECT COALESCE(SUM(n), 0) FROM loose_file WHERE name = ?1")?.query_row([name], |row| row.get(0))?),
+        true => Some(tx.prepare_cached(&format!("SELECT COALESCE(SUM(n), 0) FROM loose_file WHERE name = ?1 AND {same_path}"))?.query_row([name], |row| row.get(0))?),
         false => None,
     };
     if kept.is_some() {
@@ -2280,7 +2284,7 @@ fn one_file(tx: &Connection, root: &Path, name: &str, named: &[Found], found: &[
             }
         }
         let settled_sql = receiver_settled();
-        let mut loose = tx.prepare_cached(&format!("{SHOWN}, c.id FROM call c {PLACE} WHERE c.name = ?1 AND {LOOSE} AND NOT {settled_sql}"))?;
+        let mut loose = tx.prepare_cached(&format!("{SHOWN}, c.id FROM call c {PLACE} WHERE c.name = ?1 AND {LOOSE} AND NOT {settled_sql} AND {same_f}"))?;
         let mut rows = loose.query([name])?;
         while let Some(row) = rows.next()? {
             if !settled.contains(&row.get(4)?) {
@@ -2349,7 +2353,7 @@ fn one_file(tx: &Connection, root: &Path, name: &str, named: &[Found], found: &[
     let first = if priority_page.is_empty() { priority + confirmed_page.start } else { priority_page.start };
     let past = first + priority_page.len() + confirmed_page.len();
 
-    let (candidate_count, mut listed) = if callers_unconfirmed > 0 { candidates(tx, name)? } else { (0, Vec::new()) };
+    let (candidate_count, mut listed) = if callers_unconfirmed > 0 { candidates(tx, name, &same_f)? } else { (0, Vec::new()) };
     // One unconfirmed site needs at least four lines: description, candidates, file path, call. If the candidates do not fit, use a cursor.
     let shown_candidates = listed.len().min(pagination.lines.saturating_sub(3)).max(usize::from(!listed.is_empty()));
     let remaining_unconfirmed = if skip_unconfirmed { 0 } else { callers_unconfirmed };
@@ -2399,7 +2403,7 @@ fn one_file(tx: &Connection, root: &Path, name: &str, named: &[Found], found: &[
     let (skip, stop) = (unknown_page.start, unknown_page.end);
     if kept.is_some() {
         // Read in path order and count positions by sites per file. Read call lines only for files on the page, and stop when the page is full.
-        let mut files = tx.prepare_cached("SELECT path, file, n FROM loose_file WHERE name = ?1 ORDER BY path")?;
+        let mut files = tx.prepare_cached(&format!("SELECT path, file, n FROM loose_file WHERE name = ?1 AND {same_path} ORDER BY path"))?;
         let mut rows = files.query([name])?;
         let mut at = 0;
         while at < stop {
@@ -2670,12 +2674,14 @@ pub fn confirmed(db: &Connection) -> rusqlite::Result<Vec<Confirmed>> {
     Ok(found)
 }
 
-fn candidates(db: &Connection, name: &str) -> rusqlite::Result<(usize, Vec<Value>)> {
-    let count: usize = db.prepare_cached("SELECT COUNT(*) FROM symbol WHERE name = ?1")?.query_row([name], |row| row.get(0))?;
+fn candidates(db: &Connection, name: &str, same: &str) -> rusqlite::Result<(usize, Vec<Value>)> {
+    let count: usize = db
+        .prepare_cached(&format!("SELECT COUNT(*) FROM symbol s JOIN file f ON f.id = s.file WHERE s.name = ?1 AND {same}"))?
+        .query_row([name], |row| row.get(0))?;
     let listed = db
-        .prepare_cached(
-            "SELECT f.path, s.line, s.kind, s.container FROM symbol s JOIN file f ON f.id = s.file WHERE s.name = ?1 ORDER BY f.path, s.line LIMIT ?2",
-        )?
+        .prepare_cached(&format!(
+            "SELECT f.path, s.line, s.kind, s.container FROM symbol s JOIN file f ON f.id = s.file WHERE s.name = ?1 AND {same} ORDER BY f.path, s.line LIMIT ?2",
+        ))?
         .query_map(params![name, CANDIDATES], |row| {
             Ok(json!({ "file": row.get::<_, String>(0)?, "line": row.get::<_, usize>(1)?, "kind": row.get::<_, String>(2)?, "in": row.get::<_, Option<String>>(3)? }))
         })?

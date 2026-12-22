@@ -6525,3 +6525,44 @@ fn rust_cargo_modules_reexports_cross_file_impls_and_macros_refresh() {
     bench.check(&mut index, &[app_toml], "restore Cargo.toml path dependency");
     assert!(confirmed_in_main(&index).iter().any(|(_, n, to)| n == "helper" && to == "crates/shape/src/extra_b.rs"));
 }
+
+/// Rules that only Rust needs must not reach TypeScript in the same graph. A TypeScript class with a static member of the same name still inherits the instance method,
+/// and a call through an untyped receiver lists only candidates in its own language.
+#[test]
+fn rust_files_in_the_repository_do_not_change_typescript_answers() {
+    let bench = Bench::new("rust-beside-ts");
+    bench.write("Cargo.toml", "[package]\nname = \"core\"\nversion = \"0.1.0\"\nedition = \"2021\"\n");
+    bench.write("src/lib.rs", "pub struct Canvas;\nimpl Canvas { pub fn repaint(&self) -> u8 { 1 } }\npub fn later(v: Vec<Canvas>) -> u8 { v.into_iter().next().map(|c| c.repaint()).unwrap_or(0) }\n");
+    bench.write(
+        "web/edit.ts",
+        "export class BaseEdit { compose(other: BaseEdit) { return other; } }\n\
+         export class StringEdit extends BaseEdit { static compose(edits: StringEdit[]) { return edits[0]; } }\n\
+         export function apply(a: StringEdit, b: StringEdit) { return a.compose(b); }\n\
+         export class Viewer { repaint() { return 1; } }\n\
+         export function draw(v: any) { return v.repaint(); }\n",
+    );
+    let index = bench.open();
+    assert_eq!(callers_of(&index, "BaseEdit.compose", "web/edit.ts"), ["web/edit.ts:3 confirmed"]);
+    assert_eq!(callers_of(&index, "Viewer.repaint", "web/edit.ts"), ["web/edit.ts:5 unconfirmed"]);
+    assert_eq!(callers_of(&index, "Canvas.repaint", "src/lib.rs"), ["src/lib.rs:3 unconfirmed"]);
+    let request = Request { name: Some("Viewer.repaint".into()), file: Some("web/edit.ts".into()), limit: 100, cursor: None, source: false, snippets: false };
+    let answer = find(index.db(), index.root(), &request, &Pending::default(), || {}).unwrap();
+    assert_eq!(answer["unconfirmed_candidates"]["count"], 1, "{answer}");
+}
+
+/// Import rows carry no block, so a local that two `use` declarations bind to different paths (one per function) is linked to neither.
+#[test]
+fn a_rust_alias_bound_differently_in_two_functions_links_to_neither() {
+    let bench = Bench::new("rust-alias-blocks");
+    bench.write("Cargo.toml", "[package]\nname = \"p\"\nversion = \"0.1.0\"\nedition = \"2021\"\n");
+    bench.write(
+        "src/lib.rs",
+        "pub mod f {\n    pub fn one() -> u8 { 1 }\n    pub fn two() -> u8 { 2 }\n}\n\
+         pub fn call_one() -> u8 {\n    use crate::f::one as pick;\n    pick()\n}\n\
+         pub fn call_two() -> u8 {\n    use crate::f::two as pick;\n    pick()\n}\n\
+         pub fn call_both() -> u8 {\n    use crate::f::one as only;\n    only() + crate::f::two()\n}\n",
+    );
+    let index = bench.open();
+    assert_eq!(callers_of(&index, "one", "src/lib.rs"), ["src/lib.rs:15 confirmed"]);
+    assert_eq!(callers_of(&index, "two", "src/lib.rs"), ["src/lib.rs:15 confirmed"]);
+}
