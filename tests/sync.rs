@@ -10827,3 +10827,61 @@ fn calls_follow_a_member_that_moves_to_another_class_of_its_file() {
     bench.check(&mut index, &[changed], "a member left to the ancestor");
     assert_eq!([confirmed(&index, "High.run"), confirmed(&index, "run")], [(vec![3, 4], 2), (vec![3, 4], 2)]);
 }
+
+/// A caller asked for before the index is settled is read without the calls before it in the chain.
+#[test]
+fn rust_a_long_chain_of_calls_is_read_the_same_before_and_after_settling() {
+    let bench = Bench::new("rust-long-chain");
+    bench.write("Cargo.toml", "[package]\nname = \"p\"\nversion = \"0.1.0\"\nedition = \"2021\"\n");
+    let steps = ".step()".repeat(90);
+    bench.write(
+        "src/lib.rs",
+        &format!(
+            "pub struct Chain;\n\
+             impl Chain {{\n\
+             \x20   pub fn step(self) -> Chain {{ self }}\n\
+             \x20   pub fn end(self) {{}}\n\
+             }}\n\
+             fn run(of: Chain) {{ of{steps}.end(); }}\n"
+        ),
+    );
+    let mut index = bench.open();
+    let before = callers_of(&index, "end", "src/lib.rs");
+    settle(&mut index);
+    assert_eq!(before, callers_of(&index, "end", "src/lib.rs"));
+    assert_eq!(before, ["src/lib.rs:6 confirmed"]);
+}
+
+/// Code in the middle of an edit may define things by themselves. Reading it ends, and what stands beside it is linked.
+#[test]
+fn rust_types_and_locals_that_go_round_are_read_to_an_end() {
+    let bench = Bench::new("rust-going-round");
+    bench.write("Cargo.toml", "[package]\nname = \"p\"\nversion = \"0.1.0\"\nedition = \"2021\"\n");
+    let all: Vec<String> = (0..12).map(|at| format!("all{at}")).collect();
+    let made: String = all.iter().map(|name| format!("let mut {name} = Vec::new(); ")).collect();
+    let mixed: String = all.iter().flat_map(|one| all.iter().filter(move |other| *other != one).map(move |other| format!("{one}.extend({other}.iter()); "))).collect();
+    bench.write(
+        "src/lib.rs",
+        &format!(
+            "pub struct Circle;\n\
+             impl Circle {{ fn area(&self) {{}} }}\n\
+             impl Default for Circle {{ fn default() -> Self {{ Circle }} }}\n\
+             type One = (Other, Other, Other, Circle);\n\
+             type Other = (One, One, One, Circle);\n\
+             pub trait Shape {{ type Part; fn part(&self) -> Self::Part; }}\n\
+             pub struct Wrap<T>(T);\n\
+             impl<T> Shape for Wrap<T> {{ type Part = (<Wrap<Wrap<T>> as Shape>::Part, <Wrap<(T, T)> as Shape>::Part, Circle); fn part(&self) -> Self::Part {{ todo!() }} }}\n\
+             fn many<A, B, C, D, E, F, G, H, I, J, K, L>(_: (A, B), _: (B, C), _: (C, D), _: (D, E), _: (E, F), _: (F, G), _: (G, H), _: (H, I), _: (I, J), _: (J, K), _: (K, L), _: (L, A)) {{}}\n\
+             fn aliases(one: One) {{ one.3.area(); one.0.3.area(); }}\n\
+             fn parts(of: Wrap<u8>) {{ of.part().2.area(); }}\n\
+             fn asked() {{ many({}); }}\n\
+             fn locals() {{ {made}{mixed} all0[0].area(); }}\n",
+            ["Default::default()"; 12].join(", "),
+        ),
+    );
+    let mut index = bench.open();
+    settle(&mut index);
+    let mut found: Vec<usize> = confirmed(index.db()).unwrap().into_iter().filter(|(_, _, name, ..)| name == "area").map(|(_, line, ..)| line).collect();
+    found.sort();
+    assert_eq!(found, [10, 10, 11]);
+}
