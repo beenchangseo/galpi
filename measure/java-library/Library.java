@@ -29,8 +29,17 @@ public class Library {
     }
     static boolean seen(int m) { return Modifier.isPublic(m) || Modifier.isProtected(m); }
     static String flags(int m) { return (Modifier.isStatic(m) ? "s" : "") + (Modifier.isProtected(m) ? "p" : "") + (Modifier.isAbstract(m) ? "a" : ""); }
+    /** Types printed, and ancestors of printed types still to print. */
+    static final Set<Class<?>> printed = new HashSet<>();
+    static final Deque<Class<?>> above = new ArrayDeque<>();
     static void print(Class<?> c, StringBuilder out) {
         if (!seen(c.getModifiers()) || c.isAnonymousClass() || c.isSynthetic()) return;
+        write(c, out);
+    }
+    static void write(Class<?> c, StringBuilder out) {
+        if (!printed.add(c)) return;
+        if (c.getSuperclass() != null) above.add(c.getSuperclass());
+        Collections.addAll(above, c.getInterfaces());
         String kind = c.isAnnotation() ? "annotation" : c.isInterface() ? "interface" : c.isEnum() ? "enum" : c.isRecord() ? "record" : Modifier.isFinal(c.getModifiers()) ? "final" : "class";
         List<Type> up = new ArrayList<>();
         if (c.getGenericSuperclass() != null) up.add(c.getGenericSuperclass());
@@ -60,6 +69,8 @@ public class Library {
             }
             for (String n : names) print(Class.forName(p + "." + n.substring(0, n.length() - 6), false, null), out);
         }
+        // A type whose ancestors are not all listed never surely lacks a supertype: add them from any package, public or not.
+        while (!above.isEmpty()) write(above.poll(), out);
         System.out.print(out);
     }
 }

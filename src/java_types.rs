@@ -499,29 +499,26 @@ impl<'a> Rules<'a> {
         let mut known = false;
         for end in 1..parts.len() {
             let package = parts[..end].join(".");
+            let db = self.db;
             let among = self.package_files(&package)?;
-            let mut files = Vec::new();
-            for file in &among {
-                if self.db.prepare_cached("SELECT EXISTS (SELECT 1 FROM export WHERE file = ?1 AND name = ?2 AND from_name IS NULL)")?.query_row(params![file, parts[end]], |row| row.get(0))? {
-                    files.push(*file);
-                }
-            }
+            let files = if among.is_empty() { Vec::new() } else { crate::overload::declaring(db, among, parts[end])? };
+            let among = !among.is_empty();
             if let [only] = files[..] {
                 return Ok(Some((Id::Repo(only, parts[end].into()), end + 1)));
             }
             if let Some(&at) = library().by_name.get(parts[..=end].join(".").as_str()).filter(|_| files.is_empty()) {
                 return Ok(Some((Id::Library(at), end + 1)));
             }
-            known |= !among.is_empty() && (!files.is_empty() || parts[end].starts_with(|c: char| c.is_ascii_uppercase()));
+            known |= among && (!files.is_empty() || parts[end].starts_with(|c: char| c.is_ascii_uppercase()));
         }
         Ok((!known).then(|| (Id::Outside(name.into()), parts.len())))
     }
 
-    fn package_files(&mut self, package: &str) -> Read<Vec<i64>> {
+    fn package_files(&mut self, package: &str) -> Read<&[i64]> {
         if self.files.is_none() {
             self.files = Some(crate::overload::packages(self.db)?);
         }
-        Ok(self.files.as_ref().and_then(|files| files.get(package)).cloned().unwrap_or_default())
+        Ok(self.files.as_ref().and_then(|files| files.get(package)).map_or(&[], Vec::as_slice))
     }
 
     /// The member type `inner` of a type, its own or inherited.

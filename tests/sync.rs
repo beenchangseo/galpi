@@ -918,11 +918,61 @@ fn java_calls_through_a_receivers_declared_type_are_judged_again_when_the_file_d
     assert_eq!(confirmed_edges(&index), first);
 }
 
+/// Java calls that need type arguments (`java_types.rs`): a value taken out of a generic type, a lambda parameter, a method reference's return value, an overload chosen by what a lambda returns.
+/// Use.java never calls Make.make (it only refers to it) nor Shape.of (its lambda implements it), yet editing only the file that declares either judges Use.java again.
+#[test]
+fn java_calls_read_through_type_arguments_are_judged_again_when_only_the_functional_interface_or_the_referred_method_changes() {
+    const SHAPE: &str = "package p;\n\npublic interface Shape<A, B> {\n    B of(A a);\n}\n";
+    const MAKE: &str = "package p;\n\npublic class Make {\n    public static R make(Q q) { return null; }\n}\n";
+    let mut bench = Bench::new("java-generic");
+    let shape = bench.write("lib/src/p/Shape.java", SHAPE);
+    let make = bench.write("lib/src/p/Make.java", MAKE);
+    bench.write("lib/src/p/R.java", "package p;\n\npublic class R {\n    public void go() {}\n}\n");
+    bench.write("lib/src/p/Q.java", "package p;\n\npublic class Q {\n    public void go() {}\n}\n");
+    bench.write(
+        "lib/src/p/Box.java",
+        "package p;\n\npublic class Box<T> {\n    public T get() { return null; }\n    public <U> Box<U> map(Shape<? super T, ? extends U> by) { return null; }\n    public static void run(Runnable by) {}\n    public static <V> void run(java.util.concurrent.Callable<V> by) {}\n}\n",
+    );
+    bench.write(
+        "app/src/x/Use.java",
+        "package x;\n\nimport java.util.List;\nimport p.*;\n\nclass Use {\n    void use(Box<Q> box, List<R> all, Object o) {\n        box.get().go();\n        all.get(0).go();\n        box.map(q -> { q.go(); return o; });\n        box.map(Make::make).get().go();\n        all.stream().filter(r -> r != null).forEach(r -> r.go());\n        Box.run(() -> { });\n        Box.run(() -> o);\n    }\n}\n",
+    );
+    let mut index = bench.open();
+    let linked = |lambda: bool, referred: Option<&str>| -> Vec<Edge> {
+        let mut edges = vec![edge("app/src/x/Use.java", 8, "lib/src/p/Q.java", "go"), edge("app/src/x/Use.java", 9, "lib/src/p/R.java", "go"), edge("app/src/x/Use.java", 12, "lib/src/p/R.java", "go")];
+        edges.extend(lambda.then(|| edge("app/src/x/Use.java", 10, "lib/src/p/Q.java", "go")));
+        edges.extend(referred.map(|to| edge("app/src/x/Use.java", 11, to, "go")));
+        edges.extend([8, 11].map(|line| edge("app/src/x/Use.java", line, "lib/src/p/Box.java", "get")));
+        edges.extend([10, 11].map(|line| edge("app/src/x/Use.java", line, "lib/src/p/Box.java", "map")));
+        edges.extend([13, 14].map(|line| edge("app/src/x/Use.java", line, "lib/src/p/Box.java", "run")));
+        edges.sort();
+        edges
+    };
+    let (q, r) = (Some("lib/src/p/Q.java"), Some("lib/src/p/R.java"));
+    assert_eq!(confirmed_edges(&index), linked(true, r));
+    let run = |line: usize| -> usize {
+        confirmed(index.db()).unwrap().into_iter().find(|link| link.0 == "app/src/x/Use.java" && link.1 == line && link.2 == "run").and_then(|link| link.6).unwrap().0
+    };
+    assert_eq!((run(13), run(14)), (6, 7), "a lambda without a value is a Runnable, one with a value a Callable");
+
+    fs::write(&make, MAKE.replace("static R make", "static Q make")).unwrap();
+    bench.check(&mut index, &[make.clone()], "change what the referred method returns");
+    assert_eq!(confirmed_edges(&index), linked(true, q));
+    fs::write(&make, MAKE).unwrap();
+    bench.check(&mut index, &[make], "restore the referred method");
+    fs::write(&shape, SHAPE.replace("B of(A a)", "B of(Object a)")).unwrap();
+    bench.check(&mut index, &[shape.clone()], "change the parameter the lambda takes");
+    assert_eq!(confirmed_edges(&index), linked(false, r));
+    fs::write(&shape, SHAPE).unwrap();
+    bench.check(&mut index, &[shape], "restore the interface");
+    assert_eq!(confirmed_edges(&index), linked(true, r));
+}
+
 /// A Java call on a returned value (`b.one().go()`, `var r = b.one(); r.go()`, `new B().one().go()`) links to a member of the type the method Java chooses returns.
 /// Editing only the file declaring that method (B.java) relinks the untouched caller: another return type moves the links, an overload of another count returning another type
 /// leaves them (the count picks one()), a type parameter as return type drops them.
-/// When the method the walk finds first (B.one(int)) is not the one Java chooses (the inherited A.one()), the call of one does not link, but the call on its value does,
-/// to a member of the type A.one() returns (`valued` in query.rs). A value from a static method that does not fit (B.make(1)) links nothing.
+/// When the method the walk finds first (B.one(int)) is not the one Java chooses (the inherited A.one()), both the call of one and the call on its value follow A.one().
+/// B.make(1) does not fit B's own make() but the inherited static A.make(int).
 /// A value from a statically imported method (`made().go()`) follows that method's return type, and moves when only its file (H.java) changes.
 #[test]
 fn java_calls_through_a_returned_value_are_judged_again_when_the_file_declaring_the_method_changes() {
@@ -964,6 +1014,8 @@ fn java_calls_through_a_returned_value_are_judged_again_when_the_file_declaring_
     let mut edges: Vec<Edge> = held("lib/src/p/R.java").into();
     edges.push(edge("app/src/x/Use.java", 10, "lib/src/p/B.java", "B"));
     edges.extend([7, 9, 10].map(|line| edge("app/src/x/Use.java", line, "lib/src/p/R.java", "go")));
+    edges.extend([7, 8, 10].map(|line| edge("app/src/x/Use.java", line, "lib/src/p/A.java", "one")));
+    edges.extend([edge("app/src/x/Use.java", 11, "lib/src/p/A.java", "make"), edge("app/src/x/Use.java", 11, "lib/src/p/Q.java", "go")]);
     edges.sort();
     assert_eq!(confirmed_edges(&index), edges);
     fs::write(&maker, MAKER).unwrap();
@@ -1040,7 +1092,7 @@ fn java_a_call_through_a_receiver_links_with_an_unread_ancestor_when_the_receive
 /// A Java class that names a superclass may still call a statically imported method by name: every enclosing class and its whole chain are read and none has a method of that name.
 /// A class whose superclass is unread (`extends RuntimeException`) may inherit one, so its call is not linked.
 /// An overload added to the holder (Help.java) is still resolved when the argument type selects one (`check("a")`), while an unread argument (`check(o.unknown())`) drops;
-/// a method of that name, of any argument count, added to the superclass (Base.java) shadows the static import and drops both.
+/// an inherited method of that name, of any argument count, added to the superclass (Base.java) shadows the static import and drops both.
 #[test]
 fn java_a_class_declaring_ancestors_links_to_a_static_imported_method_when_no_ancestor_has_the_name() {
     const HELP: &str = "package p;\n\npublic class Help {\n    public static void check(String s) {}\n}\n";
@@ -1060,7 +1112,7 @@ fn java_a_class_declaring_ancestors_links_to_a_static_imported_method_when_no_an
     fs::write(&help, HELP).unwrap();
     bench.check(&mut index, &[help], "remove it");
     assert_eq!(confirmed_edges(&index), both);
-    fs::write(&base, BASE.replace("{\n}", "{\n    void check(int a, int b) {}\n}")).unwrap();
+    fs::write(&base, BASE.replace("{\n}", "{\n    protected void check(int a, int b) {}\n}")).unwrap();
     bench.check(&mut index, &[base.clone()], "add a method of that name to the superclass");
     assert_eq!(confirmed_edges(&index), Vec::<Edge>::new());
     fs::write(&base, BASE).unwrap();
@@ -1142,17 +1194,17 @@ fn java_calls_on_a_parameter_typed_by_a_type_parameter_with_one_bound_link_to_th
 }
 
 /// A Java field typed by its class's type parameter with one bound (`class Box<T extends Api> { T held; }`) has the bound's members inside that class: `held.run()` links to Api's run.
-/// A subclass (Sub extends Box<Api>) reads the field through its own type argument, so its call is not linked.
+/// A subclass (Sub extends Box<Api>) reads the field through its own type argument, Api too.
 /// Editing only Api.java relinks the untouched Box.java: renaming run drops the link, restoring it brings the link back.
 #[test]
-fn java_calls_on_a_field_typed_by_a_type_parameter_with_one_bound_link_to_the_bounds_members_only_inside_that_class() {
+fn java_calls_on_a_field_typed_by_a_type_parameter_with_one_bound_link_to_the_bounds_members() {
     const API: &str = "package p;\n\npublic interface Api {\n    void run();\n}\n";
     let mut bench = Bench::new("java-bound-field");
     let api = bench.write("lib/src/p/Api.java", API);
     bench.write("app/src/x/Box.java", "package x;\n\nimport p.Api;\n\nclass Box<T extends Api> {\n    T held;\n    void go() {\n        held.run();\n        this.held.run();\n    }\n}\n");
     bench.write("app/src/x/Sub.java", "package x;\n\nimport p.Api;\n\nclass Sub extends Box<Api> {\n    void s() {\n        held.run();\n    }\n}\n");
     let mut index = bench.open();
-    let linked = vec![edge("app/src/x/Box.java", 8, "lib/src/p/Api.java", "run"), edge("app/src/x/Box.java", 9, "lib/src/p/Api.java", "run")];
+    let linked = vec![edge("app/src/x/Box.java", 8, "lib/src/p/Api.java", "run"), edge("app/src/x/Box.java", 9, "lib/src/p/Api.java", "run"), edge("app/src/x/Sub.java", 7, "lib/src/p/Api.java", "run")];
     assert_eq!(confirmed_edges(&index), linked);
     fs::write(&api, API.replace("void run()", "void stop()")).unwrap();
     bench.check(&mut index, &[api.clone()], "rename the method in the bound");
@@ -1183,12 +1235,12 @@ fn java_a_bare_call_in_an_inner_class_links_to_the_outer_classs_method_when_no_a
 
 /// A Java bare call in an anonymous class body (new I() { }) whose T and T's ancestors have no method of that name is the method of the class around the body (JLS 15.12.1),
 /// also through a second anonymous class around the first. Adding the method to I in another file moves the calls to I; removing it moves them back.
-/// With T unread (Runnable), the user's "only one" exception applies: that call links only while the class around declares one method of that name,
+/// With T unread (Task, which no file declares; the JDK's types are read), the user's "only one" exception applies: that call links only while the class around declares one method of that name,
 /// while the calls under the read I keep choosing by argument count.
 #[test]
 fn java_a_bare_call_in_an_anonymous_class_links_to_the_enclosing_classs_method_when_t_lacks_it() {
     const FACE: &str = "package p;\n\npublic interface I {\n    void run();\n}\n";
-    const USE: &str = "package p;\n\nclass B {\n    void helper() {}\n    void go() {\n        new I() {\n            public void run() {\n                helper();\n                new I() {\n                    public void run() {\n                        helper();\n                    }\n                };\n            }\n        };\n        new Runnable() {\n            public void run() {\n                helper();\n            }\n        };\n    }\n}\n";
+    const USE: &str = "package p;\n\nclass B {\n    void helper() {}\n    void go() {\n        new I() {\n            public void run() {\n                helper();\n                new I() {\n                    public void run() {\n                        helper();\n                    }\n                };\n            }\n        };\n        new Task() {\n            public void run() {\n                helper();\n            }\n        };\n    }\n}\n";
     let mut bench = Bench::new("java-anonymous");
     let face = bench.write("src/p/I.java", FACE);
     let used = bench.write("src/p/B.java", USE);
@@ -1314,7 +1366,8 @@ fn java_editing_the_file_declaring_a_static_imported_method_links_its_calls_agai
         ("public class C {\n    public static void m() {}\n    public static void m(int x) {}\n}", "add an overload with another count", &both[..]),
         // Varargs m(int...) fits m() too; then the argument types choose, and m() applies without varargs (`overload.rs`).
         ("public class C {\n    public static void m() {}\n    public static void m(int... xs) {}\n}", "add a varargs overload that also fits", &both),
-        ("public class C {\n    public void m() {}\n}", "drop static", &d_only),
+        // A static import takes static members only, so Two's m() is then D's.
+        ("public class C {\n    public void m() {}\n}", "drop static", &["app/src/x/Star.java:7 n>lib/src/p/D.java:5", "app/src/x/Two.java:7 m>lib/src/p/D.java:4"]),
         // The unread superclass on C drops m(), while Star's n() still links because single-static-import D.n shadows C.*.
         ("public class C extends Base {\n    public static void m() {}\n}", "add a superclass", &d_only),
         // C no longer has m, so the wildcard import of C.* supplies no m; Two's m() is then D's.
@@ -1334,7 +1387,7 @@ fn java_editing_the_file_declaring_a_static_imported_method_links_its_calls_agai
 
 /// Java overloads that fit the argument count alike are chosen by the arguments' types (`overload.rs`, user decision 2026-12-18), and chosen again when only a file the choice reads changes:
 /// the file declaring an argument's type (its ancestors), and the file declaring the methods (the imports that resolve its parameter types, which its shape does not hold,
-/// including one outside the repository, read by its qualified name). The caller (Use.java) stays as it is. An argument whose type is not read (a method call's value) links nothing.
+/// including one outside the repository, read by its qualified name). The caller (Use.java) stays as it is.
 #[test]
 fn java_in_a_file_where_only_methods_changed_only_files_calling_those_names_are_judged_again() {
     const UTIL: &str = "package p;\n\npublic class U {\n    public static R one() { return null; }\n    public static void two() {}\n}\n";
@@ -1518,19 +1571,19 @@ fn java_an_overload_chosen_by_argument_types_is_chosen_again_when_an_import_reso
         found.sort();
         found
     };
-    // Foo picks f(Foo), the most specific; Bar is none of Foo and String, so f(Object); a String literal picks f(String). foo.toString() is not read: no link.
+    // Foo picks f(Foo), the most specific; Bar is none of Foo and String, so f(Object); a String literal picks f(String). xs is a raw List, so xs.get(0) is an Object: f(Object).
     // java.util.List is the List E imports, so g(List).
-    let first = ["10>6", "11>7", "12>8", "14>6"];
+    let first = ["10>6", "11>7", "12>8", "13>7", "14>6"];
     assert_eq!(linked(&index), first);
 
     fs::write(&bar, "package a;\n\npublic class Bar extends Foo {}\n").unwrap();
     bench.check(&mut index, &[bar.clone()], "the argument's type gets an ancestor");
-    assert_eq!(linked(&index), ["10>6", "11>6", "12>8", "14>6"], "Bar is now a Foo, and f(Foo) is more specific than f(Object)");
+    assert_eq!(linked(&index), ["10>6", "11>6", "12>8", "13>7", "14>6"], "Bar is now a Foo, and f(Foo) is more specific than f(Object)");
 
     // D's text for the parameter type stays Foo; only its import moves to another Foo.
     fs::write(&d, D.replace("import a.Foo;", "import b.Foo;")).unwrap();
     bench.check(&mut index, &[d.clone()], "the parameter type's import changes");
-    assert_eq!(linked(&index), ["10>7", "11>7", "12>8", "14>6"], "a.Foo is not b.Foo, so f(Object)");
+    assert_eq!(linked(&index), ["10>7", "11>7", "12>8", "13>7", "14>6"], "a.Foo is not b.Foo, so f(Object)");
 
     // Package c has no Foo, so the parameter type is not read and nothing is chosen.
     fs::write(&d, D.replace("import a.Foo;", "import c.Foo;")).unwrap();
@@ -1545,7 +1598,7 @@ fn java_an_overload_chosen_by_argument_types_is_chosen_again_when_an_import_reso
     // java.awt.List is another type outside the repository; whether java.util.List converts to it is not read.
     fs::write(&e, E.replace("java.util.List", "java.awt.List")).unwrap();
     bench.check(&mut index, &[e.clone()], "the parameter type's import moves to another type outside the repository");
-    assert_eq!(linked(&index), ["10>6", "11>7", "12>8"]);
+    assert_eq!(linked(&index), ["10>6", "11>7", "12>8", "13>7"]);
     fs::write(&e, E).unwrap();
     bench.check(&mut index, &[e], "restored");
     assert_eq!(linked(&index), first);
@@ -3486,10 +3539,14 @@ fn content_java(dice: &mut Dice) -> String {
         let class = upper(defining);
         let mut body = String::new();
         for _ in 0..dice.roll(4) {
-            body += &match dice.roll(14) {
+            body += &match dice.roll(17) {
                 0 => format!(" {}();", name(dice)),
                 1 => format!(" obj.{}();", name(dice)),
                 2 => format!(" new {class}();"),
+                // Calls that need type arguments: a value out of a JDK type, a method reference's return value, a lambda parameter from another file's interface.
+                14 => format!(" java.util.List<{}> l = null; l.get(0).{}(v9);", upper(name(dice)), name(dice)),
+                15 => format!(" java.util.List<{0}> l = null; l.stream().map({0}::{1}).findFirst().get().{2}(v9);", upper(name(dice)), name(dice), name(dice)),
+                16 => format!(" {} f = v7 -> v7.{}(v9);", upper(name(dice)), name(dice)),
                 3 => format!(" new a.{class}<String>();"),
                 4 => format!(" Runnable r = () -> {}();", name(dice)),
                 5 => format!(" new Runnable() {{ public void run() {{ {}(); }} }};", name(dice)),
@@ -3513,7 +3570,7 @@ fn content_java(dice: &mut Dice) -> String {
             format!("    {modifier}{returned} {}(T0 v9) {{{body} }}", name(dice))
         };
         match dice.roll(3) {
-            0 => lines.push(format!("interface {class} {{\n    void {}();\n{}\n}}", name(dice), method(["default ", "static "][dice.roll(2)], dice))),
+            0 => lines.push(format!("interface {class} {{\n    void {}({});\n{}\n}}", name(dice), [String::new(), format!("{} v8", upper(name(dice)))][dice.roll(2)], method(["default ", "static "][dice.roll(2)], dice))),
             1 => lines.push(format!("record {class}(int n) {{\n    {class} {{ check(n); }}\n{}\n}}", method(["", "static "][dice.roll(2)], dice))),
             _ => {
                 // Ancestors are type names from other files or this file. Calls to inherited methods are re-judged when the file declaring that type changes.

@@ -88,6 +88,8 @@ CREATE INDEX call_by_file ON call (file, name);
 CREATE INDEX call_by_name ON call (name);
 CREATE INDEX call_by_target ON call (target);
 CREATE INDEX call_by_value ON call (value) WHERE value IS NOT NULL;
+-- Calls whose expr holds a method reference, which no row names (`narrow_moved`).
+CREATE INDEX call_by_reference ON call (file) WHERE instr(expr, 'm(') > 0;
 -- Types written in the source. type is the type name written on property name of class holder. A property whose type is not written as one name has type ''.
 -- If name is '', it is an ancestor holder names with extends.
 -- A name '<k>' is the type argument at position k that class holder passes to the class it extends. Its type '<j>' is holder's own type parameter at position j.
@@ -995,12 +997,13 @@ impl Index {
                     }
                 }
             }
-            // The files widening would reach from such a file (and from the files naming its types package-qualified for Java) re-judge their calls only when they call a changed member name
+            // The files widening would reach from such a file (and from the files naming its types package-qualified for Java) re-judge their calls only when they call or refer to a changed member name
             // or import a changed exported function. Every lookup of a member or constructor in another file is by the called name (in that file), and every lookup of a module function in `made`
             // goes through an import row pointing to `(def_file, def_name)`.
             for (id, is_java, moved_names) in narrowed {
                 if !moved_names.members.is_empty() {
-                    let mut calling = tx.prepare_cached("SELECT DISTINCT file FROM call WHERE name = ?1")?;
+                    // A method reference (`T::m`) uses the member too. Only Java's calls keep one (`expr`).
+                    let mut calling = tx.prepare_cached("SELECT DISTINCT file FROM call WHERE name = ?1 UNION SELECT DISTINCT file FROM call WHERE instr(expr, 'm(') > 0 AND instr(expr, ';' || ?1 || ')') > 0")?;
                     let mut callers: Vec<i64> = Vec::new();
                     for name in &moved_names.members {
                         for file in calling.query_map([name], |row| row.get::<_, i64>(0))? {
@@ -1789,6 +1792,12 @@ fn narrow_moved(tx: &Connection, file: i64, before: &Read, exports_changed: bool
     let (old_members, new_members) = (by(&before[0], 0, |row| !fixed_sym(row) && !func_sym(row)), by(&after[0], 0, |row| !fixed_sym(row) && !func_sym(row)));
     let (old_funcs, new_funcs) = (by(&before[0], 0, func_sym), by(&after[0], 0, func_sym));
     let mut members = moved(&old_members, &new_members);
+    // A lambda takes its parameter types from the method its interface leaves without a body (`java_types.rs`), and its file never names that method: widen fully.
+    let interfaces: HashSet<&str> = after[0].iter().filter(|row| text(&row[1]) == "interface").map(|row| text(&row[0])).collect();
+    let bare = |row: &&Vec<Value>| text(&row[9]).starts_with('!') && interfaces.contains(text(&row[2]));
+    if is_java && members.iter().any(|name| old_members.get(name).into_iter().chain(new_members.get(name)).flatten().any(bare)) {
+        return Ok(None);
+    }
     let mut changed_funcs = moved(&old_funcs, &new_funcs);
     let mut exports = BTreeSet::new();
 

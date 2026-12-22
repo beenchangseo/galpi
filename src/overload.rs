@@ -142,6 +142,17 @@ pub(crate) fn packages(db: &Connection) -> rusqlite::Result<HashMap<String, Vec<
     Ok(found)
 }
 
+/// The files among `among` that declare top-level type `name`.
+pub(crate) fn declaring(db: &Connection, among: &[i64], name: &str) -> rusqlite::Result<Vec<i64>> {
+    // From the name: few files declare one type, a package may have hundreds.
+    let mut found: Vec<i64> = db
+        .prepare_cached(&format!("SELECT e.file FROM symbol s CROSS JOIN export e ON e.file = s.file AND e.name = s.name AND e.from_name IS NULL WHERE s.name = ?1 AND s.kind IN {TYPES} GROUP BY e.rowid"))?
+        .query_map([name], |row| row.get(0))?
+        .collect::<Result<_, _>>()?;
+    found.retain(|file| among.contains(file));
+    Ok(found)
+}
+
 /// Drops what earlier `choose` calls on this thread read. Call before judging against rows that may have changed.
 pub(crate) fn forget() {
     KNOWN.with(|known| known.take());
@@ -214,13 +225,12 @@ impl Types<'_> {
         if self.known.packages.is_none() {
             self.known.packages = Some(packages(self.db)?);
         }
-        let among = self.known.packages.as_ref().and_then(|packages| packages.get(package)).cloned().unwrap_or_default();
-        let package_known = !among.is_empty();
-        let mut files = Vec::new();
-        for file in among {
-            let declared: i64 = self.db.prepare_cached("SELECT count(*) FROM export WHERE file = ?1 AND name = ?2 AND from_name IS NULL")?.query_row(params![file, last], |row| row.get(0))?;
-            files.extend((0..declared).map(|_| file));
-        }
+        let among = self.known.packages.as_ref().and_then(|packages| packages.get(package));
+        let package_known = among.is_some();
+        let files = match among {
+            Some(among) => declaring(self.db, among, last)?,
+            None => Vec::new(),
+        };
         let found = match files[..] {
             [only] => Some(Base::Repo(only, last.to_string())),
             [] if !package_known || (package == "java.lang" && JAVA_LANG.contains(&last)) => Some(Base::Outside(name.to_string())),
