@@ -89,7 +89,7 @@ pub fn tool_schema(fixed: Option<usize>) -> Value {
             "root": { "type": "string", "description": "Ask about another git worktree or indexed repository: its absolute path." },
             "limit": { "type": "integer", "minimum": 1, "description": limit },
             "cursor": { "type": "string", "description": "Continue the previous answer using the same arguments. A cursor printed after `name <name>` or `file <path>` goes back with those." },
-            "source": { "type": "boolean", "description": "False skips the definition's source; use false for caller sweeps or long definitions. Default true." },
+            "source": { "type": "boolean", "description": "False skips the definition's source. Default true." },
             "snippets": { "type": "boolean", "description": "False lists call sites without their source line. Default true." },
         },
     })
