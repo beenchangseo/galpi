@@ -312,7 +312,8 @@ enum Returns {
     Dark,
     Written(NodeId),
     Tells(i32, bool, Option<NodeId>),
-    Values { asynchronous: bool, generator: bool, values: Vec<ValueId> },
+    /// `tells`: a parameter, and what it is when the only result is true and when it is false.
+    Values { asynchronous: bool, generator: bool, values: Vec<ValueId>, tells: Vec<(i32, ValueId, ValueId)> },
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -441,7 +442,10 @@ enum Key {
     Param(SigId, u32),
     Argument(ValueId, u32),
     Choice(ValueId),
+    /// The way to call by which a function argument gets the types of its parameters, before what it tells of them is asked.
+    First(ValueId),
     Tells(ValueId, i32),
+    Told(SigId, u32),
     Inferred(ValueId, Var, Env, u32),
     Declared(DeclId),
     Find(Ty, Name),
@@ -1191,7 +1195,12 @@ impl<'a> Rules<'a> {
             b'>' => {
                 let (asynchronous, generator) = (at.eat(b'a'), at.eat(b'g'));
                 open = true;
-                Returns::Values { asynchronous, generator, values: self.read_values(block, at) }
+                let mut tells = Vec::new();
+                while at.eat(b'?') {
+                    let place = at.number() as i32;
+                    tells.push((place, self.read_value(block, at), self.read_value(block, at)));
+                }
+                Returns::Values { asynchronous, generator, values: self.read_values(block, at), tells }
             }
             _ => Returns::Dark,
         };
@@ -3731,7 +3740,7 @@ impl<'a> Rules<'a> {
             Returns::Dark => Ok(DARK),
             Returns::Written(ty) => self.closed(*ty, env),
             Returns::Tells(_, asserts, _) => Ok(if *asserts { UNDEFINED } else { BOOLEAN }),
-            Returns::Values { asynchronous, generator, values } => {
+            Returns::Values { asynchronous, generator, values, .. } => {
                 let own = self.keep(Key::Returns(sig), |rules| {
                     let mut each = Vec::new();
                     for value in values {
@@ -3943,8 +3952,86 @@ impl<'a> Rules<'a> {
     /// The type argument `at` of a call is written for.
     fn argument(&mut self, call: ValueId, at: u32) -> Read<Ty> {
         self.keep(Key::Argument(call, at), |rules| {
-            let choice = rules.choice(call)?;
+            // What a function tells of its parameters is known only once they have their types.
+            let given = rules.call_of(call).given.get(at as usize).map(|(_, given)| rules.itself(*given));
+            let tells = given.is_some_and(|given| matches!(rules.values[given as usize], Value::Func(sig) if rules.may_tell(sig)));
+            let choice = rules.choice_by(call, !tells)?;
             rules.argument_in(call, &choice, at)
+        })
+    }
+
+    /// The value a piece stands for.
+    fn itself(&mut self, value: ValueId) -> ValueId {
+        let mut value = value;
+        while let Value::Piece(n) = self.values[value as usize] {
+            value = self.piece(self.value_block[value as usize], n);
+        }
+        value
+    }
+
+    fn may_tell(&self, sig: SigId) -> bool {
+        matches!(&self.sigs[sig as usize].returns, Returns::Values { tells, .. } if !tells.is_empty())
+    }
+
+    /// What a function whose result has no written type says of a parameter when it is true, as the compiler finds it: only then is the parameter that. DARK: not known.
+    fn told(&mut self, sig: SigId) -> Read<Option<(i32, Ty)>> {
+        let of = self.sigs[sig as usize].clone();
+        let Returns::Values { values, tells, .. } = &of.returns else { return Ok(None) };
+        for (nth, &(at, yes, no)) in tells.iter().enumerate() {
+            let told = self.keep(Key::Told(sig, nth as u32), |rules| rules.told_by(of.block, values[0], yes, no))?;
+            if told != NEVER {
+                return Ok(Some((at, told)));
+            }
+        }
+        Ok(None)
+    }
+
+    fn told_by(&mut self, block: BlockId, result: ValueId, yes: ValueId, no: ValueId) -> Read<Ty> {
+        let (Value::Checked(_, param), Value::Checked(guards, _)) = (self.values[yes as usize].clone(), self.values[no as usize].clone()) else { return Ok(NEVER) };
+        let own = self.value(param)?;
+        let own = self.shown(own)?;
+        let is_test = self.is_test(result, 0)?;
+        if own == BOOLEAN || is_test == Some(false) {
+            return Ok(NEVER);
+        }
+        let told = self.value(yes)?;
+        let told = self.shown(told)?;
+        if told == own && own != DARK {
+            return Ok(NEVER);
+        }
+        // When the result is false, nothing of that may be left.
+        let mut left = told;
+        for guard in guards.iter() {
+            left = self.narrowed(block, left, guard, true)?;
+        }
+        Ok(match self.shown(left)? {
+            _ if own == DARK || told == DARK || is_test.is_none() => DARK,
+            NEVER => told,
+            DARK => DARK,
+            _ => NEVER,
+        })
+    }
+
+    /// Whether a value is a boolean, whatever its parts are.
+    fn is_test(&mut self, value: ValueId, depth: u8) -> Read<Option<bool>> {
+        let value = self.itself(value);
+        Ok(match self.values[value as usize].clone() {
+            Value::And(one, other) if depth < 20 => {
+                let ty = self.value(one)?;
+                let ty = self.shown(ty)?;
+                // Of a value that is always true nothing is left on the way that it is not.
+                let first = if self.members_of(ty).iter().all(|one| self.truth(*one) == Some(true)) { Some(true) } else { self.is_test(one, depth + 1)? };
+                if first == Some(true) { self.is_test(other, depth + 1)? } else { first }
+            }
+            Value::Or(one, other) if depth < 20 => {
+                let first = self.is_test(one, depth + 1)?;
+                if first == Some(true) { self.is_test(other, depth + 1)? } else { first }
+            }
+            _ => {
+                let ty = self.value(value)?;
+                let ty = self.shown(ty)?;
+                if ty == DARK { None } else { Some(self.members_of(ty).iter().all(|one| matches!(*one, TRUE | FALSE))) }
+            }
         })
     }
 
@@ -4142,19 +4229,24 @@ impl<'a> Rules<'a> {
 
     /// The overload a call uses.
     fn choice(&mut self, call: ValueId) -> Read<Rc<Choice>> {
-        self.keep(Key::Choice(call), |rules| {
+        self.choice_by(call, true)
+    }
+
+    /// `told`: by what function arguments tell of their parameters, too.
+    fn choice_by(&mut self, call: ValueId, told: bool) -> Read<Rc<Choice>> {
+        self.keep(if told { Key::Choice(call) } else { Key::First(call) }, |rules| {
             let of = rules.call_of(call);
             let callee = rules.value(of.callee)?;
-            Ok(Rc::new(rules.choose(call, &of, callee)?))
+            Ok(Rc::new(rules.choose(call, &of, callee, told)?))
         })
     }
 
-    fn choose(&mut self, call: ValueId, of: &Call, callee: Ty) -> Read<Choice> {
+    fn choose(&mut self, call: ValueId, of: &Call, callee: Ty, told: bool) -> Read<Choice> {
         let shown = self.shown(callee)?;
         if let Type::Union(list) = self.types[shown as usize].clone() {
             let mut each = Vec::new();
             for one in list.iter().filter(|one| **one != UNDEFINED) {
-                each.push(self.choose(call, of, *one)?);
+                each.push(self.choose(call, of, *one, told)?);
             }
             return Ok(if each.len() == 1 { each.remove(0) } else { Choice::Each(each) });
         }
@@ -4185,7 +4277,7 @@ impl<'a> Rules<'a> {
         // The first whose parameters take the arguments. One not known before it may be the one: then all must give the same.
         let mut left: Vec<Form> = Vec::new();
         for form in fitting {
-            match self.takes(call, of, &form)? {
+            match self.takes(call, of, &form, told)? {
                 Some(true) => {
                     left.push(form);
                     break;
@@ -4255,7 +4347,7 @@ impl<'a> Rules<'a> {
     }
 
     /// Whether the parameters of an overload take the arguments of a call.
-    fn takes(&mut self, call: ValueId, of: &Call, form: &Form) -> Read<Option<bool>> {
+    fn takes(&mut self, call: ValueId, of: &Call, form: &Form, told: bool) -> Read<Option<bool>> {
         let Some(sig) = form.sig else { return Ok(if form.dark { None } else { Some(true) }) };
         let mut whole = Some(true);
         // The type parameters as the arguments say, within their bounds.
@@ -4275,7 +4367,7 @@ impl<'a> Rules<'a> {
             }
             let Some(param) = self.param(sig, form.env, at)? else { return Ok(Some(false)) };
             let param = self.filled(call, form, param, 0)?;
-            let fits = if self.waits(*given, call, 0) { self.takes_function(*given, param)? } else {
+            let fits = if self.waits(*given, call, 0) { self.takes_function(*given, param, told)? } else {
                 let ty = self.value(*given)?;
                 self.fits(ty, param, 0)?
             };
@@ -4289,12 +4381,8 @@ impl<'a> Rules<'a> {
     }
 
     /// Whether a parameter may take a function whose own types wait for it: by how many parameters it has.
-    fn takes_function(&mut self, given: ValueId, param: Ty) -> Read<Option<bool>> {
-        let block = self.value_block[given as usize];
-        let value = match self.values[given as usize].clone() {
-            Value::Piece(n) => self.piece(block, n),
-            _ => given,
-        };
+    fn takes_function(&mut self, given: ValueId, param: Ty, told: bool) -> Read<Option<bool>> {
+        let value = self.itself(given);
         let shown = self.shown(param)?;
         if matches!(shown, ANY | UNKNOWN) {
             return Ok(Some(true));
@@ -4319,8 +4407,18 @@ impl<'a> Rules<'a> {
             for form in forms {
                 let Some(target) = form.sig else { continue };
                 // A function that does not say what its argument is cannot stand for one that does.
-                if matches!(self.sigs[target as usize].returns, Returns::Tells(..)) && !tells {
-                    continue;
+                if let Returns::Tells(at, ..) = self.sigs[target as usize].returns
+                    && !tells
+                    && (told || !self.may_tell(sig))
+                {
+                    match self.told(sig)? {
+                        Some((_, DARK)) => {
+                            dark = true;
+                            continue;
+                        }
+                        Some((own, _)) if own == at => {}
+                        _ => continue,
+                    }
                 }
                 if self.most(target).is_none_or(|most| most >= needed) {
                     return Ok(Some(true));
@@ -4747,9 +4845,15 @@ impl<'a> Rules<'a> {
                         self.infer(wanted, given, var, found, !against, depth + 1)?;
                     }
                     // `x is T`
-                    if let (Returns::Tells(_, _, Some(wanted)), Returns::Tells(_, _, Some(given))) = (&own.returns, &self.sigs[from as usize].clone().returns) {
-                        let (wanted, given) = (self.closed(*wanted, one.env)?, self.closed(*given, other.env)?);
-                        self.infer(wanted, given, var, found, against, depth + 1)?;
+                    if let Returns::Tells(_, _, Some(wanted)) = own.returns {
+                        let given = match self.sigs[from as usize].returns {
+                            Returns::Tells(_, _, Some(given)) => Some(self.closed(given, other.env)?),
+                            _ => self.told(from)?.map(|(_, given)| self.replace(given, other.env)),
+                        };
+                        if let Some(given) = given {
+                            let wanted = self.closed(wanted, one.env)?;
+                            self.infer(wanted, given, var, found, against, depth + 1)?;
+                        }
                     }
                 }
                 let wanted = self.gives(one)?;
@@ -4932,7 +5036,7 @@ impl<'a> Rules<'a> {
             Value::Checked(guards, of) => {
                 let mut ty = self.value(of)?;
                 for guard in guards.iter() {
-                    ty = self.narrowed(block, ty, guard)?;
+                    ty = self.narrowed(block, ty, guard, false)?;
                 }
                 Ok(ty)
             }
@@ -4991,7 +5095,11 @@ impl<'a> Rules<'a> {
             let shown = rules.shown(callee)?;
             for one in rules.members_of(shown) {
                 for form in rules.forms(one, false)?.unwrap_or_default() {
-                    if form.sig.is_some_and(|sig| matches!(rules.sigs[sig as usize].returns, Returns::Tells(nth, _, Some(_)) if nth == at)) {
+                    if form.sig.is_some_and(|sig| match &rules.sigs[sig as usize].returns {
+                        Returns::Tells(nth, _, Some(_)) => *nth == at,
+                        Returns::Values { tells, .. } => tells.iter().any(|(nth, ..)| *nth == at),
+                        _ => false,
+                    }) {
                         return Ok(Some(true));
                     }
                 }
@@ -5022,7 +5130,8 @@ impl<'a> Rules<'a> {
     }
 
     /// A type as a check leaves it.
-    fn narrowed(&mut self, block: BlockId, of: Ty, guard: &Guard) -> Read<Ty> {
+    /// `sure`: nothing may be left of it. Otherwise a type of which nothing is left stays, as something about it is not known.
+    fn narrowed(&mut self, block: BlockId, of: Ty, guard: &Guard, sure: bool) -> Read<Ty> {
         match &guard.what {
             Check::Instance(class) => {
                 let class = self.value(*class)?;
@@ -5066,7 +5175,7 @@ impl<'a> Rules<'a> {
                 for list in lists {
                     let mut one = of;
                     for guard in list {
-                        one = self.narrowed(block, one, guard)?;
+                        one = self.narrowed(block, one, guard, sure)?;
                     }
                     each.push(one);
                 }
@@ -5080,17 +5189,20 @@ impl<'a> Rules<'a> {
                 let choice = self.choice(call)?;
                 let Choice::One(form) = &*choice else { return Ok(of) };
                 let Some(sig) = form.sig else { return Ok(of) };
-                let Returns::Tells(nth, asserts, Some(ty)) = self.sigs[sig as usize].clone().returns else { return Ok(of) };
-                if nth != *at || (asserts && !guard.holds) {
-                    return Ok(of);
-                }
-                let ty = self.closed(ty, form.env)?;
-                let to = self.filled(call, form, ty, u32::MAX)?;
+                let to = match self.sigs[sig as usize].returns {
+                    Returns::Tells(nth, asserts, Some(ty)) if nth == *at && (!asserts || guard.holds) => self.closed(ty, form.env)?,
+                    Returns::Values { .. } => match self.told(sig)? {
+                        Some((nth, ty)) if nth == *at => self.replace(ty, form.env),
+                        _ => return Ok(of),
+                    },
+                    _ => return Ok(of),
+                };
+                let to = self.filled(call, form, to, u32::MAX)?;
                 self.kinds(of, to, guard.holds, false)
             }
             Check::Same(None, values) => {
                 let shown = self.shown(of)?;
-                if !matches!(self.types[shown as usize], Type::Union(_) | Type::Boolean | Type::Unknown) {
+                if !sure && !matches!(self.types[shown as usize], Type::Union(_) | Type::Boolean | Type::Unknown) {
                     return Ok(of);
                 }
                 let mut same = Vec::new();
@@ -5112,11 +5224,11 @@ impl<'a> Rules<'a> {
                         left.push(one);
                     }
                 }
-                Ok(if left.is_empty() { of } else { self.unite(left) })
+                Ok(if left.is_empty() && !sure { of } else { self.unite(left) })
             }
             Check::Same(Some(name), values) => {
                 let shown = self.shown(of)?;
-                if !matches!(self.types[shown as usize], Type::Union(_)) {
+                if !sure && !matches!(self.types[shown as usize], Type::Union(_)) {
                     return Ok(of);
                 }
                 let mut same = Vec::new();
@@ -5140,11 +5252,11 @@ impl<'a> Rules<'a> {
                         left.push(one);
                     }
                 }
-                Ok(if left.is_empty() { of } else { self.unite(left) })
+                Ok(if left.is_empty() && !sure { of } else { self.unite(left) })
             }
             Check::Has(name) => {
                 let shown = self.shown(of)?;
-                if !matches!(self.types[shown as usize], Type::Union(_)) {
+                if !sure && !matches!(self.types[shown as usize], Type::Union(_)) {
                     return Ok(of);
                 }
                 let mut left = Vec::new();
@@ -5157,11 +5269,17 @@ impl<'a> Rules<'a> {
                         left.push(one);
                     }
                 }
-                Ok(if left.is_empty() { of } else { self.unite(left) })
+                Ok(if left.is_empty() && !sure { of } else { self.unite(left) })
+            }
+            // The value itself.
+            Check::True(name) if self.names[*name as usize].is_empty() => {
+                let shown = self.shown(of)?;
+                let left: Vec<Ty> = self.members_of(shown).into_iter().filter(|one| self.truth(*one) != Some(!guard.holds)).collect();
+                Ok(if left.is_empty() && !sure { of } else { self.unite(left) })
             }
             Check::True(name) => {
                 let shown = self.shown(of)?;
-                if !matches!(self.types[shown as usize], Type::Union(_)) {
+                if !sure && !matches!(self.types[shown as usize], Type::Union(_)) {
                     return Ok(of);
                 }
                 let mut left = Vec::new();
@@ -5179,7 +5297,7 @@ impl<'a> Rules<'a> {
                         left.push(one);
                     }
                 }
-                Ok(if left.is_empty() { of } else { self.unite(left) })
+                Ok(if left.is_empty() && !sure { of } else { self.unite(left) })
             }
         }
     }
@@ -5730,8 +5848,22 @@ impl<'a> Rules<'a> {
             if self.most(sig).is_some_and(|most| most < needed) {
                 return Ok(Some(false));
             }
-            if matches!(self.sigs[sig as usize].returns, Returns::Tells(..)) && !matches!(self.sigs[own as usize].returns, Returns::Tells(..) | Returns::Dark) {
-                return Ok(Some(false));
+            if let (Returns::Tells(at, _, to), false) = (&self.sigs[sig as usize].clone().returns, matches!(self.sigs[own as usize].returns, Returns::Tells(..) | Returns::Dark)) {
+                match self.told(own)? {
+                    Some((_, DARK)) => whole = None,
+                    Some((nth, told)) if nth == *at => {
+                        if let Some(to) = to {
+                            let to = self.closed(*to, wanted.env)?;
+                            let (told, to) = (self.replace(told, given.env), self.replace(to, any));
+                            match self.fits(told, to, depth + 1)? {
+                                Some(true) => {}
+                                Some(false) => return Ok(Some(false)),
+                                None => whole = None,
+                            }
+                        }
+                    }
+                    _ => return Ok(Some(false)),
+                }
             }
             let count = self.sigs[own as usize].params.len().min(self.sigs[sig as usize].params.len());
             for at in 0..count {
@@ -5740,15 +5872,17 @@ impl<'a> Rules<'a> {
                 }
                 let (Some(mine), Some(theirs)) = (self.param(own, given.env, at)?, self.param(sig, wanted.env, at)?) else { continue };
                 let (mine, theirs) = (self.replace(mine, any), self.replace(theirs, any));
-                match self.fits(theirs, mine, depth + 1)? {
-                    Some(true) => {}
-                    // What a method takes may also be a kind of what is wanted.
-                    Some(false) => match self.fits(mine, theirs, depth + 1)? {
-                        Some(true) if self.sigs[sig as usize].method => {}
-                        Some(false) => return Ok(Some(false)),
-                        _ => whole = None,
-                    },
-                    None => whole = None,
+                let fits = self.fits(theirs, mine, depth + 1)?;
+                let method = self.sigs[sig as usize].method;
+                if fits == Some(true) || (fits.is_none() && !method) {
+                    whole = whole.filter(|_| fits.is_some());
+                    continue;
+                }
+                // What a method takes may also be a kind of what is wanted.
+                match self.fits(mine, theirs, depth + 1)? {
+                    Some(true) if method => {}
+                    Some(false) if fits == Some(false) => return Ok(Some(false)),
+                    _ => whole = None,
                 }
             }
         }
@@ -5904,10 +6038,19 @@ export class Sum {
 }
 export declare function onlyRead(of: readonly R[] | undefined): R;
 export declare function onlyRead(of: any): Q;
+export function tellsR(of: R | Q) { return of instanceof R; }
+export function isIt<T>(of: T | undefined): of is T { return of !== undefined; }
+export interface Plain {
+    take(of: R): void;
+}
+export interface Wide {
+    take(of: S, other?: R): void; wide: true;
+}
+export function isWide(of: unknown): of is Wide { return true; }
 ";
 
     const HEAD: &str = "import { R, S, Q, Box, Boxed, Id, Accessor, Maker, Emitter, Event, Shape, Any3, Face, Other, Tagged, Kind, Partly, Turned, Given, Shut, Reader, Writer, Closer } from './types';
-import { same, either, first, made, call, through, pick, isR, assertQ, over, handled, later, some, bare, pair, parted, ids, lazy, Space, Holder, Faced, stored, Away, parsed, owned, Model, away, plugs, each, mixed, told, listed, firstOf, someOf, bothOf, allOf, indexOf, Sum, onlyRead } from './types';
+import { same, either, first, made, call, through, pick, isR, assertQ, over, handled, later, some, bare, pair, parted, ids, lazy, Space, Holder, Faced, stored, Away, parsed, owned, Model, away, plugs, each, mixed, told, listed, firstOf, someOf, bothOf, allOf, indexOf, Sum, onlyRead, tellsR, isIt, isWide, Plain } from './types';
 import * as all from './types';
 export async function use(r: R, s: S, q: Q, rs: R[], box: Box<R>, map: Map<string, Q>, id: Id<Q>, access: Accessor, maker: Maker, shape: Shape, one: Any3, emitter: Emitter<R>, on: Event<Q>, tagged: Tagged, u: unknown, a: any, maybe: R | undefined, yes: boolean, rq: R | Q, text: string, holder: Holder, shut: Shut, rwc: Reader | Writer | Closer) {
 ";
@@ -6086,6 +6229,46 @@ export async function use(r: R, s: S, q: Q, rs: R[], box: Box<R>, map: Map<strin
                 ("const m = new Model(); if (m.isResolved()) m.close();", "close", "export class Model"),
                 ("const f: Shape | (() => R) = a; (f instanceof Function ? shape : f).act();", "act", "export interface Shape"),
                 ("const x: R[] | 'a' = a; if (Array.isArray(x)) x[0].r();", "r", "r() {}"),
+                ("const x: Plain | undefined = a; if (isWide(x)) x.take(a);", "take", "take(of: S, other?: R): void; wide"),
+                ("const x: Plain | R = a; if (isWide(x)) x.take(a);", "take", "take(of: S, other?: R): void; wide"),
+            ],
+        );
+    }
+
+    #[test]
+    fn a_function_tells_of_its_parameter_without_saying_so() {
+        check(
+            "told",
+            &[
+                ("[one].filter(x => x.kind === 'face')[0].face();", "face", "export interface Face"),
+                ("[one].filter(x => x.kind !== 'face' && x.kind !== 'other')[0].third();", "third", "export interface Third"),
+                ("[one].filter((x) => { return (x.kind === 'face'); })[0].face();", "face", "export interface Face"),
+                ("[one].filter(function (x) { const y = 1; return x.kind === 'face'; })[0].face();", "face", "export interface Face"),
+                ("[one].filter(x => { if (yes) return false; return x.kind === 'face'; })[0].face();", "face", ""),
+                ("[one].filter(x => x.kind === 'face' && yes)[0].face();", "face", ""),
+                ("[one].filter(x => x.kind === 'face' || x.kind === 'other').filter(x => x.kind !== 'face')[0].other();", "other", "export interface Other"),
+                ("[one].filter(x => typeof x === 'object' && x.kind === 'face')[0].face();", "face", "export interface Face"),
+                ("[one].filter(x => !!x && x.kind === 'face')[0].face();", "face", "export interface Face"),
+                ("[one].filter(x => x && x.kind === 'face')[0].face();", "face", "export interface Face"),
+                ("[one, undefined].filter(x => x && x.kind === 'face')[0].face();", "face", ""),
+                ("[one, undefined].filter(x => !!x && x.kind === 'face')[0].face();", "face", "export interface Face"),
+                ("[one].filter((x, at) => at > 1 && x.kind === 'face')[0].face();", "face", ""),
+                ("[one].filter(({ kind }) => kind === 'face')[0].face();", "face", ""),
+                ("[one].find(x => x.kind === 'face')?.face();", "face", "export interface Face"),
+                ("[one].filter((x): boolean => x.kind === 'face')[0].face();", "face", ""),
+                ("[one].filter(async x => x.kind === 'face')[0].face();", "face", ""),
+                ("[one].filter(x => x instanceof Faced)[0].face();", "face", "face() {}"),
+                ("[rq].filter(x => x instanceof R)[0].r();", "r", "r() {}"),
+                ("[rq].filter(x => isR(x))[0].r();", "r", "r() {}"),
+                ("[rq].filter(x => isIt(x) && x instanceof R)[0].r();", "r", "r() {}"),
+                ("[u].filter(x => x instanceof R)[0].r();", "r", "r() {}"),
+                ("[rs].filter(x => x.length > 0)[0][0].r();", "r", "r() {}"),
+                ("if (tellsR(rq)) rq.r();", "r", "r() {}"),
+                ("if (!tellsR(rq)) rq.q();", "q", "q() {}"),
+                ("[rq].filter(tellsR)[0].r();", "r", "r() {}"),
+                ("const tells = (x: Any3) => x.kind === 'face'; if (tells(one)) one.face();", "face", "export interface Face"),
+                ("const tells = (x: Any3) => x.kind === 'face'; [one].filter(tells)[0].face();", "face", "export interface Face"),
+                ("const tells = (x: Any3) => { x = one; return x.kind === 'face'; }; [one].filter(tells)[0].face();", "face", ""),
             ],
         );
     }
@@ -6356,7 +6539,7 @@ impl Rules<'_> {
         let shown = self.shown(callee).unwrap_or(DARK);
         let Ok(Some(forms)) = self.forms(shown, of.new) else { return println!("{pad}how to call {} is not known", self.say(shown, 2)) };
         for form in forms {
-            let takes = self.takes(call, &of, &form);
+            let takes = self.takes(call, &of, &form, true);
             println!("{pad}overload {}: {:?}", self.say_choice(&Choice::One(form.clone())), takes.as_ref().ok());
             let Some(sig) = form.sig.filter(|_| !matches!(takes, Ok(Some(true)))) else { continue };
             for &var in form.vars.iter() {
@@ -6375,7 +6558,7 @@ impl Rules<'_> {
                 };
                 let param = self.filled(call, &form, param, 0).unwrap_or(DARK);
                 if self.waits(*given, call, 0) {
-                    println!("{pad}  argument {at}, a function: {:?}", self.takes_function(*given, param).ok());
+                    println!("{pad}  argument {at}, a function: {:?}", self.takes_function(*given, param, true).ok());
                     continue;
                 }
                 let ty = self.value(*given).unwrap_or(DARK);

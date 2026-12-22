@@ -117,8 +117,8 @@ enum Returns {
     Unknown,
     Written(String),
     Narrows(i32, bool, Option<String>),
-    /// Flags and the values returned.
-    Values(&'static str, Vec<Id>),
+    /// Flags and the values returned. When there is one, which parameters it says something of: the parameter's place, what it is when the result is true, and what when it is false.
+    Values(&'static str, Vec<Id>, Vec<(usize, Id, Id)>),
 }
 
 struct Func {
@@ -153,6 +153,13 @@ enum Guard {
     Given(Id),
     /// What one of these lists says holds.
     Any(Vec<Vec<Guard>>),
+}
+
+/// The only result of a function, and what holds when it is true and when it is false.
+struct Only {
+    result: usize,
+    yes: Vec<(String, Guard)>,
+    no: Vec<(String, Guard)>,
 }
 
 /// One way the code may go.
@@ -292,6 +299,10 @@ struct Reader<'a, 't> {
     /// Values of a condition's nodes, so that reading what it checks does not read it again.
     kept: HashMap<usize, Id>,
     keeping: usize,
+    /// The only result of the function around, when it may tell what a parameter is.
+    only: Option<Only>,
+    /// Whether a name alone in a condition says that its value is true.
+    truths: bool,
     roots: Vec<(usize, Id)>,
     /// Calls of a name alone.
     named_roots: Vec<(usize, Bound)>,
@@ -398,6 +409,19 @@ fn leaves(node: Node) -> bool {
         },
         _ => false,
     }
+}
+
+/// The only result of a function, when it may tell what a parameter is.
+fn only_result(body: Node) -> Option<Node> {
+    let result = match body.kind() {
+        "statement_block" => first(children(body).pop().filter(|last| last.kind() == "return_statement")?)?,
+        _ => body,
+    };
+    let mut inner = result;
+    while inner.kind() == "parenthesized_expression" {
+        inner = first(inner)?;
+    }
+    matches!(inner.kind(), "binary_expression" | "unary_expression" | "call_expression").then_some(result)
 }
 
 fn operator<'t>(node: Node<'t>) -> &'t str {
@@ -539,6 +563,8 @@ pub(crate) fn read<'t>(root: Node<'t>, text: &'t str, names: &[&str], symbol_at:
         made: HashMap::new(),
         kept: HashMap::new(),
         keeping: 0,
+        only: None,
+        truths: false,
         roots: Vec::new(),
         named_roots: Vec::new(),
         parts: HashMap::new(),
@@ -1348,9 +1374,14 @@ impl<'t> Reader<'_, 't> {
                 out.push_str(ty);
             }
             Returns::Narrows(at, asserts, ty) => write!(out, "\\{}{at};{}", if *asserts { "!" } else { "" }, ty.as_deref().unwrap_or("_")).expect("a String"),
-            Returns::Values(flags, values) => {
+            Returns::Values(flags, values, tells) => {
                 out.push('>');
                 out.push_str(flags);
+                for &(at, yes, no) in tells {
+                    write!(out, "?{at};").expect("a String");
+                    value(yes, out);
+                    value(no, out);
+                }
                 for &one in values {
                     value(one, out);
                 }
@@ -1845,7 +1876,7 @@ impl<'t> Reader<'_, 't> {
             "return_statement" => {
                 let wanted = self.inside.last().cloned().unwrap_or(Wanted::Nothing);
                 let value = match first(node) {
-                    Some(value) => self.expr(value, wanted),
+                    Some(value) => self.result(value, wanted),
                     None => self.typed(UNDEFINED),
                 };
                 if let Some(returns) = self.returns.last_mut()
@@ -1999,6 +2030,7 @@ impl<'t> Reader<'_, 't> {
             at += 1;
         }
         self.returns.push(Vec::new());
+        let outer_only = std::mem::take(&mut self.only);
         let generator = marks.star || node.kind().starts_with("generator");
         self.generators.push(generator);
         let wanted = match (&written, of) {
@@ -2009,6 +2041,9 @@ impl<'t> Reader<'_, 't> {
             _ => Wanted::Nothing,
         };
         self.inside.push(wanted.clone());
+        if written.is_none() && !generator && !marks.asynchronous {
+            self.only = node.child_by_field_name("body").and_then(only_result).map(|result| Only { result: result.id(), yes: Vec::new(), no: Vec::new() });
+        }
         match node.child_by_field_name("body") {
             Some(body) if body.kind() == "statement_block" => {
                 let statements = children(body);
@@ -2016,7 +2051,7 @@ impl<'t> Reader<'_, 't> {
                 self.statements(statements);
             }
             Some(body) => {
-                let value = self.expr(body, wanted);
+                let value = self.result(body, wanted);
                 self.returns.last_mut().expect("this function's").push(value);
             }
             None => {}
@@ -2024,6 +2059,8 @@ impl<'t> Reader<'_, 't> {
         self.inside.pop();
         self.generators.pop();
         let values = self.returns.pop().unwrap_or_default();
+        let only = std::mem::replace(&mut self.only, outer_only).filter(|only| values.len() == 1 && !only.yes.is_empty() && !only.no.is_empty());
+        let tells = only.map(|only| self.told(node, only)).unwrap_or_default();
         if !arrow {
             self.this.pop();
         }
@@ -2041,9 +2078,52 @@ impl<'t> Reader<'_, 't> {
         let returns = match written {
             Some(written) => written,
             None if node.child_by_field_name("body").is_none() => Returns::Unknown,
-            None => Returns::Values(flags, values),
+            None => Returns::Values(flags, values, tells),
         };
         Sig { vars, params, returns }
+    }
+
+    /// The value of what a function returns. Of its only result, also what it says when it is true and when it is false.
+    fn result(&mut self, node: Node<'t>, wanted: Wanted) -> Id {
+        if self.only.as_ref().is_none_or(|only| only.result != node.id()) {
+            return self.expr(node, wanted);
+        }
+        self.keeping += 1;
+        let value = self.expr(node, wanted);
+        self.keeping -= 1;
+        let mut said = [true, false].map(|holds| {
+            let from = self.facts.len();
+            self.truths = true;
+            self.assume(Some(node), holds);
+            self.truths = false;
+            self.facts.split_off(from)
+        });
+        self.done_checking();
+        if let Some(only) = &mut self.only {
+            (only.yes, only.no) = (std::mem::take(&mut said[0]), std::mem::take(&mut said[1]));
+        }
+        value
+    }
+
+    /// The parameters the only result of a function says something of.
+    fn told(&mut self, node: Node<'t>, only: Only) -> Vec<(usize, Id, Id)> {
+        let list = match node.child_by_field_name("parameter") {
+            Some(one) => vec![one],
+            None => node.child_by_field_name("parameters").map(children).unwrap_or_default(),
+        };
+        let names = list.into_iter().filter_map(|one| Self::pattern(one).map(|(pattern, _)| pattern)).filter(|pattern| pattern.kind() != "this");
+        let mut tells = Vec::new();
+        for (at, name) in names.enumerate().filter(|(_, pattern)| pattern.kind() == "identifier") {
+            let Some(Bound::Local(local)) = self.bound(self.text(name)).cloned() else { continue };
+            let path = format!("L{local}");
+            let [yes, no] = [&only.yes, &only.no].map(|facts| facts.iter().filter(|(of, _)| *of == path).map(|(_, guard)| guard.clone()).collect::<Vec<Guard>>());
+            if yes.is_empty() || no.is_empty() || weight(&[yes.clone(), no.clone()]) > MOST_CHECKS || !self.locals[local].assigned.is_empty() {
+                continue;
+            }
+            let of = self.put(Value::Local(local));
+            tells.push((at, self.put(Value::Checked(of, yes)), self.put(Value::Checked(of, no))));
+        }
+        tells
     }
 
     fn param(&mut self, pattern: Node<'t>, default: Option<Node<'t>>, of: Option<Id>, at: usize, params: &mut [Param]) {
@@ -2869,6 +2949,10 @@ impl<'t> Reader<'_, 't> {
                 for (of, at) in told {
                     self.fact(of, Guard::Told(id, at, holds));
                 }
+            }
+            "identifier" if self.truths => {
+                let of = self.seen(node);
+                self.fact(of, Guard::True(String::new(), holds));
             }
             "member_expression" => {
                 // `if (x.ok)`: which of its alternatives x is.
