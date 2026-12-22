@@ -160,6 +160,7 @@ pub(crate) fn enrich(mut facts: Facts, tree: &Tree, source: &str) -> Facts {
         trait_impl_methods: Vec::new(),
         scoped_calls_to_resolve: BTreeSet::new(),
         bare_names_to_scope: BTreeSet::new(),
+        block_locals: BTreeSet::new(),
         macro_parser: None,
     };
     ctx.walk(root);
@@ -170,6 +171,9 @@ pub(crate) fn enrich(mut facts: Facts, tree: &Tree, source: &str) -> Facts {
     let trait_impl_methods = std::mem::take(&mut ctx.trait_impl_methods);
     let scoped_calls = std::mem::take(&mut ctx.scoped_calls_to_resolve);
     let bare_names = std::mem::take(&mut ctx.bare_names_to_scope);
+    for local in std::mem::take(&mut ctx.block_locals) {
+        exports.push(Export { name: format!("@block_use:{local}"), local: None, from: None });
+    }
 
     // In Rust, inherent methods always shadow trait-impl methods of the same name on `Type`.
     // Move shadowed trait-impl methods to container `"{Type} as {Trait}"` so `val.method()` links
@@ -307,6 +311,8 @@ struct WalkCtx<'a> {
     trait_impl_methods: Vec<(usize, String, String, String)>,
     scoped_calls_to_resolve: BTreeSet<(String, String)>,
     bare_names_to_scope: BTreeSet<String>,
+    /// Names a `use` inside a function body or block binds. Kept as `@block_use:<local>` (`RustWorkspace::clashing`).
+    block_locals: BTreeSet<String>,
     macro_parser: Option<Parser>,
 }
 
@@ -994,6 +1000,9 @@ impl<'a> WalkCtx<'a> {
                     Some(a) => a,
                     None => item.clone(),
                 };
+                if !local.is_empty() && !self.local_types.is_empty() {
+                    self.block_locals.insert(local.clone());
+                }
                 self.imports.push(Import { spec: spec.clone(), name: item.clone(), local: local.clone() });
                 if !local.is_empty() {
                     let scoped_local = match &mod_prefix {
@@ -1818,6 +1827,8 @@ struct FileExports {
     private_uses: HashMap<String, String>,
     /// Relative `use super::...` / `use self::...` written inside an inline module (`@inline_use:<spec>` -> inline mod prefix).
     inline_uses: HashMap<String, String>,
+    /// Names a `use` inside a function body or block binds (`@block_use:<local>`).
+    block_uses: HashSet<String>,
     /// Glob re-exports (`pub use sub::*;`): inline prefix (`""` for top-level) -> list of `from_spec`.
     globs: HashMap<String, Vec<String>>,
     /// Private glob imports (`use sub::*;`): inline prefix (`""` for top-level) -> list of `spec`.
@@ -2071,6 +2082,8 @@ impl RustWorkspace {
                     if let Some(spec) = local {
                         entry.private_uses.insert(u.to_string(), spec.clone());
                     }
+                } else if let Some(local) = name.strip_prefix("@block_use:") {
+                    entry.block_uses.insert(local.to_string());
                 } else if let Some(g) = name.strip_prefix("@use_glob:") {
                     if let Some(spec) = local {
                         let prefix = g.strip_suffix("::*").unwrap_or("").to_string();
@@ -2248,6 +2261,24 @@ impl RustWorkspace {
 
     /// Resolves a Rust `spec` to `(declaring_file_id, Option<export_name>)`.
     /// For modules and `*` globs, `export_name` is `Some("*")` (or `None` for enum globs where `target` is the declaring file).
+    /// Names that a `use` inside a block of `from` binds and that the file's `use`s (spec, name, local) bind to different items,
+    /// such as `use crate::f::one as pick;` in one function and `use crate::f::two as pick;` in another.
+    /// Import rows have no block, so a call through such a name cannot tell which one it means. Its rows get no definition and resolve no other name.
+    /// Two paths to the same item (`super::Specs` and `crate::color::Specs`) do not clash. Names bound only outside blocks (`#[cfg]` alternatives) keep the first `use`.
+    // ponytail: the block of a `use` is not kept. If such names turn out common, store it and pick by the call's line.
+    pub(crate) fn clashing(&self, from: &str, uses: &[(String, String, String)]) -> HashSet<String> {
+        let Some(block) = self.exports.get(from).map(|e| &e.block_uses).filter(|block| !block.is_empty()) else { return HashSet::new() };
+        let mut first: HashMap<&str, &str> = HashMap::new();
+        let mut clash = HashSet::new();
+        for (spec, _, local) in uses.iter().filter(|(_, name, local)| name != "*" && block.contains(local)) {
+            let earlier = *first.entry(local).or_insert(spec);
+            if earlier != spec && self.resolve_full(from, earlier) != self.resolve_full(from, spec) {
+                clash.insert(local.clone());
+            }
+        }
+        clash
+    }
+
     pub(crate) fn resolve_full(&self, from: &str, spec: &str) -> Option<(i64, Option<String>)> {
         let mut visited = HashSet::new();
         self.resolve_inner_opt(from, spec, &[], None, false, 0, &mut visited)

@@ -2168,8 +2168,10 @@ impl Work<'_> {
     }
 
     fn rust_scope(&self, path: &str, file: i64, name: &str, local: &str) -> rusqlite::Result<Option<(i64, String)>> {
-        let uses = self.rust_uses(file)?;
-        Ok(self.rust_workspace()?.resolve_scope(path, name, local, &uses))
+        let (mut uses, ws) = (self.rust_uses(file)?, self.rust_workspace()?);
+        let clash = ws.clashing(path, &uses);
+        uses.retain(|(_, _, local)| !clash.contains(local));
+        Ok(ws.resolve_scope(path, name, local, &uses))
     }
 
     /// Resolves `from_file` on rewritten Rust files' re-exports once every file's export/mod metadata is written,
@@ -2542,6 +2544,8 @@ impl Work<'_> {
         let rel = file.path.strip_prefix(self.root).ok().and_then(Path::to_str).unwrap_or_default();
         if lang::of(rel).is_some_and(|lang| matches!(lang.resolver, lang::Resolver::Rust)) {
             let ws = self.rust_workspace()?;
+            let uses: Vec<_> = file.imports.iter().filter(|import| !import.spec.is_empty()).map(|import| (import.spec.clone(), import.name.clone(), import.local.clone())).collect();
+            let clash = ws.clashing(rel, &uses);
             let mut explicit_uses: Vec<(String, String, String)> = Vec::new();
             for import in &file.imports {
                 if import.spec.is_empty() {
@@ -2549,8 +2553,12 @@ impl Work<'_> {
                     let (def_file, def_name) = found.unzip();
                     insert.execute(params![file.id, import.spec, import.name, import.local, None::<i64>, None::<&str>, def_file, def_name])?;
                 } else {
-                    explicit_uses.push((import.spec.clone(), import.name.clone(), import.local.clone()));
+                    let clashes = clash.contains(&import.local);
+                    if !clashes {
+                        explicit_uses.push((import.spec.clone(), import.name.clone(), import.local.clone()));
+                    }
                     let (target, def_file, def_name) = match ws.resolve_full(rel, &import.spec) {
+                        Some((id, Some(_))) if clashes => (Some(id), None, None),
                         Some((id, Some(exp))) => (Some(id), Some(id), Some(exp)),
                         Some((id, None)) => (Some(id), None, None),
                         None => (None, None, None),
@@ -2710,6 +2718,7 @@ impl Work<'_> {
         let mut spec = self.tx.prepare_cached("SELECT spec FROM import WHERE rowid = ?1")?;
         let mut file_path = self.tx.prepare_cached("SELECT path FROM file WHERE id = ?1")?;
         let mut rs_paths: HashMap<i64, Option<String>> = HashMap::new();
+        let mut rs_clash: HashMap<i64, HashSet<String>> = HashMap::new();
         for (rowid, target, name, def_file, def_name, file, other, scoped, local) in rows {
             let rust_rel = if self.has_rust {
                 rs_paths
@@ -2725,9 +2734,12 @@ impl Work<'_> {
             let found = match (&scoped, rust_rel) {
                 (Some(path), _) => self.scope(path, file, &name, &local)?,
                 (None, Some(path)) => {
+                    if !rs_clash.contains_key(&file) {
+                        rs_clash.insert(file, self.rust_workspace()?.clashing(path, &self.rust_uses(file)?));
+                    }
                     let raw_spec: String = spec.query_row([rowid], |row| row.get(0))?;
                     match self.rust_workspace()?.resolve_full(path, &raw_spec) {
-                        Some((id, Some(exp))) => Some((id, exp)),
+                        Some((id, Some(exp))) if !rs_clash[&file].contains(&local) => Some((id, exp)),
                         _ => None,
                     }
                 }
