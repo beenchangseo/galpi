@@ -3422,6 +3422,9 @@ pub(crate) fn fingerprint(manifests: &[(String, String)]) -> String {
     format!("{:016x}", hash.finish())
 }
 
+/// Steps one path lookup took, as hashes, with what each found. A step still under way found nothing yet, which ends star imports that lead back to themselves.
+type Steps = HashMap<u64, Option<(i64, Option<String>)>>;
+
 /// Resolves Rust `mod` declarations, `use`/`pub use` paths, and empty-spec scope lookups across Cargo workspaces.
 #[derive(Default)]
 pub(crate) struct RustWorkspace {
@@ -3874,7 +3877,7 @@ impl RustWorkspace {
 
     pub(crate) fn resolve_full(&self, from: &str, spec: &str) -> Option<(i64, Option<String>)> {
         self.outside.take();
-        self.resolve_inner_opt(from, spec, &[], None, false, 0, &mut HashSet::new())
+        self.resolve_inner_opt(from, spec, &[], None, false, 0, &mut Steps::new())
     }
 
     /// The columns `def_file` and `def_name` of an import: a definition of the repository, or only the path that a name re-exported here has outside.
@@ -3899,7 +3902,7 @@ impl RustWorkspace {
         std::iter::successors(Some(file), |file| self.files.get(*file)?.parent.as_deref()).any(|file| file == module)
     }
 
-    fn resolve_inner(&self, from: &str, spec: &str, from_uses: &[(String, String, String)], visited: &mut HashSet<u64>) -> Option<(i64, Option<String>)> {
+    fn resolve_inner(&self, from: &str, spec: &str, from_uses: &[(String, String, String)], visited: &mut Steps) -> Option<(i64, Option<String>)> {
         self.resolve_inner_opt(from, spec, from_uses, None, false, 0, visited)
     }
 
@@ -3912,14 +3915,37 @@ impl RustWorkspace {
         origin_override: Option<&str>,
         allow_parent_private: bool,
         depth: usize,
-        visited: &mut HashSet<u64>,
+        visited: &mut Steps,
     ) -> Option<(i64, Option<String>)> {
-        // Star imports lead through thousands of steps in a large crate, so a step is kept as its hash, not as two paths.
+        // Star imports lead through thousands of steps in a large crate, so a step is kept as its hash, not as its paths.
         let mut step = DefaultHasher::new();
-        (from, spec).hash(&mut step);
-        if depth > 12 || !visited.insert(step.finish()) {
+        (from, spec, origin_override, allow_parent_private).hash(&mut step);
+        let step = step.finish();
+        if depth > 12 {
             return None;
         }
+        if let Some(known) = visited.get(&step) {
+            return known.clone();
+        }
+        visited.insert(step, None);
+        let found = self.resolve_step(from, spec, from_uses, origin_override, allow_parent_private, depth, visited);
+        if found.is_some() {
+            visited.insert(step, found.clone());
+        }
+        found
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn resolve_step(
+        &self,
+        from: &str,
+        spec: &str,
+        from_uses: &[(String, String, String)],
+        origin_override: Option<&str>,
+        allow_parent_private: bool,
+        depth: usize,
+        visited: &mut Steps,
+    ) -> Option<(i64, Option<String>)> {
         if let Some(mod_name) = spec.strip_prefix("mod ") {
             let node = self.files.get(from)?;
             let child = node.children.get(mod_name).or_else(|| {
@@ -4139,7 +4165,7 @@ impl RustWorkspace {
                 }
                 // 6. Check if `head` was imported by another `use` in `from` (e.g. `use shape::solid; solid::Cube::new()`).
                 if let Some((u_spec, _, _)) = from_uses.iter().find(|(_, _, local)| local == head) {
-                    if let Some((target_id, target_exp)) = self.resolve_inner_opt(from, u_spec, &[], None, false, 0, &mut HashSet::new()) {
+                    if let Some((target_id, target_exp)) = self.resolve_inner_opt(from, u_spec, &[], None, false, 0, &mut Steps::new()) {
                         if let Some(target_path) = self.id_to_path(target_id) {
                             return Some((target_path.to_string(), 1, target_exp.filter(|e| e != "*")));
                         }
@@ -4167,7 +4193,7 @@ impl RustWorkspace {
             let origin = self.exports.get(from).and_then(|e| e.inline_uses.get(glob)).map(String::as_str);
             let path = format!("{}::{name}", glob.strip_suffix("::*").unwrap_or(glob));
             // Without the `use`s: a star import's own path does not start at a star import.
-            if let Some((id, Some(all))) = self.resolve_inner_opt(from, &path, &[], origin, true, 0, &mut HashSet::new()) {
+            if let Some((id, Some(all))) = self.resolve_inner_opt(from, &path, &[], origin, true, 0, &mut Steps::new()) {
                 found.extend(self.id_to_path(id).filter(|file| all == "*" && !found.contains(file)));
             }
         }
@@ -4192,7 +4218,7 @@ impl RustWorkspace {
         // 1. Module/crate-qualified call (`util.helper` -> `util::helper`, `shape::units.to_cm` -> `shape::units::to_cm`).
         if let Some((prefix, member)) = local.rsplit_once('.') {
             let path = format!("{prefix}::{member}");
-            let mut visited = HashSet::new();
+            let mut visited = Steps::new();
             if let Some((file_id, Some(exp))) = self.resolve_inner(from, &path, from_uses, &mut visited) {
                 if exp != "*" {
                     return Some((file_id, exp));
@@ -4202,7 +4228,7 @@ impl RustWorkspace {
         }
         // 2. Multi-segment type holder (`shape::solid::Cube`), also under the bare name an `impl shape::solid::Cube` gives its members (`name` is the path then).
         if local.contains("::") || name.contains("::") {
-            let mut visited = HashSet::new();
+            let mut visited = Steps::new();
             if let Some((file_id, Some(exp))) = self.resolve_inner(from, if local.contains("::") { local } else { name }, from_uses, &mut visited) {
                 if exp != "*" {
                     return Some((file_id, exp));
@@ -4218,7 +4244,7 @@ impl RustWorkspace {
                 let prefix = g_spec.strip_suffix("::*").unwrap_or(g_spec);
                 let candidate = format!("{prefix}::{name}");
                 let origin = self.exports.get(from).and_then(|e| e.inline_uses.get(g_spec)).map(String::as_str);
-                let mut visited = HashSet::new();
+                let mut visited = Steps::new();
                 if let Some((file_id, Some(exp))) = self.starred(|| self.resolve_inner_opt(from, &candidate, from_uses, origin, true, 0, &mut visited)) {
                     if exp != "*" && !found.contains(&(file_id, exp.clone())) {
                         found.push((file_id, exp));
