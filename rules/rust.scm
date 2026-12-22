@@ -47,6 +47,8 @@
 (static_item name: (identifier) @name value: (closure_expression)) @definition.function
 ((const_item name: (identifier) @name) @definition.variable @_in (#has-parent? @_in "source_file"))
 ((static_item name: (identifier) @name) @definition.variable @_in (#has-parent? @_in "source_file"))
+(mod_item body: (declaration_list (const_item name: (identifier) @name) @definition.variable))
+(mod_item body: (declaration_list (static_item name: (identifier) @name) @definition.variable))
 (let_declaration pattern: [(identifier) @name (mut_pattern (identifier) @name)] value: (closure_expression)) @definition.function
 
 ; Scopes: functions, closures, blocks, control flow, match arms, impls, traits, and inline modules.
@@ -71,6 +73,9 @@
 ((static_item name: (identifier) @local.definition) @_s (#has-parent? @_s "source_file"))
 ((static_item name: (identifier) @local.definition) @_s (#has-parent? @_s "block"))
 (mod_item body: (declaration_list (static_item name: (identifier) @local.definition)))
+; An associated type is reached as Self::T, not as T.
+(declaration_list (associated_type name: (type_identifier) @local.not))
+(impl_item body: (declaration_list (type_item name: (type_identifier) @local.not)))
 
 ; Parameters, closure parameters, let bindings, for loops, if-let / while-let, match arms, and type parameters.
 (parameter pattern: [

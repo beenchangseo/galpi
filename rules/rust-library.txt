@@ -136,6 +136,9 @@ new(T)->Cell<T>
 get take into_inner get_mut()->T
 replace(T)->T
 set(T)->_
+#LocalKey<T>
+with<U>(Fn(T)->U)->U
+try_with<U>(Fn(T)->U)->Result<U,_>
 #RefCell<T>
 new(T)->RefCell<T>
 borrow()->Ref<T>

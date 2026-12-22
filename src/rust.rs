@@ -13,6 +13,7 @@ use crate::{
     extract::{Binding, Call, Export, Facts, Import, Typed},
     lang::{RUST_BUILD, RUST_EXT, RUST_LIB, RUST_MAIN, RUST_MAIN_FILE, RUST_MOD},
     rust_macros::Grown,
+    uses::Kind,
 };
 
 /// Drops a Rust raw identifier prefix (`r#match` -> `match`).
@@ -334,6 +335,12 @@ pub(crate) fn keep_calls(calls: &mut Vec<Call>, called: &mut Vec<usize>, opened:
     }
 }
 
+/// Gives uses the lines they have in the file. Those the rule of a macro writes have none.
+pub(crate) fn keep_uses(uses: &mut Vec<(String, Option<usize>, (usize, usize), Kind)>, opened: &Opened) {
+    let Some(grown) = &opened.grown else { return };
+    uses.retain_mut(|(_, _, (line, at), _)| grown.line(*at).map(|own| *line = own).is_some());
+}
+
 /// Enriches generic tree-sitter `Facts` with Rust-specific AST structure (`use`, `pub use`, `mod`, `#[path]`,
 /// `impl`/`trait`, `Self`, `<T as Tr>::f`, raw identifiers, macro-argument calls, and empty-spec scope rows).
 /// `called` is where the name of each call starts, `named` that of each definition. `source` is the file itself.
@@ -621,6 +628,23 @@ pub(crate) fn enrich(mut facts: Facts, called: Vec<usize>, named: &[usize], open
     for of in wanted.into_iter().filter(|of| !of.starts_with("std::") && !top_types.contains_key(of) && !explicit_locals.contains(of) && (has_glob && !PRELUDE.contains(&of.as_str()) || of.contains("::"))) {
         imports.push(Import { spec: String::new(), name: of.rsplit("::").next().unwrap_or(&of).to_string(), local: of });
     }
+
+    // Uses that are not calls: a name an import names, a path, or with a star import any name this file does not define.
+    facts.uses.retain_mut(|found| {
+        if found.target.is_some() || found.at.iter().all(|&(_, kind)| kind == Kind::Import) {
+            return true;
+        }
+        found.name = strip_raw(&found.name).to_string();
+        let path = found.name.contains("::");
+        if explicit_locals.contains(&found.name) {
+            return true;
+        }
+        if ["std::", "core::", "alloc::", "Self::"].iter().any(|outside| found.name.starts_with(outside)) || !path && (!has_glob || PRELUDE.contains(&found.name.as_str())) {
+            return false;
+        }
+        imports.push(Import { spec: String::new(), name: found.name.rsplit("::").next().unwrap_or(&found.name).to_string(), local: found.name.clone() });
+        true
+    });
 
     // Keep explicit imports before empty-spec scope rows (so `put_imports` sees explicit/glob rows first, matching Go/Java).
     imports.sort_by(|a, b| a.spec.is_empty().cmp(&b.spec.is_empty()).then_with(|| a.cmp(b)));

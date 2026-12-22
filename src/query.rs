@@ -19,7 +19,7 @@ use crate::{
     cycles, diff,
     extract::{EITHER, MADE, NESTED, SUPERCLASS, fits},
     index::{View, fingerprint, view},
-    go_types, java_types, lang, links, overview, python_types, rust_types, several, ts_types, walk, words,
+    go_types, java_types, lang, links, overview, python_types, rust_types, several, ts_types, uses, walk, words,
 };
 
 /// Default number of answer lines given at once.
@@ -29,6 +29,8 @@ const MAX_LIMIT: usize = 1000;
 pub const MIN_REPLY_LINES: usize = 20;
 /// Length of the candidate list attached to an unconfirmed link.
 const CANDIDATES: usize = 10;
+/// Lines of uses that are not calls in an answer that asks for callers.
+const FIRST_USES: usize = 5;
 /// The source of a calling line is cut at this many characters.
 const SNIPPET: usize = 160;
 /// One source line of a definition is cut at this many characters.
@@ -79,6 +81,7 @@ pub(crate) fn through_holder_only() -> String {
 }
 /// Links `new Inner()` written with one name to an imported member type (Java). s is the member type, e the export row of its top-level holder, g that file's package row.
 /// - A single-type import (`import a.b.Outer.Inner`): its row points at the holder's file, and its def is the member type's export row (`Outer.Inner`) when there is one.
+///   A row under another name (`Outer.Inner`) stands for a type written that way in the file and imports nothing.
 /// - A type star (`import a.b.Outer.*`, or static, which imports static member types only). A star-imported name is shadowed by the same package and by single-type imports,
 ///   so only calls whose name has no single-type import and no same-package or package-star hit link (`java_scope` in index.rs).
 ///   Two stars giving the same name is code javac rejects.
@@ -86,7 +89,7 @@ pub(crate) fn through_holder_only() -> String {
 pub(crate) const MEMBER_TYPE: &str = "symbol s
     CROSS JOIN export e ON e.file = s.file AND e.local = s.container AND e.from_name IS NULL AND instr(e.name, '.') = 0
     CROSS JOIN export g ON g.file = s.file AND g.name = ''
-    CROSS JOIN import i ON i.target = s.file AND (i.name = s.name AND i.spec = g.local || '.' || e.name || '.' || s.name
+    CROSS JOIN import i ON i.target = s.file AND (i.name = s.name AND i.local = i.name AND i.spec = g.local || '.' || e.name || '.' || s.name
         OR i.name = '*' AND (i.spec = g.local || '.' || e.name || '.*' OR i.spec = 'static ' || g.local || '.' || e.name || '.*' AND s.binding = 'static'))
     CROSS JOIN call c ON c.file = i.file AND c.name = s.name";
 pub(crate) const MEMBER_TYPE_ONLY: &str = "s.kind NOT IN ('method', 'constructor') AND s.binding IS NOT NULL AND c.lexical = 1 AND c.target IS NULL AND c.receiver IS NULL AND c.via IS NULL AND c.value IS NULL
@@ -1598,11 +1601,13 @@ pub enum Show {
     Tests,
     /// Files that import each other.
     Cycles,
+    /// Where it is used without a call.
+    Uses,
 }
 
 impl Show {
     /// The values the tool takes, in the order it lists them.
-    pub const ALL: [(&'static str, Show); 5] = [("callers", Show::Callers), ("calls", Show::Calls), ("impact", Show::Impact), ("tests", Show::Tests), ("cycles", Show::Cycles)];
+    pub const ALL: [(&'static str, Show); 6] = [("callers", Show::Callers), ("calls", Show::Calls), ("impact", Show::Impact), ("tests", Show::Tests), ("uses", Show::Uses), ("cycles", Show::Cycles)];
 }
 
 #[derive(Default)]
@@ -1981,6 +1986,14 @@ fn describe((_, _, path, kind, container, _, line, end_line, _): &Found) -> Valu
     json!({ "file": path, "line": line, "end_line": end_line, "kind": kind, "in": container })
 }
 
+/// The names the export rows of their file give the definitions `found`, all named `name`.
+/// Rust enum variants (`Kind::Round`) and inline-mod items (`inner::foo`) are exported under `Container::name` with static binding.
+pub(crate) fn exported_as(name: &str, found: &[&Found]) -> BTreeSet<String> {
+    let rust = lang::of(&found[0].2).is_some_and(|lang| lang.resolver == lang::Resolver::Rust);
+    let held = found.iter().filter(|row| rust && row.5.as_deref() == Some("static")).filter_map(|row| Some(format!("{}::{name}", row.4.as_ref()?)));
+    found.iter().filter(|row| row.5.as_deref() == Some("module")).map(|_| name.to_string()).chain(held).collect()
+}
+
 /// Answers what is asked about the definitions of one file (`found`). `named` is every definition of that name.
 fn section(tx: &Connection, root: &Path, show: Show, name: &str, named: &[Found], found: &[&Found], mut window: Window, answer: &mut Value) -> rusqlite::Result<PageEnd> {
     let list = match show {
@@ -1989,6 +2002,7 @@ fn section(tx: &Connection, root: &Path, show: Show, name: &str, named: &[Found]
         Show::Calls => links::listing(tx, found)?,
         Show::Impact => walk::callers(tx, found, &HashSet::new())?.impact(walk::importing(tx, found, name)?),
         Show::Tests => walk::callers(tx, found, &HashSet::new())?.tests(walk::importing(tx, found, name)?, &BTreeSet::new()),
+        Show::Uses => uses::listing(tx, name, found, &window)?,
     };
     // The definitions head the list: each, or how many when they would crowd it out.
     let heads = if found.len() <= SEVERAL { found } else { &[] };
@@ -2060,7 +2074,6 @@ fn one_file(tx: &Connection, root: &Path, name: &str, named: &[Found], found: &[
     let Window { source, snippets, offset, limit, lines: line_limit, skip_unconfirmed } = window;
     let (file_id, path, hash) = (found[0].1, found[0].2.clone(), found[0].8);
     let ids: Vec<i64> = found.iter().map(|row| row.0).collect();
-    let exported = found.iter().any(|row| row.5.as_deref() == Some("module"));
 
     // Call sites. Confirmed first, then unconfirmed. Each in path and line order.
     let (mut confirmed, mut unconfirmed) = (Listing::default(), Listing::default());
@@ -2087,21 +2100,7 @@ fn one_file(tx: &Connection, root: &Path, name: &str, named: &[Found], found: &[
         confirmed.add(caller(row)?);
     }
     // Bare calls of this name imported by another file, and calls through this file imported as a whole module (`ns.name()`).
-    // Rust enum variants (`Kind::Round`) and inline-mod items (`inner::foo`) are exported under `Container::name` with static binding.
-    let mut export_locals: BTreeSet<String> = BTreeSet::new();
-    if exported {
-        export_locals.insert(name.to_string());
-    }
-    if lang::of(&path).is_some_and(|l| matches!(l.resolver, lang::Resolver::Rust)) {
-        for row in found {
-            if row.5.as_deref() == Some("static") {
-                if let Some(container) = &row.4 {
-                    export_locals.insert(format!("{container}::{name}"));
-                }
-            }
-        }
-    }
-    for local in &export_locals {
+    for local in &exported_as(name, found) {
         for (joined, only) in [(IMPORTED, IMPORTED_ONLY), (THROUGH_MODULE, THROUGH_MODULE_ONLY)] {
             let mut imported = tx.prepare_cached(&format!("{SHOWN} FROM {joined} {PLACE} WHERE e.file = ?1 AND e.local = ?2 AND {only}"))?;
             let mut rows = imported.query(params![file_id, local])?;
@@ -2209,13 +2208,27 @@ fn one_file(tx: &Connection, root: &Path, name: &str, named: &[Found], found: &[
             first_rem..end
         }
     };
+    // On the page the confirmed calls end on, the first uses that are not calls. They are no part of the paged list,
+    // so they leave room for an unconfirmed call (`unknown_page` below): a page without anything of the list would end in the cursor it began with.
+    let uses = uses::of(tx, name, found)?;
+    let remaining_unconfirmed = if skip_unconfirmed { 0 } else { callers_unconfirmed };
+    if let Some(uses) = uses.as_ref().filter(|_| !pagination.full && start <= definitions + lead + callers_confirmed) {
+        let next = usize::from(remaining_unconfirmed > 0);
+        // One line more than there is: this list needs none for a cursor.
+        let few = Window { source, snippets, offset: 0, limit: pagination.limit.saturating_sub(next).min(FIRST_USES), lines: (pagination.lines + 1).saturating_sub(4 * next), skip_unconfirmed };
+        let (lines, shown) = uses.first(tx, root, &few)?;
+        pagination.limit -= shown;
+        pagination.lines -= lines.len();
+        answer["uses"] = json!({ "counts": uses.counted(), "lines": lines });
+    } else if let Some(uses) = &uses {
+        answer["uses"] = json!({ "counts": uses.counted() });
+    }
     let first = if priority_page.is_empty() { priority + confirmed_page.start } else { priority_page.start };
     let past = first + priority_page.len() + confirmed_page.len();
 
     let (candidate_count, mut listed) = if callers_unconfirmed > 0 { candidates(tx, name, &same_f)? } else { (0, Vec::new()) };
     // One unconfirmed site needs at least four lines: description, candidates, file path, call. If the candidates do not fit, use a cursor.
     let shown_candidates = listed.len().min(pagination.lines.saturating_sub(3)).max(usize::from(!listed.is_empty()));
-    let remaining_unconfirmed = if skip_unconfirmed { 0 } else { callers_unconfirmed };
     let unknown_page = pagination.take(remaining_unconfirmed, 2, 1 + shown_candidates);
     if !unknown_page.is_empty() {
         listed.truncate(shown_candidates);
@@ -2456,13 +2469,21 @@ pub fn render(answer: &Value) -> String {
             for text in list(&answer["lines"]).iter().map(text) {
                 line!("{text}");
             }
+            let uses = &answer["uses"];
             if answer["callers"].is_array() {
-                line!("callers: {} confirmed, {} unconfirmed", answer["total"]["confirmed_callers"], answer["total"]["unconfirmed_callers"]);
+                let others = uses["counts"].as_str().map(|counts| format!("; other uses: {counts}")).unwrap_or_default();
+                line!("callers: {} confirmed, {} unconfirmed{others}", answer["total"]["confirmed_callers"], answer["total"]["unconfirmed_callers"]);
             }
             let changed = list(&answer["changed"]);
             // The calling file's name is written once while that file's call sites continue. Unconfirmed sites are grouped apart from confirmed ones.
             let mut run: Option<(&str, &str)> = None;
-            for site in list(&answer["callers"]) {
+            let callers = list(&answer["callers"]);
+            let (confirmed, unconfirmed) = callers.split_at(callers.iter().position(|site| site["certainty"] == "unconfirmed").unwrap_or(callers.len()));
+            for site in confirmed.iter().map(Some).chain([None]).chain(unconfirmed.iter().map(Some)) {
+                let Some(site) = site else {
+                    list(&uses["lines"]).iter().for_each(|text_line| line!("{}", text(text_line)));
+                    continue;
+                };
                 let (file, certainty) = (text(&site["file"]), text(&site["certainty"]));
                 if certainty == "unconfirmed" && run.is_none_or(|(_, certainty)| certainty != "unconfirmed") {
                     let candidates = &answer["unconfirmed_candidates"];

@@ -124,7 +124,6 @@ enum Target {
     Function(i64, Rc<str>),
     /// File, symbol and what it writes.
     Variable(i64, i64, Rc<str>),
-    Constant(i64, Rc<str>),
     None,
 }
 
@@ -397,8 +396,7 @@ impl<'a> Rules<'a> {
                 None => Target::None,
             });
         }
-        let constant: Option<String> = self.db.prepare_cached("SELECT type FROM typed WHERE file = ?1 AND holder = '' AND name = ?2")?.query_row(params![file, name], |row| row.get(0)).optional()?;
-        Ok(constant.map_or(Target::None, |of| Target::Constant(file, of.into())))
+        Ok(Target::None)
     }
 
     /// What `T`, `x` or `p.T` stands for in a file.
@@ -965,7 +963,6 @@ impl<'a> Rules<'a> {
                 }
                 (found, false)
             }
-            Target::Constant(file, text) => (self.parse(&Scope { file, class: none(), own: none() }, &text)?, false),
             Target::None => (Ty::Unknown, false),
         })
     }

@@ -89,8 +89,6 @@ pub(crate) struct Found {
     exprs: Vec<(usize, String)>,
     /// Names whose definition other files may have: `T`, `p.T`.
     pub wanted: BTreeSet<String>,
-    /// Package-level constants of a named type, and that type.
-    pub constants: Vec<(String, String)>,
 }
 
 /// The named parts without comments. An error counts as one, so that what stands around it is not taken for the whole.
@@ -869,9 +867,8 @@ impl<'t> Reader<'_, 't> {
                     _ => {}
                 }
                 let plain = |of: &str| of.chars().all(|c| c.is_alphanumeric() || c == '_' || c == '.') && !PREDECLARED.contains(&of);
-                let name = self.text(name);
-                if !of.is_empty() && plain(&of) && name != "_" && !matches!(of.as_str(), "len" | "cap" | "min" | "max" | "real" | "imag" | "complex") {
-                    self.found.constants.push((name.to_string(), of));
+                if plain(&of) && !matches!(of.as_str(), "len" | "cap" | "min" | "max" | "real" | "imag" | "complex") {
+                    self.note(name, of);
                 }
             }
         }

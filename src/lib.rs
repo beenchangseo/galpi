@@ -26,5 +26,6 @@ mod several;
 mod ts_read;
 mod ts_types;
 mod typescript;
+pub mod uses;
 mod walk;
 mod words;

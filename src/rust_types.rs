@@ -561,7 +561,11 @@ impl<'a> Rules<'a> {
         }
         let rows: Vec<(Option<i64>, Option<String>, String, String)> = self
             .db
-            .prepare_cached("SELECT def_file, def_name, spec, name FROM import WHERE file = ?1 AND local = ?2")?
+            // A path to an enum's variant (`Shape::Round`) names no type, also when the file has a type called as the variant.
+            .prepare_cached(
+                "SELECT def_file, def_name, spec, name FROM import i WHERE file = ?1 AND local = ?2
+                    AND NOT EXISTS (SELECT 1 FROM symbol v WHERE v.file = i.def_file AND v.name = i.name AND v.kind = 'variable' AND i.def_name = v.container || '::' || v.name)",
+            )?
             .query_map(params![file, path], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)))?
             .collect::<Result<_, _>>()?;
         let mut defined: Vec<(i64, &str)> = rows.iter().filter_map(|(file, name, ..)| Some(((*file)?, last(name.as_deref()?)))).collect();

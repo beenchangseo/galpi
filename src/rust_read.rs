@@ -353,6 +353,18 @@ impl<'t> Reader<'_, 't> {
         (self.header, self.locals, self.borrowed, self.this) = (around, locals, borrowed, this);
     }
 
+    /// Whether an item stands in `thread_local! { .. }`, whose statics are `LocalKey<T>`. The macro is opened, so only the source before that shows it.
+    fn thread_local(&self, node: Node) -> bool {
+        let before = &self.original[..node.start_byte()];
+        before.rfind("thread_local!").is_some_and(|at| {
+            let mut open = 0;
+            before[at..].bytes().all(|byte| {
+                open += i32::from(byte == b'{') - i32::from(byte == b'}');
+                byte != b'}' || open > 0
+            }) && open > 0
+        })
+    }
+
     fn item(&mut self, node: Node<'t>, kind: &str) -> bool {
         let generics = |reader: &mut Self| reader.part(node.child_by_field_id(FIELDS.type_parameters));
         match kind {
@@ -379,7 +391,7 @@ impl<'t> Reader<'_, 't> {
             }
             "const_item" | "static_item" => {
                 let of = self.part(node.child_by_field_id(FIELDS.of_type));
-                self.note(node, format!("C|{of}"));
+                self.note(node, if self.thread_local(node) { format!("C|LocalKey<{of}>") } else { format!("C|{of}") });
                 if let Some(value) = node.child_by_field_id(FIELDS.value) {
                     self.value(value);
                 }

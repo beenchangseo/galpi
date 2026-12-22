@@ -32,9 +32,10 @@
 ((type_declaration "(" (type_spec name: (type_identifier) @name type: (_) @_of) @definition.type) (#not-match? @_of "^interface\\b") (#not-eq? @name "_"))
 ((type_declaration "(" (type_alias name: (type_identifier) @name) @definition.type) (#not-eq? @name "_"))
 
-; Package-level variables. Several names on one line give one definition per name. Constants cannot be called, so they are not recorded.
+; Package-level variables and constants. Several names on one line give one definition per name.
 ((var_declaration (var_spec name: (identifier) @name)) @definition.variable @_in (#not-eq? @name "_") (#has-parent? @_in "source_file"))
 ((var_declaration (var_spec_list (var_spec name: (identifier) @name) @definition.variable)) @_in (#not-eq? @name "_") (#has-parent? @_in "source_file"))
+((const_declaration (const_spec name: (identifier) @name) @definition.variable) @_in (#not-eq? @name "_") (#has-parent? @_in "source_file"))
 ; A variable holding a function literal directly is a function. Inside functions, only these variables are definitions.
 ((var_declaration (var_spec name: (identifier) @name value: (expression_list . (func_literal) .))) @definition.function (#not-eq? @name "_"))
 ((var_spec_list (var_spec name: (identifier) @name value: (expression_list . (func_literal) .)) @definition.function) (#not-eq? @name "_"))
