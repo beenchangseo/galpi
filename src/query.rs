@@ -1527,6 +1527,11 @@ pub(crate) fn inherited(
         .map(|&(_, _, arity)| match (member, arity) {
             (_, 0) => Some(""),
             ("equals", 1) => Some("Object"),
+            ("wait", 1) => Some("long"),
+            ("wait", 2) => Some("long;int"),
+            // An enum's compiler-made valueOf(String), and Enum's static valueOf(Class, String).
+            ("valueOf", 1) => Some("String"),
+            ("valueOf", 2) => Some("Class;String"),
             _ => None,
         })
         .collect();

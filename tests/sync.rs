@@ -1447,6 +1447,27 @@ fn java_a_field_read_on_a_method_value_is_followed_after_the_method_is_chosen() 
     assert_eq!(confirmed_edges(&index), linked);
 }
 
+/// An enum has a compiler-made valueOf(String) besides a valueOf it declares. The argument types choose between them:
+/// `Style.valueOf(r)` with a Result links to the declared one, `Style.valueOf("A")` is the compiler-made one and links to nothing.
+/// Editing Style.java so the declared one takes a CharSequence, which a Result is not, drops the link from the untouched Use.java.
+#[test]
+fn java_an_enum_valueof_overload_is_chosen_against_the_compiler_made_one_by_argument_type() {
+    const STYLE: &str = "package p;\n\npublic enum Style {\n    A;\n    public static Style valueOf(Result r) { return A; }\n}\n";
+    let mut bench = Bench::new("java-enum-valueof");
+    let style = bench.write("lib/src/p/Style.java", STYLE);
+    bench.write("lib/src/p/Result.java", "package p;\n\npublic class Result {\n}\n");
+    bench.write("app/src/q/Use.java", "package q;\n\nimport p.*;\n\nclass Use {\n    void go(Result r) {\n        Style.valueOf(r);\n        Style.valueOf(\"A\");\n    }\n}\n");
+    let mut index = bench.open();
+    let linked = vec![edge("app/src/q/Use.java", 7, "lib/src/p/Style.java", "valueOf")];
+    assert_eq!(confirmed_edges(&index), linked);
+    fs::write(&style, STYLE.replace("valueOf(Result r)", "valueOf(CharSequence r)")).unwrap();
+    bench.check(&mut index, &[style.clone()], "valueOf takes a CharSequence");
+    assert_eq!(confirmed_edges(&index), Vec::<Edge>::new());
+    fs::write(&style, STYLE).unwrap();
+    bench.check(&mut index, &[style], "restore it");
+    assert_eq!(confirmed_edges(&index), linked);
+}
+
 #[test]
 fn java_an_overload_chosen_by_argument_types_is_chosen_again_when_an_import_resolving_an_argument_ancestor_or_parameter_type_changes() {
     const D: &str = "package p;\n\nimport a.Foo;\n\npublic class D {\n    public static void f(Foo x) {}\n    public static void f(Object o) {}\n    public static void f(String s) {}\n}\n";

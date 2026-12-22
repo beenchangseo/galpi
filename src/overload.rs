@@ -837,12 +837,18 @@ fn choose_in(types: &mut Types, call: &Args, ids: &[i64], made: &[Option<&str>])
         let types = types.into_iter().map(|one| one.trim_end_matches("...").to_string()).collect();
         candidates.push(Candidate { params, types, file: Some(file), rest });
     }
-    // Object's equals(Object) and the parameterless methods every type has.
+    // Object's equals(Object), wait(long) and the parameterless methods every type has, and an enum's valueOf.
     for &made in made {
         match made {
             Some("") => candidates.push(Candidate { params: Some(String::new()), types: Vec::new(), file: None, rest: false }),
-            Some("Object") => candidates.push(Candidate { params: Some("Object".to_string()), types: vec!["java.lang.Object".to_string()], file: None, rest: false }),
-            _ => return Ok(None),
+            // Parameter types are primitives or java.lang classes, written by simple name (`inherited` in query.rs).
+            Some(list) => candidates.push(Candidate {
+                params: Some(list.to_string()),
+                types: list.split(';').map(|one| if PRIMITIVES.contains(&one) { one.to_string() } else { format!("java.lang.{one}") }).collect(),
+                file: None,
+                rest: false,
+            }),
+            None => return Ok(None),
         }
     }
     // Overrides (equal params) are one signature; they must compare alike.
@@ -864,8 +870,12 @@ fn choose_in(types: &mut Types, call: &Args, ids: &[i64], made: &[Option<&str>])
         let mut read: Vec<Option<Type>> = Vec::new();
         for one in &signature.types {
             let of = if one.starts_with('?') { None } else { types.read(signature.file.unwrap_or(call.file), one)? };
-            // A parameter of the methods every type has is java.lang's whatever the calling file names Object.
-            read.push(if signature.file.is_none() { Some(Type { base: Base::Outside(one.clone()), dims: 0, args: String::new(), open: false }) } else { of });
+            // A parameter of the methods every type has is a primitive or java.lang's, whatever the calling file names Object.
+            let made = |one: &String| match PRIMITIVES.iter().find(|primitive| *primitive == one) {
+                Some(primitive) => Base::Primitive(primitive),
+                None => Base::Outside(one.clone()),
+            };
+            read.push(if signature.file.is_none() { Some(Type { base: made(one), dims: 0, args: String::new(), open: false }) } else { of });
         }
         let mut phases: [(Option<bool>, Vec<Option<Type>>); 3] = Default::default();
         for (phase, slot) in phases.iter_mut().enumerate() {
