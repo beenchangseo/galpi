@@ -2815,10 +2815,9 @@ fn content(dice: &mut Dice) -> String {
     let mut lines = Vec::new();
     let mut callable = Vec::new();
     let mut spaces = vec!["obj".to_string()];
-    let module = |dice: &mut Dice| match dice.roll(4) {
+    let module = |dice: &mut Dice| match dice.roll(3) {
         0 => format!("./m{}", dice.roll(6)),
         1 => format!("../{}/m{}", dice.pick(&FOLDERS), dice.roll(6)),
-        2 => format!("@x/a/m{}", dice.roll(6)),
         _ => format!("@lib/m{}", dice.roll(6)),
     };
     for n in 0..dice.roll(4) {
@@ -2899,6 +2898,10 @@ fn content(dice: &mut Dice) -> String {
         "export async function chain() {{ k9.{}(); mk9().{}(); const v = mk9(); v.{}(); same9(new C9()).{}(); (await mk9()).{}().{}(); maker().{}(); }}",
         name(dice), name(dice), name(dice), name(dice), name(dice), name(dice), name(dice)
     ));
+    // Imports by a package name. Rolled with a copy of the dice, so the seeds keep the files they had.
+    let mut aside = Dice(dice.0);
+    lines.push(format!("import {{ C as P9, {} as pk9 }} from '@x/a/m{}';", name(&mut aside), aside.roll(6)));
+    lines.push(format!("export function packaged(p: P9) {{ pk9(); p.{}(); }}", name(&mut aside)));
     lines.join("\n") + "\n"
 }
 
@@ -3039,29 +3042,35 @@ fn tinker_py(dice: &mut Dice, text: &str) -> String {
 
 /// Changes a path alias, the workspace settings, or the name and entries of the package in a folder.
 fn config_ts(dice: &mut Dice, repo: &Path) -> PathBuf {
-    let config = repo.join("tsconfig.json");
-    match dice.roll(6) {
-        0 => drop(fs::remove_file(&config)),
-        3 => {
-            let (name, text) = [("package.json", r#"{ "workspaces": ["*"] }"#), ("pnpm-workspace.yaml", "packages:\n  - a\n  - b\n")][dice.roll(2)];
+    // The seeds keep the path aliases they had: which of the three changes is rolled with a copy of the dice.
+    let (mut aside, alias) = (Dice(dice.0), dice.roll(3));
+    match aside.roll(6) {
+        0 => {
+            let (name, text) = [("package.json", r#"{ "workspaces": ["*"] }"#), ("pnpm-workspace.yaml", "packages:\n  - a\n  - b\n")][aside.roll(2)];
             let config = repo.join(name);
             if fs::remove_file(&config).is_err() {
                 fs::write(&config, text).unwrap();
             }
-            return config;
+            config
         }
-        4 | 5 => {
-            let (folder, name) = (dice.pick(&FOLDERS), ["@x/a", "@x/a", "@x/b"][dice.roll(3)]);
-            let entries = [r#""main": "m0.js""#, r#""exports": { "./*": "./dist/*.js" }"#, r#""exports": { "./*": { "source": "./*.ts", "default": "./dist/no/*.js" } }"#][dice.roll(3)];
+        1 | 2 => {
+            let (folder, name) = (aside.pick(&FOLDERS), ["@x/a", "@x/a", "@x/b"][aside.roll(3)]);
+            let entries = [r#""main": "m0.js""#, r#""exports": { "./*": "./dist/*.js" }"#, r#""exports": { "./*": { "source": "./*.ts", "default": "./dist/no/*.js" } }"#][aside.roll(3)];
             let config = repo.join(folder).join("package.json");
             if repo.join(folder).is_dir() {
                 fs::write(&config, format!(r#"{{ "name": "{name}", {entries} }}"#)).unwrap();
             }
-            return config;
+            config
         }
-        n => fs::write(&config, format!(r#"{{ "compilerOptions": {{ "paths": {{ "@lib/*": ["./{}/*"] }} }} }}"#, FOLDERS[n])).unwrap(),
+        _ => {
+            let config = repo.join("tsconfig.json");
+            match alias {
+                0 => drop(fs::remove_file(&config)),
+                n => fs::write(&config, format!(r#"{{ "compilerOptions": {{ "paths": {{ "@lib/*": ["./{}/*"] }} }} }}"#, FOLDERS[n])).unwrap(),
+            }
+            config
+        }
     }
-    config
 }
 
 /// Adds and removes package markers (__init__.py) and project markers (pyproject.toml). Whether a folder is a package and where the root is change.
