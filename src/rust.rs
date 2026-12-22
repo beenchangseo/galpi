@@ -155,7 +155,9 @@ fn item_macros(tree: &Tree, source: &str) -> Vec<((usize, usize), [(usize, usize
     let mut down = true;
     loop {
         let node = cursor.node();
-        if down && matches!(node.kind(), "source_file" | "declaration_list") {
+        // Asked once and only on the way down: the kind is read as text each time.
+        let kind = if down { node.kind() } else { "" };
+        if matches!(kind, "source_file" | "declaration_list") {
             for call in node.named_children(&mut node.walk()).filter(|child| child.kind() == "macro_invocation") {
                 let path = call.child_by_field_name("macro");
                 let name = path.and_then(|path| if path.kind() == "scoped_identifier" { path.child_by_field_name("name") } else { Some(path) });
@@ -171,7 +173,7 @@ fn item_macros(tree: &Tree, source: &str) -> Vec<((usize, usize), [(usize, usize
             }
         }
         // Token trees hold no item nodes; macros inside an opened body are found in the next round.
-        if down && node.kind() != "token_tree" && node.kind() != "macro_invocation" && cursor.goto_first_child() {
+        if down && kind != "token_tree" && kind != "macro_invocation" && cursor.goto_first_child() {
             continue;
         }
         if cursor.goto_next_sibling() {
@@ -209,7 +211,8 @@ fn macros_to_open(tree: &Tree, source: &str) -> Vec<Opened> {
     let mut down = true;
     loop {
         let node = cursor.node();
-        if down && node.kind() == "macro_invocation" && !matches!(above.last(), Some(&("source_file" | "declaration_list"))) {
+        let kind = if down { node.kind() } else { "" };
+        if kind == "macro_invocation" && !matches!(above.last(), Some(&("source_file" | "declaration_list"))) {
             let path = node.child_by_field_name("macro");
             let name = path.and_then(|path| if path.kind() == "scoped_identifier" { path.child_by_field_name("name") } else { Some(path) });
             let args = node.named_children(&mut node.walk()).find(|child| child.kind() == "token_tree");
@@ -220,8 +223,8 @@ fn macros_to_open(tree: &Tree, source: &str) -> Vec<Opened> {
             }
         }
         // Token trees hold no macro nodes: `nested_macros` reads the ones that open.
-        if down && node.kind() != "token_tree" && cursor.goto_first_child() {
-            above.push(node.kind());
+        if down && kind != "token_tree" && cursor.goto_first_child() {
+            above.push(kind);
             continue;
         }
         if cursor.goto_next_sibling() {
@@ -442,7 +445,7 @@ pub(crate) fn enrich(mut facts: Facts, called: &[usize], tree: &Tree, source: &s
         built_globs: HashSet::new(),
     };
     ctx.record_generic_fields(root);
-    ctx.walk(root);
+    ctx.walk(root, root.kind());
     ctx.record_left_out_uses();
     let (closure_results, closures) = (std::mem::take(&mut ctx.closure_results), std::mem::take(&mut ctx.closures));
     let has_glob = ctx.has_glob;
@@ -1040,8 +1043,7 @@ impl<'a> WalkCtx<'a> {
         }
     }
 
-    fn walk(&mut self, node: Node) {
-        let kind = node.kind();
+    fn walk(&mut self, node: Node, kind: &str) {
         // Record zero-arg `macro_rules! name { () => { ... }; }` definitions for item-level re-exports (e.g. serde's `crate_root!()`),
         // without scanning macro bodies as calls (contract 4).
         if kind == "macro_definition" {
@@ -1063,7 +1065,7 @@ impl<'a> WalkCtx<'a> {
         // `let x = x.part()` and `for x in x.parts()` still mean the outer `x` in the value.
         let late = if matches!(kind, "let_declaration" | "let_condition" | "for_expression") { node.child_by_field_name("value") } else { None };
         if late.is_none() {
-            self.bind_given(node);
+            self.bind_given(node, kind);
         }
 
         match kind {
@@ -1190,17 +1192,21 @@ impl<'a> WalkCtx<'a> {
     /// Walks an item's children in order, noting the attributes written above each.
     // Asking a node for its previous sibling makes tree-sitter read its parent's children again, which grows with the square of the file.
     fn walk_children(&mut self, node: Node, late: Option<Node>) {
+        // A cursor is an allocation, and most nodes are leaves.
+        if node.named_child_count() == 0 {
+            return;
+        }
         let mut above = Vec::new();
         let mut w = node.walk();
         for child in node.named_children(&mut w) {
             match child.kind() {
                 "attribute_item" => above.push(self.text(child)),
                 "line_comment" | "block_comment" => {}
-                _ => {
+                kind => {
                     self.above = std::mem::take(&mut above);
-                    self.walk(child);
+                    self.walk(child, kind);
                     if late == Some(child) {
-                        self.bind_given(node);
+                        self.bind_given(node, node.kind());
                     }
                 }
             }
@@ -2486,8 +2492,8 @@ impl<'a> WalkCtx<'a> {
     }
 
     /// Records what the names a node binds hold, in the innermost scope.
-    fn bind_given(&mut self, node: Node) {
-        match node.kind() {
+    fn bind_given(&mut self, node: Node, kind: &str) {
+        match kind {
             "closure_expression" => {
                 let mut held = self.closure_params.remove(&node.id()).unwrap_or_default();
                 if let Some(params) = node.child_by_field_name("parameters") {
