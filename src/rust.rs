@@ -1,8 +1,10 @@
 //! Rust language support: AST enrichment (nested `use`/`pub use`, `mod`/`#[path]`, raw `r#` identifiers,
 //! macro-argument call sites, `impl`/`trait`/`Self`/UFCS wiring) and `Cargo.toml` workspace/module-tree resolution.
 use std::{
+    cell::RefCell,
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     fs,
+    hash::{DefaultHasher, Hash, Hasher},
     path::Path,
 };
 
@@ -2587,6 +2589,11 @@ pub(crate) struct RustWorkspace {
     crate_macros: HashMap<String, HashMap<String, String>>,
     /// All known crate lib roots by normalized package name.
     lib_by_name: HashMap<String, String>,
+    /// SQLite file id -> file path.
+    id_to_path: HashMap<i64, String>,
+    /// Names already looked up from a crate root (`resolve_scope`), by crate root and name. Most names no `use` brings in repeat across the files of a crate.
+    /// The workspace does not change once built, so an answer stays right.
+    from_root: RefCell<HashMap<String, HashMap<String, Option<(i64, Option<String>)>>>>,
 }
 
 impl RustWorkspace {
@@ -2598,7 +2605,7 @@ impl RustWorkspace {
         rs_files: &HashMap<String, i64>,
         raw_exports: &HashMap<String, Vec<(String, Option<String>, Option<String>, Option<String>)>>,
     ) -> RustWorkspace {
-        let mut ws = RustWorkspace { path_to_id: rs_files.clone(), ..Default::default() };
+        let mut ws = RustWorkspace { path_to_id: rs_files.clone(), id_to_path: rs_files.iter().map(|(path, id)| (*id, path.clone())).collect(), ..Default::default() };
 
         // 1. Parse every Cargo.toml in the repository.
         let mut manifests: BTreeMap<String, DocumentMut> = BTreeMap::new();
@@ -3021,7 +3028,7 @@ impl RustWorkspace {
         self.resolve_inner_opt(from, spec, &[], None, false, 0, &mut visited)
     }
 
-    fn resolve_inner(&self, from: &str, spec: &str, from_uses: &[(String, String, String)], visited: &mut HashSet<(String, String)>) -> Option<(i64, Option<String>)> {
+    fn resolve_inner(&self, from: &str, spec: &str, from_uses: &[(String, String, String)], visited: &mut HashSet<u64>) -> Option<(i64, Option<String>)> {
         self.resolve_inner_opt(from, spec, from_uses, None, false, 0, visited)
     }
 
@@ -3034,9 +3041,12 @@ impl RustWorkspace {
         origin_override: Option<&str>,
         allow_parent_private: bool,
         depth: usize,
-        visited: &mut HashSet<(String, String)>,
+        visited: &mut HashSet<u64>,
     ) -> Option<(i64, Option<String>)> {
-        if depth > 12 || !visited.insert((from.to_string(), spec.to_string())) {
+        // Star imports lead through thousands of steps in a large crate, so a step is kept as its hash, not as two paths.
+        let mut step = DefaultHasher::new();
+        (from, spec).hash(&mut step);
+        if depth > 12 || !visited.insert(step.finish()) {
             return None;
         }
         if let Some(mod_name) = spec.strip_prefix("mod ") {
@@ -3064,6 +3074,7 @@ impl RustWorkspace {
         while idx < segs.len() {
             let seg = segs[idx];
             let is_last = idx + 1 == segs.len();
+            let exports = self.exports.get(&cur_file);
             let mod_key = match &inline_prefix {
                 Some(p) => format!("{p}::{seg}"),
                 None => seg.to_string(),
@@ -3084,7 +3095,7 @@ impl RustWorkspace {
             // 2. If `is_last && !is_glob` and `cur_file` directly defines a public item with this name (e.g. a proc-macro `fn extension`
             //    shadowing a private `mod extension;`), prefer the direct item over a private child module.
             if is_last && !is_glob {
-                if let Some(exps) = self.exports.get(&cur_file) {
+                if let Some(exps) = exports {
                     if exps.direct.contains_key(&mod_key) && !exps.reexports.contains_key(&mod_key) {
                         let id = *self.path_to_id.get(&cur_file)?;
                         return Some((id, Some(mod_key)));
@@ -3093,7 +3104,7 @@ impl RustWorkspace {
             }
             // 3. Check direct child file module `mod seg;`. As the last segment, an item re-exported under the same name comes first
             //    (`mod canonicalize; pub use self::canonicalize::canonicalize;` makes `fs::canonicalize` the function).
-            let reexported = is_last && !is_glob && self.exports.get(&cur_file).is_some_and(|e| e.reexports.contains_key(&mod_key));
+            let reexported = is_last && !is_glob && exports.is_some_and(|e| e.reexports.contains_key(&mod_key));
             if let Some(child) = self.files.get(&cur_file).and_then(|n| n.children.get(&mod_key)).filter(|_| !reexported) {
                 cur_file = child.clone();
                 inline_prefix = None;
@@ -3103,7 +3114,7 @@ impl RustWorkspace {
             // 4. Check `pub use` / `pub mod` / `pub extern crate` re-exports in `cur_file`,
             //    plus private `use` bindings when resolving in `from` or in `from`'s parent module (child modules see parent private `use`s).
             let can_see_private = cur_file == from || from_parent == Some(cur_file.as_str()) || allow_parent_private;
-            let re_spec = self.exports.get(&cur_file).and_then(|e| {
+            let re_spec = exports.and_then(|e| {
                 e.reexports
                     .get(&mod_key)
                     .map(|(s, _)| s.clone())
@@ -3122,7 +3133,7 @@ impl RustWorkspace {
                 }
             }
             // 5. Check direct items (functions, structs, enums, traits, inline mods, enum variants, macro-generated types) in `cur_file`.
-            if let Some(exps) = self.exports.get(&cur_file) {
+            if let Some(exps) = exports {
                 if exps.direct.contains_key(&mod_key) || exps.impl_types.contains(&mod_key) {
                     if is_last {
                         let id = *self.path_to_id.get(&cur_file)?;
@@ -3134,9 +3145,9 @@ impl RustWorkspace {
                 }
                 // 6. Check glob re-exports (`pub use sub::*;`) and (when visible) private globs (`use sub::*;`) in `cur_file`.
                 let gkey = inline_prefix.as_deref().unwrap_or("");
-                if let Some(globs) = exps.globs.get(gkey).cloned() {
+                if let Some(globs) = exps.globs.get(gkey) {
                     for g_spec in globs {
-                        let g_prefix = g_spec.strip_suffix("::*").unwrap_or(&g_spec);
+                        let g_prefix = g_spec.strip_suffix("::*").unwrap_or(g_spec);
                         let rest = segs[idx..].join("::");
                         let candidate = if is_glob { format!("{g_prefix}::{rest}::*") } else { format!("{g_prefix}::{rest}") };
                         if let Some(found) = self.resolve_inner_opt(&cur_file, &candidate, &[], inline_prefix.as_deref(), false, depth + 1, visited) {
@@ -3145,9 +3156,9 @@ impl RustWorkspace {
                     }
                 }
                 if can_see_private {
-                    if let Some(pglobs) = exps.private_globs.get(gkey).cloned() {
+                    if let Some(pglobs) = exps.private_globs.get(gkey) {
                         for g_spec in pglobs {
-                            let g_prefix = g_spec.strip_suffix("::*").unwrap_or(&g_spec);
+                            let g_prefix = g_spec.strip_suffix("::*").unwrap_or(g_spec);
                             let rest = segs[idx..].join("::");
                             let candidate = if is_glob { format!("{g_prefix}::{rest}::*") } else { format!("{g_prefix}::{rest}") };
                             if let Some(found) = self.resolve_inner_opt(&cur_file, &candidate, &[], inline_prefix.as_deref(), true, depth + 1, visited) {
@@ -3243,7 +3254,7 @@ impl RustWorkspace {
     }
 
     fn id_to_path(&self, id: i64) -> Option<&str> {
-        self.path_to_id.iter().find(|(_, v)| **v == id).map(|(k, _)| k.as_str())
+        self.id_to_path.get(&id).map(String::as_str)
     }
 
     /// Resolves a Rust empty-spec scope import row (`spec == ""`):
@@ -3298,7 +3309,13 @@ impl RustWorkspace {
         }
         // 4. Fallback for cross-file `impl Type`: check crate root exports if unique.
         if let Some(node) = self.files.get(from) {
-            if let Some((file_id, Some(exp))) = self.resolve_full(&node.crate_root, &format!("crate::{name}")) {
+            let known = self.from_root.borrow().get(&node.crate_root).and_then(|names| names.get(name)).cloned();
+            let found = known.unwrap_or_else(|| {
+                let found = self.resolve_full(&node.crate_root, &format!("crate::{name}"));
+                self.from_root.borrow_mut().entry(node.crate_root.clone()).or_default().insert(name.to_string(), found.clone());
+                found
+            });
+            if let Some((file_id, Some(exp))) = found {
                 if exp != "*" {
                     return Some((file_id, exp));
                 }
