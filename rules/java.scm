@@ -41,8 +41,16 @@
 (interface_declaration (extends_interfaces) body: (interface_body) @members.open)
 (enum_declaration interfaces: (_) body: (enum_body) @members.open)
 (annotation_type_body) @members.open
-; A record has compiler-made accessors and a canonical constructor the engine does not read (@members.hidden). this(...) may call that constructor, so it is not linked either.
+; A record has compiler-made accessors and a canonical constructor the engine does not read (@members.hidden). this(...) may call that constructor, so it is not linked.
+; A call in its body that does not link in this file is looked up in the record by the query, which links only methods the record declares (`inherited` in query.rs).
 (record_declaration body: (class_body) @members.hidden)
+(record_declaration interfaces: (_) body: (class_body) @members.open)
+; A record component is a field of the record (its list holds fields, @members.fields) and has an accessor of the same name taking no arguments that returns the component's type (@field.call).
+(record_declaration parameters: (formal_parameters) @members.fields)
+(record_declaration parameters: (formal_parameters (formal_parameter name: (identifier) @field)))
+((record_declaration parameters: (formal_parameters (formal_parameter type: [(type_identifier) @type (scoped_type_identifier) @type (generic_type . [(type_identifier) (scoped_type_identifier)] @type)] name: (identifier) @field @field.call !dimensions)))
+  (#match? @type "^[\\w$.]+$"))
+(record_declaration parameters: (formal_parameters (formal_parameter type: (_) @declared.type name: (identifier) @declared.field !dimensions)))
 ; Methods and classes declared static are members called through the type name. Constructors are also called through the type name (new T()), not an instance.
 ; Nested interfaces, enums, records and annotation types, and classes inside interfaces, are static even without the static keyword.
 (method_declaration (modifiers "static")) @static

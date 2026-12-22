@@ -1403,6 +1403,28 @@ fn java_annotation_elements_take_no_arguments_and_return_their_type() {
     assert_eq!(confirmed_edges(&index), linked);
 }
 
+/// A record component is a field of the record with an accessor returning its type: `this.kind.run()` in the record and `r.kind().run()` elsewhere follow it.
+/// A bare call in the record body links to the method the record declares (`helper()`); a call of a compiler-made accessor (`kind()`, `r.name()`) links to nothing.
+/// Editing R.java so the component has a type without run drops the link from the untouched Use.java; restoring it brings it back.
+#[test]
+fn java_record_components_are_typed_fields_with_accessors_and_calls_in_the_record_link_to_its_methods() {
+    const R: &str = "package p;\n\npublic record R(Kind kind, String name) {\n    void go() {\n        helper();\n        kind();\n        this.kind.run();\n    }\n    void helper() {}\n}\n";
+    let mut bench = Bench::new("java-record-components");
+    let r = bench.write("lib/src/p/R.java", R);
+    bench.write("lib/src/p/Kind.java", "package p;\n\npublic class Kind {\n    public void run() {}\n}\n");
+    bench.write("lib/src/p/Other.java", "package p;\n\npublic class Other {\n}\n");
+    bench.write("app/src/q/Use.java", "package q;\n\nimport p.R;\n\nclass Use {\n    void go(R r) {\n        r.kind().run();\n        r.name();\n    }\n}\n");
+    let mut index = bench.open();
+    let linked = vec![edge("app/src/q/Use.java", 7, "lib/src/p/Kind.java", "run"), edge("lib/src/p/R.java", 5, "lib/src/p/R.java", "helper"), edge("lib/src/p/R.java", 7, "lib/src/p/Kind.java", "run")];
+    assert_eq!(confirmed_edges(&index), linked);
+    fs::write(&r, R.replace("R(Kind kind", "R(Other kind")).unwrap();
+    bench.check(&mut index, &[r.clone()], "the component is an Other");
+    assert_eq!(confirmed_edges(&index), [linked[1].clone()]);
+    fs::write(&r, R).unwrap();
+    bench.check(&mut index, &[r], "restore it");
+    assert_eq!(confirmed_edges(&index), linked);
+}
+
 #[test]
 fn java_an_overload_chosen_by_argument_types_is_chosen_again_when_an_import_resolving_an_argument_ancestor_or_parameter_type_changes() {
     const D: &str = "package p;\n\nimport a.Foo;\n\npublic class D {\n    public static void f(Foo x) {}\n    public static void f(Object o) {}\n    public static void f(String s) {}\n}\n";
