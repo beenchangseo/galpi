@@ -14,7 +14,7 @@ use std::{
 
 use galpi::{
     index::{Index, SETTLE, SHARE, Scan, adopt, default_db, fingerprint, place, reader, snapshot},
-    query::{Pending, Request, confirmed, find, render},
+    query::{Pending, Request, Show, confirmed, find, render},
 };
 use rusqlite::Connection;
 use serde_json::json;
@@ -122,6 +122,9 @@ fn answers(index: &Index) -> Vec<String> {
         .unwrap();
     let mut pages = Vec::new();
     for (file, name) in definitions {
+        // Following callers of callers reads what was judged ahead in its own way.
+        let request = Request { name: Some(name.clone()), file: Some(file.clone()), limit: 1000, show: Show::Impact, ..Default::default() };
+        pages.push(find(db, index.root(), &request, &Pending::default(), || {}).unwrap().to_string());
         let mut cursor = None;
         loop {
             let request = Request { name: Some(name.clone()), file: Some(file.clone()), limit: 3, cursor, source: true, snippets: true, ..Default::default() };

@@ -18,7 +18,7 @@ use serde_json::{Value, json};
 use crate::{
     extract::{EITHER, MADE, NESTED, SAME, SUPERCLASS, fits},
     index::{View, fingerprint, view},
-    java_types, lang, links, rust_types,
+    java_types, lang, links, rust_types, walk,
 };
 
 /// Default number of answer lines given at once.
@@ -121,7 +121,7 @@ macro_rules! static_imported_unique {
             AND substr(j.spec, -length('.' || o.container || '.' || j.name)) = '.' || o.container || '.' || j.name)))"
     };
 }
-const STATIC_IMPORTED_UNIQUE: &str = static_imported_unique!();
+pub(crate) const STATIC_IMPORTED_UNIQUE: &str = static_imported_unique!();
 pub(crate) const STATIC_IMPORTED_ONLY: &str = concat!(
     "i.spec LIKE 'static %' AND c.free = 1 AND c.target IS NULL AND s.kind = 'method' AND s.binding IN ('static', 'shared') AND (s.arity IS NULL OR c.arity IS NULL OR s.arity >= 0 AND s.arity = c.arity OR s.arity < 0 AND c.arity >= -s.arity - 1)
     AND ",
@@ -1844,11 +1844,15 @@ pub enum Show {
     Callers,
     /// Where everything it calls is.
     Calls,
+    /// What reaches it through other definitions.
+    Impact,
+    /// The test files that reach it.
+    Tests,
 }
 
 impl Show {
     /// The values the tool takes, in the order it lists them.
-    pub const ALL: [(&'static str, Show); 2] = [("callers", Show::Callers), ("calls", Show::Calls)];
+    pub const ALL: [(&'static str, Show); 4] = [("callers", Show::Callers), ("calls", Show::Calls), ("impact", Show::Impact), ("tests", Show::Tests)];
 }
 
 #[derive(Default)]
@@ -2181,6 +2185,8 @@ fn section(tx: &Connection, root: &Path, show: Show, name: &str, named: &[Found]
     let list = match show {
         Show::Callers => return one_file(tx, root, name, named, found, window, answer),
         Show::Calls => links::listing(tx, found)?,
+        Show::Impact => walk::callers(tx, found)?.impact(walk::importing(tx, found, name)?),
+        Show::Tests => walk::callers(tx, found)?.tests(walk::importing(tx, found, name)?),
     };
     // The definitions head the list: each, or how many when they would crowd it out.
     let heads = if found.len() <= SEVERAL { found } else { &[] };
@@ -2265,45 +2271,18 @@ fn one_file(tx: &Connection, root: &Path, name: &str, named: &[Found], found: &[
     let holder_only = through_holder_only();
     let mut through_holder = tx.prepare_cached(&format!("{SHOWN} FROM {THROUGH_HOLDER} {PLACE} WHERE s.id = ?1 AND {holder_only}"))?;
     let mut nested = tx.prepare_cached(&format!("{SHOWN} FROM {MEMBER_TYPE} {PLACE} WHERE s.id = ?1 AND {MEMBER_TYPE_ONLY}"))?;
-    // For a fixed symbol s, STATIC_IMPORTED_UNIQUE depends only on (c.file, c.arity).
-    // Grouping candidate calls by (c.file, c.arity) runs the correlated guard once per distinct pair
-    // instead of once per call site, then expands matching calls back with `IS` so NULL arity still matches.
-    let mut static_imported = tx.prepare_cached(&format!(
-        "WITH target AS (
-            SELECT id, file, name, container, arity FROM symbol
-             WHERE id = ?1 AND kind = 'method' AND binding IN ('static', 'shared')
-         ),
-         groups AS MATERIALIZED (
-            SELECT DISTINCT c.file, s.name, c.arity
-              FROM target s
-              CROSS JOIN import i ON i.target = s.file
-                AND i.spec LIKE 'static %'
-                AND (i.name = s.name OR i.name = '*')
-                AND substr(i.spec, -length('.' || s.container || '.' || i.name)) = '.' || s.container || '.' || i.name
-              CROSS JOIN call c ON c.file = i.file AND c.name = s.name
-             WHERE c.free = 1 AND c.target IS NULL
-               AND (s.arity IS NULL OR c.arity IS NULL OR s.arity >= 0 AND s.arity = c.arity OR s.arity < 0 AND c.arity >= -s.arity - 1)
-         ),
-         ok AS MATERIALIZED (
-            SELECT c.file, c.arity
-              FROM target s
-              CROSS JOIN groups c
-             WHERE {STATIC_IMPORTED_UNIQUE}
-         )
-         {SHOWN}
-           FROM target s
-           CROSS JOIN ok m
-           CROSS JOIN call c ON c.file = m.file AND c.name = s.name AND c.arity IS m.arity
-           {PLACE}
-          WHERE c.free = 1 AND c.target IS NULL"
-    ))?;
     for id in &ids {
-        for statement in [&mut same_file, &mut through_holder, &mut nested, &mut static_imported] {
+        for statement in [&mut same_file, &mut through_holder, &mut nested] {
             let mut rows = statement.query([id])?;
             while let Some(row) = rows.next()? {
                 confirmed.add(caller(row)?);
             }
         }
+    }
+    let mut static_imported = tx.prepare_cached(&links::static_imported("f.path, c.line, k.container, k.name", PLACE))?;
+    let mut rows = static_imported.query([json!(ids).to_string()])?;
+    while let Some(row) = rows.next()? {
+        confirmed.add(caller(row)?);
     }
     // Bare calls of this name imported by another file, and calls through this file imported as a whole module (`ns.name()`).
     // Rust enum variants (`Kind::Round`) and inline-mod items (`inner::foo`) are exported under `Container::name` with static binding.
@@ -2395,8 +2374,10 @@ fn one_file(tx: &Connection, root: &Path, name: &str, named: &[Found], found: &[
     let start = offset.min(last);
     // What the definition calls follows its source, on the first page.
     let calls = if source && offset == 0 && line_limit > ROOM_FOR_CALLS { links::summary(tx, found)? } else { None };
+    // So do the nearest tests, if the callers do not show one. A definition with very many callers is left alone: following them takes long.
+    let tests = if source && offset == 0 && line_limit > ROOM_FOR_CALLS && (1..walk::FEW).contains(&callers_confirmed) { walk::nearest_tests(tx, found)? } else { None };
     // One line each for the definition's location (or the definition list summary), the call count and the cursor.
-    let mut pagination = Page { skip: start, limit, lines: line_limit - 3 - usize::from(calls.is_some()), shown: 0, full: false };
+    let mut pagination = Page { skip: start, limit, lines: line_limit - 3 - usize::from(calls.is_some()) - usize::from(tests.is_some()), shown: 0, full: false };
     let priority = usize::from(callers_confirmed > 0);
     // Splitting lines across four sections can leave a single line. That line carries both the call location and the path.
     let inline_first = skip_unconfirmed && pagination.lines == 1 && priority > 0;
@@ -2541,6 +2522,7 @@ fn one_file(tx: &Connection, root: &Path, name: &str, named: &[Found], found: &[
         answer["changed"] = json!(changed);
     }
     answer["calls"] = json!(calls);
+    answer["tests"] = json!(tests);
     answer["total"] = json!({ "source_lines": source_lines, "confirmed_callers": callers_confirmed, "unconfirmed_callers": callers_unconfirmed });
     if callers_unconfirmed > 0 {
         // Candidate definitions an unconfirmed link may point to. Every definition of the same name.
@@ -2654,8 +2636,10 @@ pub fn render(answer: &Value) -> String {
                     None => line!("{from}-{} unavailable: the file changed after it was indexed", chunk["to_line"]),
                 }
             }
-            if let Some(calls) = answer["calls"].as_str() {
-                line!("calls: {calls}");
+            for about in ["calls", "tests"] {
+                if let Some(text) = answer[about].as_str() {
+                    line!("{about}: {text}");
+                }
             }
             for text in list(&answer["lines"]).iter().map(text) {
                 line!("{text}");

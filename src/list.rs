@@ -17,8 +17,10 @@ const OPENING: usize = 10;
 
 #[derive(Default)]
 pub(crate) struct List {
-    /// What the whole list says in one line: its counts, and what was not looked at.
+    /// What the whole list says in one line: its counts.
     pub summary: String,
+    /// What was not looked at, in one line.
+    pub note: Option<String>,
     /// Items by heading (a file, mostly).
     pub groups: Vec<(String, Vec<Item>)>,
 }
@@ -50,8 +52,8 @@ impl List {
     pub fn write(&self, db: &Connection, root: &Path, window: &Window, answer: &mut Value) -> rusqlite::Result<PageEnd> {
         let total = self.groups.iter().map(|group| group.1.len()).sum();
         let start = window.offset.min(total);
-        let page = fit(self.groups.iter().map(|group| group.1.len()), start, window.limit, window.lines.saturating_sub(2));
-        let mut lines = vec![self.summary.clone()];
+        let page = fit(self.groups.iter().map(|group| group.1.len()), start, window.limit, window.lines.saturating_sub(2 + usize::from(self.note.is_some())));
+        let mut lines: Vec<String> = std::iter::once(&self.summary).chain(&self.note).cloned().collect();
         let mut texts: HashMap<&str, Option<String>> = HashMap::new();
         let mut hash_of = db.prepare_cached("SELECT hash FROM file WHERE path = ?1")?;
         let mut shown = 0;

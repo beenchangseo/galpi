@@ -12,3 +12,4 @@ mod rust_read;
 mod rust_types;
 pub mod serve;
 mod typescript;
+mod walk;

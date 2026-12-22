@@ -1,46 +1,75 @@
-//! What calls reach, read from the call side. The kinds of links (`kinds`) are the ones `find` answers as confirmed callers, so both directions say the same.
-use std::collections::{HashMap, HashSet};
+//! The call graph one step at a time: what some calls reach (`reached_by`), and which calls reach some definitions (`Callers`).
+//! Both read one list of link kinds (`kinds`), the links `find` answers as confirmed callers. Every question that follows calls goes through here, so a new kind of link is added once.
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::json;
 
 use crate::{
     extract::fits,
-    index::judge_some,
+    index::{judge_some, waiting},
     lang::{self, Resolver},
     list::{Item, List},
     query::{
-        Found, IMPORTED, IMPORTED_ONLY, MEMBER_TYPE, MEMBER_TYPE_ONLY, STATIC_IMPORTED_ONLY, THROUGH_HOLDER, THROUGH_MODULE, THROUGH_MODULE_ONLY, through_holder_only,
+        Found, IMPORTED, IMPORTED_ONLY, MEMBER_TYPE, MEMBER_TYPE_ONLY, STATIC_IMPORTED_ONLY, STATIC_IMPORTED_UNIQUE, THROUGH_HOLDER, THROUGH_MODULE, THROUGH_MODULE_ONLY, through_holder_only,
     },
 };
 
 /// Longest `calls:` line of an answer about something else. Every answer pays for it, so what does not fit is only counted.
 const SUMMARY: usize = 160;
 
-/// Every kind of link kept in tables other than `tied` that calls of a language can have, as (tables, condition). The tables lead from the definition s to the call c.
-fn kinds(resolver: Option<Resolver>) -> Vec<(String, String)> {
-    let mut kinds = vec![("symbol s CROSS JOIN call c ON c.target = s.id".to_string(), "1".to_string())];
+/// One kind of link kept in tables other than `tied`.
+struct Kind {
+    /// The tables that lead from the definition s to the call c, and what must hold.
+    tables: String,
+    only: String,
+    /// It goes by name and holder: definitions that share both (overloads) are linked alike.
+    alike: bool,
+}
+
+/// The kinds of links calls of a language can have.
+fn kinds(resolver: Option<Resolver>) -> Vec<Kind> {
+    let mut kinds = vec![Kind { tables: "symbol s CROSS JOIN call c ON c.target = s.id".to_string(), only: "1".to_string(), alike: false }];
     for (joined, only) in [(IMPORTED, IMPORTED_ONLY), (THROUGH_MODULE, THROUGH_MODULE_ONLY)] {
-        kinds.push((format!("symbol s CROSS JOIN {joined}"), format!("e.file = s.file AND e.local = s.name AND s.binding = 'module' AND {only}")));
+        let mut exported = |which: &str| kinds.push(Kind { tables: format!("symbol s CROSS JOIN {joined}"), only: format!("e.file = s.file AND {which} AND {only}"), alike: true });
+        exported("e.local = s.name AND s.binding = 'module'");
         if resolver == Some(Resolver::Rust) {
-            kinds.push((format!("symbol s CROSS JOIN {joined}"), format!("e.file = s.file AND instr(e.local, '::') > 0 AND e.local = s.container || '::' || s.name AND s.binding = 'static' AND {only}")));
+            exported("instr(e.local, '::') > 0 AND e.local = s.container || '::' || s.name AND s.binding = 'static'");
         }
     }
-    kinds.push((THROUGH_HOLDER.to_string(), through_holder_only()));
+    kinds.push(Kind { tables: THROUGH_HOLDER.to_string(), only: through_holder_only(), alike: false });
     if resolver == Some(Resolver::Java) {
-        kinds.push((MEMBER_TYPE.to_string(), MEMBER_TYPE_ONLY.to_string()));
-        let imported = "symbol s
-            CROSS JOIN import i ON i.target = s.file AND i.spec LIKE 'static %' AND (i.name = s.name OR i.name = '*') AND substr(i.spec, -length('.' || s.container || '.' || i.name)) = '.' || s.container || '.' || i.name
-            CROSS JOIN call c ON c.file = i.file AND c.name = s.name";
-        kinds.push((imported.to_string(), STATIC_IMPORTED_ONLY.to_string()));
+        kinds.push(Kind { tables: MEMBER_TYPE.to_string(), only: MEMBER_TYPE_ONLY.to_string(), alike: false });
     }
     kinds
 }
 
+/// Java's calls of statically imported methods: the import row that supplies s to the file of c.
+const STATIC_IMPORTED: &str = "symbol s
+    CROSS JOIN import i ON i.target = s.file AND i.spec LIKE 'static %' AND (i.name = s.name OR i.name = '*') AND substr(i.spec, -length('.' || s.container || '.' || i.name)) = '.' || s.container || '.' || i.name
+    CROSS JOIN call c ON c.file = i.file AND c.name = s.name";
+
+/// The same link from the definitions in the JSON list ?1, giving `shown` of s and c (`joined` adds tables to it).
+/// Whether a call links depends on its file, name and argument count only, so that is decided once for each. An argument count two overloads of one class take links nothing, which is cheap to see first.
+pub(crate) fn static_imported(shown: &str, joined: &str) -> String {
+    let fits = |method: &str, arity: &str| format!("({method}.arity IS NULL OR {arity} IS NULL OR {method}.arity >= 0 AND {method}.arity = {arity} OR {method}.arity < 0 AND {arity} >= -{method}.arity - 1)");
+    let (own, other) = (fits("s", "a.arity"), fits("o", "a.arity"));
+    let supplied = STATIC_IMPORTED.split_once("CROSS JOIN").expect("the tables start at s").1;
+    format!(
+        "WITH method AS MATERIALIZED (SELECT s.* FROM json_each(?1) q CROSS JOIN symbol s WHERE s.id = q.value AND s.kind = 'method' AND s.binding IN ('static', 'shared')),
+         given AS MATERIALIZED (SELECT DISTINCT c.name, c.arity FROM (SELECT DISTINCT name FROM method) n CROSS JOIN call c ON c.name = n.name WHERE c.free = 1 AND c.target IS NULL),
+         alone AS MATERIALIZED (SELECT s.*, a.arity AS given FROM method s CROSS JOIN given a ON a.name = s.name
+             WHERE {own} AND NOT EXISTS (SELECT 1 FROM symbol o WHERE o.file = s.file AND o.name = s.name AND o.container = s.container AND o.kind = 'method' AND o.id <> s.id AND {other})),
+         place AS MATERIALIZED (SELECT DISTINCT s.id, c.file, c.name, c.arity FROM alone s CROSS JOIN {supplied} AND c.arity IS s.given WHERE c.free = 1 AND c.target IS NULL),
+         ok AS MATERIALIZED (SELECT c.id, c.file, c.arity FROM place c CROSS JOIN symbol s ON s.id = c.id WHERE {STATIC_IMPORTED_UNIQUE})
+         SELECT {shown} FROM ok m CROSS JOIN symbol s ON s.id = m.id CROSS JOIN call c ON c.file = m.file AND c.name = s.name AND c.arity IS m.arity {joined} WHERE c.free = 1 AND c.target IS NULL"
+    )
+}
+
 /// The same link read from the call: the tables in reverse, and what joins them as conditions. CROSS JOIN keeps SQLite to that order; left to choose, it starts at every definition of a called name.
-fn reversed((tables, only): (String, String)) -> (String, String) {
-    let (mut names, mut conditions) = (Vec::new(), vec![only]);
-    for table in tables.split("CROSS JOIN") {
+fn reversed(kind: Kind) -> (String, String) {
+    let (mut names, mut conditions) = (Vec::new(), vec![kind.only]);
+    for table in kind.tables.split("CROSS JOIN") {
         let (name, on) = table.split_once(" ON ").unwrap_or((table, "1"));
         names.insert(0, name.trim());
         conditions.push(format!("({})", on.trim()));
@@ -59,7 +88,11 @@ pub(crate) fn reached_by(db: &Connection, file: i64, resolver: Option<Resolver>,
     }
     let first: HashMap<i64, &Vec<i64>> = alike.values().map(|calls| (calls[0], calls)).collect();
     let asked = json!(first.keys().collect::<Vec<_>>()).to_string();
-    for (tables, only) in kinds(resolver).into_iter().map(reversed) {
+    let mut kinds = kinds(resolver);
+    if resolver == Some(Resolver::Java) {
+        kinds.push(Kind { tables: STATIC_IMPORTED.to_string(), only: STATIC_IMPORTED_ONLY.to_string(), alike: false });
+    }
+    for (tables, only) in kinds.into_iter().map(reversed) {
         let mut links = db.prepare_cached(&format!("SELECT s.id, c.id FROM json_each(?1) q CROSS JOIN {tables} WHERE c.id = q.value AND {only}"))?;
         for link in links.query_map([&asked], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)))? {
             let (symbol, call) = link?;
@@ -84,6 +117,128 @@ pub(crate) fn reached_by(db: &Connection, file: i64, resolver: Option<Resolver>,
         }
     }
     Ok(found)
+}
+
+/// One call that reaches a definition.
+pub(crate) struct Site {
+    /// The definition reached.
+    pub symbol: i64,
+    pub file: i64,
+    pub line: usize,
+    /// The definition the call is written in. None at the top level of the file.
+    pub caller: Option<i64>,
+}
+
+/// At most this many files are sorted out on the spot for one question.
+const ON_THE_SPOT: usize = 64;
+
+/// What calls some definitions, asked level after level by a walk.
+pub(crate) struct Callers<'a> {
+    db: &'a Connection,
+    /// Files whose calls through objects wait to be sorted out again: their stored rows are not read.
+    waiting: BTreeSet<i64>,
+    /// Those of them this walk has not met yet.
+    unmet: BTreeSet<i64>,
+    /// Those it met and left out, because `ON_THE_SPOT` others came first.
+    pub unsorted: BTreeSet<i64>,
+    /// What it sorted out itself: calls by the file, name and holder they reach, and (name, file) of those that stay unconfirmed.
+    sorted: HashMap<(i64, String, String), Vec<i64>>,
+    loose: Vec<(String, i64)>,
+}
+
+impl<'a> Callers<'a> {
+    pub fn new(db: &'a Connection) -> rusqlite::Result<Self> {
+        let waiting = waiting(db)?;
+        Ok(Self { db, unmet: waiting.clone(), waiting, unsorted: BTreeSet::new(), sorted: HashMap::new(), loose: Vec::new() })
+    }
+
+    /// Every confirmed call of the definitions, which are of one language. A call of several that share name and holder may be given for one of them only.
+    pub fn of(&mut self, resolver: Option<Resolver>, definitions: &[i64]) -> rusqlite::Result<Vec<Site>> {
+        let asked = json!(definitions).to_string();
+        // One of each name and holder, for the links that go by them.
+        let mut alike = self.db.prepare_cached("SELECT json_group_array(id) FROM (SELECT MIN(s.id) AS id FROM json_each(?1) q CROSS JOIN symbol s WHERE s.id = q.value GROUP BY s.file, s.name, s.container)")?;
+        let first: String = alike.query_row([&asked], |row| row.get(0))?;
+        let site = |row: &rusqlite::Row| Ok(Site { symbol: row.get(0)?, file: row.get(1)?, line: row.get(2)?, caller: row.get(3)? });
+        let mut sites: Vec<Site> = Vec::new();
+        for Kind { tables, only, alike } in kinds(resolver) {
+            let mut links = self.db.prepare_cached(&format!("SELECT s.id, c.file, c.line, c.caller FROM json_each(?1) q CROSS JOIN {tables} WHERE s.id = q.value AND {only}"))?;
+            for found in links.query_map([if alike { &first } else { &asked }], site)? {
+                sites.push(found?);
+            }
+        }
+        if resolver == Some(Resolver::Java) {
+            for found in self.db.prepare_cached(&static_imported("s.id, c.file, c.line, c.caller", ""))?.query_map([&asked], site)? {
+                sites.push(found?);
+            }
+        }
+        let mut tied = self.db.prepare_cached(
+            "SELECT s.id, c.file, c.line, c.caller FROM json_each(?1) q CROSS JOIN symbol s CROSS JOIN tied h ON h.def = s.file AND h.name = s.name AND h.holder = COALESCE(s.container, '')
+                CROSS JOIN call c ON c.id = h.call WHERE s.id = q.value",
+        )?;
+        for found in tied.query_map([&first], site)? {
+            sites.extend(Some(found?).filter(|site| !self.waiting.contains(&site.file)));
+        }
+        if self.waiting.is_empty() {
+            return Ok(sites);
+        }
+        self.sort_out(&first)?;
+        let mut about = self.db.prepare_cached("SELECT file, name, COALESCE(container, '') FROM symbol WHERE id = ?1")?;
+        let mut place = self.db.prepare_cached("SELECT ?1, file, line, caller FROM call WHERE id = ?2")?;
+        for symbol in serde_json::from_str::<Vec<i64>>(&first).expect("the list just made") {
+            let definition = about.query_row([symbol], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?;
+            for call in self.sorted.get(&definition).into_iter().flatten() {
+                sites.push(place.query_row([symbol, *call], site)?);
+            }
+        }
+        Ok(sites)
+    }
+
+    /// Sorts out the files met for the first time: those that wait and call a name of the asked definitions.
+    fn sort_out(&mut self, asked: &str) -> rusqlite::Result<()> {
+        let mut calling = self.db.prepare_cached(
+            "SELECT DISTINCT w.value FROM json_each(?2) w CROSS JOIN (SELECT DISTINCT s.name FROM json_each(?1) q CROSS JOIN symbol s WHERE s.id = q.value) n
+                CROSS JOIN call c ON c.file = w.value AND c.name = n.name",
+        )?;
+        let met: Vec<i64> = calling.query_map([asked, &json!(self.unmet).to_string()], |row| row.get(0))?.collect::<Result<_, _>>()?;
+        let sorted = self.waiting.len() - self.unmet.len() - self.unsorted.len();
+        let (now, over) = met.split_at(met.len().min(ON_THE_SPOT - sorted));
+        for (name, file, call, to) in judge_some(self.db, now.iter())? {
+            match to {
+                Some((def, _, holder)) => self.sorted.entry((def, name, holder)).or_default().push(call),
+                None => self.loose.push((name, file)),
+            }
+        }
+        self.unsorted.extend(over);
+        self.unmet.retain(|file| !met.contains(file));
+        Ok(())
+    }
+
+    /// The names of definitions given to `of` that unconfirmed calls in the language of `path` have, with the number of calls. The name with the fewest definitions comes first: its calls are the likeliest to be of them.
+    pub fn unconfirmed(&self, path: &str, definitions: &[i64]) -> rusqlite::Result<Vec<(String, usize)>> {
+        let language = lang::of(path).map(|lang| lang.resolver);
+        let same = language.map_or_else(|| "1".to_string(), |resolver| lang::sql_like("l.path", resolver));
+        let mut path_of = self.db.prepare_cached("SELECT path FROM file WHERE id = ?1")?;
+        let mut here: HashMap<&str, usize> = HashMap::new();
+        for (name, file) in &self.loose {
+            if lang::of(&path_of.query_row([file], |row| row.get::<_, String>(0))?).map(|lang| lang.resolver) == language {
+                *here.entry(name).or_default() += 1;
+            }
+        }
+        let mut named = self.db.prepare_cached(&format!(
+            "SELECT n.name, (SELECT COALESCE(SUM(l.n), 0) FROM loose_file l WHERE l.name = n.name AND {same} AND l.file NOT IN (SELECT value FROM json_each(?2))), (SELECT COUNT(*) FROM symbol o WHERE o.name = n.name)
+               FROM (SELECT DISTINCT s.name FROM json_each(?1) q CROSS JOIN symbol s WHERE s.id = q.value AND s.binding <> 'local') n",
+        ))?;
+        let mut found: Vec<(usize, usize, String)> = Vec::new();
+        for row in named.query_map([json!(definitions).to_string(), json!(self.waiting).to_string()], |row| Ok((row.get::<_, String>(0)?, row.get::<_, usize>(1)?, row.get::<_, usize>(2)?)))? {
+            let (name, stored, defined) = row?;
+            let calls = stored + here.get(name.as_str()).copied().unwrap_or(0);
+            if calls > 0 {
+                found.push((defined, calls, name));
+            }
+        }
+        found.sort();
+        Ok(found.into_iter().map(|(_, calls, name)| (name, calls)).collect())
+    }
 }
 
 /// One definition that calls reach. Same-named definitions of one holder in one file are one.
@@ -263,5 +418,5 @@ pub(crate) fn listing(db: &Connection, found: &[&Found]) -> rusqlite::Result<Lis
     if !unknown.is_empty() {
         groups.push(("unconfirmed: which of the definitions of that name is called is not known".to_string(), unknown));
     }
-    Ok(List { summary: format!("calls: {} confirmed, {} unconfirmed", calls.confirmed.len(), calls.unconfirmed.len()), groups })
+    Ok(List { summary: format!("calls: {} confirmed, {} unconfirmed", calls.confirmed.len(), calls.unconfirmed.len()), note: None, groups })
 }

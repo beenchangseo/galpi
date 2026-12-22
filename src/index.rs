@@ -1747,6 +1747,12 @@ fn settle_some(tx: &Connection, calls: usize, share: usize) -> rusqlite::Result<
     Ok(done)
 }
 
+/// Files whose sorted calls may be from before the last edits, those that widening would still add included.
+pub(crate) fn waiting(db: &Connection) -> rusqlite::Result<BTreeSet<i64>> {
+    let widen = widen_sql();
+    db.prepare_cached(&format!("WITH RECURSIVE hit(file) AS (SELECT file FROM stale WHERE seed = 1 {widen}) SELECT file FROM stale UNION SELECT file FROM hit"))?.query_map([], |row| row.get(0))?.collect()
+}
+
 /// The recursive part of widening (`settle_some`): from the files in `hit`, the files whose walk goes through them.
 fn widen_sql() -> String {
     let rust_like = lang::sql_like("f.path", lang::Resolver::Rust);

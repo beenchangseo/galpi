@@ -1261,3 +1261,58 @@ fn what_a_definition_calls_follows_its_source_and_can_be_listed_in_full() {
     assert_eq!(joined, items(&listed));
     let _ = fs::remove_dir_all(dir);
 }
+
+/// Before changing a definition an agent asks what else it reaches and which tests to run. Callers of callers are followed over confirmed calls only, and what was not followed is said.
+#[test]
+fn a_change_is_followed_to_indirect_callers_and_to_the_tests_that_reach_it() {
+    let dir = scratch("impact");
+    committed(
+        &dir,
+        &[
+            ("src/db.ts", "export function query(sql: string) { return sql; }\n"),
+            // A constructor runs when its class is called, and a local function as part of the function around it.
+            ("src/repo.ts", "import { query } from './db';\nexport class Repo {\n  constructor() { query('init'); }\n  load(id: string) { return query(id); }\n}\n"),
+            ("src/service.ts", "import { Repo } from './repo';\nexport function service(repo: Repo) {\n  const inner = () => repo.load('a');\n  return inner;\n}\n"),
+            ("src/app.ts", "import { Repo } from './repo';\nimport { service } from './service';\nservice(new Repo());\n"),
+            ("src/loose.ts", "import { query } from './db';\nexport const kept = [query];\nexport function loose(some: any) { some.load('b'); }\n"),
+            ("src/service.test.ts", "import { service } from './service';\nit('one', () => { service(null as any); });\nit('two', () => { service(null as any); });\n"),
+            ("src/db.test.ts", "import { query } from './db';\nit.each([query])('is a function', () => {});\n"),
+            ("job.py", "class Job:\n    def __init__(self):\n        connect()\n\ndef connect():\n    pass\n\ndef main():\n    Job()\n"),
+            ("test_job.py", "from job import main\n\ndef test_main():\n    main()\n"),
+        ],
+    );
+    let mut client = Client::handshake(&dir, &[]);
+    let impact = client.find_settled(json!({ "name": "query", "show": "impact" }));
+    let want = [
+        "src/db.ts:1-1 function query",
+        "impact: 2 direct and 2 indirect callers in 3 files, and 1 test files; 1 more import query",
+        "not followed: unconfirmed calls of load (1)",
+        "directly",
+        "  src/repo.ts Repo:3, Repo.load:4",
+        "2 calls away",
+        "  src/app.ts 3 > Repo",
+        "  src/service.ts service.inner:3 > Repo.load",
+        "import query, no call found",
+        "  src/loose.ts",
+    ];
+    assert_eq!(body(&impact), want);
+    let (_, tests) = client.find(json!({ "name": "query", "show": "tests" }));
+    let want = ["tests: 1 files reach it by calls; 1 more import query", "not followed: unconfirmed calls of load (1)", "3 calls away", "  src/service.test.ts 2, 3 > service", "import query, no call found", "  src/db.test.ts"];
+    assert_eq!(body(&tests)[1..], want);
+    let (_, tests) = client.find(json!({ "name": "connect", "show": "tests" }));
+    assert_eq!(body(&tests)[1..], ["tests: 1 files reach it by calls", "3 calls away", "  test_job.py test_main:4 > main"]);
+
+    // The usual answer says where the nearest test is if it does not show one among the callers.
+    let (_, answer) = client.find(json!({ "name": "connect" }));
+    assert!(answer.contains("\ntests: test_job.py (3 calls away)\ncallers: 1 confirmed"), "{answer}");
+    let (_, answer) = client.find(json!({ "name": "main" }));
+    assert!(!answer.contains("\ntests: "), "{answer}");
+    // Pages join without a gap here too, and a kind of answer there is not is refused with those there are.
+    let (_, first) = client.find(json!({ "name": "query", "show": "impact", "limit": 2 }));
+    let (_, next) = client.find(json!({ "name": "query", "show": "impact", "limit": 100, "cursor": more(&first).unwrap().1 }));
+    let items = |answer: &str| body(answer).into_iter().filter(|line| line.starts_with("  ")).map(String::from).collect::<Vec<_>>();
+    assert_eq!([items(&first), items(&next)].concat(), items(&impact));
+    let refused = client.request("tools/call", json!({ "name": "find_symbol", "arguments": { "name": "query", "show": "everything" } }));
+    assert!(refused["error"]["message"].as_str().is_some_and(|message| message.contains("callers, calls, impact, tests")), "{refused}");
+    let _ = fs::remove_dir_all(dir);
+}
