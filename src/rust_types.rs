@@ -17,7 +17,15 @@ use crate::rust_read::{IMPL, LET, last};
 
 const LIBRARY: &str = include_str!("../rules/rust-library.txt");
 /// Values nest only as deep as code does; the limit guards the stack.
-const DEEPEST: usize = 40;
+const DEEPEST: usize = 100;
+/// The same for types.
+const DEEPEST_TYPE: usize = 40;
+/// How many aliases, associated types and traits may stand behind each other. Each can name several, so on code that does not compile more would take forever.
+const DEEPEST_SOUGHT: usize = 10;
+/// How many open locals (`LET`) may stand behind each other: `a.push(b[0])` reads b, one round less.
+const ROUNDS: u8 = 3;
+/// The round of what no open local has a part in. It is the same in all of them.
+const ANY: u8 = u8::MAX;
 /// Pointers and results other crates offer under the library's names, with the same methods (`triomphe::Arc`, `anyhow::Result`).
 const ALIKE: &[&str] = &["Arc", "Rc", "Box", "Result", "Option"];
 /// Types of `LIBRARY` that are iterators.
@@ -257,17 +265,35 @@ pub(crate) struct Rules<'a> {
     scopes: HashMap<(i64, Option<i64>), Rc<Scope>>,
     firsts: HashMap<i64, i64>,
     rows: HashMap<i64, Option<Rc<Row>>>,
-    choices: HashMap<i64, Option<Rc<Choice>>>,
-    values: HashMap<i64, Ty>,
+    /// By call and round.
+    choices: HashMap<(i64, u8), Option<Rc<Choice>>>,
+    values: HashMap<(i64, u8), Ty>,
     depth: usize,
+    /// What of types is being read now. One that comes back to itself (`type A = (A, A);`) says nothing.
+    seeking: Vec<Sought>,
+    depth_of_type: usize,
+    /// Whether a type was not read to its end.
+    stopped: bool,
     /// Of the field read last (`held`).
     placed: bool,
-    /// Open locals (`LET`).
-    opens: HashMap<(i64, i64), Ty>,
-    /// What is being read now: the function of a call, the value of a call, an open local.
-    reading: Vec<(char, i64, i64)>,
+    /// Open locals (`LET`) by file, number and round.
+    opens: HashMap<(i64, i64, u8), Ty>,
+    round: u8,
+    /// Whether an open local was read.
+    opened: bool,
+    /// What is being read now: the function or the value of a call, and the round.
+    reading: Vec<(char, i64, u8)>,
     /// The first of `reading` that a reading went back to, counted from 1, or 0 where `DEEPEST` stopped it. What comes of such a reading is not kept: it is another one when read on its own.
     cut: usize,
+}
+
+#[derive(Clone, PartialEq)]
+enum Sought {
+    Alias(Id),
+    /// An associated type of a type.
+    Part(Ty, String),
+    /// Whether a type has a trait.
+    Has(Ty, Id),
 }
 
 struct Cursor<'s> {
@@ -494,7 +520,12 @@ impl<'a> Rules<'a> {
             values: HashMap::new(),
             depth: 0,
             placed: false,
+            seeking: Vec::new(),
+            depth_of_type: 0,
+            stopped: false,
             opens: HashMap::new(),
+            round: ROUNDS,
+            opened: false,
             reading: Vec::new(),
             cut: usize::MAX,
         }
@@ -614,15 +645,27 @@ impl<'a> Rules<'a> {
     }
 
     fn ty(&mut self, at: &mut Cursor, scope: &Scope) -> Read<Ty> {
-        if self.depth >= DEEPEST {
-            self.cut = 0;
+        if self.depth_of_type >= DEEPEST_TYPE {
+            self.stopped = true;
             at.at = at.text.len();
             return Ok(Ty::Unknown);
         }
-        self.depth += 1;
+        self.depth_of_type += 1;
         let of = self.ty_at(at, scope);
-        self.depth -= 1;
+        self.depth_of_type -= 1;
         of
+    }
+
+    /// Reads something of a type, or gives None where that is being read already.
+    fn seek<T>(&mut self, of: Sought, read: impl FnOnce(&mut Self) -> Read<T>) -> Read<Option<T>> {
+        if self.seeking.len() >= DEEPEST_SOUGHT || self.seeking.contains(&of) {
+            self.stopped = true;
+            return Ok(None);
+        }
+        self.seeking.push(of);
+        let found = read(self);
+        self.seeking.pop();
+        found.map(Some)
     }
 
     fn ty_at(&mut self, at: &mut Cursor, scope: &Scope) -> Read<Ty> {
@@ -807,7 +850,7 @@ impl<'a> Rules<'a> {
                     Some(info) if info.kind == 'T' => Ok(Ty::Bound(Rc::new([Trait { id, args: args.into(), parts }]))),
                     Some(info) if info.kind == 'A' => {
                         let vars = info.vars.iter().enumerate().map(|(at, (name, _))| (name.clone(), args.get(at).cloned().unwrap_or(Ty::Unknown))).collect();
-                        self.parse(&info.parts[0], &Scope { file, vars, this: None })
+                        Ok(self.seek(Sought::Alias(id), |rules| rules.parse(&info.parts[0], &Scope { file, vars, this: None }))?.unwrap_or(Ty::Unknown))
                     }
                     _ => Ok(Ty::Named(id, args.into())),
                 }
@@ -844,14 +887,7 @@ impl<'a> Rules<'a> {
 
     /// The associated type `name` of a type, of trait `of_trait` when given.
     fn part(&mut self, of: &Ty, name: &str, of_trait: Option<&str>) -> Read<Ty> {
-        if self.depth >= DEEPEST {
-            self.cut = 0;
-            return Ok(Ty::Unknown);
-        }
-        self.depth += 1;
-        let found = self.part_of(of, name, of_trait, None);
-        self.depth -= 1;
-        found
+        Ok(self.seek(Sought::Part(of.clone(), name.to_string()), |rules| rules.part_of(of, name, of_trait, None))?.unwrap_or(Ty::Unknown))
     }
 
     /// `by` is what the trait must be for (`Index<by>`).
@@ -967,6 +1003,7 @@ impl<'a> Rules<'a> {
             .query_map(params![file, &**name, IMPL, u32::from(blanket)], |row| Ok((row.get(0)?, row.get(1)?)))?
             .collect::<Result<_, _>>()?;
         let mut found = Vec::new();
+        let around = std::mem::replace(&mut self.stopped, false);
         for (file, written) in rows {
             let parts = split(&written, '|');
             let [vars, of, this, bounds, items] = parts[..] else { continue };
@@ -983,7 +1020,11 @@ impl<'a> Rules<'a> {
             found.push(Impl { file, vars: vars.collect(), of, this, parts: items.to_string() });
         }
         let found = Rc::new(found);
-        self.impls.insert(key, found.clone());
+        // What is stopped here may not be when read on its own.
+        if !self.stopped {
+            self.impls.insert(key, found.clone());
+        }
+        self.stopped |= around;
         Ok(found)
     }
 
@@ -1037,14 +1078,7 @@ impl<'a> Rules<'a> {
 
     /// Whether a type has a trait of the repository.
     fn has(&mut self, of: &Ty, wanted: &Id) -> Read<bool> {
-        if self.depth >= DEEPEST {
-            self.cut = 0;
-            return Ok(false);
-        }
-        self.depth += 1;
-        let found = self.has_it(of, wanted);
-        self.depth -= 1;
-        found
+        Ok(self.seek(Sought::Has(of.clone(), wanted.clone()), |rules| rules.has_it(of, wanted))?.unwrap_or(false))
     }
 
     fn has_it(&mut self, of: &Ty, wanted: &Id) -> Read<bool> {
@@ -1604,34 +1638,46 @@ impl<'a> Rules<'a> {
     }
 
     fn choose(&mut self, call: i64) -> Read<Option<Rc<Choice>>> {
-        if let Some(known) = self.choices.get(&call) {
-            return Ok(known.clone());
+        if let Some(known) = self.kept(call, |rules| &rules.choices) {
+            return Ok(known);
         }
         let Some(row) = self.row(call)? else { return Ok(None) };
-        let (found, whole) = self.once(('f', call, 0), |rules| rules.chosen(&row))?;
+        let (found, kept) = self.once('f', call, |rules| rules.chosen(&row))?;
         let found = found.flatten();
-        if whole {
-            self.choices.insert(call, found.clone());
+        if let Some(round) = kept {
+            self.choices.insert((call, round), found.clone());
         }
         Ok(found)
     }
 
-    /// Reads something, unless it is being read already. Also says whether what comes of it may be kept.
-    fn once<T>(&mut self, of: (char, i64, i64), read: impl FnOnce(&mut Self) -> Read<T>) -> Read<(Option<T>, bool)> {
+    /// What was kept of a call for this round.
+    fn kept<T: Clone>(&mut self, call: i64, of: fn(&Self) -> &HashMap<(i64, u8), T>) -> Option<T> {
+        if let Some(known) = of(self).get(&(call, ANY)) {
+            return Some(known.clone());
+        }
+        let known = of(self).get(&(call, self.round)).cloned();
+        self.opened |= known.is_some();
+        known
+    }
+
+    /// Reads something of a call, unless it is being read already. Also gives the round it may be kept for.
+    fn once<T>(&mut self, what: char, call: i64, read: impl FnOnce(&mut Self) -> Read<T>) -> Read<(Option<T>, Option<u8>)> {
+        let of = (what, call, self.round);
         let known = self.reading.iter().position(|known| *known == of);
         if known.is_some() || self.depth >= DEEPEST {
             self.cut = self.cut.min(known.map_or(0, |at| at + 1));
-            return Ok((None, false));
+            return Ok((None, None));
         }
-        let around = std::mem::replace(&mut self.cut, usize::MAX);
+        let (cut, opened) = (std::mem::replace(&mut self.cut, usize::MAX), std::mem::replace(&mut self.opened, false));
         self.reading.push(of);
         self.depth += 1;
         let found = read(self)?;
         self.depth -= 1;
         self.reading.pop();
-        let whole = self.cut > self.reading.len();
-        self.cut = if whole { around } else { self.cut.min(around) };
-        Ok((Some(found), whole))
+        let kept = (self.cut > self.reading.len()).then_some(if self.opened { self.round } else { ANY });
+        self.cut = if kept.is_some() { cut } else { self.cut.min(cut) };
+        self.opened |= opened;
+        Ok((Some(found), kept))
     }
 
     fn chosen(&mut self, row: &Row) -> Read<Option<Rc<Choice>>> {
@@ -1758,17 +1804,41 @@ impl<'a> Rules<'a> {
 
     /// The type of what a call gives.
     fn result(&mut self, call: i64) -> Read<Ty> {
-        if let Some(known) = self.values.get(&call) {
-            return Ok(known.clone());
+        // A chain is read from its first call on: going down all of it would take a deep stack.
+        let (mut chain, mut first) = (Vec::new(), call);
+        while let Some(before) = self.before(first)?.filter(|before| self.kept(*before, |rules| &rules.values).is_none()) {
+            chain.push(before);
+            first = before;
+        }
+        while let Some(before) = chain.pop() {
+            self.result_of(before)?;
+            if self.kept(before, |rules| &rules.values).is_none() {
+                break;
+            }
+        }
+        self.result_of(call)
+    }
+
+    /// The call whose value, or a part of it, a call is made on.
+    fn before(&mut self, call: i64) -> Read<Option<i64>> {
+        let Some(row) = self.row(call)? else { return Ok(None) };
+        let of = row.expr.trim_start_matches(['d', 'e', 'f', 'q', 'r', 'w', '(']);
+        let Some(nth) = of.strip_prefix("c(").and_then(|of| of.split(')').next()) else { return Ok(None) };
+        Ok(Some(self.nth(row.file, nth)?).filter(|before| *before < call))
+    }
+
+    fn result_of(&mut self, call: i64) -> Read<Ty> {
+        if let Some(known) = self.kept(call, |rules| &rules.values) {
+            return Ok(known);
         }
         let Some(row) = self.row(call)? else { return Ok(Ty::Unknown) };
-        let (found, whole) = self.once(('v', call, 0), |rules| {
+        let (found, kept) = self.once('v', call, |rules| {
             let choice = rules.choose(call)?;
             rules.given(&row, choice)
         })?;
         let found = found.unwrap_or(Ty::Unknown);
-        if whole {
-            self.values.insert(call, found.clone());
+        if let Some(round) = kept {
+            self.values.insert((call, round), found.clone());
         }
         Ok(found)
     }
@@ -1999,7 +2069,7 @@ impl<'a> Rules<'a> {
                 let call = self.nth(row.file, inner)?;
                 self.result(call)?
             }
-            'u' => self.opened(inner, row)?,
+            'u' => self.local(inner, row)?,
             'a' if parts.len() == 2 => {
                 let scope = self.scope(row)?;
                 let asked = self.parse(parts[0], &scope)?;
@@ -2197,41 +2267,45 @@ impl<'a> Rules<'a> {
     }
 
     /// The type of a local that its value leaves open (`Vec::new()`), filled by what the code after it says.
-    fn opened(&mut self, nth: &str, row: &Row) -> Read<Ty> {
-        let key = (row.file, nth.parse().unwrap_or(-1));
+    fn local(&mut self, nth: &str, row: &Row) -> Read<Ty> {
+        self.opened = true;
+        let key = (row.file, nth.parse().unwrap_or(-1), self.round);
         if let Some(known) = self.opens.get(&key) {
             return Ok(known.clone());
         }
         let written: Option<String> = self.db.prepare_cached("SELECT type FROM typed WHERE file = ?1 AND holder = ?2 AND name = ?3")?.query_row(params![row.file, nth, LET], |row| row.get(0)).optional()?;
         let Some(written) = written else { return Ok(Ty::Unknown) };
         let parts = split(&written, '|');
-        let bare = self.value(parts[0], row)?;
-        let (found, whole) = self.once(('u', key.0, key.1), |rules| {
-            let mut of = bare.clone();
-            for says in &parts[1..] {
-                if !open(&of) {
-                    break;
-                }
-                let told = match says.strip_prefix('=') {
-                    Some(expr) => rules.value(expr, row)?,
-                    None => rules.told(says, row)?,
-                };
-                of = refined(&of, &told);
-                // `let (tx, rx) = channel();`: what one part says holds for the other.
-                if let Some(call) = parts[0].strip_prefix("c(").and_then(|of| of.strip_suffix(')')).filter(|_| matches!(of, Ty::Tuple(_))) {
-                    if let Some((_, Some(choice))) = rules.called(call, row)? {
-                        let mut filled = Vec::new();
-                        fit(&choice.signature.returns, &of, &mut filled);
-                        of = met(&of, &rules.fill(&choice.signature.returns, &filled)?);
-                    }
+        let mut of = self.value(parts[0], row)?;
+        if self.round == 0 {
+            return Ok(of);
+        }
+        let cut = std::mem::replace(&mut self.cut, usize::MAX);
+        self.round -= 1;
+        for says in &parts[1..] {
+            if !open(&of) {
+                break;
+            }
+            let told = match says.strip_prefix('=') {
+                Some(expr) => self.value(expr, row)?,
+                None => self.told(says, row)?,
+            };
+            of = refined(&of, &told);
+            // `let (tx, rx) = channel();`: what one part says holds for the other.
+            if let Some(call) = parts[0].strip_prefix("c(").and_then(|of| of.strip_suffix(')')).filter(|_| matches!(of, Ty::Tuple(_))) {
+                if let Some((_, Some(choice))) = self.called(call, row)? {
+                    let mut filled = Vec::new();
+                    fit(&choice.signature.returns, &of, &mut filled);
+                    of = met(&of, &self.fill(&choice.signature.returns, &filled)?);
                 }
             }
-            Ok(of)
-        })?;
-        let of = found.unwrap_or(bare);
-        if whole {
+        }
+        self.round += 1;
+        // The rounds below never come back to this one, so only `DEEPEST` can have stopped them.
+        if self.cut > 0 {
             self.opens.insert(key, of.clone());
         }
+        self.cut = if self.cut > 0 { cut } else { 0 };
         Ok(of)
     }
 
@@ -2284,7 +2358,16 @@ impl<'a> Rules<'a> {
         let mut of = self.fill(param, &filled)?;
         if has_param(param) && open(&of) {
             let pieces = split(&row.expr, '|');
-            let given: Vec<&str> = pieces[1 + usize::from(pieces.get(1).is_some_and(|piece| piece.starts_with('<')))..].to_vec();
+            let mut given: Vec<&str> = pieces[1 + usize::from(pieces.get(1).is_some_and(|piece| piece.starts_with('<')))..].to_vec();
+            // An argument that is read by what this call asks for says nothing about it: `take(Default::default(), Default::default())`.
+            for piece in &mut given {
+                if let Some(nth) = piece.strip_prefix("c(").and_then(|of| of.strip_suffix(')')) {
+                    let made = self.nth(row.file, nth)?;
+                    if self.row(made)?.is_some_and(|made| split(&made.expr, '|').last().is_some_and(|piece| piece.starts_with(">n("))) {
+                        *piece = "";
+                    }
+                }
+            }
             self.infer(&choice.signature, &given, row, &mut filled, at)?;
             // What the place of the call asks for tells what it must be given.
             if let Some(asked) = pieces.last().and_then(|piece| piece.strip_prefix('>')) {
