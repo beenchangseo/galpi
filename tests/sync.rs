@@ -4738,9 +4738,114 @@ fn random_java_edits_leave_a_graph_equal_to_the_reindexed_graph() {
     random_edits(java("random-java"));
 }
 
+/// Rust links are matched again only for the names whose rows changed, and for all when the manifests changed, also between two processes. A link spoiled by hand shows which were.
+#[test]
+fn rust_links_are_matched_again_only_when_what_they_follow_from_changed() {
+    let bench = Bench::new("rust-relink");
+    bench.write("Cargo.toml", "[package]\nname = \"p\"\nversion = \"0.1.0\"\nedition = \"2021\"\n");
+    bench.write("src/lib.rs", "pub mod a;\npub mod b;\n");
+    bench.write("src/a.rs", "pub fn one() {}\n");
+    bench.write("src/b.rs", "use crate::a::one;\npub fn run() { one(); }\n");
+    let mut index = bench.open();
+    let spoil = |index: &Index| assert_ne!(index.db().execute("UPDATE import SET def_name = 'spoiled' WHERE def_name = 'one'", []).unwrap(), 0);
+    let spoiled = |index: &Index| index.db().query_row("SELECT EXISTS (SELECT 1 FROM import WHERE def_name = 'spoiled')", [], |row| row.get::<_, bool>(0)).unwrap();
+    let again = |index: Index| {
+        drop(index);
+        let mut index = Index::open(&bench.repo, &bench.dir.join("kept.sqlite")).unwrap();
+        index.sync(Scan::Everything).unwrap();
+        index
+    };
+    spoil(&index);
+    index = again(index);
+    assert!(spoiled(&index), "a new process matched the links again though nothing changed");
+    index.sync(Scan::Paths(&[bench.write("src/a.rs", "pub fn one() {}\npub fn two() {}\n")])).unwrap();
+    assert!(spoiled(&index), "a function of another name matched the link again");
+    index.sync(Scan::Paths(&[bench.write("src/a.rs", "pub fn two() {}\n")])).unwrap();
+    assert!(!spoiled(&index), "the function is gone and the link to it was not matched again");
+    index.sync(Scan::Paths(&[bench.write("src/a.rs", "pub fn one() {}\n")])).unwrap();
+    spoil(&index);
+    bench.write("Cargo.toml", "[package]\nname = \"q\"\nversion = \"0.1.0\"\nedition = \"2021\"\n");
+    index = again(index);
+    assert!(!spoiled(&index), "the manifest changed between two processes and the links were not matched again");
+}
+
+/// A name leads elsewhere when the item behind it changes, however many `use`s renamed it on the way and whether it comes by a path or a star import, and when a star import goes through a name that another file gives to another module.
+#[test]
+fn rust_names_passed_on_under_other_names_follow_the_item() {
+    let mut bench = Bench::new("rust-passed-on");
+    bench.write("Cargo.toml", "[package]\nname = \"p\"\nversion = \"0.1.0\"\nedition = \"2021\"\n");
+    bench.write("src/lib.rs", "pub mod a;\npub mod b;\npub mod far;\npub mod hub;\npub mod star;\npub mod other;\npub use b::two as three;\n");
+    bench.write("src/other.rs", "pub fn one() {}\n");
+    let one = "pub fn one() {}\n";
+    let a = bench.write("src/a.rs", one);
+    bench.write("src/b.rs", "use crate::a::one as own;\npub use self::own as two;\npub mod c;\n");
+    bench.write("src/b/c.rs", "use super::*;\npub fn run() {\n    own();\n    two();\n}\n");
+    bench.write("src/far.rs", "use crate::star::*;\npub fn run() {\n    crate::three();\n    one();\n}\n");
+    bench.write("src/star.rs", "pub use crate::hub::from::*;\n");
+    let hub = bench.write("src/hub.rs", "pub use crate::a as from;\n");
+    let mut index = bench.open();
+    let all = ["src/b/c.rs:3 confirmed", "src/b/c.rs:4 confirmed", "src/far.rs:3 confirmed", "src/far.rs:4 confirmed"];
+    assert_eq!(callers_of(&index, "one", "src/a.rs"), all);
+    bench.write("src/a.rs", "pub fn other() {}\n");
+    bench.check(&mut index, &[a.clone()], "the item is gone");
+    bench.write("src/a.rs", one);
+    bench.check(&mut index, &[a], "the item is back");
+    assert_eq!(callers_of(&index, "one", "src/a.rs"), all);
+    bench.write("src/hub.rs", "pub use crate::other as from;\n");
+    bench.check(&mut index, &[hub], "the star import goes to another module");
+    assert_eq!(callers_of(&index, "one", "src/other.rs"), ["src/far.rs:4 confirmed"]);
+}
+
 #[test]
 fn random_rust_edits_leave_a_graph_equal_to_the_reindexed_graph() {
     random_edits(rust("random-rust"));
+}
+
+/// One line of a Rust file. Most lines pass names on: by path, under another name, by star import, through a renamed module, from an inline module or an enum, from outside. The names are many, so that most files do not mention the one that changes.
+fn rust_line(dice: &mut Dice) -> String {
+    let name = |dice: &mut Dice| format!("{}{}", dice.pick(&NAMES), dice.roll(4));
+    let module = |dice: &mut Dice| format!("crate::{}::m{}", dice.pick(&["a", "b"]), dice.roll(4));
+    let public = *dice.pick(&["pub ", "pub ", ""]);
+    match dice.roll(16) {
+        0..=3 => format!("{public}fn {}() {{ {}(); {}::{}(); }}", name(dice), name(dice), module(dice), name(dice)),
+        4..=6 => format!("{public}use {}::{} as {};", module(dice), name(dice), name(dice)),
+        7 | 8 => format!("{public}use {}::*;", module(dice)),
+        9 => format!("{public}use {} as {};", module(dice), name(dice)),
+        10 => format!("{public}use {}::{}::*;", module(dice), name(dice)),
+        11 => format!("{public}mod {} {{ use super::*; {public}fn {}() {{ {}(); }} }}", name(dice), name(dice), name(dice)),
+        12 => format!("{public}enum {} {{ {}(u8), {}(u8) }}", name(dice), name(dice), name(dice)),
+        13 => format!("{public}use outer::{} as {};", name(dice), name(dice)),
+        14 => format!("#[macro_export] macro_rules! {} {{ () => {{}}; }}", name(dice)),
+        _ => format!("impl {} {{ pub fn go(&self) {{ {}!(); }} }}", name(dice), name(dice)),
+    }
+}
+
+/// Edits one line at a time. A file written anew nearly always changes a module or a star import too, and then every link is matched again: only small edits take the way by names (`relink_rust`).
+#[test]
+fn random_rust_line_edits_leave_a_graph_equal_to_the_reindexed_graph() {
+    let (seed, steps) = seed_and_steps();
+    let mut dice = Dice(seed);
+    let mut bench = Bench::new("random-rust-lines");
+    RUST_PLANTED.iter().for_each(|(path, text)| drop(bench.write(path, text)));
+    let mut files: Vec<(PathBuf, Vec<String>)> = Vec::new();
+    for at in 0..8 {
+        let lines: Vec<String> = (0..8).map(|_| rust_line(&mut dice)).collect();
+        files.push((bench.write(&format!("{}/m{}.rs", ["a", "b"][at / 4], at % 4), &lines.join("\n")), lines));
+    }
+    let mut index = bench.open();
+    for step in 0..steps {
+        let (path, lines) = &mut files[dice.roll(8)];
+        let (at, line) = (dice.roll(lines.len()), rust_line(&mut dice));
+        match dice.roll(3) {
+            0 if lines.len() > 4 => drop(lines.remove(at)),
+            1 => lines[at] = line,
+            _ => lines.insert(at, line),
+        }
+        fs::write(&path, lines.join("\n")).unwrap();
+        index.sync(Scan::Paths(&[path.clone()])).unwrap();
+        settle(&mut index);
+        assert_same(&index.dump().unwrap(), &bench.rebuilt(), &format!("seed {seed} step {step}"));
+    }
 }
 
 /// Checks what the Go index upholds. Returns the kinds of rows in that index.

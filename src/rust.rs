@@ -3483,6 +3483,21 @@ pub(crate) fn fingerprint(manifests: &[(String, String)]) -> String {
     format!("{:016x}", hash.finish())
 }
 
+/// The name that an export row of a Rust file gives, or `None` for a row that can bring any name: a module, a star import, what a macro holds.
+pub(crate) fn named(row: &str) -> Option<&str> {
+    let name = match row.strip_prefix('@').map(|row| row.split_once(':')) {
+        None => row,
+        Some(Some(("use" | "block_use" | "impl_type" | "pub_extern" | "macro_export", name))) => name,
+        Some(_) => return None,
+    };
+    name.rsplit("::").next().filter(|name| *name != "*")
+}
+
+/// Whether a path has one of `names` in it.
+pub(crate) fn mentions(path: &str, names: &HashSet<String>) -> bool {
+    path.split([':', '.']).any(|part| names.contains(part))
+}
+
 /// Steps one path lookup took, as hashes, with what each found. A step still under way found nothing yet, which ends star imports that lead back to themselves.
 type Steps = HashMap<u64, Option<(i64, Option<String>)>>;
 
@@ -4162,6 +4177,25 @@ impl RustWorkspace {
         // Ended on a module file (e.g. `use shape::solid;` or `use shape::solid::*;` or `mod tests { use super::*; }`).
         let id = *self.path_to_id.get(&cur_file)?;
         Some((id, Some("*".to_string())))
+    }
+
+    /// All names that can lead elsewhere once the rows of `names` changed: a path is looked up by its parts alone, so also the names a `use` gives to a path with one of them in it.
+    /// `None` if a star import has one in its path. It may bring any name.
+    pub(crate) fn reached(&self, mut names: HashSet<String>) -> Option<HashSet<String>> {
+        loop {
+            let known = names.len();
+            for exports in self.exports.values() {
+                if exports.globs.values().chain(exports.private_globs.values()).flatten().any(|star| mentions(star, &names)) {
+                    return None;
+                }
+                let bound = exports.reexports.iter().flat_map(|(name, paths)| paths.iter().map(move |path| (name, path))).chain(&exports.private_uses);
+                let more: Vec<String> = bound.filter(|(_, path)| mentions(path, &names)).filter_map(|(name, _)| Some(named(name)?.to_string())).collect();
+                names.extend(more);
+            }
+            if names.len() == known {
+                return Some(names);
+            }
+        }
     }
 
     fn start_file(
