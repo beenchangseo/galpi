@@ -187,6 +187,10 @@ enum Role {
     BaseName,
     BaseNew,
     BaseType,
+    /// `BaseType` written in quotes (`TypeQuoted`).
+    BaseQuoted,
+    /// `@base.from.<module>`: the chain start holds only where the file imports this name from that module, as another module may define a function of the same name (typing's `cast`).
+    BaseFrom(String),
     BaseAt,
     /// A name that is a field of an enclosing class when it is not bound in this file (the x of Java's x.f()). Captured together with the chain start (`BaseName`).
     BaseField,
@@ -282,6 +286,8 @@ enum Role {
     Bound,
     /// Name of a written type.
     Type,
+    /// A type written in quotes: the name before its arguments (`"T[int]"` is T). Text that is not a name is no type.
+    TypeQuoted,
     /// The whole node of a type written as a container (slice, array, map, channel). Its written text stands in the type name slot.
     TypeHeld,
     /// A type written as a container, and the step that takes an element out of it (`EACH`, `SENT`). The element's type is `Type` or `TypeHeld`.
@@ -469,6 +475,14 @@ fn nth(list: Node, node: Node) -> Option<&'static str> {
 /// What a member returning its class's type parameter at position k returns (`Role::ExtendsArg`). Not a type name, so no walk step takes it as one.
 const FILLED: [&str; 8] = ["<0>", "<1>", "<2>", "<3>", "<4>", "<5>", "<6>", "<7>"];
 
+/// The dotted name a type written in quotes starts with (`Role::TypeQuoted`).
+fn quoted_name(text: &str) -> Option<&str> {
+    let name = text.split('[').next().unwrap_or(text).trim();
+    let plain = |part: &str| part.starts_with(|c: char| c.is_alphabetic() || c == '_') && part.chars().all(|c| c.is_alphanumeric() || c == '_');
+    let whole = name.len() == text.trim().len() || text.trim().ends_with(']');
+    (whole && name.split('.').all(plain)).then_some(name)
+}
+
 /// The position of a node among its siblings in a list written with commas (a tuple type or pattern): the number of `,` before it, as the step that takes it out ("0", "1", ...).
 /// Like a tuple field read as `t.1`. None past the eighth.
 fn tuple_nth(node: Node) -> Option<&'static str> {
@@ -519,6 +533,7 @@ impl Rules {
             .iter()
             .map(|name| match *name {
                 name if name.starts_with("valued.via.") => Role::ValuedVia(format!("{}()", &name["valued.via.".len()..])),
+                name if name.starts_with("base.from.") => Role::BaseFrom(name["base.from.".len()..].to_string()),
                 name if name.starts_with("returns.entered.") => Role::ReturnsEntered(format!("{}()", &name["returns.entered.".len()..])),
                 "return.value" => Role::ReturnValue,
                 "return.none" => Role::ReturnNone,
@@ -544,6 +559,7 @@ impl Rules {
                 "base.name" => Role::BaseName,
                 "base.new" => Role::BaseNew,
                 "base.type" => Role::BaseType,
+                "base.quoted" => Role::BaseQuoted,
                 "base.at" => Role::BaseAt,
                 "base.field" => Role::BaseField,
                 "base.field.not" => Role::BaseNotField,
@@ -604,6 +620,7 @@ impl Rules {
                 "bounded" => Role::Bounded,
                 "bound" => Role::Bound,
                 "type" => Role::Type,
+                "type.quoted" => Role::TypeQuoted,
                 "typed" => Role::Typed,
                 "typed.constructed" => Role::TypedConstructed,
                 "narrowed" => Role::Narrowed,
@@ -1046,6 +1063,8 @@ fn structure<'a>(rules: &'a Rules, tree: &tree_sitter::Tree, source: &'a str, re
     // The object chain. Node reading a property or element -> (side being read, property name); an element has no name. Node that starts a chain -> that start.
     let mut hops: HashMap<Span, (Span, Option<&str>)> = HashMap::new();
     let mut starts: HashMap<Span, Base> = HashMap::new();
+    // Chain starts that hold only if a name is imported from a module: node, name, module (`Role::BaseFrom`).
+    let mut starts_from: Vec<(Span, &str, &str)> = Vec::new();
     // Call node that returns an array as is -> node naming that array
     let mut keeps: HashMap<Span, Span> = HashMap::new();
     // Function nodes: written return type, whether a return type is written, the node directly above. A definition node is a function node or a node holding a function (variable, property).
@@ -1134,6 +1153,7 @@ fn structure<'a>(rules: &'a Rules, tree: &tree_sitter::Tree, source: &'a str, re
         let mut call: Option<Node> = None;
         let mut receiver: Option<Span> = None;
         let (mut hop, mut hop_of, mut hop_key, mut base, mut base_at) = (None, None, None, None, None);
+        let mut base_from: Option<(&str, &str)> = None;
         let (mut keep, mut keep_of) = (None, None);
         let mut written: Option<&str> = None;
         let (mut typed, mut constructed, mut field, mut extends, mut ordered, mut fixed) = (None, None, None, None, false, 0);
@@ -1181,6 +1201,8 @@ fn structure<'a>(rules: &'a Rules, tree: &tree_sitter::Tree, source: &'a str, re
                 Role::BaseName => base = Some((span(node), Base::Name(crate::rust::strip_raw(node.utf8_text(text).unwrap_or("")), node.start_byte()))),
                 Role::BaseNew => base = Some((span(node), Base::New(node.utf8_text(text).unwrap_or(""), node.start_byte()))),
                 Role::BaseType => base = Some((span(node), Base::Type(node.utf8_text(text).unwrap_or("")))),
+                Role::BaseQuoted => base = quoted_name(node.utf8_text(text).unwrap_or("")).map(|name| (span(node), Base::Type(name))),
+                Role::BaseFrom(module) => base_from = Some((node.utf8_text(text).unwrap_or(""), module.as_str())),
                 Role::BaseAt => base_at = Some(span(node)),
                 Role::BaseField => drop(fielded.insert(node.start_byte())),
                 Role::BaseNotField => drop(unfielded.insert(node.start_byte())),
@@ -1255,6 +1277,7 @@ fn structure<'a>(rules: &'a Rules, tree: &tree_sitter::Tree, source: &'a str, re
                 Role::Bounded => bounded = Some(node),
                 Role::Bound => bound = node.utf8_text(text).ok(),
                 Role::Type => written = node.utf8_text(text).ok(),
+                Role::TypeQuoted => written = node.utf8_text(text).ok().and_then(quoted_name),
                 Role::TypeHeld => {
                     written = node.utf8_text(text).ok();
                     vessels.extend(written);
@@ -1500,6 +1523,7 @@ fn structure<'a>(rules: &'a Rules, tree: &tree_sitter::Tree, source: &'a str, re
         }
         if let Some((node, start)) = base {
             starts.insert(base_at.unwrap_or(node), start);
+            starts_from.extend(base_from.map(|(name, module)| (base_at.unwrap_or(node), name, module)));
         }
         if let (Some(node), Some(of)) = (keep, keep_of) {
             keeps.insert(node, of);
@@ -1559,6 +1583,11 @@ fn structure<'a>(rules: &'a Rules, tree: &tree_sitter::Tree, source: &'a str, re
     for &(statement, module, name, alias, _) in &imported {
         let local = binds(module, name, alias);
         brought.entry(local).or_default().entry(scopes.around(statement)).or_default().insert(if name.is_none() && alias.is_none() { (local, None) } else { (module, name) });
+    }
+    for (node, name, module) in starts_from {
+        if !brought.get(name).is_some_and(|scopes| scopes.values().flatten().all(|&(from, _)| from == module)) {
+            starts.remove(&node);
+        }
     }
     let differs = |local: &str| brought[local].values().any(|there| Some(there) != brought[local].values().next());
     // Places of names imported inside a function and recorded as the file's. Such names follow imports like names not bound in this file.
@@ -5115,6 +5144,18 @@ def top(child: Child):
     with make() as held:
         held.run()
 ";
+
+    #[test]
+    fn reads_python_quoted_types_type_variables_and_casts() {
+        const BODY: &str = "T = TypeVar(\"T\", bound=\"m.Base[int]\")\ndef f(q: \"Box[int]\", c: Type[Kind], odd: \"not a type\"):\n    q.a()\n    c.b()\n    odd.c()\n    cast(\"Box[int]\", q).d()\ndef opened() -> AbstractContextManager[Box]: ...\n";
+        let typed = read("a.py", &format!("from typing import cast\n{BODY}"));
+        let via = |facts: &Facts, name: &str| facts.calls.iter().find(|c| c.name == name).unwrap().via.clone();
+        assert_eq!(["a", "b", "c", "d"].map(|name| via(&typed, name)), [Some("Box".to_string()), Some("Kind".to_string()), None, Some("Box".to_string())]);
+        assert!(typed.typed.iter().any(|t| (t.holder.as_str(), t.of.as_str(), t.rank) == ("T", "m.Base", SAME)));
+        assert!(typed.typed.iter().any(|t| (t.name.as_str(), t.of.as_str()) == ("__enter__()", "Box")));
+        // Another module's cast is not typing's: its first argument is a value.
+        assert_eq!(via(&read("a.py", &format!("from lib.sql import cast\n{BODY}")), "d"), None);
+    }
 
     #[test]
     fn reads_python_generic_unions_and_self_factories() {
