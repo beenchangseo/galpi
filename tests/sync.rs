@@ -8161,3 +8161,46 @@ fn rust_names_given_on_beside_their_own_crate_and_impls() {
     assert_eq!(callers_of(&index, "lines_of", "src/user.rs"), ["src/user.rs:5 confirmed", "src/user.rs:6 unconfirmed"]);
     assert_eq!(callers_of(&index, "text", "src/leaf.rs"), ["src/user.rs:7 confirmed"]);
 }
+
+/// A tuple variant built through any name of its enum: `Self`, an alias, an enum declared in the function.
+#[test]
+fn rust_variants_built_through_names_of_their_enum() {
+    let mut bench = Bench::new("rust-variants-built");
+    bench.write("Cargo.toml", "[package]\nname = \"p\"\nversion = \"0.1.0\"\nedition = \"2021\"\n");
+    bench.write("src/shape.rs", "pub enum Shape<T> {\n    Circle(T),\n    Square(T),\n}\n");
+    let lib = bench.write(
+        "src/lib.rs",
+        "mod shape;\n\
+         use shape::Shape;\n\
+         type Flat = Shape<u8>;\n\
+         impl From<u8> for Flat { fn from(r: u8) -> Self { Self::Circle(r) } }\n\
+         fn alias() { Flat::Square(1); }\n\
+         fn one() {\n\
+         \x20   enum Local { Held(u8) }\n\
+         \x20   Local::Held(1);\n\
+         }\n\
+         fn two() {\n\
+         \x20   enum Local { Held(u16) }\n\
+         \x20   Local::Held(2);\n\
+         \x20   let again = || Local::Held(3);\n\
+         }\n\
+         fn neither() { Local::Held(4); }\n",
+    );
+    let mut index = bench.open();
+    settle(&mut index);
+    assert_eq!(callers_of(&index, "Circle", "src/shape.rs"), ["src/lib.rs:4 confirmed"]);
+    assert_eq!(callers_of(&index, "Square", "src/shape.rs"), ["src/lib.rs:5 confirmed"]);
+    // (line of the call, line of the variant it builds)
+    let held = |index: &Index| -> Vec<(i64, usize)> {
+        confirmed_edges(index);
+        let mut found: Vec<(i64, usize)> = confirmed(index.db()).unwrap().into_iter().filter(|(_, _, name, ..)| name == "Held").map(|(_, line, _, _, _, _, at)| (line as i64, at.unwrap().0)).collect();
+        found.sort();
+        found
+    };
+    // Line 15 names no enum it can see.
+    assert_eq!(held(&index), [(8, 7), (12, 11), (13, 11)]);
+    let text = fs::read_to_string(&lib).unwrap();
+    fs::write(&lib, text.replace("fn neither() {", "enum Local { Held(u32) }\nfn neither() {")).unwrap();
+    bench.check(&mut index, &[lib], "an enum of the file has the name too");
+    assert_eq!(held(&index), [(8, 7), (12, 11), (13, 11), (16, 15)]);
+}

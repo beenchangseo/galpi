@@ -363,10 +363,34 @@ impl<'a> Rules<'a> {
     /// The method a call made on a value refers to, when these rules decide it.
     pub(crate) fn link(&mut self, call: i64, name: &str) -> Read<Option<i64>> {
         self.cut = false;
-        if self.named_methods(name)?.is_empty() {
-            return Ok(None);
+        let method = if self.named_methods(name)?.is_empty() { None } else { self.choose(call)?.and_then(|choice| choice.id) };
+        if method.is_none() && name.starts_with(|c: char| c.is_ascii_uppercase()) {
+            return self.built(call, name);
         }
-        Ok(self.choose(call)?.and_then(|choice| choice.id))
+        Ok(method)
+    }
+
+    /// The variant `Self::Circle(..)` or `Alias::Circle(..)` builds. An enum declared in a function counts there only, before others of its name.
+    fn built(&mut self, call: i64, name: &str) -> Read<Option<i64>> {
+        const INSIDE: &str = "s.line <= v.line AND s.end_line >= v.line AND substr(s.written, 1, 1) IN ('f', 'i', 't')";
+        let Some(row) = self.row(call)? else { return Ok(None) };
+        let Some((of, _)) = split(&row.expr, '|')[0].strip_prefix("P(").and_then(|path| path.rsplit_once("::")) else { return Ok(None) };
+        let scope = self.scope(&row)?;
+        let Ty::Named(Id::Repo(file, of), _) = self.parse(of, &scope)? else { return Ok(None) };
+        let around: Vec<i64> = self
+            .db
+            .prepare_cached(&format!("SELECT s.line FROM call v JOIN symbol s ON s.file = v.file AND {INSIDE} WHERE v.id = ?1 AND v.file = ?2"))?
+            .query_map([call, file], |row| row.get(0))?
+            .collect::<Result<_, _>>()?;
+        let mut found: Vec<(i64, i64)> = self
+            .db
+            .prepare_cached(&format!("SELECT coalesce((SELECT max(s.line) FROM symbol s WHERE s.file = v.file AND {INSIDE}), 0), v.id FROM symbol v WHERE v.file = ?1 AND v.name = ?2 AND v.container = ?3 AND v.kind = 'variable' AND v.binding = 'static'"))?
+            .query_map(params![file, name, &*of], |row| Ok((row.get(0)?, row.get(1)?)))?
+            .collect::<Result<_, _>>()?;
+        found.retain(|(inside, _)| *inside == 0 || around.contains(inside));
+        let nearest = found.iter().map(|(inside, _)| *inside).max();
+        found.retain(|(inside, _)| Some(*inside) == nearest);
+        Ok(if let [(_, only)] = found[..] { Some(only) } else { None })
     }
 
     // Names and types.
