@@ -96,6 +96,8 @@ CREATE INDEX call_by_target ON call (target);
 CREATE INDEX call_by_value ON call (value) WHERE value IS NOT NULL;
 -- Calls whose expr holds a method reference, which no row names (`narrow_moved`).
 CREATE INDEX call_by_reference ON call (file) WHERE instr(expr, 'm(') > 0;
+-- Bare Python calls of a name a function or class binds: the definition may have any other name (`python_typed` in query.rs).
+CREATE INDEX call_by_other_name ON call (file) WHERE lexical = 1 AND receiver IS NOT NULL;
 -- Types written in the source. type is the type name written on property name of class holder. A property whose type is not written as one name has type ''.
 -- If name is '', it is an ancestor holder names with extends.
 -- A name '<k>' is the type argument at position k that class holder passes to the class it extends. Its type '<j>' is holder's own type parameter at position j.
@@ -144,6 +146,8 @@ CREATE INDEX import_by_file ON import (file, local);
 CREATE INDEX import_by_target ON import (target);
 CREATE INDEX import_by_def ON import (def_file, def_name);
 CREATE INDEX import_by_other ON import (other) WHERE other IS NOT NULL;
+-- Names given another name where they are imported (`python_typed` in query.rs).
+CREATE INDEX import_renamed ON import (name, local) WHERE local <> name AND instr(local, '.') = 0 AND instr(local, ':') = 0;
 -- The empty-spec rows alone, with every column the walk reads from them (SIBLING, SIBLINGS, BRIDGE and RENAMED in query.rs). Each judging connection collects them once per chunk;
 -- without this index that read scans the whole table (vscode: 330,194 rows, 16 of them empty-spec, read by every worker of every chunk).
 CREATE INDEX import_by_package ON import (def_file, def_name, file, local, name) WHERE spec = '';
