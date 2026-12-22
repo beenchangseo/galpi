@@ -21,7 +21,7 @@ pub(crate) struct List {
     pub summary: String,
     /// What was not looked at, in one line.
     pub note: Option<String>,
-    /// Items by heading (a file, mostly).
+    /// Items by heading (a file, mostly). A heading may be empty.
     pub groups: Vec<(String, Vec<Item>)>,
 }
 
@@ -59,7 +59,7 @@ impl List {
         let mut shown = 0;
         for (group, range) in page {
             let (heading, items) = &self.groups[group];
-            lines.push(heading.clone());
+            lines.extend(Some(heading).filter(|heading| !heading.is_empty()).cloned());
             shown += range.len();
             for item in &items[range] {
                 let mut line = format!("  {}", item.text);

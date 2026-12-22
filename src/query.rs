@@ -18,7 +18,7 @@ use serde_json::{Value, json};
 use crate::{
     extract::{EITHER, MADE, NESTED, SAME, SUPERCLASS, fits},
     index::{View, fingerprint, view},
-    java_types, lang, links, rust_types, walk,
+    java_types, lang, links, rust_types, several, walk,
 };
 
 /// Default number of answer lines given at once.
@@ -1959,15 +1959,16 @@ fn build_profile(path: &str) -> Option<&'static str> {
     lang::of(path)?.build.as_ref().map(|build| build.label)
 }
 
-fn query_key(request: &Request, file: Option<&str>) -> u64 {
+pub(crate) fn query_key(request: &Request, file: Option<&str>) -> u64 {
     let mut key = DefaultHasher::new();
     (&request.name, file, request.show).hash(&mut key);
     key.finish()
 }
 
 /// The limit minus the common headers and the headers and cursor room (reserved) the list or sections will use.
-fn reply_room(answer: &Value, limit: usize, reserved: usize) -> usize {
-    limit.max(MIN_REPLY_LINES) - 1 - usize::from(answer.get("refreshing").is_some()) - usize::from(answer.get("build_profile").is_some()) - reserved
+/// An answer that is a part of another has its lines set (`room`) and no first line of its own.
+pub(crate) fn reply_room(answer: &Value, limit: usize, reserved: usize) -> usize {
+    answer["room"].as_u64().map_or(limit.max(MIN_REPLY_LINES) - 1, |room| room as usize) - usize::from(answer.get("refreshing").is_some()) - usize::from(answer.get("build_profile").is_some()) - reserved
 }
 
 /// Answers a query. `between` is called after the snapshot is checked and before the page is read. Tests use it to slip in a refresh in between.
@@ -2039,16 +2040,51 @@ pub fn find(db: &Connection, root: &Path, request: &Request, pending: &Pending, 
         }
     }
     between();
+    if let Some(name) = request.name.as_deref().filter(|name| name.contains(',') || name.contains("->")) {
+        return several::answer(&tx, root, request, name, offset, (source, snippets), &now, answer);
+    }
+    one_name(&tx, root, request, offset, (source, snippets), &now, answer)
+}
 
+/// Given up to position `shown` of the list. If anything is left, say it was omitted and give a cursor. `key` is what was asked.
+pub(crate) fn rest(answer: &mut Value, shown: usize, total: usize, key: u64, (source, snippets): (bool, bool), now: &str) {
+    if shown < total {
+        answer["omitted"] = json!(total - shown);
+        answer["cursor"] = json!(format!("{shown}:{}:{key:016x}.{now}", u8::from(source) + 2 * u8::from(snippets)));
+    }
+}
+
+/// Splits `Owner.name`.
+fn split_owner(asked: &str) -> (Option<&str>, &str) {
+    asked.rsplit_once('.').map_or((None, asked), |(owner, name)| (Some(owner), name))
+}
+
+/// The definitions called `name`, in `file` if one is given.
+fn named(db: &Connection, name: &str, file: Option<&str>) -> rusqlite::Result<Vec<Found>> {
+    db.prepare_cached(
+        "SELECT s.id, f.id, f.path, s.kind, s.container, s.binding, s.line, s.end_line, f.hash
+           FROM symbol s JOIN file f ON f.id = s.file
+          WHERE s.name = ?1 AND (?2 IS NULL OR f.path = ?2) ORDER BY f.path, s.line, s.id",
+    )?
+    .query_map(params![name, file], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?, row.get(6)?, row.get(7)?, row.get(8)?)))?
+    .collect()
+}
+
+/// Whether `container` is what was asked for before the name.
+fn owned(owner: Option<&str>, container: Option<&str>) -> bool {
+    owner.is_none_or(|owner| container.is_some_and(|container| container == owner || container.strip_suffix(owner).is_some_and(|outer| outer.ends_with('.'))))
+}
+
+/// The definitions asked for as `asked`, which may be written `Owner.name`.
+pub(crate) fn definitions(db: &Connection, asked: &str, file: Option<&str>) -> rusqlite::Result<Vec<Found>> {
+    let (owner, name) = split_owner(asked);
+    Ok(named(db, name, file)?.into_iter().filter(|row| owned(owner, row.4.as_deref())).collect())
+}
+
+/// Answers about one name, or about a file if none is given. `now` is the snapshot cursors are bound to.
+pub(crate) fn one_name(tx: &Connection, root: &Path, request: &Request, offset: usize, (source, snippets): (bool, bool), now: &str, mut answer: Value) -> rusqlite::Result<Value> {
     let limit = request.limit.clamp(1, MAX_LIMIT);
-    // Given up to position `shown` of the list. If anything is left, say it was omitted and give a cursor.
-    let rest = |answer: &mut Value, shown: usize, total: usize, file: Option<&str>| {
-        if shown < total {
-            let key = query_key(request, file);
-            answer["omitted"] = json!(total - shown);
-            answer["cursor"] = json!(format!("{shown}:{}:{key:016x}.{now}", u8::from(source) + 2 * u8::from(snippets)));
-        }
-    };
+    let rest = |answer: &mut Value, shown: usize, total: usize, file: Option<&str>| rest(answer, shown, total, query_key(request, file), (source, snippets), now);
 
     let Some(asked) = &request.name else {
         // Asked without a name, the answer is that file's definition list.
@@ -2087,26 +2123,9 @@ pub fn find(db: &Connection, root: &Path, request: &Request, pending: &Pending, 
         return Ok(answer);
     };
     // Asked as `Owner.name`, only that holder's definitions are looked up.
-    let (owner, name) = match asked.rsplit_once('.') {
-        Some((owner, name)) => (Some(owner), name),
-        None => (None, asked.as_str()),
-    };
-
-    let named: Vec<Found> = tx
-        .prepare_cached(
-            "SELECT s.id, f.id, f.path, s.kind, s.container, s.binding, s.line, s.end_line, f.hash
-               FROM symbol s JOIN file f ON f.id = s.file
-              WHERE s.name = ?1 AND (?2 IS NULL OR f.path = ?2) ORDER BY f.path, s.line, s.id",
-        )?
-        .query_map(params![name, request.file], |row| {
-            Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?, row.get(6)?, row.get(7)?, row.get(8)?))
-        })?
-        .collect::<Result<_, _>>()?;
-    let owned = |container: Option<&str>| match owner {
-        Some(owner) => container.is_some_and(|container| container == owner || container.strip_suffix(owner).is_some_and(|outer| outer.ends_with('.'))),
-        None => true,
-    };
-    let found: Vec<&Found> = named.iter().filter(|row| owned(row.4.as_deref())).collect();
+    let (owner, name) = split_owner(asked);
+    let named = named(tx, name, request.file.as_deref())?;
+    let found: Vec<&Found> = named.iter().filter(|row| owned(owner, row.4.as_deref())).collect();
 
     let files: BTreeSet<&str> = found.iter().map(|row| row.2.as_str()).collect();
     // If a definition of a language split by one build was found, write that condition. In an answer mixed with sections of other languages, also say which file's condition it is.
@@ -2118,7 +2137,7 @@ pub fn find(db: &Connection, root: &Path, request: &Request, pending: &Pending, 
     }
     if files.is_empty() {
         let limit = limit.min(reply_room(&answer, limit, 3));
-        let (total, page) = similar(&tx, name, limit, offset)?;
+        let (total, page) = similar(tx, name, limit, offset)?;
         answer["name"] = json!(asked);
         // Asked with a file chosen, the answer is that it is not in that file. Similar names are looked up in other files too.
         if let Some(file) = &request.file {
@@ -2135,7 +2154,8 @@ pub fn find(db: &Connection, root: &Path, request: &Request, pending: &Pending, 
         rest(&mut answer, offset + page.len(), total, request.file.as_deref());
         return Ok(answer);
     }
-    if files.len() > SEVERAL {
+    // A part per file needs four lines.
+    if files.len() > SEVERAL || files.len() > 1 && reply_room(&answer, limit, 1) < 4 * files.len() {
         // The same name is in many files. Give only the definition list and let the caller choose.
         let limit = limit.min(reply_room(&answer, limit, 2));
         let page: Vec<Value> = found.iter().skip(offset).take(limit).map(|row| describe(row)).collect();
@@ -2156,7 +2176,7 @@ pub fn find(db: &Connection, root: &Path, request: &Request, pending: &Pending, 
             let remaining = files.len() - at;
             let window = Window { source, snippets, offset: 0, limit: left / remaining, lines: room / remaining, skip_unconfirmed: true };
             let mut part = json!({});
-            let end = section(&tx, root, request.show, name, &named, &own, window, &mut part)?;
+            let end = section(tx, root, request.show, name, &named, &own, window, &mut part)?;
             left -= end.at;
             room -= end.lines;
             // A section's cursor is the position in the answer asked with that file chosen. Sent along with `file`, it continues from there.
@@ -2168,7 +2188,7 @@ pub fn find(db: &Connection, root: &Path, request: &Request, pending: &Pending, 
         return Ok(answer);
     }
     let window = Window { source, snippets, offset, limit, lines: reply_room(&answer, limit, 0), skip_unconfirmed: false };
-    let end = section(&tx, root, request.show, name, &named, &found, window, &mut answer)?;
+    let end = section(tx, root, request.show, name, &named, &found, window, &mut answer)?;
     rest(&mut answer, end.at, end.total, request.file.as_deref());
     Ok(answer)
 }
@@ -2204,14 +2224,14 @@ fn section(tx: &Connection, root: &Path, show: Show, name: &str, named: &[Found]
 
 /// What one file's answer carries: up to `limit` items from `offset` in the list joining definitions, source and calls.
 pub(crate) struct Window {
-    source: bool,
+    pub source: bool,
     pub snippets: bool,
     pub offset: usize,
     pub limit: usize,
     /// This section's line count including headers, file paths, candidates and cursor.
     pub lines: usize,
     /// Stops before unconfirmed calls. Unconfirmed calls belong to the name, not the definition, so carrying them in a per-file answer would repeat them in every section.
-    skip_unconfirmed: bool,
+    pub skip_unconfirmed: bool,
 }
 
 struct Page {
@@ -2584,7 +2604,16 @@ pub fn render(answer: &Value) -> String {
         line!("analysis: {profile}");
     }
 
-    if let Some(outline) = answer["outline"].as_array() {
+    // What to send along with a cursor of this answer when it is a part of another.
+    let ask = answer["ask"].as_str().map(|ask| format!("{ask} ")).unwrap_or_default();
+    if let Some(answers) = answer["answers"].as_array() {
+        for answer in answers {
+            out.push_str(&render(answer));
+        }
+        if let Some(names) = answer["left_out"].as_str() {
+            line!("left out for lack of lines: {names}");
+        }
+    } else if let Some(outline) = answer["outline"].as_array() {
         let file = text(&answer["file"]);
         if answer["message"].is_string() {
             line!("{file} is not in the index");
@@ -2677,12 +2706,12 @@ pub fn render(answer: &Value) -> String {
             }
             // A section's cursor is the position in the answer asked with that file chosen. The `file` to send with it is written alongside.
             if let (Some(_), Some(cursor)) = (parts, answer["cursor"].as_str()) {
-                line!("more: {} omitted; file {} cursor {cursor}", answer["omitted"], text(&answer["symbol"]["file"]));
+                line!("more: {} omitted; {ask}file {} cursor {cursor}", answer["omitted"], text(&answer["symbol"]["file"]));
             }
         }
     }
     if let Some(cursor) = answer["cursor"].as_str() {
-        line!("more: {} omitted; cursor {cursor}", answer["omitted"]);
+        line!("more: {} omitted; {ask}cursor {cursor}", answer["omitted"]);
     }
     out
 }

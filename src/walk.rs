@@ -17,6 +17,8 @@ use crate::{
 const MOST: usize = 1000;
 /// The same for the line about tests in an answer that asks for no walk.
 pub(crate) const FEW: usize = 200;
+/// The same for a walk that looks for one definition: its answer is short however far that is.
+const FAR: usize = 5000;
 /// Calls named per test file: enough to find them, the file is what gets run.
 const PLACES: usize = 4;
 /// Callers per line of a file with many.
@@ -33,6 +35,9 @@ pub(crate) struct Step {
     pub lines: Vec<usize>,
     /// What those calls call. None if that is the definition asked about.
     pub to: Option<String>,
+    /// The definition their first call reaches, and the step that is part of.
+    reaches: i64,
+    next: Option<usize>,
     /// How many calls away the definition asked about is.
     pub depth: usize,
     pub test: bool,
@@ -43,6 +48,8 @@ pub(crate) struct Walk {
     pub steps: Vec<Step>,
     /// It ended at `MOST` with callers left to follow. What is no further than the last step is complete.
     pub stopped: bool,
+    /// The last step is a definition it was to reach.
+    reached: bool,
     /// Files whose calls through objects wait to be sorted out again and were left out.
     pub unsorted: usize,
     /// Names whose unconfirmed calls may be of something on the way, with how many. Those with the fewest definitions come first: their calls are the likeliest.
@@ -86,13 +93,14 @@ fn around(db: &Connection, file: i64, symbol: i64) -> rusqlite::Result<Around> {
     }
 }
 
-/// Where to end a walk.
-#[derive(PartialEq)]
-enum Until {
+/// Where to end a walk before there is nothing left to follow.
+enum Until<'a> {
     /// At `MOST` callers.
     Most,
     /// At the first distance a test is found at, or `FEW` callers: what an answer about something else can wait for.
     Test,
+    /// At a caller that is one of these definitions or inside one, or `FAR` callers.
+    Reaches(&'a HashSet<i64>),
 }
 
 /// Everything that reaches the definitions `found` (of one file) through confirmed calls.
@@ -112,34 +120,44 @@ pub(crate) fn nearest_tests(db: &Connection, found: &[&Found]) -> rusqlite::Resu
     Ok((last.depth > 1).then(|| format!("{first}{more} ({} calls away)", last.depth)))
 }
 
-/// The walk, and every definition whose callers it asked for.
+/// The walk from the definitions `found`, and every definition whose callers it asked for. If it ends at one it was to reach, that is the last step.
 fn follow(callers: &mut Callers, db: &Connection, found: &[&Found], until: Until) -> rusqlite::Result<(Walk, Vec<i64>)> {
     let mut path_of = db.prepare_cached("SELECT path FROM file WHERE id = ?1")?;
     let mut paths: HashMap<i64, String> = HashMap::new();
     let mut arounds: HashMap<i64, Around> = HashMap::new();
-    let mut walk = Walk { steps: Vec::new(), stopped: false, unsorted: 0, unconfirmed: Vec::new() };
+    let mut walk = Walk { steps: Vec::new(), stopped: false, reached: false, unsorted: 0, unconfirmed: Vec::new() };
     let mut place: HashMap<(i64, Option<String>), usize> = HashMap::new();
-    // Definitions whose callers have been or will be asked for, with their names. None for those asked about.
-    let mut asked: HashMap<i64, Option<String>> = HashMap::new();
-    let mut level: Vec<(Option<Resolver>, Vec<i64>)> = vec![(lang::of(&found[0].2).map(|lang| lang.resolver), Vec::new())];
-    let mut own: Vec<String> = Vec::new();
+    // Definitions whose callers have been or will be asked for, with their names and the step they are part of. No name for those asked about.
+    let mut asked: HashMap<i64, (Option<String>, Option<usize>)> = HashMap::new();
+    // Calls are looked up a language at a time.
+    let mut level: Vec<(Option<Resolver>, Vec<i64>)> = Vec::new();
+    let add = |level: &mut Vec<(Option<Resolver>, Vec<i64>)>, path: &str, symbol: i64| {
+        let resolver = lang::of(path).map(|lang| lang.resolver);
+        match level.iter_mut().find(|part| part.0 == resolver) {
+            Some(part) => part.1.push(symbol),
+            None => level.push((resolver, vec![symbol])),
+        }
+    };
+    let mut own: HashSet<(i64, String)> = HashSet::new();
     for row in found {
         let start = around(db, row.1, row.0)?;
         for (symbol, name) in start.symbols {
             if !asked.contains_key(&symbol) {
-                asked.insert(symbol, (name != start.name).then_some(name));
-                level[0].1.push(symbol);
+                asked.insert(symbol, ((name != start.name).then_some(name), None));
+                add(&mut level, &row.2, symbol);
             }
         }
-        own.push(start.name);
+        own.insert((row.1, start.name));
     }
     let mut depth = 0;
     while !level.is_empty() {
-        if walk.steps.len() >= if until == Until::Test { FEW } else { MOST } {
-            walk.stopped = true;
-            break;
-        }
-        if until == Until::Test && walk.steps.iter().any(|step| step.test) {
+        let (most, there) = match until {
+            Until::Most => (MOST, false),
+            Until::Test => (FEW, walk.steps.iter().any(|step| step.test)),
+            Until::Reaches(_) => (FAR, false),
+        };
+        walk.stopped = !there && walk.steps.len() >= most;
+        if there || walk.stopped {
             break;
         }
         depth += 1;
@@ -166,39 +184,94 @@ fn follow(callers: &mut Callers, db: &Connection, found: &[&Found], until: Until
             };
             let name = around.map(|around| around.name.clone());
             // A definition that calls itself is not another caller.
-            if site.file == found[0].1 && name.as_ref().is_some_and(|name| own.contains(name)) {
+            if name.as_ref().is_some_and(|name| own.contains(&(site.file, name.clone()))) {
                 continue;
             }
-            let to = &asked[&site.symbol];
-            match place.get(&(site.file, name.clone())) {
+            let (to, next) = &asked[&site.symbol];
+            let at = match place.get(&(site.file, name.clone())) {
                 Some(&at) => {
                     let step = &mut walk.steps[at];
                     if step.depth == depth && step.to == *to && step.lines.last() != Some(&site.line) {
                         step.lines.push(site.line);
                     }
+                    at
                 }
                 None => {
                     let test = is_test(path, around.and_then(|around| around.holder.as_deref()));
                     place.insert((site.file, name.clone()), walk.steps.len());
-                    walk.steps.push(Step { path: path.clone(), name, lines: vec![site.line], to: to.clone(), depth, test });
+                    walk.steps.push(Step { path: path.clone(), name, lines: vec![site.line], to: to.clone(), reaches: site.symbol, next: *next, depth, test });
+                    walk.steps.len() - 1
                 }
-            }
-            let resolver = lang::of(path).map(|lang| lang.resolver);
+            };
             for (symbol, name) in around.map_or(&[][..], |around| &around.symbols) {
-                let symbol = *symbol;
-                if asked.contains_key(&symbol) {
-                    continue;
+                if matches!(until, Until::Reaches(wanted) if wanted.contains(symbol)) {
+                    walk.steps.truncate(at + 1);
+                    walk.reached = true;
+                    return Ok((walk, asked.into_keys().collect()));
                 }
-                asked.insert(symbol, Some(name.clone()));
-                match level.iter_mut().find(|part| part.0 == resolver) {
-                    Some(part) => part.1.push(symbol),
-                    None => level.push((resolver, vec![symbol])),
+                if !asked.contains_key(symbol) {
+                    asked.insert(*symbol, (Some(name.clone()), Some(at)));
+                    add(&mut level, path, *symbol);
                 }
             }
         }
     }
     walk.unsorted = callers.unsorted.len();
     Ok((walk, asked.into_keys().collect()))
+}
+
+/// The shortest way from the definitions `from` to the definitions `to` over confirmed calls, a line per call. A type stands for everything in it. `ends` are the names asked with.
+pub(crate) fn way(db: &Connection, from: Vec<Found>, to: Vec<Found>, ends: (&str, &str)) -> rusqlite::Result<List> {
+    let mut callers = Callers::new(db)?;
+    let (from, to) = (with_members(db, from)?, with_members(db, to)?);
+    let mut search = |from: &[Found], to: &[Found]| -> rusqlite::Result<Walk> {
+        let wanted = from.iter().map(|row| row.0).collect();
+        let (mut walk, definitions) = follow(&mut callers, db, &to.iter().collect::<Vec<_>>(), Until::Reaches(&wanted))?;
+        if !walk.reached {
+            walk.unconfirmed = callers.unconfirmed(&to[0].2, &definitions)?;
+        }
+        Ok(walk)
+    };
+    let there = search(&from, &to)?;
+    if there.reached {
+        let items = there.last_way(db)?;
+        return Ok(List { summary: format!("path: {} reaches {} in {}", ends.0, ends.1, calls(items.len() - 1)), note: None, groups: vec![(String::new(), items)] });
+    }
+    let (note, back) = (there.note(), search(&to, &from)?);
+    if back.reached {
+        let items = back.last_way(db)?;
+        let summary = format!("path: no confirmed calls lead from {} to {}; {} reaches {} in {}", ends.0, ends.1, ends.1, ends.0, calls(items.len() - 1));
+        return Ok(List { summary, note, groups: vec![(String::new(), items)] });
+    }
+    Ok(List { summary: format!("path: no confirmed calls lead from {} to {} or back", ends.0, ends.1), note, groups: Vec::new() })
+}
+
+fn calls(count: usize) -> String {
+    format!("{count} call{}", if count == 1 { "" } else { "s" })
+}
+
+/// The definitions and, for types, what is defined in them.
+fn with_members(db: &Connection, found: Vec<Found>) -> rusqlite::Result<Vec<Found>> {
+    let inside = |files: &str| {
+        format!(
+            "SELECT s.id, f.id, f.path, s.kind, s.container, s.binding, s.line, s.end_line, f.hash FROM (SELECT t.*, COALESCE(container || '.', '') || name AS own FROM symbol t WHERE id = ?1) t CROSS JOIN file g ON g.id = t.file
+               CROSS JOIN file f ON {files} CROSS JOIN symbol s ON s.file = f.id AND (s.container = t.own OR substr(s.container, 1, length(t.own) + 1) = t.own || '.')"
+        )
+    };
+    let mut own_file = db.prepare_cached(&inside("f.id = g.id"))?;
+    // Go defines the methods of a type in any file of its folder.
+    let mut own_folder = db.prepare_cached(&inside("rtrim(f.path, replace(f.path, '/', '')) = rtrim(g.path, replace(g.path, '/', ''))"))?;
+    let mut all = Vec::new();
+    for row in found {
+        if !matches!(row.3.as_str(), "function" | "method" | "constructor" | "variable") {
+            let inside = if lang::of(&row.2).is_some_and(|lang| lang.resolver == Resolver::Go) { &mut own_folder } else { &mut own_file };
+            for member in inside.query_map([row.0], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?, row.get(6)?, row.get(7)?, row.get(8)?)))? {
+                all.push(member?);
+            }
+        }
+        all.push(row);
+    }
+    Ok(all)
 }
 
 /// Files that import a definition, or what holds it.
@@ -251,6 +324,22 @@ impl Importing {
 }
 
 impl Walk {
+    /// The calls from the last step to the definition the walk began at, in the order they run, and that definition.
+    fn last_way(&self, db: &Connection) -> rusqlite::Result<Vec<Item>> {
+        let mut about = db.prepare_cached("SELECT f.path, s.line, s.end_line, s.kind, s.container, s.name FROM symbol s JOIN file f ON f.id = s.file WHERE s.id = ?1")?;
+        let (mut items, mut at) = (Vec::new(), self.steps.last());
+        while let Some(step) = at {
+            let (path, line, end_line, kind, holder, name): (String, usize, usize, String, Option<String>, String) =
+                about.query_row([step.reaches], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?)))?;
+            items.push(Item { text: format!("{}:{} {}", step.path, step.lines[0], step.name.as_deref().unwrap_or("-")), quote: Some((step.path.clone(), step.lines[0], name.clone())) });
+            at = step.next.map(|next| &self.steps[next]);
+            if at.is_none() {
+                items.push(Item { text: format!("{path}:{line}-{end_line} {kind} {}", full(holder.as_deref(), &name)), quote: None });
+            }
+        }
+        Ok(items)
+    }
+
     /// Callers outside of tests, nearest first, then the files that only import the definition.
     pub fn impact(&self, importing: Importing) -> List {
         let shown: Vec<&Step> = self.steps.iter().filter(|step| !step.test).collect();

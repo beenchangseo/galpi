@@ -81,11 +81,11 @@ pub fn tool_schema(fixed: Option<usize>) -> Value {
     json!({
         "type": "object",
         "properties": {
-            "name": { "type": "string", "description": "Name of a function, method, class, interface, type or enum. May be qualified: `Class.method`." },
+            "name": { "type": "string", "description": "Name of a function, method, class, interface, type or enum. May be qualified: `Class.method`. Several share the limit: `A, B`. How one reaches another through calls: `A -> B`." },
             "file": { "type": "string", "description": file },
-            "show": { "type": "string", "enum": Show::ALL.map(|(name, _)| name), "description": "What to tell about `name`. `callers` (default): source and callers. `calls`: where everything it calls is defined, with signatures." },
+            "show": { "type": "string", "enum": Show::ALL.map(|(name, _)| name), "description": "What to tell about `name`. `callers` (default): source and callers. `calls`: where everything it calls is defined, with signatures. `impact`: callers of callers, before changing it. `tests`: test files that reach it." },
             "limit": { "type": "integer", "minimum": 1, "description": limit },
-            "cursor": { "type": "string", "description": "Continue the previous answer using the same name and file. A cursor printed after `file <path>` goes back with that `file`." },
+            "cursor": { "type": "string", "description": "Continue the previous answer using the same arguments. A cursor printed after `name <name>` or `file <path>` goes back with those." },
             "source": { "type": "boolean", "description": "False skips the definition's source; use false for caller sweeps or long definitions. Default true." },
             "snippets": { "type": "boolean", "description": "False lists call sites without their source line. Default true." },
         },

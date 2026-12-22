@@ -1316,3 +1316,52 @@ fn a_change_is_followed_to_indirect_callers_and_to_the_tests_that_reach_it() {
     assert!(refused["error"]["message"].as_str().is_some_and(|message| message.contains("callers, calls, impact, tests")), "{refused}");
     let _ = fs::remove_dir_all(dir);
 }
+
+/// One question can take several names, which share its lines, and one can ask how a definition reaches another. Asking for each step in turn costs an agent a turn per call.
+#[test]
+fn several_names_share_an_answer_and_the_way_between_two_is_shown_call_by_call() {
+    let dir = scratch("several");
+    let long = format!("export function write(text: string) {{\n{}}}\n", "  text += 'x';\n".repeat(40));
+    let callers: String = (0..30).map(|at| format!("write('{at}');\n")).collect();
+    committed(
+        &dir,
+        &[
+            ("src/steps.ts", "import { Store } from './store';\nexport function start() { return middle(); }\nexport function middle() { return new Store().save(); }\nexport function loose(some: any) { some.save(); }\n"),
+            ("src/store.ts", "import { write } from './write';\nexport class Store {\n  save() { return write('x'); }\n}\n"),
+            ("src/write.ts", &long),
+            ("src/many.ts", &format!("import {{ write }} from './write';\n{callers}")),
+        ],
+    );
+    let mut client = Client::handshake(&dir, &[]);
+    let way = client.find_settled(json!({ "name": "start -> write" }));
+    let want = [
+        "path: start reaches write in 3 calls",
+        "  src/steps.ts:2 start | export function start() { return middle(); }",
+        "  src/steps.ts:3 middle | export function middle() { return new Store().save(); }",
+        "  src/store.ts:3 Store.save | save() { return write('x'); }",
+        "  src/write.ts:1-42 function write",
+    ];
+    assert_eq!(body(&way), want);
+    let mut asked = |name: &str| client.find(json!({ "name": name })).1;
+    assert_eq!(body(&asked("write->start"))[0], "path: no confirmed calls lead from write to start; start reaches write in 3 calls");
+    // A type stands for what is in it.
+    assert_eq!(body(&asked("Store -> write"))[..2], ["path: Store reaches write in 1 call", "  src/store.ts:3 Store.save | save() { return write('x'); }"]);
+    // No way over calls that were followed is not "no way": what was not followed is said.
+    assert_eq!(body(&asked("loose -> write")), ["path: no confirmed calls lead from loose to write or back", "not followed: unconfirmed calls of save (1)"]);
+    assert_eq!(body(&asked("start -> Stor"))[..3], ["no definition named \"Stor\"", "similar names:", "Store class src/store.ts:2"]);
+
+    let answer = asked("write, Store.save, Stor");
+    assert!(answer.lines().count() <= 60, "{answer}");
+    let at = |line: &str| answer.lines().position(|have| have == line).unwrap_or_else(|| panic!("no {line} in {answer}"));
+    let order = [at("src/write.ts:1-42 function write"), at("src/store.ts:3-3 method Store.save"), at("no definition named \"Stor\"")];
+    assert!(order.is_sorted(), "{answer}");
+    // What a short definition leaves over goes to a long one, and the cursor of a part says which name it goes with.
+    assert!(answer.contains("\n  40|   text += 'x';\n") || answer.contains("\n40|   text += 'x';\n"), "{answer}");
+    let cursor = answer.lines().find_map(|line| Some(line.strip_prefix("more: ")?.split_once("; name write cursor ")?.1)).unwrap_or_else(|| panic!("{answer}"));
+    let (_, next) = client.find(json!({ "name": "write", "cursor": cursor }));
+    let top_level = |answer: &str| answer.matches(" - | write('").count();
+    assert_eq!((top_level(&answer) + top_level(&next), next.contains("\n42| }\n"), more(&next)), (30, true, None), "{answer}{next}");
+    let (_, few) = client.find(json!({ "name": "write, start, middle, Store, save, loose", "limit": 20 }));
+    assert!(few.lines().count() <= 20 && few.ends_with("left out for lack of lines: Store, save, loose\n"), "{few}");
+    let _ = fs::remove_dir_all(dir);
+}
