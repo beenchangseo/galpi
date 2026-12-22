@@ -54,6 +54,7 @@ CREATE TABLE file (id INTEGER PRIMARY KEY AUTOINCREMENT, path TEXT NOT NULL UNIQ
 -- Definitions. binding is where the name is bound: module (file top level), local (inside a function or block),
 -- member (a member called on instances of container), static (a member called directly on the container name), shared (both; Python methods). NULL for definitions not reachable by name.
 -- returns is the name of the type a function or method returns. As written; at query time it is followed through this file's imports to the defining file.
+--   '<k>' is a member returning its class's type parameter at position k, which the walk fills from the classes it climbed (FILLED in query.rs).
 -- passes is 1 for a function that returns the same type as its first argument (add<T>(o: T): T). The type of the argument value is that call's arg.
 -- arity is the argument count a method takes, in languages that tell overloads apart by count (Java). With varargs it is the parameter count negated (accepts one fewer and up).
 --   NULL when the parameter list could not be read (accepts any count), and for other languages and definitions.
@@ -68,6 +69,7 @@ CREATE INDEX symbol_by_name ON symbol (name);
 -- Calls. caller is the enclosing definition, target the definition settled within the same file.
 -- A lexical call with a NULL target is an imported or global name. Imported names are linked through imports at query time.
 -- receiver is, for a call through an object, the name when the object is a single name not bound in this file. If imported, it is linked through imports at query time.
+--   It is also a top-level class of this file when the call reaches a static member through the class's ancestors (C.f() lacking C's own static f).
 -- via is the name when the object is an instance of the type written with that name, and field is the property name when the object is a property of that instance (x in this.x.f()).
 -- Members are looked up in that type and its ancestors at query time (typed).
 -- value is the call when the object is the value that call in the same file returned (f() in f().g()). The member is looked up in the returns of the definition that call links to.
@@ -87,6 +89,8 @@ CREATE INDEX call_by_target ON call (target);
 CREATE INDEX call_by_value ON call (value) WHERE value IS NOT NULL;
 -- Types written in the source. type is the type name written on property name of class holder. A property whose type is not written as one name has type ''.
 -- If name is '', it is an ancestor holder names with extends.
+-- A name '<k>' is the type argument at position k that class holder passes to the class it extends. Its type '<j>' is holder's own type parameter at position j.
+-- A name starting with ':' is a static property of class holder (TypeScript, JavaScript): C.p.f() reads it, instances do not.
 -- Names are as written. At query time they are followed through this file's imports to the defining file.
 -- rank is the order in which an ancestor (name '') is named. Written from 1 only in languages that look up members in order (Python); otherwise 0.
 CREATE TABLE typed (file INTEGER NOT NULL, holder TEXT NOT NULL, name TEXT NOT NULL, type TEXT NOT NULL, rank INTEGER NOT NULL);
@@ -1861,6 +1865,14 @@ fn narrow_moved(tx: &Connection, file: i64, before: &Read, exports_changed: bool
         }
     }
 
+    // A member is also read by a path step (`m()` in `T.m()`, the row of a top-level variable made by a call; METHOD_STEP in query.rs), where no call is named m: widen fully.
+    if !members.is_empty() {
+        let mut paths = tx.prepare_cached("SELECT type FROM typed WHERE holder = '' AND type LIKE '%()'")?;
+        let stepped = paths.query_map([], |row| row.get::<_, String>(0))?.collect::<Result<Vec<_>, _>>()?;
+        if stepped.iter().any(|path| path.split('.').filter_map(|step| step.strip_suffix("()")).any(|step| members.contains(step))) {
+            return Ok(None);
+        }
+    }
     Ok(Some(Narrowed { members, exports }))
 }
 
@@ -1958,7 +1970,8 @@ fn shape(facts: &Facts) -> i64 {
         }
     }
     // class, enum and annotation in a file with a package row are Java's. Their presence tells them from interfaces.
-    for symbol in facts.symbols.iter().filter(|symbol| symbol.kind == "record" || (packaged && matches!(symbol.kind.as_str(), "enum" | "class" | "annotation"))) {
+    // A top-level class elsewhere: walks go from a call on its name to its static side (STATIC_CLASS in query.rs).
+    for symbol in facts.symbols.iter().filter(|symbol| symbol.kind == "record" || (packaged && matches!(symbol.kind.as_str(), "enum" | "class" | "annotation")) || (symbol.kind == "class" && symbol.binding == Some(Binding::Module))) {
         seen.push((8, symbol.container.as_deref(), &symbol.name, Some(symbol.kind.as_str()), None, 0));
     }
     for typed in &facts.typed {
@@ -2234,7 +2247,9 @@ impl Work<'_> {
                 let returns = facts.symbols.iter().filter_map(|symbol| symbol.returns.clone());
                 // Java: choosing overloads by argument type also reads parameter types (`Symbol::accepts`) through this file's imports (`overload.rs`).
                 let accepts = facts.symbols.iter().filter_map(|symbol| symbol.accepts.as_deref()).flat_map(|list| list.split(|c: char| !(c.is_alphanumeric() || c == '_' || c == '$')));
-                let names: HashSet<String> = facts.typed.iter().map(|typed| typed.of.clone()).chain(returns).chain(accepts.filter(|name| !name.is_empty()).map(str::to_string)).collect();
+                // A path a top-level variable's value was made by (`T.m()`, `.x.m()`) starts at a type or name resolved the same way.
+                let paths = facts.typed.iter().filter_map(|typed| typed.of.strip_suffix("()")?.trim_start_matches('.').split('.').next().map(str::to_string));
+                let names: HashSet<String> = facts.typed.iter().map(|typed| typed.of.clone()).chain(paths).chain(returns).chain(accepts.filter(|name| !name.is_empty()).map(str::to_string)).collect();
                 let links = self.links(id, &names)?;
                 Some((names, links))
             }

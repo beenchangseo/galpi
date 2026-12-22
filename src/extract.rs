@@ -84,6 +84,7 @@ pub struct Call {
     /// A bare call with None is an imported name or a global name.
     pub target: Option<usize>,
     /// For a call through an object, the name when the object is a single name not bound in this file (ns in `ns.f()`). An imported name or a global name.
+    /// Also a top-level class of this file whose static member is looked up in its ancestors (`Role::StaticInherited`): `C.f()` or `this.f()` in a static member when C lacks a static f.
     pub receiver: Option<String>,
     /// The object is an instance of the type written with this name (`x.f()` with `x: T`, `this.f()` inside class T). The member is looked up in that type and its ancestors at query time.
     pub via: Option<String>,
@@ -133,6 +134,9 @@ pub const SUPERCLASS: u32 = u32::MAX - 2;
 /// Rank of a row whose type is not a type but the name a call was written with: the top-level name `name` holds the value of that call (Go's package variable `var x = p.F()`).
 /// The name is as written in this file and resolves through this file's definitions and imports. Walks that reach `name` from other files go on from the return type of the definition it links to (MADE_SEED in `query.rs`).
 pub const MADE: u32 = u32::MAX - 3;
+/// Rank of each type a type alias names as alternatives (`type A = B | C`, `Role::ExtendsEither`). The holder is one of them, not all: a member called on it is that definition only
+/// if each of them finds that same one definition (`either` in query.rs).
+pub const EITHER: u32 = u32::MAX - 4;
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Import {
@@ -192,6 +196,10 @@ enum Role {
     KeepOf,
     /// Name of a variable holding a value a function returned.
     Valued,
+    /// A top-level variable (also `Valued`) whose value other files read through the call that made it (`export const s = manager.serializer()`).
+    /// Its row is (holder '', the name, the path of that call): `T.p.m()` when the call's object is an instance of T (with property path p), `.x.p.m()` when it is the top-level or imported name x.
+    /// The walk follows the path, calling method m where `()` ends a segment (query.rs). A call settled in the same file writes the type its definition returns instead.
+    ValuedHeld,
     /// A name that is an element of a held value (x in `for (const x of xs)`).
     ValuedElement,
     /// A name on the left of a declaration taking several values from one call (Go's `a, b := f()`). It is the value at its position among those names (`NTH`) of the held value. The first name is the held value itself.
@@ -306,6 +314,18 @@ enum Role {
     ExtendsNested,
     ExtendsSame,
     ExtendsClass,
+    /// A type argument written in the extends clause of a class, and the argument list holding it (`class C<T> extends B<X, T>`). Each argument is written as a row
+    /// (C, '<k>', its type) for position k, its type being '<j>' when it is C's own type parameter at position j. In a language with these rules, a member returning a type parameter
+    /// of its class returns '<j>' (`FILLED`) instead of nothing, and the walk fills it from those rows along the classes it climbed (query.rs).
+    ExtendsArg,
+    ExtendsArgs,
+    /// The node listing the alternatives a type alias is (`type A = B | C | null`). Each alternative is a child; a child of the same kind as this node lists more of them.
+    /// An alternative that is a type name is `Either` (the alternative) with `EitherType` (the name); one adding no type is `EitherNone` (null).
+    /// Each name is written as a row (holder, '', name) of rank `EITHER`. If any alternative is neither, no row is written.
+    ExtendsEither,
+    Either,
+    EitherType,
+    EitherNone,
     /// Where this is defined anew.
     ThisScope,
     /// Where the type of this is written separately. this inside it is not the holder.
@@ -322,6 +342,9 @@ enum Role {
     MembersStatic,
     /// A member called directly on the holder's name.
     Static,
+    /// A class whose static members its subclasses also have. A call on its name, or on this inside its static member, that the class itself does not answer is looked up
+    /// in its ancestors' static members (`receiver` on the call; the class must be at the file's top level).
+    StaticInherited,
     /// The name of a definition's holder, for members written outside the holder's body (the receiver type of a Go method). If present, this name is the holder instead of the enclosing definition.
     /// Even without a member-holding node (`Members`), that definition is a member called on instances of the holder.
     MemberOf,
@@ -417,6 +440,8 @@ fn nth(list: Node, node: Node) -> Option<&'static str> {
     }
     None
 }
+/// What a member returning its class's type parameter at position k returns (`Role::ExtendsArg`). Not a type name, so no walk step takes it as one.
+const FILLED: [&str; 8] = ["<0>", "<1>", "<2>", "<3>", "<4>", "<5>", "<6>", "<7>"];
 
 /// Capture names the engine does not read. Rules naming a capture that is neither here nor a role are not compiled, so a misspelled role name is not silently dropped.
 /// Names used only in predicates (`#eq?` and the like) need not be listed here if they start with `_`.
@@ -483,6 +508,7 @@ impl Rules {
                 "keep" => Role::Keep,
                 "keep.of" => Role::KeepOf,
                 "valued" => Role::Valued,
+                "valued.held" => Role::ValuedHeld,
                 "valued.element" => Role::ValuedElement,
                 "valued.nth" => Role::ValuedNth,
                 "valued.each" => Role::ValuedVia(EACH.to_string()),
@@ -549,6 +575,12 @@ impl Rules {
                 "extends.nested" => Role::ExtendsNested,
                 "extends.same" => Role::ExtendsSame,
                 "extends.class" => Role::ExtendsClass,
+                "extends.arg" => Role::ExtendsArg,
+                "extends.args" => Role::ExtendsArgs,
+                "extends.either" => Role::ExtendsEither,
+                "either" => Role::Either,
+                "either.type" => Role::EitherType,
+                "either.none" => Role::EitherNone,
                 "inherits" => Role::Inherits,
                 "inherits.super" => Role::InheritsSuper,
                 "inherits.qualified" => Role::InheritsQualified,
@@ -575,6 +607,7 @@ impl Rules {
                 "members" => Role::Members,
                 "members.static" => Role::MembersStatic,
                 "static" => Role::Static,
+                "static.inherited" => Role::StaticInherited,
                 "member.of" => Role::MemberOf,
                 "package" => Role::Package,
                 "arity" => Role::Arity,
@@ -905,6 +938,8 @@ fn structure<'a>(rules: &'a Rules, tree: &tree_sitter::Tree, source: &'a str, re
     let mut members: HashSet<Span> = HashSet::new();
     // Nodes of members called directly on the holder's name (static), and nodes holding only such members (objects held in variables).
     let mut statics: HashSet<Span> = HashSet::new();
+    // Classes whose static members subclasses also have (`Role::StaticInherited`).
+    let mut static_inherited: HashSet<Span> = HashSet::new();
     // Variables and parameters with written types: name position -> type name
     let mut typed_at: HashMap<usize, &str> = HashMap::new();
     // Name position → the name the call it holds the value of was written with (`TypeMade`). Only top-level names write rows from it.
@@ -997,6 +1032,16 @@ fn structure<'a>(rules: &'a Rules, tree: &tree_sitter::Tree, source: &'a str, re
     };
     // Type parameter name -> nodes that declare it
     let mut generics: HashMap<&str, Vec<Span>> = HashMap::new();
+    // Names of top-level variables whose value's call other files follow (`Role::ValuedHeld`).
+    let mut held_values: HashSet<usize> = HashSet::new();
+    // Type parameters per declaring node, with where each is written: their order is their position.
+    let mut generic_order: HashMap<Span, Vec<(usize, &str)>> = HashMap::new();
+    // Type arguments written in extends clauses: (the argument list, the argument's name).
+    let mut extends_args: Vec<(Node, Node)> = Vec::new();
+    // Alternatives of type aliases (`Role::ExtendsEither`): the lists, the alternatives that are type names (with the name), and those adding no type.
+    let mut either_lists: Vec<Node> = Vec::new();
+    let mut either_named: HashMap<Span, &str> = HashMap::new();
+    let mut either_none: HashSet<Span> = HashSet::new();
     // Counted list → (count, has a syntax error). Lists with varargs, and per list the number of parameters not counted.
     let mut lists: HashMap<Span, (usize, bool)> = HashMap::new();
     // Argument types (Java, `Call::args`): argument list → its arguments; argument → a literal's type, a written type (new T(), a cast), a name.
@@ -1048,6 +1093,8 @@ fn structure<'a>(rules: &'a Rules, tree: &tree_sitter::Tree, source: &'a str, re
         let mut module_name: Option<Node> = None;
         let (mut arity, mut seek) = (None, None);
         let (mut bounded, mut bound): (Option<Node>, Option<&str>) = (None, None);
+        let (mut extends_arg, mut extends_list, mut generic_at) = (None, None, None);
+        let (mut either, mut either_type) = (None, None);
         let (bound_before, mut after) = (bindings.len(), None);
         let (mut argument_typed, mut argument_written, mut declared, mut declared_type, mut bound_of, mut first_bound) = (None, None, None, None, None, None);
         for capture in found.captures() {
@@ -1080,6 +1127,7 @@ fn structure<'a>(rules: &'a Rules, tree: &tree_sitter::Tree, source: &'a str, re
                 Role::Keep => keep = Some(span(node)),
                 Role::KeepOf => keep_of = Some(span(node)),
                 Role::Valued => valued = Some((node, false)),
+                Role::ValuedHeld => drop(held_values.insert(node.start_byte())),
                 Role::ValuedElement => valued = Some((node, true)),
                 Role::ValuedVia(member) => {
                     valued = Some((node, false));
@@ -1126,7 +1174,13 @@ fn structure<'a>(rules: &'a Rules, tree: &tree_sitter::Tree, source: &'a str, re
                 Role::SplitKey => split_key = node.utf8_text(text).ok(),
                 Role::SplitFrom => split_from = Some(node),
                 Role::Parameter => parameter = Some(node),
-                Role::Generic => generic = node.utf8_text(text).ok(),
+                Role::Generic => (generic, generic_at) = (node.utf8_text(text).ok(), Some(node.start_byte())),
+                Role::ExtendsArg => extends_arg = Some(node),
+                Role::ExtendsArgs => extends_list = Some(node),
+                Role::ExtendsEither => either_lists.push(node),
+                Role::Either => either = Some(node),
+                Role::EitherType => either_type = node.utf8_text(text).ok(),
+                Role::EitherNone => drop(either_none.insert(span(node))),
                 Role::GenericScope => generic_scope = Some(node),
                 Role::Bounded => bounded = Some(node),
                 Role::Bound => bound = node.utf8_text(text).ok(),
@@ -1179,6 +1233,7 @@ fn structure<'a>(rules: &'a Rules, tree: &tree_sitter::Tree, source: &'a str, re
                 Role::Members => drop((members.insert(span(node)), node.parent().map(|holder| body_of.insert(span(node), span(holder))))),
                 Role::MembersStatic => drop((members.insert(span(node)), statics.insert(span(node)))),
                 Role::Static => drop(statics.insert(span(node))),
+                Role::StaticInherited => drop(static_inherited.insert(span(node))),
                 Role::MemberOf => member_of = node.utf8_text(text).ok(),
                 Role::Package => package = node.utf8_text(text).ok(),
                 Role::Arity => {
@@ -1334,6 +1389,13 @@ fn structure<'a>(rules: &'a Rules, tree: &tree_sitter::Tree, source: &'a str, re
         }
         if let (Some(name), Some(scope)) = (generic, generic_scope) {
             generics.entry(name).or_default().push(span(scope));
+            generic_order.entry(span(scope)).or_default().extend(generic_at.map(|at| (at, name)));
+        }
+        if let (Some(arg), Some(list)) = (extends_arg, extends_list) {
+            extends_args.push((list, arg));
+        }
+        if let (Some(node), Some(name)) = (either, either_type) {
+            either_named.insert(span(node), name);
         }
         if let (Some(name), Some(of)) = (bounded, bound) {
             bounds.insert(name.start_byte(), of);
@@ -1742,6 +1804,28 @@ fn structure<'a>(rules: &'a Rules, tree: &tree_sitter::Tree, source: &'a str, re
             }
         }
     }
+    // The position of type parameter `name` among those the node at `scope` declares.
+    let position_in = |scope: Span, name: &str| {
+        let mut names = generic_order.get(&scope)?.clone();
+        names.sort_unstable();
+        names.dedup();
+        names.iter().position(|&(_, known)| known == name)
+    };
+    // A member returning a type parameter of its class (`get(): T` in `class Store<T>`) returns that parameter's position, which subclasses fill (`Role::ExtendsArg`).
+    let filled = roles.contains(&Role::ExtendsArg);
+    if filled {
+        for (function, of) in &mut gives {
+            let Some(scopes) = generics.get(*of) else { continue };
+            let Some(&definition) = first_at.get(function).or_else(|| first_at.get(function_parent.get(function)?)) else { continue };
+            let Some(class) = owner(definitions[definition].whole).filter(|_| symbols[definition].binding == Some(Binding::Member)) else { continue };
+            let whole = definitions[class].whole;
+            // The class's own parameter: the method or a function around it does not declare one of that name.
+            let innermost = scopes.iter().filter(|&&(start, end)| start <= function.0 && function.1 <= end).min_by_key(|&&(start, end)| end - start);
+            if let Some(&position) = innermost.filter(|&&scope| scope == whole).and_then(|_| position_in(whole, of)).as_ref().filter(|&&position| position < FILLED.len()) {
+                *of = FILLED[position];
+            }
+        }
+    }
     gives.retain(|function, of| !generics.get(of).is_some_and(|scopes| scopes.iter().any(|&(start, end)| start <= function.0 && function.1 <= end)));
     // In languages that mark names binding types, return types are filtered by the same rule. T in func f[T any]() T is a different type at each call.
     if !type_names.is_empty() || !vessels.is_empty() {
@@ -1843,6 +1927,34 @@ fn structure<'a>(rules: &'a Rules, tree: &tree_sitter::Tree, source: &'a str, re
             write(definitions[holder].name, "", of, if fixed != 0 { fixed } else { *rank });
         }
     }
+    // Type arguments a class passes to the class it extends (`Role::ExtendsArg`): (class, '<k>', the argument's type, or '<j>' for the class's own parameter j).
+    for &(list, arg) in &extends_args {
+        let Some(class) = std::iter::successors(list.parent(), |node| node.parent()).find_map(|node| first_at.get(&span(node)).copied()) else { continue };
+        let mut cursor = list.walk();
+        let inside = |child: &Node| child.start_byte() <= arg.start_byte() && arg.end_byte() <= child.end_byte();
+        let (Some(position), Ok(name)) = (list.named_children(&mut cursor).filter(|child| !child.is_extra()).position(|child| inside(&child)), arg.utf8_text(text)) else { continue };
+        let whole = definitions[class].whole;
+        let own = generics.get(name).filter(|scopes| scopes.contains(&whole)).and_then(|_| position_in(whole, name));
+        write(definitions[class].name, &format!("<{position}>"), &own.map_or_else(|| name.to_string(), |own| format!("<{own}>")), 0);
+    }
+    // The alternatives a type alias is (`Role::ExtendsEither`), one row each. A list with an alternative not read gives none.
+    for &list in &either_lists {
+        let Some(alias) = std::iter::successors(list.parent(), |node| node.parent()).find_map(|node| first_at.get(&span(node)).copied()) else { continue };
+        let (mut names, mut lists, mut whole) = (Vec::new(), vec![list], true);
+        while let Some(node) = lists.pop() {
+            let mut cursor = node.walk();
+            for child in node.named_children(&mut cursor).filter(|child| !child.is_extra()) {
+                match either_named.get(&span(child)) {
+                    _ if child.kind_id() == list.kind_id() => lists.push(child),
+                    Some(&name) => names.push(name),
+                    None => whole &= either_none.contains(&span(child)),
+                }
+            }
+        }
+        for name in names.into_iter().filter(|_| whole) {
+            write(definitions[alias].name, "", name, EITHER);
+        }
+    }
     // Local class/interface definitions that share their name with another class/interface in this file (rejected by APART at query time).
     // Resolving direct calls on such local classes by climbing single-base local chains within the file restores visibility without changing schema.
     let mut type_name_counts: HashMap<&str, usize> = HashMap::new();
@@ -1902,6 +2014,17 @@ fn structure<'a>(rules: &'a Rules, tree: &tree_sitter::Tree, source: &'a str, re
         .filter(|(node, of, part)| part.is_empty() && !of.is_empty() && !guessed.contains(&node.start_byte()))
         .filter_map(|&(node, ..)| Some((*held(node)?, node.utf8_text(text).ok()?)))
         .collect();
+    // A static property (`Role::Static`) is the class's, not its instances': its row is written with the name after ':' (`C.p.f()`, STATIC_CLASS in query.rs), and this.p in the class does not read it.
+    let held_static = |node: Node| {
+        let mut at = node;
+        loop {
+            let parent = at.parent()?;
+            if members.contains(&span(parent)) {
+                break parent.parent().and_then(|holder| first_at.get(&span(holder))).filter(|_| statics.contains(&span(at)));
+            }
+            at = parent;
+        }
+    };
     for (node, of, part) in found {
         match (held(node), node.utf8_text(text), part) {
             (Some(&holder), Ok(name), "") if guessed.contains(&node.start_byte()) && declared.contains(&(holder, name)) => {}
@@ -1910,6 +2033,11 @@ fn structure<'a>(rules: &'a Rules, tree: &tree_sitter::Tree, source: &'a str, re
                 field_at.entry((holder, name)).or_insert(of.is_empty().then_some(node.start_byte()));
             }
             (Some(&holder), Ok(name), part) => write(definitions[holder].name, &format!("{name}{part}"), of, 0),
+            (None, Ok(name), part) if !guessed.contains(&node.start_byte()) => {
+                if let Some(&holder) = held_static(node) {
+                    write(definitions[holder].name, &format!(":{name}{part}"), of, 0);
+                }
+            }
             _ => {}
         }
     }
@@ -1925,6 +2053,12 @@ fn structure<'a>(rules: &'a Rules, tree: &tree_sitter::Tree, source: &'a str, re
 
     // The class name when this is an instance.
     let instance = |at: usize| this_holder(at).filter(|&(_, direct)| !direct).map(|(holder, _)| holder);
+    // The name of a top-level class whose static members subclasses also have (`Role::StaticInherited`). A call on it that the class does not answer is recorded with that name
+    // as its receiver, like an imported class, and the walk looks in the ancestors' static members (`STATIC_CLASS` in query.rs).
+    let climbs = |holder: usize| {
+        let d = &definitions[holder];
+        Some(d.name.to_string()).filter(|_| static_inherited.contains(&d.whole) && scope_of.get(&d.name_at) == Some(&None))
+    };
     // Goes from the node with the value to the position of the name of the call that produced it. await and parentheses are skipped.
     let source = |mut at: Span| loop {
         if let Some(&name) = call_name.get(&at) {
@@ -2677,6 +2811,8 @@ fn structure<'a>(rules: &'a Rules, tree: &tree_sitter::Tree, source: &'a str, re
                             }
                         } else {
                             via = this_written(at);
+                            // this inside a static member is the class itself: an ancestor's static member.
+                            receiver = this_holder(at).filter(|_| via.is_none()).and_then(|(holder, direct)| climbs(holder).filter(|_| direct));
                         }
                     }
                 }
@@ -2771,6 +2907,10 @@ fn structure<'a>(rules: &'a Rules, tree: &tree_sitter::Tree, source: &'a str, re
                                 Some(hop) => format!("{hop}.{property}"),
                                 None => property.to_string(),
                             });
+                        }
+                        // A static member the class itself does not have may be an ancestor's.
+                        if target.is_none() && via.is_none() && first.is_none() && rest.is_empty() {
+                            receiver = symbol_at.get(&name_at).and_then(|&holder| climbs(holder));
                         }
                     }
                     // A name that may be an enclosing-class field (Java) is looked up from the innermost class outwards (`field_of`). Found: a field of that class, or of its ancestors.
@@ -3006,7 +3146,10 @@ fn structure<'a>(rules: &'a Rules, tree: &tree_sitter::Tree, source: &'a str, re
                 let mut agreed: Option<&str> = *fixed_of;
                 let mut ok = true;
                 for &call in call_ids {
-                    let Some(of) = calls[call].target.and_then(|target| symbols[target].returns.as_deref()) else {
+                    // A class's type parameter (`FILLED`) means the same only in a member of that class.
+                    let same_class = |target: usize| symbols[target].container == symbols[*definition].container && symbols[*definition].binding == Some(Binding::Member);
+                    let returned = |target: usize| symbols[target].returns.as_deref().filter(|of| !filled || !of.starts_with('<') || same_class(target));
+                    let Some(of) = calls[call].target.and_then(returned) else {
                         ok = false;
                         break;
                     };
@@ -3050,6 +3193,22 @@ fn structure<'a>(rules: &'a Rules, tree: &tree_sitter::Tree, source: &'a str, re
         let row = typed.iter_mut().find(|row| row.holder == definitions[holder].name && row.name == name && row.of.is_empty());
         if let (Some(row), Some(of)) = (row, of) {
             row.of = of;
+        }
+    }
+    // Top-level variables holding a call's value (`Role::ValuedHeld`), written only one way and without a written type.
+    for d in definitions.iter().filter(|d| held_values.contains(&d.name_at) && !typed_at.contains_key(&d.name_at) && !multi_bound.contains_key(&(None, d.name))) {
+        let Some(&(value, false)) = valued_at.get(&d.name_at) else { continue };
+        let Some(call) = source(value).and_then(|name| call_index.get(&name)).map(|&call| &calls[call]) else { continue };
+        let path = |start: &str| format!("{start}.{}{}()", call.field.as_deref().map_or(String::new(), |field| format!("{field}.")), call.name);
+        let of = match (call.target, call.value, call.via.as_deref(), call.receiver.as_deref()) {
+            (Some(target), ..) => symbols[target].returns.clone().filter(|of| !of.starts_with(['<', '@'])),
+            (None, None, Some(""), None) => call.field.as_ref().map(|field| format!(".{field}.{}()", call.name)),
+            (None, None, Some(via), None) => Some(path(via)),
+            (None, None, None, Some(receiver)) if !call.lexical && call.field.is_none() => Some(format!(".{receiver}.{}()", call.name)),
+            _ => None,
+        };
+        if let Some(of) = of {
+            typed.push(Typed { holder: String::new(), name: d.name.to_string(), of, rank: 0 });
         }
     }
     // For each container written in rows other files read (properties, ancestors, top-level variables, return types), write a row that takes out its element. The holder is the container's text and the name is the step.
@@ -3773,8 +3932,8 @@ mod tests {
                 // A name bound again in an inner scope follows the inner type. What is created from a class held in a parameter is not recorded.
                 (13, "find", false, Some("Repo"), None, None),
                 (13, "find", false, None, None, None),
-                // this inside a static method is not an instance.
-                (15, "shared", false, None, None, None),
+                // this inside a static method is not an instance. It is the class, and a static member it lacks is looked up in its ancestors from the class name.
+                (15, "shared", false, None, None, Some("Service")),
                 (15, "take", false, None, None, None),
                 // Top-level variables.
                 (17, "run", false, Some("Service"), None, None),
@@ -3790,8 +3949,10 @@ mod tests {
                 // An interface can name several ancestors.
                 ("Port", "", "Other"),
                 ("Port", "", "Wide"),
-                // Ancestors and properties of a class. A property whose type is not written as one name (log) records only its name. Static properties (pool) are not recorded.
+                // Ancestors and properties of a class. A property whose type is not written as one name (log) records only its name.
+                // A static property (pool) is the class's, written after ':' so instances do not read it.
                 ("Service", "", "Base"),
+                ("Service", ":pool", "Pool"),
                 ("Service", "cache", "Cache"),
                 ("Service", "log", ""),
                 ("Service", "repo", "Repo"),
@@ -3804,6 +3965,121 @@ mod tests {
         assert_eq!(typed, vec![("", "top", "A"), ("A", "", "B"), ("A", "x", "C"), ("A", "y", "")]);
         let call = facts.calls.iter().find(|call| call.name == "f").unwrap();
         assert_eq!((call.via.as_deref(), call.field.as_deref()), (Some("A"), Some("x")));
+    }
+
+    #[test]
+    fn object_type_aliases_are_read_like_interface_bodies() {
+        let facts = read(
+            "a.ts",
+            "type Props = { doc: Doc; docs: Doc[]; page: () => Page; loose: any; get(name: string): string; nested: { inner: Inner } };\n\
+             type Pair = [Doc, Doc];\n\
+             function view({ doc }: Props, props: Props) { doc.save(); props.doc.save(); props.get('a'); }\n",
+        );
+        let typed: Vec<_> = facts.typed.iter().map(|t| (t.holder.as_str(), t.name.as_str(), t.of.as_str())).collect();
+        // Properties directly in the object type are the alias's; a property of an object type nested inside (inner) is not.
+        assert_eq!(
+            typed,
+            vec![("Props", "doc", "Doc"), ("Props", "docs", ""), ("Props", "docs[]", "Doc"), ("Props", "loose", ""), ("Props", "nested", ""), ("Props", "page", ""), ("Props", "page()", "Page")]
+        );
+        // A method written in the alias is its member.
+        let get = facts.symbols.iter().find(|symbol| symbol.name == "get").unwrap();
+        assert_eq!((get.container.as_deref(), get.binding), (Some("Props"), Some(Binding::Member)));
+        let found: Vec<_> = facts.calls.iter().map(|call| (call.name.as_str(), call.via.as_deref(), call.field.as_deref())).collect();
+        assert_eq!(found, vec![("save", Some("Props"), Some("doc")), ("save", Some("Props"), Some("doc")), ("get", Some("Props"), None)]);
+    }
+
+    #[test]
+    fn utility_types_on_parameters_and_variables_read_as_their_first_type_argument() {
+        let facts = read(
+            "a.ts",
+            "function f({ docs }: Pick<Store, 'docs'>, part?: Partial<Repo>, plain: Repo, other: Map<string, Repo>) {\n\
+               docs.get(); part.find(); plain.find(); other.get(); const kept: Readonly<Repo> = plain; kept.find();\n\
+             }\n",
+        );
+        let found: Vec<_> = facts.calls.iter().map(|call| (call.name.as_str(), call.via.as_deref(), call.field.as_deref())).collect();
+        // Map<K, V> has its own members, so it stays Map.
+        assert_eq!(
+            found,
+            vec![("get", Some("Store"), Some("docs")), ("find", Some("Repo"), None), ("find", Some("Repo"), None), ("get", Some("Map"), None), ("find", Some("Repo"), None)]
+        );
+    }
+
+    #[test]
+    fn names_destructured_from_a_type_written_in_place_have_that_property_type() {
+        let facts = read(
+            "a.ts",
+            "const f = ({ doc, n }: { doc: Doc; n: number }) => { doc.save(); };\n\
+             function g({ doc: d }: { doc: Doc | null }, { x }: { y: Doc }, { z }: { z: { inner: Doc } }) { d.save(); x.save(); z.save(); }\n",
+        );
+        let found: Vec<_> = facts.calls.iter().map(|call| (call.line, call.name.as_str(), call.via.as_deref())).collect();
+        // A name matches the property of the same key; one with no such property (x) or with a type not written as a name (z) is not read.
+        assert_eq!(found, vec![(1, "save", Some("Doc")), (2, "save", Some("Doc")), (2, "save", None), (2, "save", None)]);
+    }
+
+    #[test]
+    fn type_aliases_naming_several_types_write_each_as_one_of_them() {
+        let facts = read(
+            "a.ts",
+            "type Any = Ext | Mark<any> | Node | null;\ntype Lead =\n  | A\n  | B;\ntype Mixed = A | string;\ntype Shaped = A | { b: B };\nfunction f(x: A | B) {}\n",
+        );
+        let typed: Vec<_> = facts.typed.iter().map(|t| (t.holder.as_str(), t.name.as_str(), t.of.as_str(), t.rank)).collect();
+        // null adds no type. An alias with an alternative not read (string, an object type) writes none, and a union written in place is not read.
+        assert_eq!(typed, vec![("Any", "", "Ext", EITHER), ("Any", "", "Mark", EITHER), ("Any", "", "Node", EITHER), ("Lead", "", "A", EITHER), ("Lead", "", "B", EITHER)]);
+    }
+
+    #[test]
+    fn a_conditional_with_null_or_undefined_in_one_branch_is_the_value_of_the_other() {
+        for file in ["a.ts", "a.js"] {
+            let facts = read(
+                file,
+                "function use(flag, other) {\n\
+                 const a = flag ? make() : null; a.find();\n\
+                 const b = flag ? undefined : await load(); b.find();\n\
+                 const c = flag ? make() : other(); c.find();\n\
+                 }\n",
+            );
+            let name = |index: usize| facts.calls[index].name.as_str();
+            let found: Vec<_> = facts.calls.iter().filter(|call| call.name == "find").map(|call| (call.line, call.value.map(name))).collect();
+            // Two branches that are both values are not one value.
+            assert_eq!(found, vec![(2, Some("make")), (3, Some("load")), (4, None)], "{file}");
+        }
+    }
+
+    #[test]
+    fn top_level_variables_made_by_a_call_record_that_calls_path() {
+        let facts = read(
+            "a.ts",
+            "import { client, Api } from './api';\n\
+             class Maker { make(): Doc { return new Doc(); } }\nfunction build(): Doc { return new Doc(); }\n\
+             const maker = new Maker();\nconst api: Api = client;\n\
+             export const made = maker.make();\nexport const deep = api.inner.list();\nexport const remote = client.fetch();\n\
+             export const built = build();\nexport const awaited = await client.fetch();\nexport const typed: Doc = maker.make();\n\
+             export const chained = maker.make().copy();\nexport const plain = 1;\nfunction f() { const local = maker.make(); }\n",
+        );
+        let typed: Vec<_> = facts.typed.iter().filter(|t| t.holder.is_empty()).map(|t| (t.name.as_str(), t.of.as_str())).collect();
+        // The type the call was made on with its property path, an imported or top-level name, or the type a call settled in the file returns.
+        // A variable with a written type keeps it. A call on another call's value, a value not made by a call and a variable inside a function are not written.
+        assert_eq!(
+            typed,
+            vec![("api", "Api"), ("awaited", ".client.fetch()"), ("built", "Doc"), ("deep", "Api.inner.list()"), ("made", "Maker.make()"), ("maker", "Maker"), ("remote", ".client.fetch()"), ("typed", "Doc")]
+        );
+    }
+
+    #[test]
+    fn class_type_parameters_returned_by_members_are_positions_that_extends_arguments_fill() {
+        let facts = read(
+            "a.ts",
+            "class Store<T, K> { get(): T { return this.x; } key(): K | null { return null; } own<T>(): T { return this.y; } wrap() { return this.get(); } static make(): T { return 1 as any; } }\n\
+             class Sub<V> extends Store<Doc<V>, V> { first() { return this.get(); } }\n\
+             function loose<T>(): T { return undefined as any; }\n",
+        );
+        let returns: Vec<_> = facts.symbols.iter().filter(|s| s.returns.is_some()).map(|s| (s.name.as_str(), s.returns.as_deref().unwrap())).collect();
+        // Members return the position of their class's parameter; a member returning one only through another member of the class too.
+        // A method's own type parameter, a static member and a function's type parameter differ at each call. A subclass's member does not take its ancestor's position.
+        assert_eq!(returns, vec![("get", "<0>"), ("key", "<1>"), ("wrap", "<0>")]);
+        let typed: Vec<_> = facts.typed.iter().map(|t| (t.holder.as_str(), t.name.as_str(), t.of.as_str())).collect();
+        // The arguments Sub passes: a type written there, and Sub's own parameter at position 0.
+        assert_eq!(typed, vec![("Sub", "", "Store"), ("Sub", "<0>", "Doc"), ("Sub", "<1>", "<0>")]);
     }
 
     #[test]
@@ -4336,14 +4612,14 @@ mod tests {
                 ("many", None),
                 ("loose", None),
                 ("maybe", Some("Repo")),
-                // Type parameters differ at each call. Ones declared on the class (K) too.
+                // Type parameters differ at each call. One declared on the class (K) is its position, which subclasses fill (`FILLED`).
                 ("same", None),
                 ("arrow", Some("Repo")),
                 // Built-in types that take their members from the first type argument are read as that argument.
                 ("part", Some("Repo")),
                 ("Box", None),
                 ("open", Some("Box")),
-                ("key", None),
+                ("key", Some("<0>")),
                 ("of", Some("Box")),
                 ("use", None),
                 // If overloads return different types, the arguments decide which one. If all the same, it is that type.

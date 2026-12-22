@@ -5562,6 +5562,191 @@ fn following_declared_types_links_through_to_members() {
     assert_eq!(callers_of(&index, "hidden", "app/other.ts"), ["app/service.ts:9 unconfirmed"]);
 }
 
+/// A static member a class lacks is looked up in its ancestors' static members: on the class name, imported or not, and on this inside a static member.
+/// Instance members of the same name neither answer nor stop the climb, and calls on instances do not reach static members.
+#[test]
+fn static_members_are_looked_up_in_the_ancestors_of_the_class_called_on() {
+    let mut bench = Bench::new("statics");
+    bench.write("lib/base.ts", "export class Model { static create() {} static find() {} hide() {} }\n");
+    bench.write(
+        "lib/mid.ts",
+        "import { Model } from './base';\nexport class Paranoid extends Model { static find() {} create() {} }\nexport class Plain { static create() {} }\n",
+    );
+    bench.write(
+        "app/doc.ts",
+        "import { Paranoid } from '../lib/mid';\n\
+         export class Doc extends Paranoid {\n\
+           static make() { this.create(); this.find(); this.hide(); }\n\
+           run() { this.create(); this.find(); }\n\
+         }\n\
+         class Local extends Doc {}\n\
+         export function go(doc: Doc) { Local.create(); Doc.find(); Doc.hide(); doc.create(); }\n",
+    );
+    bench.write("app/use.ts", "import { Doc } from './doc';\nimport { Plain } from '../lib/mid';\nexport function use() { Doc.create(); Doc.find(); Doc.make(); Plain.find(); }\n");
+    let mut index = bench.open();
+    assert_eq!(
+        confirmed_edges(&index),
+        [
+            // this in a static member is the class: create comes from Model past Paranoid's instance create, find from the nearer Paranoid. hide is an instance method.
+            edge("app/doc.ts", 3, "lib/base.ts", "create"),
+            edge("app/doc.ts", 3, "lib/mid.ts", "find"),
+            // this in an instance method is an instance: create is Paranoid's instance method, and the static find is not its member.
+            edge("app/doc.ts", 4, "lib/mid.ts", "create"),
+            // A class of this file (Local) climbs through Doc. Doc.hide() is not linked, and doc.create() on an instance is the instance method.
+            edge("app/doc.ts", 7, "lib/base.ts", "create"),
+            edge("app/doc.ts", 7, "lib/mid.ts", "create"),
+            edge("app/doc.ts", 7, "lib/mid.ts", "find"),
+            // An imported class climbs the same way. Its own static member links through the class. Plain has no ancestor holding find.
+            edge("app/use.ts", 3, "app/doc.ts", "make"),
+            edge("app/use.ts", 3, "lib/base.ts", "create"),
+            edge("app/use.ts", 3, "lib/mid.ts", "find"),
+        ]
+    );
+    // Removing the nearer static member moves the calls to the ancestor's.
+    let mid = bench.write("lib/mid.ts", "import { Model } from './base';\nexport class Paranoid extends Model { create() {} }\nexport class Plain { static create() {} }\n");
+    bench.check(&mut index, &[mid], "a static member removed from the middle class");
+    // this.find() on an instance and Plain.find() stay unconfirmed.
+    assert_eq!(callers_of(&index, "find", "lib/base.ts"), ["app/doc.ts:3 confirmed", "app/doc.ts:7 confirmed", "app/use.ts:3 confirmed", "app/doc.ts:4 unconfirmed", "app/use.ts:3 unconfirmed"]);
+}
+
+/// A getter with a written return type is a property of that type. A static property or getter is the class's: reached on the class name, also through a subclass, and not on instances.
+#[test]
+fn getters_and_static_properties_are_followed_through_their_written_types() {
+    let mut bench = Bench::new("getters");
+    bench.write("lib/client.ts", "export class Client { send() {} }\n");
+    bench.write(
+        "lib/store.ts",
+        "import { Client } from './client';\n\
+         export class Store {\n\
+           static get shared(): Client { return new Client(); }\n\
+           static pool: Client;\n\
+           get client(): Client { return new Client(); }\n\
+           get clients(): Client[] { return []; }\n\
+           run() { this.client.send(); this.clients[0].send(); this.pool.send(); }\n\
+         }\n\
+         export class Child extends Store {}\n",
+    );
+    bench.write(
+        "app/use.ts",
+        "import { Store, Child } from '../lib/store';\n\
+         export function use(store: Store) { Store.shared.send(); Child.pool.send(); store.client.send(); store.shared.send(); }\n",
+    );
+    let mut index = bench.open();
+    assert_eq!(
+        confirmed_edges(&index),
+        [
+            // Static ones on the class name and on a subclass's name, and the instance getter. store.shared on an instance is not linked.
+            edge("app/use.ts", 2, "lib/client.ts", "send"),
+            edge("lib/store.ts", 3, "lib/client.ts", "Client"),
+            edge("lib/store.ts", 5, "lib/client.ts", "Client"),
+            // The getter and the element of an array getter. this.pool in an instance method is not the static property.
+            edge("lib/store.ts", 7, "lib/client.ts", "send"),
+        ]
+    );
+    assert_eq!(callers_of(&index, "send", "lib/client.ts"), ["app/use.ts:2 confirmed", "lib/store.ts:7 confirmed", "app/use.ts:2 unconfirmed", "lib/store.ts:7 unconfirmed"]);
+    // Making the static property an instance one moves Child.pool off it.
+    let store = bench.write(
+        "lib/store.ts",
+        "import { Client } from './client';\nexport class Store {\n  pool: Client;\n  get client(): Client { return new Client(); }\n}\nexport class Child extends Store {}\n",
+    );
+    bench.check(&mut index, &[store], "a static property made an instance property");
+    // Only store.client.send() stays confirmed; Store.shared, Child.pool and store.shared are unconfirmed calls on the same line.
+    assert_eq!(callers_of(&index, "send", "lib/client.ts"), ["app/use.ts:2 confirmed", "app/use.ts:2 unconfirmed"]);
+}
+
+/// A method returning its class's type parameter returns, called through a subclass, the type argument the classes on the way pass in their extends clauses.
+#[test]
+fn a_type_parameter_returned_by_an_ancestor_is_filled_from_the_extends_clauses_climbed() {
+    let mut bench = Bench::new("filled");
+    bench.write("lib/model.ts", "export class Model { save() {} }\nexport class Doc extends Model { publish() {} }\n");
+    let store = "import { Model } from './model';\n\
+                 export abstract class Store<T extends Model> {\n\
+                   get(id: string): T | undefined { return undefined; }\n\
+                   add = (item: T): T => item;\n\
+                   pick<T>(id: string): T { return undefined as any; }\n\
+                 }\n";
+    bench.write("lib/store.ts", &format!("{store}export abstract class Indexed<T extends Model, K = string> extends Store<T> {{}}\n"));
+    bench.write(
+        "app/docs.ts",
+        "import { Indexed, Store } from '../lib/store';\nimport { Doc, Model } from '../lib/model';\n\
+         export class Docs extends Indexed<Doc> {}\nexport class Models extends Store<Model> {}\n\
+         export function use(docs: Docs, models: Models, store: Store<Doc>) {\n\
+           const d = docs.get('a'); d.publish();\n\
+           docs.add(new Doc()).save();\n\
+           docs.pick('x').publish(); models.get('m').save(); store.get('s').publish();\n\
+         }\n",
+    );
+    let mut index = bench.open();
+    let at = |index: &Index, name: &str, file: &str| callers_of(index, name, file).into_iter().filter(|caller| caller.ends_with(" confirmed")).collect::<Vec<_>>();
+    // Docs passes Doc to Indexed, which passes its own T on to Store. Models passes Model straight to Store.
+    // A method's own type parameter (pick<T>) and a type argument written on a parameter's type (Store<Doc>) are not filled.
+    assert_eq!(at(&index, "publish", "lib/model.ts"), ["app/docs.ts:6 confirmed"]);
+    assert_eq!(at(&index, "save", "lib/model.ts"), ["app/docs.ts:7 confirmed", "app/docs.ts:8 confirmed"]);
+    // Indexed now passes its second parameter, which Docs does not give.
+    let edited = bench.write("lib/store.ts", &format!("{store}export abstract class Indexed<K, T extends Model = Model> extends Store<T> {{}}\n"));
+    bench.check(&mut index, &[edited], "the type argument an intermediate class passes changed");
+    assert_eq!(at(&index, "publish", "lib/model.ts"), Vec::<String>::new());
+    assert_eq!(at(&index, "save", "lib/model.ts"), ["app/docs.ts:8 confirmed"]);
+}
+
+/// A member called on a type alias naming several types is the definition all of them find, and nothing once one of them finds another.
+#[test]
+fn a_member_of_a_type_alias_naming_several_types_is_linked_only_while_they_agree() {
+    let mut bench = Bench::new("either");
+    bench.write("lib/ext.ts", "export class Ext { bind() {} }\n");
+    let mark = |body: &str| format!("import {{ Ext }} from './ext';\nexport class Mark extends Ext {{ {body} }}\n");
+    bench.write("lib/mark.ts", &mark(""));
+    bench.write("lib/node.ts", "import { Ext } from './ext';\nexport class Node extends Ext {}\n");
+    bench.write("lib/types.ts", "import { Ext } from './ext';\nimport { Mark } from './mark';\nimport { Node } from './node';\nexport type Any = Ext | Mark | Node | null;\n");
+    bench.write("app/use.ts", "import type { Any } from '../lib/types';\nexport function use(x: Any) {\n  x.bind();\n}\n");
+    let mut index = bench.open();
+    assert_eq!(callers_of(&index, "bind", "lib/ext.ts"), ["app/use.ts:3 confirmed"]);
+    // Mark now writes its own bind: the types disagree.
+    let edited = bench.write("lib/mark.ts", &mark("bind() {}"));
+    bench.check(&mut index, &[edited], "one of the types now writes the member itself");
+    assert_eq!(callers_of(&index, "bind", "lib/ext.ts"), ["app/use.ts:3 unconfirmed"]);
+    let edited = bench.write("lib/mark.ts", &mark(""));
+    bench.check(&mut index, &[edited], "the types agree again");
+    assert_eq!(callers_of(&index, "bind", "lib/ext.ts"), ["app/use.ts:3 confirmed"]);
+    // A type the engine cannot follow joins the alias.
+    let edited = bench.write("lib/types.ts", "import { Ext } from './ext';\nimport { Mark } from './mark';\nexport type Any = Ext | Mark | string;\n");
+    bench.check(&mut index, &[edited], "the alias names a type not read");
+    assert_eq!(callers_of(&index, "bind", "lib/ext.ts"), ["app/use.ts:3 unconfirmed"]);
+}
+
+/// An imported top-level variable holding a call's value is followed through that call: the type it was called on, its properties, and what the method returns.
+#[test]
+fn an_imported_variable_made_by_a_call_is_followed_through_that_call() {
+    let mut bench = Bench::new("held");
+    bench.write("lib/model.ts", "export class Model { save() {} }\nexport class Doc extends Model { publish() {} }\n");
+    let maker = |returns: &str| {
+        format!(
+            "import {{ Doc, Model }} from './model';\n\
+             export class Maker {{ make(): {returns} {{ return new Doc(); }} get inner(): Maker {{ return this; }} }}\n"
+        )
+    };
+    bench.write("lib/maker.ts", &maker("Doc"));
+    // One variable made in the file declaring the class, two made from an imported one.
+    bench.write(
+        "lib/held.ts",
+        "import { Maker } from './maker';\nconst maker = new Maker();\nexport const made = maker.make();\nexport const deep = maker.inner.make();\n",
+    );
+    bench.write("app/use.ts", "import { made, deep } from '../lib/held';\nexport function use() { made.publish(); deep.save(); }\n");
+    let mut index = bench.open();
+    let at = |index: &Index, name: &str| callers_of(index, name, "lib/model.ts");
+    assert_eq!(at(&index, "publish"), ["app/use.ts:2 confirmed"]);
+    assert_eq!(at(&index, "save"), ["app/use.ts:2 confirmed"]);
+    // The method now returns Model, which has save and no publish. No call is named make, so widening goes by the path through make().
+    let edited = bench.write("lib/maker.ts", &maker("Model"));
+    bench.check(&mut index, &[edited], "the return type of the method that made the variable's value changed");
+    assert_eq!(at(&index, "publish"), ["app/use.ts:2 unconfirmed"]);
+    assert_eq!(at(&index, "save"), ["app/use.ts:2 confirmed"]);
+    // The returned type itself loses save.
+    let model = bench.write("lib/model.ts", "export class Model {}\nexport class Doc extends Model { publish() {} save() {} }\n");
+    bench.check(&mut index, &[model], "the returned type lost the member");
+    assert_eq!(callers_of(&index, "save", "lib/model.ts"), ["app/use.ts:2 unconfirmed"]);
+}
+
 /// When the receiver is a value a function returned, the member is looked up in the return type of the definition the producing call linked to, and confirmed.
 #[test]
 fn python_imports_and_types_are_followed_through_to_members() {
