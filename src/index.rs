@@ -1887,7 +1887,10 @@ fn narrow_moved(tx: &Connection, file: i64, before: &Read, exports_changed: bool
 const JUDGE_CACHE: &str = "PRAGMA cache_size = -16384;";
 
 fn judge_some<'a>(db: &Connection, files: impl Iterator<Item = &'a i64>) -> rusqlite::Result<Vec<(String, i64, i64, Option<i64>)>> {
-    db.execute_batch("CREATE TEMP TABLE IF NOT EXISTS chunk (file INTEGER PRIMARY KEY); DELETE FROM chunk;")?;
+    db.execute_batch(
+        "CREATE TEMP TABLE IF NOT EXISTS chunk (file INTEGER PRIMARY KEY); DELETE FROM chunk;
+         CREATE TEMP TABLE IF NOT EXISTS started (call INTEGER, member TEXT, file INTEGER, name TEXT, field TEXT, ofile INTEGER, oname TEXT, far INTEGER, trail TEXT, apart INTEGER);",
+    )?;
     {
         let mut put = db.prepare_cached("INSERT INTO chunk (file) VALUES (?1)")?;
         for file in files {

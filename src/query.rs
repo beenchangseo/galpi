@@ -213,7 +213,7 @@ const THROUGH_TYPE: &str = "WITH RECURSIVE {bridge}, {need}
           CROSS JOIN symbol s ON s.id = m.symbol
           LEFT JOIN import i ON i.file = s.file AND i.local = s.returns
           LEFT JOIN export e ON e.file = i.def_file AND e.name = i.def_name AND e.from_name IS NULL AND e.local IS NOT NULL
-         WHERE s.returns IS NOT NULL AND (s.returns <> '@this' OR s.container IS NOT NULL) AND c.target IS NULL{multi_ret_ok}{given_ok}{passing_seed}{made_seed}
+         WHERE s.returns IS NOT NULL AND (s.returns <> '@this' OR s.container IS NOT NULL) AND c.target IS NULL{multi_ret_ok}{given_ok}{passing_seed}{made_seed}{started}
         UNION
         SELECT w.call, w.member, e.file, '', CASE instr(w.field, '.') WHEN 0 THEN e.local ELSE e.local || substr(w.field, instr(w.field, '.')) END, NULL, NULL, w.far, w.trail, 1
           FROM walk w
@@ -622,6 +622,14 @@ enum Scope<'a> {
     Chunk,
 }
 
+/// Where the steps a walk starts from end in `THROUGH_TYPE`. For a chunk they are collected first, into temp.started: each step of the walk opens the cursors of every branch, and opening one passes over all cursors the
+/// statement holds in the same database, those of the branches already done included.
+const STARTED: &str = "/* started */";
+/// Where they begin.
+const WALK: &str = "walk(call, member, file, name, field, ofile, oname, far, trail, apart) AS (";
+/// Ends a WITH list that has a comma after its last table.
+const NONE: &str = "none(x) AS (SELECT NULL)";
+
 /// The table from which `Scope::Chunk` picks calls.
 const CHUNK: &str = "temp.chunk q CROSS JOIN call c ON c.file = q.file";
 
@@ -848,6 +856,7 @@ fn through_type(db: &Connection, scope: Scope) -> rusqlite::Result<Vec<Typed>> {
         .replace("{passing_seed}", &format!("{passing_seed}{given_seed}"))
         .replace("{made_seed}", &made_seed)
         .replace("{passing_walk}", passing_walk)
+        .replace("{started}", STARTED)
         .replace("{arg_class}", ARG_CLASS)
         .replace("{cross_walk}", cross_walk)
         .replace("{named_select}", named_select)
@@ -887,6 +896,16 @@ fn through_type(db: &Connection, scope: Scope) -> rusqlite::Result<Vec<Typed>> {
         .replace("{apart_of_class}", &apart_of("w.file", FIRST))
         .replace("{apart_of_type}", &apart_of("COALESCE(e.file, t.file)", "COALESCE(e.local, t.type)"))
         .replace("{apart_of_rb_type}", &apart_of("COALESCE(e.file, rb.file)", "COALESCE(e.local, rb.type)"));
+    let sql = match (scope, sql.split_once(STARTED)) {
+        (Scope::Chunk, Some((starts, steps))) => {
+            let (before, starts) = starts.split_once(WALK).expect("the walk starts here");
+            db.prepare_cached("DELETE FROM temp.started")?.execute([])?;
+            // All rows, in the order the walk would take them itself. The walk drops the repeated ones.
+            db.prepare_cached(&format!("{before}{NONE} INSERT INTO temp.started {}", starts.replace("\n        UNION\n", "\n        UNION ALL\n")))?.execute([])?;
+            format!("{before}{WALK}SELECT * FROM temp.started{steps}")
+        }
+        _ => sql,
+    };
     // (settled call, class the climb started from, class where the member was found, the step's mark (far), what was taken as shallowest on the way (trail))
     // The first bit of the mark means a member found outside the file defining the type, or a value such a member returned; the second bit means a climb from a type with two or more embedded ancestors.
     // The last items are the call's argument count (Java's overload gate in `inherited`) and argument types (`overload.rs`).
