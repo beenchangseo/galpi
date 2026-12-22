@@ -4039,6 +4039,10 @@ impl RustWorkspace {
                     idx += 1;
                     continue;
                 }
+                // A name that a `use` writes comes through no star import. Following one all the same goes round where the star is of that name (`use outside::Kind; use Kind::*;`).
+                if !re_specs.is_empty() {
+                    return None;
+                }
                 // 6. Check glob re-exports (`pub use sub::*;`) and (when visible) private globs (`use sub::*;`) in `cur_file`.
                 let gkey = inline_prefix.as_deref().unwrap_or("");
                 if let Some(globs) = exps.globs.get(gkey) {

@@ -8439,3 +8439,23 @@ fn rust_names_beside_a_test_of_that_name_and_a_macros_type() {
     polls.remove(1);
     assert_eq!(found(&index), polls);
 }
+
+#[test]
+fn rust_a_use_that_writes_a_name_hides_star_imports() {
+    let mut bench = Bench::new("rust-use-hides-star");
+    bench.write("Cargo.toml", "[package]\nname = \"p\"\nversion = \"0.1.0\"\nedition = \"2021\"\n");
+    bench.write("src/shapes.rs", "pub struct Kind;\nimpl Kind { pub fn area(&self) {} }\npub struct Size;\nimpl Size { pub fn area(&self) {} }\n");
+    let given = bench.write("src/given.rs", "pub use outside::Kind;\npub use crate::shapes::*;\n");
+    bench.write("src/lib.rs", "mod shapes;\nmod given;\nuse crate::given::{Kind, Size};\nfn outside(kind: Kind) { kind.area(); }\nfn inside(size: Size) { size.area(); }\n");
+    let mut index = bench.open();
+    settle(&mut index);
+    let found = |index: &Index| -> Vec<(i64, usize)> {
+        let mut found: Vec<(i64, usize)> = confirmed(index.db()).unwrap().into_iter().filter(|(_, _, name, ..)| name == "area").map(|(_, line, _, _, _, _, at)| (line as i64, at.unwrap().0)).collect();
+        found.sort();
+        found
+    };
+    assert_eq!(found(&index), [(5, 4)]);
+    fs::write(&given, "pub use crate::shapes::*;\n").unwrap();
+    bench.check(&mut index, &[given], "the star import gives the name");
+    assert_eq!(found(&index), [(4, 2), (5, 4)]);
+}
