@@ -202,7 +202,10 @@ drain(_)->Iter<T>
 split_off(_)->Vec<T>
 push(T)->_
 insert(_,T)->_
-extend append clear truncate reserve resize shrink_to_fit dedup extend_from_slice(_)->_
+extend(IntoIterator<T>)->_
+append(Vec<T>)->_
+extend_from_slice([T])->_
+clear truncate reserve resize shrink_to_fit dedup(_)->_
 retain retain_mut(Fn(T)->bool)->_
 dedup_by_key(Fn(T)->_)->_
 into_boxed_slice as_slice as_mut_slice leak()->[T]
@@ -215,7 +218,8 @@ remove swap_remove(_)-><A as IntoIterator>::Item
 into_iter drain(_)->Iter<<A as IntoIterator>::Item>
 retain(Fn(<A as IntoIterator>::Item)->bool)->_
 into_vec()->Vec<<A as IntoIterator>::Item>
-push insert extend append clear truncate reserve resize dedup extend_from_slice capacity(_)->_
+push(<A as IntoIterator>::Item)->_
+insert extend append clear truncate reserve resize dedup extend_from_slice capacity(_)->_
 #VecDeque<T> item=T
 new with_capacity(_)->VecDeque<T>
 pop_front pop_back front back front_mut back_mut()->Option<T>
@@ -224,7 +228,8 @@ push_back push_front(T)->_
 iter iter_mut into_iter()->Iter<T>
 drain(_)->Iter<T>
 retain(Fn(T)->bool)->_
-len is_empty clear contains extend append(_)->_
+extend(IntoIterator<T>)->_
+len is_empty clear contains append(_)->_
 make_contiguous()->[T]
 #[]<T> item=T
 iter iter_mut into_iter()->Iter<T>
@@ -253,7 +258,8 @@ iter iter_mut into_iter drain()->Iter<(K,V)>
 keys into_keys()->Iter<K>
 values values_mut into_values()->Iter<V>
 retain(Fn(K,V)->bool)->_
-contains_key len is_empty clear extend reserve capacity()->_
+extend(IntoIterator<(K,V)>)->_
+contains_key len is_empty clear reserve capacity()->_
 first last pop get_index(_)->Option<(K,V)>
 shift_remove swap_remove(_)->Option<V>
 #BTreeMap<K,V> item=(K,V)
@@ -267,7 +273,8 @@ iter iter_mut into_iter()->Iter<(K,V)>
 keys into_keys()->Iter<K>
 values values_mut into_values()->Iter<V>
 retain(Fn(K,V)->bool)->_
-contains_key len is_empty clear extend append split_off()->_
+extend(IntoIterator<(K,V)>)->_
+contains_key len is_empty clear append split_off()->_
 #Entry<K,V>
 Occupied(OccupiedEntry<K,V>)->Entry<K,V>
 Vacant(VacantEntry<K,V>)->Entry<K,V>
@@ -289,7 +296,9 @@ get take replace(_)->Option<T>
 iter into_iter drain()->Iter<T>
 union intersection difference symmetric_difference(_)->Iter<T>
 retain(Fn(T)->bool)->_
-insert remove contains len is_empty clear extend is_subset is_superset is_disjoint(_)->_
+insert(T)->_
+extend(IntoIterator<T>)->_
+remove contains len is_empty clear is_subset is_superset is_disjoint(_)->_
 first last pop get_index(_)->Option<T>
 #BTreeSet<T> item=T
 new default()->BTreeSet<T>
@@ -297,7 +306,9 @@ get take first last pop_first pop_last(_)->Option<T>
 iter into_iter range()->Iter<T>
 union intersection difference symmetric_difference(_)->Iter<T>
 retain(Fn(T)->bool)->_
-insert remove contains len is_empty clear extend append(_)->_
+insert(T)->_
+extend(IntoIterator<T>)->_
+remove contains len is_empty clear append(_)->_
 #BinaryHeap<T> item=T
 new with_capacity(_)->BinaryHeap<T>
 pop peek()->Option<T>

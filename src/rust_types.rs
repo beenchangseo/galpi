@@ -13,7 +13,7 @@ use std::sync::OnceLock;
 
 use rusqlite::{Connection, OptionalExtension, params};
 
-use crate::rust_read::{IMPL, last};
+use crate::rust_read::{IMPL, LET, last};
 
 const LIBRARY: &str = include_str!("../rules/rust-library.txt");
 /// Values nest only as deep as code does; the limit guards the stack.
@@ -262,8 +262,12 @@ pub(crate) struct Rules<'a> {
     depth: usize,
     /// Of the field read last (`held`).
     placed: bool,
-    /// `DEEPEST` stopped a reading: what comes of it is not kept.
-    cut: bool,
+    /// Open locals (`LET`).
+    opens: HashMap<(i64, i64), Ty>,
+    /// What is being read now: the function of a call, the value of a call, an open local.
+    reading: Vec<(char, i64, i64)>,
+    /// The first of `reading` that a reading went back to, counted from 1, or 0 where `DEEPEST` stopped it. What comes of such a reading is not kept: it is another one when read on its own.
+    cut: usize,
 }
 
 struct Cursor<'s> {
@@ -405,6 +409,31 @@ fn met(of: &Ty, other: &Ty) -> Ty {
     }
 }
 
+/// The type of an open local with what another reading of it, of a part of it or of what it dereferences to says.
+fn refined(of: &Ty, told: &Ty) -> Ty {
+    match (of, told) {
+        (Ty::Tuple(ones), Ty::Tuple(others)) => Ty::Tuple(ones.iter().enumerate().map(|(at, one)| others.get(at).map_or(one.clone(), |other| refined(one, other))).collect()),
+        (Ty::Named(id, args), Ty::Named(other, given)) if id != other => {
+            // `&mut Vec<T>` is given where `&mut [T]` is asked for.
+            if *other == Id::Library("[]") && matches!(id, Id::Library(name) if library()[name].deref == "[T]") {
+                return Ty::Named(id.clone(), Rc::new([met(&args[0], &given[0])]));
+            }
+            Ty::Named(id.clone(), args.iter().map(|arg| if matches!(arg, Ty::Named(..)) { refined(arg, told) } else { arg.clone() }).collect())
+        }
+        _ => met(of, told),
+    }
+}
+
+/// The type a method is called on, in terms of its type parameters.
+fn on(choice: &Choice) -> Ty {
+    let this = choice.filled.iter().find(|(name, _)| **name == *"Self").map(|(_, of)| of);
+    match (choice.id, this) {
+        (None, Some(Ty::Named(id @ Id::Library(name), _))) => Ty::Named(id.clone(), library()[name].vars.iter().map(|name| Ty::Param((*name).into())).collect()),
+        (None, _) => Ty::Unknown,
+        _ => choice.signature.this.clone(),
+    }
+}
+
 /// The items that a call of `collect()` and the like puts into the type it is asked for.
 fn gives(row: &Row, choice: &Choice) -> Option<Ty> {
     let gathers = choice.id.is_none() && matches!(row.name.as_str(), "collect" | "unzip" | "partition");
@@ -465,13 +494,15 @@ impl<'a> Rules<'a> {
             values: HashMap::new(),
             depth: 0,
             placed: false,
-            cut: false,
+            opens: HashMap::new(),
+            reading: Vec::new(),
+            cut: usize::MAX,
         }
     }
 
     /// The method a call made on a value refers to, when these rules decide it.
     pub(crate) fn link(&mut self, call: i64, name: &str) -> Read<Option<i64>> {
-        self.cut = false;
+        self.cut = usize::MAX;
         let method = if self.named_methods(name)?.is_empty() { None } else { self.choose(call)?.and_then(|choice| choice.id) };
         if method.is_none() && name.starts_with(|c: char| c.is_ascii_uppercase()) {
             return self.built(call, name);
@@ -584,7 +615,7 @@ impl<'a> Rules<'a> {
 
     fn ty(&mut self, at: &mut Cursor, scope: &Scope) -> Read<Ty> {
         if self.depth >= DEEPEST {
-            self.cut = true;
+            self.cut = 0;
             at.at = at.text.len();
             return Ok(Ty::Unknown);
         }
@@ -814,7 +845,7 @@ impl<'a> Rules<'a> {
     /// The associated type `name` of a type, of trait `of_trait` when given.
     fn part(&mut self, of: &Ty, name: &str, of_trait: Option<&str>) -> Read<Ty> {
         if self.depth >= DEEPEST {
-            self.cut = true;
+            self.cut = 0;
             return Ok(Ty::Unknown);
         }
         self.depth += 1;
@@ -1007,7 +1038,7 @@ impl<'a> Rules<'a> {
     /// Whether a type has a trait of the repository.
     fn has(&mut self, of: &Ty, wanted: &Id) -> Read<bool> {
         if self.depth >= DEEPEST {
-            self.cut = true;
+            self.cut = 0;
             return Ok(false);
         }
         self.depth += 1;
@@ -1576,18 +1607,31 @@ impl<'a> Rules<'a> {
         if let Some(known) = self.choices.get(&call) {
             return Ok(known.clone());
         }
-        if self.depth >= DEEPEST {
-            self.cut = true;
-            return Ok(None);
-        }
         let Some(row) = self.row(call)? else { return Ok(None) };
-        self.depth += 1;
-        let found = self.chosen(&row)?;
-        self.depth -= 1;
-        if !self.cut {
+        let (found, whole) = self.once(('f', call, 0), |rules| rules.chosen(&row))?;
+        let found = found.flatten();
+        if whole {
             self.choices.insert(call, found.clone());
         }
         Ok(found)
+    }
+
+    /// Reads something, unless it is being read already. Also says whether what comes of it may be kept.
+    fn once<T>(&mut self, of: (char, i64, i64), read: impl FnOnce(&mut Self) -> Read<T>) -> Read<(Option<T>, bool)> {
+        let known = self.reading.iter().position(|known| *known == of);
+        if known.is_some() || self.depth >= DEEPEST {
+            self.cut = self.cut.min(known.map_or(0, |at| at + 1));
+            return Ok((None, false));
+        }
+        let around = std::mem::replace(&mut self.cut, usize::MAX);
+        self.reading.push(of);
+        self.depth += 1;
+        let found = read(self)?;
+        self.depth -= 1;
+        self.reading.pop();
+        let whole = self.cut > self.reading.len();
+        self.cut = if whole { around } else { self.cut.min(around) };
+        Ok((Some(found), whole))
     }
 
     fn chosen(&mut self, row: &Row) -> Read<Option<Rc<Choice>>> {
@@ -1717,20 +1761,13 @@ impl<'a> Rules<'a> {
         if let Some(known) = self.values.get(&call) {
             return Ok(known.clone());
         }
-        if self.depth >= DEEPEST {
-            self.cut = true;
-            return Ok(Ty::Unknown);
-        }
-        self.depth += 1;
-        let found = match self.row(call)? {
-            Some(row) => {
-                let choice = self.choose(call)?;
-                self.given(&row, choice)?
-            }
-            None => Ty::Unknown,
-        };
-        self.depth -= 1;
-        if !self.cut {
+        let Some(row) = self.row(call)? else { return Ok(Ty::Unknown) };
+        let (found, whole) = self.once(('v', call, 0), |rules| {
+            let choice = rules.choose(call)?;
+            rules.given(&row, choice)
+        })?;
+        let found = found.unwrap_or(Ty::Unknown);
+        if whole {
             self.values.insert(call, found.clone());
         }
         Ok(found)
@@ -1817,6 +1854,8 @@ impl<'a> Rules<'a> {
                 (Ty::Fn(..), Some(path)) => self.passed(path, row)?,
                 _ => self.value(piece, row)?,
             };
+            // `extend(items)`
+            let of = if matches!(param, Ty::Named(Id::Library("IntoIterator"), _)) { named("IntoIterator", vec![self.part(&of, "Item", None)?]) } else { of };
             fit(param, &of, filled);
         }
         Ok(())
@@ -1936,7 +1975,7 @@ impl<'a> Rules<'a> {
     /// The type of an expression (`rust_read.rs`).
     fn value(&mut self, expr: &str, row: &Row) -> Read<Ty> {
         if self.depth >= DEEPEST {
-            self.cut = true;
+            self.cut = 0;
             return Ok(Ty::Unknown);
         }
         self.depth += 1;
@@ -1946,7 +1985,7 @@ impl<'a> Rules<'a> {
     }
 
     fn valued(&mut self, expr: &str, row: &Row) -> Read<Ty> {
-        let letter = expr.chars().next().unwrap_or('u');
+        let letter = expr.chars().next().unwrap_or(' ');
         let inner = expr.get(2..expr.len().saturating_sub(1)).unwrap_or("");
         let parts = split(inner, ';');
         Ok(match letter {
@@ -1960,6 +1999,7 @@ impl<'a> Rules<'a> {
                 let call = self.nth(row.file, inner)?;
                 self.result(call)?
             }
+            'u' => self.opened(inner, row)?,
             'a' if parts.len() == 2 => {
                 let scope = self.scope(row)?;
                 let asked = self.parse(parts[0], &scope)?;
@@ -2154,6 +2194,73 @@ impl<'a> Rules<'a> {
             self.infer(&choice.signature, &given, &row, &mut filled, at)?;
         }
         self.fill(param, &filled)
+    }
+
+    /// The type of a local that its value leaves open (`Vec::new()`), filled by what the code after it says.
+    fn opened(&mut self, nth: &str, row: &Row) -> Read<Ty> {
+        let key = (row.file, nth.parse().unwrap_or(-1));
+        if let Some(known) = self.opens.get(&key) {
+            return Ok(known.clone());
+        }
+        let written: Option<String> = self.db.prepare_cached("SELECT type FROM typed WHERE file = ?1 AND holder = ?2 AND name = ?3")?.query_row(params![row.file, nth, LET], |row| row.get(0)).optional()?;
+        let Some(written) = written else { return Ok(Ty::Unknown) };
+        let parts = split(&written, '|');
+        let bare = self.value(parts[0], row)?;
+        let (found, whole) = self.once(('u', key.0, key.1), |rules| {
+            let mut of = bare.clone();
+            for says in &parts[1..] {
+                if !open(&of) {
+                    break;
+                }
+                let told = match says.strip_prefix('=') {
+                    Some(expr) => rules.value(expr, row)?,
+                    None => rules.told(says, row)?,
+                };
+                of = refined(&of, &told);
+                // `let (tx, rx) = channel();`: what one part says holds for the other.
+                if let Some(call) = parts[0].strip_prefix("c(").and_then(|of| of.strip_suffix(')')).filter(|_| matches!(of, Ty::Tuple(_))) {
+                    if let Some((_, Some(choice))) = rules.called(call, row)? {
+                        let mut filled = Vec::new();
+                        fit(&choice.signature.returns, &of, &mut filled);
+                        of = met(&of, &rules.fill(&choice.signature.returns, &filled)?);
+                    }
+                }
+            }
+            Ok(of)
+        })?;
+        let of = found.unwrap_or(bare);
+        if whole {
+            self.opens.insert(key, of.clone());
+        }
+        Ok(of)
+    }
+
+    /// What a call says about the open local it goes back to: `v.push(x)` that v holds what x is.
+    fn told(&mut self, call: &str, row: &Row) -> Read<Ty> {
+        let Some((made, Some(choice))) = self.called(call, row)? else { return Ok(Ty::Unknown) };
+        let pieces = split(&made.expr, '|');
+        let given: Vec<&str> = pieces[1 + usize::from(pieces.get(1).is_some_and(|piece| piece.starts_with('<')))..].to_vec();
+        let mut filled = Vec::new();
+        self.infer(&choice.signature, &given, &made, &mut filled, usize::MAX)?;
+        let mut of = self.fill(&on(&choice), &filled)?;
+        // From what the call is made on back to the local.
+        let mut expr = pieces[0].to_string();
+        for _ in 0..8 {
+            if let Some(call) = expr.strip_prefix("c(").and_then(|of| of.strip_suffix(')')) {
+                let Some((made, Some(choice))) = self.called(call, row)? else { break };
+                let mut filled = Vec::new();
+                fit(&choice.signature.returns, &of, &mut filled);
+                of = self.fill(&on(&choice), &filled)?;
+                expr = split(&made.expr, '|')[0].to_string();
+            } else if let Some((inner, at)) = expr.strip_prefix("f(").and_then(|of| of.strip_suffix(')')?.rsplit_once(';')) {
+                let Ok(at) = at.parse::<usize>() else { break };
+                of = Ty::Tuple((0..=at).map(|nth| if nth == at { of.clone() } else { Ty::Unknown }).collect());
+                expr = inner.to_string();
+            } else {
+                return Ok(if expr.starts_with("u(") { of } else { Ty::Unknown });
+            }
+        }
+        Ok(Ty::Unknown)
     }
 
     /// What a call asks for as argument `at`.

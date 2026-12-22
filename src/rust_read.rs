@@ -6,10 +6,11 @@
 //! - A struct or enum: `S|<T:Bound>|field:Type;Variant.0:Type`. An alias: `A|<T>|Type`. A trait: `T|<T>|Super+Super|Item:Bound=Default;...`. A constant: `C|Type`.
 //! - A function: `KIND|<T:Bound>|Trait|Self type|where|<U:Bound>|self;Param type;...|Return type|where`, the first where and what is before it from the `impl` or `trait` around.
 //!   A `self` by value is written `self:own` and a `self: Pin<..>` `self:Pin`. KIND is `f` (no `impl` around), `i` (in an `impl`), `t` (in a trait), then `p` when an `impl` does not make it `pub` or `pub(crate)`, and `a` when it is async.
+//! - A `LET` row: the value, then what the code after it says about the type: `N` for a call N made on it or on what such a call gives, `=E` for an expression of the same type.
 //! - An `impl` row: `<T:Bound>|Trait|Self type|where|Item=Type;...`. Its holder is the type, or for a type parameter (`impl<N: Node> Ext for N`) the trait, with rank 1.
 //!
 //! `Call::expr` is what the call is made on, a `<A,B>` piece when type arguments are written, and one piece per argument, joined with `|`. What it is made on is an expression, or `P(path)` for `path(..)`. An expression is one of:
-//! - `t(Type)` a value of a type, `s()` self, `g(path)` a constant, `c(N)` the value of the file's Nth call, `k(path;E...)` a value made by `Some(E)` and the like, `T(E;E)` a tuple, `A(E)` an array
+//! - `u(N)` a local that a `LET` row describes, `t(Type)` a value of a type, `s()` self, `g(path)` a constant, `c(N)` the value of the file's Nth call, `k(path;E...)` a value made by `Some(E)` and the like, `T(E;E)` a tuple, `A(E)` an array
 //! - `f(E;name)` a field, `v(E;path;name)` a field of a variant or struct a pattern names, `i(E;INDEX)` an element, `e(E)` what a for loop takes from E
 //! - `m(ON;NAME;PIECE...)` the value of a call of NAME that has no row: the rule of a macro writes it. N below may be one, too
 //! - `d(E)` `*E` (`*self` of a `&self` is `s()`), `r(E)` `&*E`, `q(E)` `E?`, `w(E)` `E.await`, `o(E)` what calling E gives, `a(Type;E)` E where a type with open parts (`Vec<_>`) is asked for, `b(E;E)` branches of one type, `l(COUNT;E)` a closure and its value, `p(N;I;J)` parameter J of the closure that is argument I of call N, `n(N;I)` what call N asks for as argument I, `j(E;J)` parameter J of the function E, and nothing for what is not read
@@ -26,6 +27,8 @@ use crate::rust::BlockUse;
 
 /// The name of a `typed` row holding a trait `impl`.
 pub(crate) const IMPL: &str = "<impl>";
+/// The name of a `typed` row holding a local whose value leaves its type open. Its holder is N of `u(N)`.
+pub(crate) const LET: &str = "<let>";
 /// Deeper code than this is not read. It guards the stack.
 const DEEPEST: usize = 200;
 /// A longer expression is not kept.
@@ -113,6 +116,9 @@ struct Reader<'a, 't> {
     gives: String,
     /// The calls whose arguments were read by what the call asks for.
     asking: BTreeSet<usize>,
+    /// The `LET` rows, and which of them a call goes back to.
+    lets: Vec<String>,
+    rooted: HashMap<usize, usize>,
     written: Vec<(usize, String)>,
     exprs: Vec<(usize, String)>,
     impls: Vec<Typed>,
@@ -132,7 +138,7 @@ pub(crate) fn read(
     calls: &mut [Call],
     block_uses: &[BlockUse],
 ) -> (Vec<Typed>, BTreeSet<String>) {
-    let mut reader = Reader { text, original, call_at, symbol_at, block_uses, locals: Vec::new(), header: None, borrowed: false, this: "s()".to_string(), returned: Vec::new(), broken: Vec::new(), asked: String::new(), gives: String::new(), asking: BTreeSet::new(), written: Vec::new(), exprs: Vec::new(), impls: Vec::new(), wanted: BTreeSet::new(), depth: 0, cursor: root.walk() };
+    let mut reader = Reader { text, original, call_at, symbol_at, block_uses, locals: Vec::new(), header: None, borrowed: false, this: "s()".to_string(), returned: Vec::new(), broken: Vec::new(), asked: String::new(), gives: String::new(), asking: BTreeSet::new(), lets: Vec::new(), rooted: HashMap::new(), written: Vec::new(), exprs: Vec::new(), impls: Vec::new(), wanted: BTreeSet::new(), depth: 0, cursor: root.walk() };
     reader.all(root);
     for (at, written) in reader.written {
         symbols[at].written = Some(written);
@@ -149,7 +155,8 @@ pub(crate) fn read(
         };
         call.expr = Some(call.field.iter().flat_map(|path| path.split('.')).fold(on, |on, name| format!("f({on};{name})")));
     }
-    (reader.impls, reader.wanted)
+    let lets = reader.lets.into_iter().enumerate().map(|(at, of)| Typed { holder: at.to_string(), name: LET.to_string(), of, rank: 0 });
+    (reader.impls.into_iter().chain(lets).collect(), reader.wanted)
 }
 
 impl<'t> Reader<'_, 't> {
@@ -424,6 +431,38 @@ impl<'t> Reader<'_, 't> {
         self.asking.extend(asked.split("n(").nth(1).and_then(|rest| rest.split(';').next()?.parse::<usize>().ok()));
     }
 
+    /// Whether a value may leave its type open: `None`, `[]`, `Vec::new()`, or such a value given on.
+    fn vague(&mut self, node: Node<'t>) -> bool {
+        match node.kind() {
+            "identifier" => self.text(node) == "None",
+            "array_expression" => node.named_child_count() == 0,
+            "call_expression" => {
+                let of = node.child_by_field_id(FIELDS.function).filter(|of| of.kind() != "field_expression");
+                let given = node.child_by_field_id(FIELDS.arguments).map(|given| self.children(given)).unwrap_or_default();
+                of.is_some_and(|of| self.text(of).ends_with("::with_capacity")) || of.is_some() && given.into_iter().all(|given| given.kind() == "integer_literal" || self.vague(given))
+            }
+            _ => false,
+        }
+    }
+
+    /// The open local that a value is, or is a part of.
+    fn root(&self, of: &str) -> Option<usize> {
+        let of = of.trim_start_matches("f(");
+        match of.strip_prefix("u(") {
+            Some(at) => at.split(')').next()?.parse().ok(),
+            None => self.rooted.get(&of.strip_prefix("c(")?.strip_suffix(')')?.parse().ok()?).copied(),
+        }
+    }
+
+    /// Adds what the code says about an open local.
+    fn hint(&mut self, at: usize, says: &str) {
+        let known = &mut self.lets[at];
+        if known.len() + says.len() < LONGEST {
+            known.push('|');
+            known.push_str(says);
+        }
+    }
+
     /// Reads an expression or statement and everything in it, and says what its value is.
     fn value(&mut self, node: Node<'t>) -> String {
         let kind = node.kind();
@@ -465,8 +504,14 @@ impl<'t> Reader<'_, 't> {
         match kind {
             "identifier" => {
                 let name = self.text(node);
-                match self.locals.iter().rev().find(|(of, _)| *of == name) {
-                    Some((_, of)) => of.to_string(),
+                match self.locals.iter().rev().find(|(of, _)| *of == name).map(|(_, of)| of.clone()) {
+                    Some(of) => {
+                        if let Some(at) = self.root(&of).filter(|at| !asked.is_empty() && *of == format!("u({at})")) {
+                            self.uses(&asked);
+                            self.hint(at, &format!("={asked}"));
+                        }
+                        of.to_string()
+                    }
                     None => format!("g({})", self.used(node)),
                 }
             }
@@ -546,7 +591,10 @@ impl<'t> Reader<'_, 't> {
             "assignment_expression" => {
                 let parts = self.children(node);
                 let of = parts.first().map_or(NONE.to_string(), |of| self.value(*of));
-                parts.get(1).map(|value| self.asking(*value, of));
+                let value = parts.get(1).map_or(NONE.to_string(), |value| self.asking(*value, of.clone()));
+                if let Some(at) = self.root(&of).filter(|at| value != NONE && of == format!("u({at})")) {
+                    self.hint(at, &format!("={value}"));
+                }
                 NONE.to_string()
             }
             "let_declaration" => {
@@ -559,6 +607,13 @@ impl<'t> Reader<'_, 't> {
                     true => of,
                     false if of != NONE && partial(&written) => format!("a({written};{of})"),
                     false => format!("t({written})"),
+                };
+                let of = match (written.is_empty() || partial(&written)) && field(FIELDS.value).is_none_or(|value| self.vague(value)) {
+                    true => {
+                        self.lets.push(of);
+                        format!("u({})", self.lets.len() - 1)
+                    }
+                    false => of,
                 };
                 if let Some(pattern) = field(FIELDS.pattern) {
                     self.bind(pattern, &of);
@@ -739,6 +794,7 @@ impl<'t> Reader<'_, 't> {
         let whole = |by: char, pieces: &[String]| Some(&given).filter(|given| !given.is_empty()).into_iter().chain(pieces).fold(head.clone(), |out, piece| format!("{out}{by}{piece}"));
         let mut pieces = Vec::new();
         let opened = id.is_none() && self.original[func.end_byte()..].trim_start().starts_with('!');
+        let root = id.and_then(|_| self.root(&head));
         for (at, argument) in arguments.into_iter().enumerate() {
             // `&|x| ..` is given where `&dyn Fn(X)` is asked for.
             let argument = argument.child_by_field_id(FIELDS.value).filter(|value| argument.kind() == "reference_expression" && value.kind() == "closure_expression").unwrap_or(argument);
@@ -749,6 +805,10 @@ impl<'t> Reader<'_, 't> {
                     self.closure(argument, call.as_deref().map(|call| (call, at)), of)
                 }
                 "call_expression" | "reference_expression" | "if_expression" | "match_expression" | "block" | "tuple_expression" | "array_expression" if !ruled && !opened => {
+                    let of = self.place(&head, id, at, &asked);
+                    self.asking(argument, of)
+                }
+                "identifier" if !ruled && !opened && !self.lets.is_empty() => {
                     let of = self.place(&head, id, at, &asked);
                     self.asking(argument, of)
                 }
@@ -779,6 +839,12 @@ impl<'t> Reader<'_, 't> {
                     expr = format!("{expr}|>{asked}");
                 }
                 self.exprs.push((id, expr));
+                if let Some(at) = root {
+                    self.rooted.insert(id, at);
+                    if !pieces.is_empty() {
+                        self.hint(at, &id.to_string());
+                    }
+                }
                 format!("c({id})")
             }
             None => whole(';', &pieces) + ")",

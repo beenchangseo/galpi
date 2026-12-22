@@ -9124,3 +9124,51 @@ fn rust_the_place_of_an_expression_says_what_is_asked_for() {
     wanted[8] = (21, 10);
     assert_eq!(found(&index), wanted);
 }
+
+#[test]
+fn rust_what_is_done_with_a_local_later_says_its_type() {
+    let mut bench = Bench::new("rust-open-locals");
+    bench.write("Cargo.toml", "[package]\nname = \"p\"\nversion = \"0.1.0\"\nedition = \"2021\"\n");
+    let lib = bench.write(
+        "src/lib.rs",
+        "use std::collections::HashMap;\n\
+         pub struct Circle;\n\
+         impl Circle { fn area(&self) {} }\n\
+         pub struct Square;\n\
+         impl Square { fn area(&self) {} }\n\
+         fn circle() -> Circle { Circle }\n\
+         fn square() -> Square { Square }\n\
+         fn take(_: &mut Vec<Circle>) {}\n\
+         pub struct Sender<T>(T);\n\
+         pub struct Receiver<T>(T);\n\
+         impl<T> Sender<T> { fn send(&self, _: T) {} }\n\
+         impl<T> Receiver<T> { fn receive(&self) -> T { todo!() } }\n\
+         fn channel<T>() -> (Sender<T>, Receiver<T>) { todo!() }\n\
+         fn pushed() { let mut all = Vec::new(); all.push(circle()); all[0].area(); }\n\
+         fn keyed() { let mut map = HashMap::new(); map.entry(1).or_insert_with(Vec::new).push(square()); map[&1][0].area(); }\n\
+         fn given() { let mut all = Vec::with_capacity(2); all[0].area(); take(&mut all); }\n\
+         fn unset(on: bool) { let one; if on { one = circle(); } else { return; } one.area(); }\n\
+         fn unlike() { let mut last = None; if last.is_some() { last.unwrap().area(); } last = Some(square()); }\n\
+         fn paired() { let (tx, rx) = channel(); tx.send(circle()); rx.receive().area(); }\n\
+         fn given_back() -> Vec<Square> { let mut all = Vec::new(); all[0].area(); all }\n\
+         fn unsaid() { let mut all = Vec::new(); all.push(elsewhere::circle()); all[0].area(); }\n\
+         fn hidden() { let mut all = Vec::new(); { let mut all = Vec::new(); all.push(circle()); } all[0].area(); }\n\
+         fn round() { let mut one = Vec::new(); let mut other = Vec::new(); one.extend(other.iter()); other.extend(one.iter()); one[0].area(); }\n",
+    );
+    let mut index = bench.open();
+    settle(&mut index);
+    // (line of the call, line of the definition)
+    let found = |index: &Index| -> Vec<(usize, usize)> {
+        let mut found: Vec<_> = confirmed(index.db()).unwrap().into_iter().filter(|(_, _, name, ..)| name == "area").filter_map(|(_, line, .., at)| Some((line, at?.0))).collect();
+        found.sort();
+        found
+    };
+    // `unsaid`, `hidden` and `round` do not say it.
+    let mut wanted = [(14, 3), (15, 5), (16, 3), (17, 3), (18, 5), (19, 3), (20, 5)];
+    assert_eq!(found(&index), wanted);
+    let text = fs::read_to_string(&lib).unwrap();
+    fs::write(&lib, text.replace("all.push(circle()); all[0]", "all.push(square()); all[0]")).unwrap();
+    bench.check(&mut index, &[lib], "another type is pushed");
+    wanted[0] = (14, 5);
+    assert_eq!(found(&index), wanted);
+}
