@@ -1512,7 +1512,11 @@ impl<'a> Rules<'a> {
         let parts = split(inner, ';');
         match letter {
             't' => value(self.parse(&scope, inner, false)?),
-            's' => Ok((self.parse(&scope, inner, false)?, true)),
+            's' => match (self.parse(&scope, inner, false)?, inner.rsplit_once('.')) {
+                // A qualified name's last part may be a field (JLS 6.5.2).
+                (Ty::Unknown, Some((of, name))) if !inner.contains('<') => self.eval_read(row, &format!("f(s({of});{name})"), alone),
+                (of, _) => Ok((of, true)),
+            },
             'c' => match self.ordinal(row.file, inner)? {
                 Some(call) => value(self.call_value(call, alone)?),
                 None => value(Ty::Unknown),
@@ -1752,6 +1756,18 @@ impl<'a> Rules<'a> {
         match &*row.name {
             "toString" => return Ok(Some(listed("java.lang.String", Vec::new()))),
             "hashCode" => return Ok(Some(Ty::Primitive("int"))),
+            // The class around, whose level is written only when it may declare the name.
+            "getClass" if opened(expr).0 == 'b' => {
+                let mut at = row.within.clone();
+                while let Some(method) = at.as_ref().filter(|key| key.starts_with('@')).cloned() {
+                    at = self.around(row.file, &method)?;
+                }
+                let of = match opened(expr).1.split(';').next().and_then(|level| level.strip_prefix("A:")) {
+                    Some(of) => self.parse(&Scope::File(row.file, row.within.clone()), of, false)?,
+                    None => at.map_or(Ty::Unknown, |key| Ty::Class(Id::Repo(row.file, key), Rc::new([]))),
+                };
+                return Ok(Some(listed("java.lang.Class", vec![Ty::Wild('+', Rc::new(of))])));
+            }
             _ if matches!(opened(expr).0, 'b' | 'k') => return Ok(None),
             _ => {}
         }
@@ -2852,6 +2868,24 @@ class Use {
 }
 ";
         check_marked("twins", text);
+    }
+
+    #[test]
+    fn a_bare_get_class_and_a_field_of_a_qualified_type_have_types() {
+        let text = "package p;
+class Use {
+    static R kept;
+    class In {}
+    void here() {
+        class Local {}
+        M.made(getClass()).here(); //= here void here() {
+        p.Use.kept.r(); //= r class R
+        p.Use.gone.r(); //= r
+        new R() { void in() { M.made(getClass()).r(); } }; //= r class R
+    }
+}
+";
+        check_marked("own-class", text);
     }
 
     #[test]
