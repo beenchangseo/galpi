@@ -17,7 +17,7 @@ use ignore::{IncrementalIgnore, WalkBuilder};
 use rusqlite::{Connection, ErrorCode, OpenFlags, OptionalExtension, Transaction, TransactionBehavior, config::DbConfig, params};
 
 use crate::{
-    extract::{Binding, Extractor, Facts, Import},
+    extract::{Binding, Extractor, Facts, Import, MADE},
     lang::{self, Lang},
     query::judge,
     rust::RustWorkspace,
@@ -1017,12 +1017,16 @@ impl Index {
                         }
                     }
                 }
+                // A file holding the function's value in a top-level variable (`MADE`) also widens: other files' calls through that variable read the function's return type.
                 if !moved_names.exports.is_empty() {
-                    let mut importing = tx.prepare_cached("SELECT DISTINCT file FROM import WHERE def_file = ?1 AND def_name = ?2")?;
+                    let mut importing = tx.prepare_cached(&format!(
+                        "SELECT i.file, max(EXISTS (SELECT 1 FROM typed t WHERE t.file = i.file AND t.holder = '' AND t.rank = {MADE} AND t.type = i.local))
+                           FROM import i WHERE i.def_file = ?1 AND i.def_name = ?2 GROUP BY i.file"
+                    ))?;
                     for name in &moved_names.exports {
-                        let files: Vec<i64> = importing.query_map(params![id, name], |row| row.get(0))?.collect::<Result<_, _>>()?;
-                        for file in files {
-                            mark.execute(params![file, false])?;
+                        let files: Vec<(i64, bool)> = importing.query_map(params![id, name], |row| Ok((row.get(0)?, row.get(1)?)))?.collect::<Result<_, _>>()?;
+                        for (file, held) in files {
+                            mark.execute(params![file, held])?;
                         }
                     }
                 }
@@ -1784,11 +1788,14 @@ fn narrow_moved(tx: &Connection, file: i64, before: &Read, exports_changed: bool
     let mut exports = BTreeSet::new();
 
     // Fixed names that a module function must not collide with (types, non-function top-level symbols, typed holders/variables).
+    // A function a top-level variable of this file holds the value of (`MADE`) is one too: calls in other files reach its return type through that variable, not through an import of the function.
+    let made = |row: &&Vec<Value>| row[3] == Value::Integer(i64::from(MADE));
     let fixed_names: HashSet<&str> = before[0]
         .iter()
         .filter(fixed_sym)
         .map(|row| text(&row[0]))
         .chain(before[1].iter().flat_map(|row| [text(&row[0]), text(&row[1])]))
+        .chain(before[1].iter().filter(made).map(|row| text(&row[2])))
         .filter(|name| !name.is_empty())
         .collect();
 

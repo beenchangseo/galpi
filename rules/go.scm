@@ -1,8 +1,8 @@
 ; Rules that read Go package names, definitions, scopes, call sites and import statements. The rules shipped with the grammar library are not used.
 ; The contract for counting call sites is at the top of measure/truth-go/main.go. These rules record the same sites with the same keys as that contract.
 ; Of the contract's sites, calls of values held in parameters or local variables are filtered out by the scope rules and not kept by the engine.
-; Written types are read for receivers, parameters and variables declared inside functions (@typed), and for the first value functions and methods return (@returns).
-; A variable declared from a single call (@valued) and a call made directly on a call's result (f().m()) follow the return type of the definition that call is linked to.
+; Written types are read for receivers, parameters and variables declared inside functions (@typed), and for the values functions and methods return (@returns). Several results are one list taken by position.
+; A variable declared from a single call (@valued, @valued.nth for each of several names) and a call made directly on a call's result (f().m()) follow the return type of the definition that call is linked to.
 ; Types written on fields of named structs are read too (@field). A call through a field (s.f.m()) goes from s's type to that field's type.
 ; Embedded types are recorded as ancestors. A method missing from a type is looked up in its embedded types.
 ; A type embedded in a struct is an ancestor one level deeper than the struct (@extends.nested). A method counts only when exactly one exists at the shallowest depth.
@@ -216,7 +216,7 @@
 (parameter_declaration name: (identifier) @typed type: [(slice_type) (array_type) (map_type) (channel_type) (function_type)] @type.held)
 ((var_declaration (var_spec name: (identifier) @typed type: [(slice_type) (array_type) (map_type) (channel_type) (function_type)] @type.held)) @_in (#has-parent? @_in "statement_list"))
 ((var_declaration (var_spec_list (var_spec name: (identifier) @typed type: [(slice_type) (array_type) (map_type) (channel_type) (function_type)] @type.held))) @_in (#has-parent? @_in "statement_list"))
-; A function type is a container that yields a value when called (@type.called). The value has the type of the first written result. Shapes read and names shadowed are the same as for function return types.
+; A function type is a container that yields a value when called (@type.called). The value has the type of the written result, or is the list of several results. Shapes read and names shadowed are the same as for function return types.
 ; The value of calling a name with that type (f().m(), x := f()) is the value after the call step from that name (@hop.called). Only when the name is a parameter or an in-function variable.
 ; Calling a value of a named function type (type F func() *T) takes the same step from the text of the function type F records as its ancestor. F's methods and the methods of the value returned by calling F are different.
 ((function_type result: [
@@ -224,9 +224,9 @@
     (pointer_type [(type_identifier) (qualified_type)] @type) (pointer_type (generic_type type: [(type_identifier) (qualified_type)] @type))
     (parameter_list . (parameter_declaration type: [
     (type_identifier) @type (qualified_type) @type (generic_type type: [(type_identifier) (qualified_type)] @type)
-    (pointer_type [(type_identifier) (qualified_type)] @type) (pointer_type (generic_type type: [(type_identifier) (qualified_type)] @type))]))
+    (pointer_type [(type_identifier) (qualified_type)] @type) (pointer_type (generic_type type: [(type_identifier) (qualified_type)] @type))]) @_one .)
   ]) @type.called
-  (#match? @type "^\\w+(\\.\\w+)?$") (#not-any-of? @type "any" "bool" "byte" "comparable" "complex128" "complex64" "error" "float32" "float64" "int" "int16" "int32" "int64" "int8" "rune" "string" "uint" "uint16" "uint32" "uint64" "uint8" "uintptr"))
+  (#match? @type "^\\w+(\\.\\w+)?$") (#not-any-of? @type "any" "bool" "byte" "comparable" "complex128" "complex64" "error" "float32" "float64" "int" "int16" "int32" "int64" "int8" "rune" "string" "uint" "uint16" "uint32" "uint64" "uint8" "uintptr") (#not-match? @_one "^\\w+\\s*,"))
 ; A variadic parameter (xs ...*T) is a slice inside the function. It has no container text of its own, so the parameter node's text is used.
 ((variadic_parameter_declaration type: [
     (type_identifier) @type (qualified_type) @type (generic_type type: [(type_identifier) (qualified_type)] @type)
@@ -253,6 +253,11 @@
 ; A slice expression (xs[a:b]) has the same element as before slicing. Slices and named slices keep their type; slicing an array keeps only the element. It is skipped only where an element is taken.
 (slice_expression operand: (_) @chain.of) @chain.same
 (slice_expression operand: (identifier) @base.name)
+; An address (&x), what a pointer points to (*p) and a parenthesized value ((x)) have the same methods as the value inside.
+(unary_expression operator: ["&" "*"] operand: (_) @chain.of) @chain.same
+(unary_expression operator: ["&" "*"] operand: (identifier) @base.name)
+(parenthesized_expression (_) @chain.of) @chain.same
+(parenthesized_expression (identifier) @base.name)
 (index_expression operand: (_) @hop.of) @hop.each
 (index_expression operand: (identifier) @base.name)
 (call_expression function: (selector_expression operand: (index_expression) @receiver field: (field_identifier) @name)) @reference.call
@@ -323,8 +328,8 @@
   (var_spec_list (var_spec . name: (identifier) @typed !type value: (expression_list . (composite_literal type: [(slice_type) (array_type) (implicit_length_array_type) (map_type)] @type.held) .)) @extends)
 ]) @extends @_in (#has-parent? @_in "source_file"))
 
-; The type of the first value returned by functions, methods and methods written in interfaces. Shapes read and names shadowed are the same as for parameters.
-; With several results ((T, error)) only the first is read, named results included. Results of function literals and function types are not read.
+; The type of the value returned by functions, methods and methods written in interfaces. Shapes read and names shadowed are the same as for parameters.
+; A single result may be named or in parentheses ((x T), (T)). Several results ((T, error), (a, b T)) are read by the rules after the container results below.
 ; Predeclared type names (error, string, int) are not read: half of all return types are those names, and recording them adds a row per file that the package lookup never finds.
 ; ponytail: if a package redeclares such a name (type error struct{}), the value of a function returning that type is not followed. A link goes missing; nothing is linked wrongly.
 ;   If such a package shows up in the measured repositories, delete this list and measure the row count again.
@@ -334,30 +339,30 @@
     (pointer_type [(type_identifier) (qualified_type)] @type) (pointer_type (generic_type type: [(type_identifier) (qualified_type)] @type))
     (parameter_list . (parameter_declaration type: [
     (type_identifier) @type (qualified_type) @type (generic_type type: [(type_identifier) (qualified_type)] @type)
-    (pointer_type [(type_identifier) (qualified_type)] @type) (pointer_type (generic_type type: [(type_identifier) (qualified_type)] @type))]))
+    (pointer_type [(type_identifier) (qualified_type)] @type) (pointer_type (generic_type type: [(type_identifier) (qualified_type)] @type))]) @_one .)
   ])
   (method_declaration result: [
     (type_identifier) @type (qualified_type) @type (generic_type type: [(type_identifier) (qualified_type)] @type)
     (pointer_type [(type_identifier) (qualified_type)] @type) (pointer_type (generic_type type: [(type_identifier) (qualified_type)] @type))
     (parameter_list . (parameter_declaration type: [
     (type_identifier) @type (qualified_type) @type (generic_type type: [(type_identifier) (qualified_type)] @type)
-    (pointer_type [(type_identifier) (qualified_type)] @type) (pointer_type (generic_type type: [(type_identifier) (qualified_type)] @type))]))
+    (pointer_type [(type_identifier) (qualified_type)] @type) (pointer_type (generic_type type: [(type_identifier) (qualified_type)] @type))]) @_one .)
   ])
   (method_elem result: [
     (type_identifier) @type (qualified_type) @type (generic_type type: [(type_identifier) (qualified_type)] @type)
     (pointer_type [(type_identifier) (qualified_type)] @type) (pointer_type (generic_type type: [(type_identifier) (qualified_type)] @type))
     (parameter_list . (parameter_declaration type: [
     (type_identifier) @type (qualified_type) @type (generic_type type: [(type_identifier) (qualified_type)] @type)
-    (pointer_type [(type_identifier) (qualified_type)] @type) (pointer_type (generic_type type: [(type_identifier) (qualified_type)] @type))]))
+    (pointer_type [(type_identifier) (qualified_type)] @type) (pointer_type (generic_type type: [(type_identifier) (qualified_type)] @type))]) @_one .)
   ])
-] @returns (#match? @type "^\\w+(\\.\\w+)?$")
+] @returns (#match? @type "^\\w+(\\.\\w+)?$") (#not-match? @_one "^\\w+\\s*,")
   (#not-any-of? @type "any" "bool" "byte" "comparable" "complex128" "complex64" "error" "float32" "float64" "int" "int16" "int32" "int64" "int8" "rune" "string" "uint" "uint16" "uint32" "uint64" "uint8" "uintptr"))
 ; A value converted to a named type (T(x), p.T(x), T[K](x)) has that type. The grammar reads a conversion as a call, so the type's definition is recorded as returning its own name.
 ; A variable holding that value (x := T(y)) and a call directly on it (T(y).m()) then find that type's methods the same way as a call's result. Only when the called name links to the type's definition.
 ; The node is the same as the type's definition node. Aliases (type A = B) are not recorded. Types declared inside functions are shadowed as above and not recorded.
 ((type_declaration (type_spec name: (type_identifier) @type)) @returns (#not-match? @returns "^type\\s*\\("))
 (type_declaration "(" (type_spec name: (type_identifier) @type) @returns)
-; A name declared holding a single function literal (f := func() *T {}, var f = func() T {}) is a function, and the value of calling it has the type of the literal's first written result.
+; A name declared holding a single function literal (f := func() *T {}, var f = func() T {}) is a function, and the value of calling it has the type of the literal's written result.
 ; A variable's type is fixed by its declaration, so assigning another function later (f = g) does not change the result type. The node is the same as that name's definition node.
 ; Two names holding two literals (a, b := func() T {}, func() U {}) share one definition node and are not read.
 ([
@@ -366,26 +371,27 @@
     (pointer_type [(type_identifier) (qualified_type)] @type) (pointer_type (generic_type type: [(type_identifier) (qualified_type)] @type))
     (parameter_list . (parameter_declaration type: [
     (type_identifier) @type (qualified_type) @type (generic_type type: [(type_identifier) (qualified_type)] @type)
-    (pointer_type [(type_identifier) (qualified_type)] @type) (pointer_type (generic_type type: [(type_identifier) (qualified_type)] @type))]))
+    (pointer_type [(type_identifier) (qualified_type)] @type) (pointer_type (generic_type type: [(type_identifier) (qualified_type)] @type))]) @_one .)
   ]) .)) @returns
   (var_declaration (var_spec value: (expression_list . (func_literal result: [
     (type_identifier) @type (qualified_type) @type (generic_type type: [(type_identifier) (qualified_type)] @type)
     (pointer_type [(type_identifier) (qualified_type)] @type) (pointer_type (generic_type type: [(type_identifier) (qualified_type)] @type))
     (parameter_list . (parameter_declaration type: [
     (type_identifier) @type (qualified_type) @type (generic_type type: [(type_identifier) (qualified_type)] @type)
-    (pointer_type [(type_identifier) (qualified_type)] @type) (pointer_type (generic_type type: [(type_identifier) (qualified_type)] @type))]))
+    (pointer_type [(type_identifier) (qualified_type)] @type) (pointer_type (generic_type type: [(type_identifier) (qualified_type)] @type))]) @_one .)
   ]) .))) @returns
   (var_spec_list (var_spec value: (expression_list . (func_literal result: [
     (type_identifier) @type (qualified_type) @type (generic_type type: [(type_identifier) (qualified_type)] @type)
     (pointer_type [(type_identifier) (qualified_type)] @type) (pointer_type (generic_type type: [(type_identifier) (qualified_type)] @type))
     (parameter_list . (parameter_declaration type: [
     (type_identifier) @type (qualified_type) @type (generic_type type: [(type_identifier) (qualified_type)] @type)
-    (pointer_type [(type_identifier) (qualified_type)] @type) (pointer_type (generic_type type: [(type_identifier) (qualified_type)] @type))]))
+    (pointer_type [(type_identifier) (qualified_type)] @type) (pointer_type (generic_type type: [(type_identifier) (qualified_type)] @type))]) @_one .)
   ]) .)) @returns)
-] (#match? @type "^\\w+(\\.\\w+)?$")
+] (#match? @type "^\\w+(\\.\\w+)?$") (#not-match? @_one "^\\w+\\s*,")
   (#not-any-of? @type "any" "bool" "byte" "comparable" "complex128" "complex64" "error" "float32" "float64" "int" "int16" "int32" "int64" "int8" "rune" "string" "uint" "uint16" "uint32" "uint64" "uint8" "uintptr"))
-; This group is the only rule that reads standard-library functions by name. All other rules read only what is written in the repository's source. To remove it, delete this group and the @returns.imported role.
-; The value of calling a package-level variable declared with a single sync.OnceValue(func() T {}) or sync.OnceValues(func() (T, error) {}) has the type of the literal's first written result.
+; This group and the sync.OnceValues group with several results below are the only rules that read standard-library functions by name. All other rules read only what is written in the repository's source.
+; To remove them, delete both groups and the @returns.imported role.
+; The value of calling a package-level variable declared with a single sync.OnceValue(func() T {}) or sync.OnceValues(func() (T, error) {}) has the type of the literal's written result, or is its list of results.
 ; Both functions return a function with the same results as the function they receive (the sync package since Go 1.21, under the Go 1 compatibility promise). Read only when sync is the package this file imports from the path "sync" (@returns.imported).
 ; Not read if imported under another name (s "sync") or from a different path (x/sync). In-function variables are not definitions, so they are not read. Non-literal arguments (sync.OnceValue(f)) are not read either.
 ([
@@ -394,40 +400,96 @@
     (pointer_type [(type_identifier) (qualified_type)] @type) (pointer_type (generic_type type: [(type_identifier) (qualified_type)] @type))
     (parameter_list . (parameter_declaration type: [
     (type_identifier) @type (qualified_type) @type (generic_type type: [(type_identifier) (qualified_type)] @type)
-    (pointer_type [(type_identifier) (qualified_type)] @type) (pointer_type (generic_type type: [(type_identifier) (qualified_type)] @type))]))
+    (pointer_type [(type_identifier) (qualified_type)] @type) (pointer_type (generic_type type: [(type_identifier) (qualified_type)] @type))]) @_one .)
   ]) .)) .))) @returns
   (var_spec_list (var_spec . name: (identifier) !type value: (expression_list . (call_expression function: (selector_expression operand: (identifier) @returns.imported field: (field_identifier) @_once) arguments: (argument_list . (func_literal result: [
     (type_identifier) @type (qualified_type) @type (generic_type type: [(type_identifier) (qualified_type)] @type)
     (pointer_type [(type_identifier) (qualified_type)] @type) (pointer_type (generic_type type: [(type_identifier) (qualified_type)] @type))
     (parameter_list . (parameter_declaration type: [
     (type_identifier) @type (qualified_type) @type (generic_type type: [(type_identifier) (qualified_type)] @type)
-    (pointer_type [(type_identifier) (qualified_type)] @type) (pointer_type (generic_type type: [(type_identifier) (qualified_type)] @type))]))
+    (pointer_type [(type_identifier) (qualified_type)] @type) (pointer_type (generic_type type: [(type_identifier) (qualified_type)] @type))]) @_one .)
   ]) .)) .)) @returns)
-] (#eq? @returns.imported "sync") (#any-of? @_once "OnceValue" "OnceValues") (#match? @type "^\\w+(\\.\\w+)?$")
+] (#eq? @returns.imported "sync") (#any-of? @_once "OnceValue" "OnceValues") (#match? @type "^\\w+(\\.\\w+)?$") (#not-match? @_one "^\\w+\\s*,")
   (#not-any-of? @type "any" "bool" "byte" "comparable" "complex128" "complex64" "error" "float32" "float64" "int" "int16" "int32" "int64" "int8" "rune" "string" "uint" "uint16" "uint32" "uint64" "uint8" "uintptr"))
 ; First results written as containers work the same way. For elements taken from the call's result (f()[i].m(), range f()), the walk goes from the container text to the element type.
 ; Nesting alternatives inside an alternative in the result position makes the grammar library match only the first inner shape, so the container shapes are spelled out in the outer alternative.
+([
+  (function_declaration result: [(slice_type) @type.held (array_type) @type.held (map_type) @type.held (channel_type) @type.held (parameter_list . (parameter_declaration type: [(slice_type) (array_type) (map_type) (channel_type)] @type.held) @_one .)])
+  (method_declaration result: [(slice_type) @type.held (array_type) @type.held (map_type) @type.held (channel_type) @type.held (parameter_list . (parameter_declaration type: [(slice_type) (array_type) (map_type) (channel_type)] @type.held) @_one .)])
+  (method_elem result: [(slice_type) @type.held (array_type) @type.held (map_type) @type.held (channel_type) @type.held (parameter_list . (parameter_declaration type: [(slice_type) (array_type) (map_type) (channel_type)] @type.held) @_one .)])
+] @returns (#not-match? @_one "^\\w+\\s*,"))
+; Several results ((*T, error), (a, b T)) are one list of values taken by position. The definition returns the list's text, and each result whose type is read is a row taking it out by its position (@type.nth).
+; The first result's row is the list's ancestor: the list is its first value where no later one is taken out.
+; A list is several results when it has two or more declarations or its first declaration groups two or more names. Results of function literals held in one name, of sync.OnceValues, of function types and of function-typed fields work the same way.
+; A name taking several values from one call (a, b := f(), var a, b = f()) takes the value at its position (@valued.nth), so each name follows its own result.
 [
-  (function_declaration result: [(slice_type) @type.held (array_type) @type.held (map_type) @type.held (channel_type) @type.held (parameter_list . (parameter_declaration type: [(slice_type) (array_type) (map_type) (channel_type)] @type.held))])
-  (method_declaration result: [(slice_type) @type.held (array_type) @type.held (map_type) @type.held (channel_type) @type.held (parameter_list . (parameter_declaration type: [(slice_type) (array_type) (map_type) (channel_type)] @type.held))])
-  (method_elem result: [(slice_type) @type.held (array_type) @type.held (map_type) @type.held (channel_type) @type.held (parameter_list . (parameter_declaration type: [(slice_type) (array_type) (map_type) (channel_type)] @type.held))])
+  (function_declaration result: (parameter_list . (parameter_declaration) . (parameter_declaration)) @type.held)
+  (function_declaration result: (parameter_list . (parameter_declaration . name: (identifier) . name: (identifier))) @type.held)
+  (method_declaration result: (parameter_list . (parameter_declaration) . (parameter_declaration)) @type.held)
+  (method_declaration result: (parameter_list . (parameter_declaration . name: (identifier) . name: (identifier))) @type.held)
+  (method_elem result: (parameter_list . (parameter_declaration) . (parameter_declaration)) @type.held)
+  (method_elem result: (parameter_list . (parameter_declaration . name: (identifier) . name: (identifier))) @type.held)
 ] @returns
-; A variable declared from a single call is the first value that call returns (x := f(), x, err := f(), var x = f()). Only the first name on the left is taken; later names are later results and are not read.
+[
+  (short_var_declaration left: (expression_list . (identifier) .) right: (expression_list . (func_literal result: (parameter_list . (parameter_declaration) . (parameter_declaration)) @type.held) .))
+  (short_var_declaration left: (expression_list . (identifier) .) right: (expression_list . (func_literal result: (parameter_list . (parameter_declaration . name: (identifier) . name: (identifier))) @type.held) .))
+  (var_declaration (var_spec value: (expression_list . (func_literal result: (parameter_list . (parameter_declaration) . (parameter_declaration)) @type.held) .)))
+  (var_declaration (var_spec value: (expression_list . (func_literal result: (parameter_list . (parameter_declaration . name: (identifier) . name: (identifier))) @type.held) .)))
+] @returns
+[
+  (var_spec_list (var_spec value: (expression_list . (func_literal result: (parameter_list . (parameter_declaration) . (parameter_declaration)) @type.held) .)) @returns)
+  (var_spec_list (var_spec value: (expression_list . (func_literal result: (parameter_list . (parameter_declaration . name: (identifier) . name: (identifier))) @type.held) .)) @returns)
+]
+([
+  (var_declaration (var_spec . name: (identifier) !type value: (expression_list . (call_expression function: (selector_expression operand: (identifier) @returns.imported field: (field_identifier) @_once) arguments: (argument_list . (func_literal result: (parameter_list . (parameter_declaration) . (parameter_declaration)) @type.held) .)) .))) @returns
+  (var_spec_list (var_spec . name: (identifier) !type value: (expression_list . (call_expression function: (selector_expression operand: (identifier) @returns.imported field: (field_identifier) @_once) arguments: (argument_list . (func_literal result: (parameter_list . (parameter_declaration) . (parameter_declaration)) @type.held) .)) .)) @returns)
+] (#eq? @returns.imported "sync") (#eq? @_once "OnceValues"))
+(function_type result: (parameter_list . (parameter_declaration) . (parameter_declaration)) @type.held) @type.called
+(function_type result: (parameter_list . (parameter_declaration . name: (identifier) . name: (identifier))) @type.held) @type.called
+((type_spec type: (struct_type (field_declaration_list (field_declaration name: (field_identifier) @field.call type: (function_type result: (parameter_list . (parameter_declaration) . (parameter_declaration)) @type.held))))))
+((type_spec type: (struct_type (field_declaration_list (field_declaration name: (field_identifier) @field.call type: (function_type result: (parameter_list . (parameter_declaration . name: (identifier) . name: (identifier))) @type.held))))))
+; The rows of the results. Each grouped name is its own position. Shapes read and names shadowed are the same as for parameters; containers and function types are their written text.
+; A type parameter in any result hides the whole list, as for an unnamed struct's fields: its row would point at a package type of the same name.
+((_ result: (parameter_list (parameter_declaration name: (identifier) @type.nth type: [
+    (type_identifier) @type (qualified_type) @type (generic_type type: [(type_identifier) (qualified_type)] @type)
+    (pointer_type [(type_identifier) (qualified_type)] @type) (pointer_type (generic_type type: [(type_identifier) (qualified_type)] @type))
+    (slice_type) @type.held (array_type) @type.held (map_type) @type.held (channel_type) @type.held (function_type) @type.held
+  ])) @type.part)
+  (#match? @type "^\\w+(\\.\\w+)?$") (#not-any-of? @type "any" "bool" "byte" "comparable" "complex128" "complex64" "error" "float32" "float64" "int" "int16" "int32" "int64" "int8" "rune" "string" "uint" "uint16" "uint32" "uint64" "uint8" "uintptr"))
+((_ result: (parameter_list (parameter_declaration !name type: [
+    (type_identifier) @type (qualified_type) @type (generic_type type: [(type_identifier) (qualified_type)] @type)
+    (pointer_type [(type_identifier) (qualified_type)] @type) (pointer_type (generic_type type: [(type_identifier) (qualified_type)] @type))
+    (slice_type) @type.held (array_type) @type.held (map_type) @type.held (channel_type) @type.held (function_type) @type.held
+  ]) @type.nth) @type.part)
+  (#match? @type "^\\w+(\\.\\w+)?$") (#not-any-of? @type "any" "bool" "byte" "comparable" "complex128" "complex64" "error" "float32" "float64" "int" "int16" "int32" "int64" "int8" "rune" "string" "uint" "uint16" "uint32" "uint64" "uint8" "uintptr"))
+; A variable declared from a single call is the value that call returns (x := f(), x, err := f(), var x = f()). The first name on the left is that value; with several results it is the list of them, which is its first result.
+; Later names are the results at their positions (@valued.nth).
 ; Declarations with two or more values (a, b := f(), g()) and vars with a written type are not read here; a written type takes precedence.
 ; Assignments (x = f()) are not declarations and are not read. A variable's type stays as declared.
 (short_var_declaration left: (expression_list . (identifier) @valued) right: (expression_list . (call_expression) @value .))
+((short_var_declaration left: (expression_list (identifier) @valued.nth) @_left right: (expression_list . (call_expression) @value .)) (#match? @_left ","))
 ((var_declaration (var_spec . name: (identifier) @valued !type value: (expression_list . (call_expression) @value .))) @_in (#has-parent? @_in "statement_list"))
 ((var_declaration (var_spec_list (var_spec . name: (identifier) @valued !type value: (expression_list . (call_expression) @value .)))) @_in (#has-parent? @_in "statement_list"))
-; Package-level variables declared from a single call (var x = f()) work the same way. Only calls through that name in the same file are followed; no type is written for other files to read.
+; Package-level variables declared from a single call (var x = f()) work the same way in the same file.
+; For other files of the package and other packages (p.X), the name the call was written with is recorded on the variable's row (@type.made). A walk reaching the variable goes on from the return type of the definition that name links to in this file.
+; Only calls of a name or of a package's name (f(), p.F()) without type arguments. new and make take a type, not a value, and are read by the rules above.
+((var_declaration [
+  (var_spec . name: (identifier) @typed . value: (expression_list . (call_expression function: [(identifier) (selector_expression operand: (identifier) field: (field_identifier))] @type.made !type_arguments) .) !type)
+  (var_spec_list (var_spec . name: (identifier) @typed . value: (expression_list . (call_expression function: [(identifier) (selector_expression operand: (identifier) field: (field_identifier))] @type.made !type_arguments) .) !type))
+]) @_in (#not-any-of? @type.made "new" "make") (#has-parent? @_in "source_file"))
 ((var_declaration [
   (var_spec . name: (identifier) @valued !type value: (expression_list . (call_expression) @value .))
   (var_spec_list (var_spec . name: (identifier) @valued !type value: (expression_list . (call_expression) @value .)))
 ]) @_in (#has-parent? @_in "source_file"))
+((var_spec name: (identifier) @valued.nth !type value: (expression_list . (call_expression) @value .)) @_spec (#match? @_spec "^\\w+\\s*,"))
 ; A variable declared holding a single field is that field (x := s.f, var x = s.f). Calls through that name read as calls through f on s's type.
-; Addresses (&s.f), elements (s.fs[0]) and parenthesized forms are not read.
-(short_var_declaration left: (expression_list . (identifier) @valued .) right: (expression_list . (selector_expression) @value .))
-((var_declaration (var_spec . name: (identifier) @valued !type value: (expression_list . (selector_expression) @value .))) @_in (#has-parent? @_in "statement_list"))
-((var_declaration (var_spec_list (var_spec . name: (identifier) @valued !type value: (expression_list . (selector_expression) @value .)))) @_in (#has-parent? @_in "statement_list"))
+; A copy of another name, its address, what a pointer points to, a slice of it and a parenthesized value (x := y, &y, &s.f, &xs[i], *p, y[a:b], (y)) are that value the same way.
+; Go calls the methods of T and *T alike through both, so & and * keep the type (below). A name alone on the right is where its chain starts.
+(short_var_declaration left: (expression_list . (identifier) .) right: (expression_list . (identifier) @base.name .))
+(var_spec . name: (identifier) !type value: (expression_list . (identifier) @base.name .))
+(short_var_declaration left: (expression_list . (identifier) @valued .) right: (expression_list . [(selector_expression) (identifier) (unary_expression operator: ["&" "*"]) (slice_expression) (parenthesized_expression)] @value .))
+((var_declaration (var_spec . name: (identifier) @valued !type value: (expression_list . [(selector_expression) (identifier) (unary_expression operator: ["&" "*"]) (slice_expression) (parenthesized_expression)] @value .))) @_in (#has-parent? @_in "statement_list"))
+((var_declaration (var_spec_list (var_spec . name: (identifier) @valued !type value: (expression_list . [(selector_expression) (identifier) (unary_expression operator: ["&" "*"]) (slice_expression) (parenthesized_expression)] @value .)))) @_in (#has-parent? @_in "statement_list"))
 
 ; Fields of named structs. Only structs declared at package level are read. The walk points at types by (file, name), and a type declared inside a function can share its name with a package type.
 ; The node holding the fields (@members) is the one whose parent is the definition node: for an ungrouped declaration the line with type is the definition; for a grouped one, the line inside.
@@ -449,7 +511,7 @@
   (#not-any-of? @type "any" "bool" "byte" "comparable" "complex128" "complex64" "error" "float32" "float64" "int" "int16" "int32" "int64" "int8" "rune" "string" "uint" "uint16" "uint32" "uint64" "uint8" "uintptr") (#has-parent? @_in "source_file"))
 ; A field written as a container has the container text as its type. For elements taken through the field (s.fs[i].m(), range s.fs), the walk goes from that text to the element type.
 ((type_declaration (type_spec type: (struct_type (field_declaration_list (field_declaration name: (field_identifier) @field type: [(slice_type) (array_type) (map_type) (channel_type)] @type.held))))) @_in (#has-parent? @_in "source_file"))
-; The value of calling a field written with a function type (f func() *T) as s.f() has the type of that function type's first written result (@field.call). It is recorded on a row named after the field plus (), and the walk goes from s's type to that row.
+; The value of calling a field written with a function type (f func() *T) as s.f() has the type of that function type's written result, or is its list of results (@field.call). It is recorded on a row named after the field plus (), and the walk goes from s's type to that row.
 ; A type cannot have a field and a method with the same name, so when a walk standing on that type calls that name, it called this field.
 ; Only fields written directly in named structs. Structs declared inside functions have no field-holding node (@members) and are not recorded. Fields of named function types (f F) are not read.
 ((type_spec type: (struct_type (field_declaration_list (field_declaration name: (field_identifier) @field.call type: (function_type result: [
@@ -457,9 +519,9 @@
     (pointer_type [(type_identifier) (qualified_type)] @type) (pointer_type (generic_type type: [(type_identifier) (qualified_type)] @type))
     (parameter_list . (parameter_declaration type: [
     (type_identifier) @type (qualified_type) @type (generic_type type: [(type_identifier) (qualified_type)] @type)
-    (pointer_type [(type_identifier) (qualified_type)] @type) (pointer_type (generic_type type: [(type_identifier) (qualified_type)] @type))]))
+    (pointer_type [(type_identifier) (qualified_type)] @type) (pointer_type (generic_type type: [(type_identifier) (qualified_type)] @type))]) @_one .)
   ])))))
-  (#match? @type "^\\w+(\\.\\w+)?$")
+  (#match? @type "^\\w+(\\.\\w+)?$") (#not-match? @_one "^\\w+\\s*,")
   (#not-any-of? @type "any" "bool" "byte" "comparable" "complex128" "complex64" "error" "float32" "float64" "int" "int16" "int32" "int64" "int8" "rune" "string" "uint" "uint16" "uint32" "uint64" "uint8" "uintptr"))
 
 ; Embedded types (struct { T }, struct { *p.T }, struct { T[K] }). It is a field called by the type's last name (s.T.m()) and also an ancestor (@extends.nested). The grammar puts a leading * outside the type.
@@ -479,7 +541,7 @@
   ])))) @extends.nested) @_in
   (#match? @type "^\\w+(\\.\\w+)?$") (#has-parent? @_in "source_file"))
 ; A named container type (type Ts []*T) has that container as its ancestor. Elements taken from its values climb to the ancestor and go to the element type. Methods declared on that type stay that type's own.
-; A named function type (type F func() *T) works the same way. The value of calling its values (n().m()) climbs to the ancestor and goes to the first written result type. Calling the type name (F(x)) is a conversion and stays F.
+; A named function type (type F func() *T) works the same way. The value of calling its values (n().m()) climbs to the ancestor and goes to the written result type. Calling the type name (F(x)) is a conversion and stays F.
 ; Types taking type parameters are not recorded. The grammar reads F[T] as taking an element, so recording them would read type-argument positions (p.F[int].m()) as elements.
 ; Aliases (type A = []T) and named types renaming a named container (type U Ts) are not read.
 ((type_declaration (type_spec !type_parameters type: [(slice_type) (array_type) (map_type) (channel_type) (function_type)] @type.held)) @extends @_in (#not-match? @extends "^type\\s*\\(") (#has-parent? @_in "source_file"))
@@ -574,7 +636,9 @@
 (call_expression function: (index_expression operand: [(identifier) @chain.name (selector_expression field: (field_identifier) @chain.name)])) @chain.call
 (type_conversion_expression type: (generic_type type: [(type_identifier) @chain.name (qualified_type name: (type_identifier) @chain.name)])) @chain.call
 (short_var_declaration left: (expression_list . (identifier) @valued) right: (expression_list . (type_conversion_expression type: (generic_type)) @value .))
+((short_var_declaration left: (expression_list (identifier) @valued.nth) @_left right: (expression_list . (type_conversion_expression type: (generic_type)) @value .)) (#match? @_left ","))
 ((var_declaration (var_spec . name: (identifier) @valued !type value: (expression_list . (type_conversion_expression type: (generic_type)) @value .))) @_in (#has-parent? @_in "statement_list"))
+((var_spec name: (identifier) @valued.nth !type value: (expression_list . (type_conversion_expression type: (generic_type)) @value .)) @_spec (#match? @_spec "^\\w+\\s*,"))
 (call_expression function: (selector_expression operand: (type_conversion_expression type: (generic_type)) @receiver field: (field_identifier) @name)) @reference.call
 ; Grammar 0.25.0 does not know Go 1.26's new(expression). It reads new(T(1)) as calling the value new(T) returns, new(a.f()) as an error after new(a.f),
 ; and new(T(x)) as the type (x) after an error node T. In those three shapes the inner call's name is read. Valid Go has none of these shapes.
