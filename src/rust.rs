@@ -2937,6 +2937,23 @@ pub fn run(opt: Option<Circle>) {
     }
 
     #[test]
+    fn scoped_result_and_option_wrappers_are_taken_off_like_their_bare_names() {
+        let src = r#"
+pub struct Circle;
+pub fn open() -> io::Result<Circle> { Ok(Circle) }
+pub fn find() -> std::option::Option<&'static Circle> { None }
+pub fn text() -> ast::String { todo!() }
+pub fn run(c: anyhow::Result<Circle>, s: &ast::String) {}
+"#;
+        let facts = extract_rs(src);
+        let returns = |name: &str| facts.symbols.iter().find(|s| s.name == name).and_then(|s| s.returns.clone());
+        assert_eq!(returns("open").as_deref(), Some("Circle"));
+        assert_eq!(returns("find").as_deref(), Some("Circle"));
+        // A type of the repository whose name ends like a std type stays.
+        assert_eq!(returns("text").as_deref(), Some("ast::String"));
+    }
+
+    #[test]
     fn workspace_resolves_cross_crate_deps_zero_arg_macros_and_inline_mod_private_globs() {
         let dir = std::env::temp_dir().join(format!("galpi-rust-ws-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);

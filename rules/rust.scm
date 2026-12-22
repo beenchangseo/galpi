@@ -138,14 +138,14 @@
 ; Struct fields (`struct Cube { pub base: Circle }`, `dent: ignore::DirEntry`).
 (struct_item body: (field_declaration_list) @members)
 (field_declaration name: (field_identifier) @field)
-((field_declaration name: (field_identifier) @field type: (generic_type type: (type_identifier) @_box type_arguments: (type_arguments . [
+((field_declaration name: (field_identifier) @field type: (generic_type type: [(type_identifier) @_box (scoped_type_identifier name: (type_identifier) @_box)] type_arguments: (type_arguments . [
   (type_identifier) @type
   (scoped_type_identifier) @type
   (generic_type type: [(type_identifier) @type (scoped_type_identifier) @type])
   (reference_type type: [(type_identifier) @type (scoped_type_identifier) @type (generic_type type: [(type_identifier) @type (scoped_type_identifier) @type])])
   (dynamic_type trait: [(type_identifier) @type (scoped_type_identifier) @type (generic_type type: [(type_identifier) @type (scoped_type_identifier) @type])])
 ]))) (#any-of? @_box "Box" "Arc" "Rc" "Option" "Result" "Ref" "RefMut" "MutexGuard" "RwLockReadGuard" "RwLockWriteGuard" "Cow" "Pin" "NonNull" "OnceCell" "OnceLock" "Cell" "RefCell" "Mutex" "RwLock")
-   (#not-any-of? @type "bool" "char" "str" "u8" "u16" "u32" "u64" "u128" "usize" "i8" "i16" "i32" "i64" "i128" "isize" "f32" "f64" "String" "Vec" "Option" "Result" "Box" "Arc" "Rc"))
+   (#not-any-of? @type "bool" "char" "str" "u8" "u16" "u32" "u64" "u128" "usize" "i8" "i16" "i32" "i64" "i128" "isize" "f32" "f64" "String" "Vec" "Option" "Result" "Box" "Arc" "Rc") (#not-match? @type "::(Vec|Option|Result|Box|Arc|Rc)$"))
 ((field_declaration name: (field_identifier) @field type: [
   (type_identifier) @type
   (scoped_type_identifier) @type
@@ -156,7 +156,7 @@
     (generic_type type: [(type_identifier) @type (scoped_type_identifier) @type])
     (dynamic_type trait: [(type_identifier) @type (scoped_type_identifier) @type (generic_type type: [(type_identifier) @type (scoped_type_identifier) @type])])
   ])
-]) (#not-any-of? @type "bool" "char" "str" "u8" "u16" "u32" "u64" "u128" "usize" "i8" "i16" "i32" "i64" "i128" "isize" "f32" "f64" "String" "Vec" "Option" "Result" "Box" "Arc" "Rc"))
+]) (#not-any-of? @type "bool" "char" "str" "u8" "u16" "u32" "u64" "u128" "usize" "i8" "i16" "i32" "i64" "i128" "isize" "f32" "f64" "String" "Vec" "Option" "Result" "Box" "Arc" "Rc") (#not-match? @type "::(Vec|Option|Result|Box|Arc|Rc)$"))
 
 ; Parameter types (`c: &Circle`, `dent: ignore::DirEntry`, `x: Box<dyn Shape>`, `c: Option<Circle>`, `x: impl Shape`).
 ((parameter pattern: [(identifier) @typed (mut_pattern (identifier) @typed)] type: [
@@ -170,15 +170,15 @@
     (dynamic_type trait: [(type_identifier) @type (scoped_type_identifier) @type (generic_type type: [(type_identifier) @type (scoped_type_identifier) @type])])
   ])
   (abstract_type trait: [(type_identifier) @type (scoped_type_identifier) @type (generic_type type: [(type_identifier) @type (scoped_type_identifier) @type])])
-]) (#not-any-of? @type "bool" "char" "str" "u8" "u16" "u32" "u64" "u128" "usize" "i8" "i16" "i32" "i64" "i128" "isize" "f32" "f64" "String" "Vec" "Option" "Result" "Box" "Arc" "Rc"))
-((parameter pattern: [(identifier) @typed (mut_pattern (identifier) @typed)] type: (generic_type type: (type_identifier) @_wrap type_arguments: (type_arguments . [
+]) (#not-any-of? @type "bool" "char" "str" "u8" "u16" "u32" "u64" "u128" "usize" "i8" "i16" "i32" "i64" "i128" "isize" "f32" "f64" "String" "Vec" "Option" "Result" "Box" "Arc" "Rc") (#not-match? @type "::(Vec|Option|Result|Box|Arc|Rc)$"))
+((parameter pattern: [(identifier) @typed (mut_pattern (identifier) @typed)] type: (generic_type type: [(type_identifier) @_wrap (scoped_type_identifier name: (type_identifier) @_wrap)] type_arguments: (type_arguments . [
   (type_identifier) @type
   (scoped_type_identifier) @type
   (generic_type type: [(type_identifier) @type (scoped_type_identifier) @type])
   (reference_type type: [(type_identifier) @type (scoped_type_identifier) @type])
   (dynamic_type trait: [(type_identifier) @type (scoped_type_identifier) @type (generic_type type: [(type_identifier) @type (scoped_type_identifier) @type])])
 ]))) (#any-of? @_wrap "Box" "Arc" "Rc" "Option" "Result" "Pin" "Cow" "Ref" "RefMut" "MutexGuard" "RwLockReadGuard" "RwLockWriteGuard" "NonNull")
-     (#not-any-of? @type "bool" "char" "str" "u8" "u16" "u32" "u64" "u128" "usize" "i8" "i16" "i32" "i64" "i128" "isize" "f32" "f64" "String" "Vec" "Option" "Result" "Box" "Arc" "Rc"))
+     (#not-any-of? @type "bool" "char" "str" "u8" "u16" "u32" "u64" "u128" "usize" "i8" "i16" "i32" "i64" "i128" "isize" "f32" "f64" "String" "Vec" "Option" "Result" "Box" "Arc" "Rc") (#not-match? @type "::(Vec|Option|Result|Box|Arc|Rc)$"))
 
 ; Container types (`&[S]`, `&[Box<dyn Shape>]`, `Vec<T>`, `Vec<Box<dyn Shape>>`, `[T; N]`).
 ((reference_type type: (array_type element: [
@@ -226,15 +226,15 @@
     (generic_type type: [(type_identifier) @type (scoped_type_identifier) @type])
     (dynamic_type trait: [(type_identifier) @type (scoped_type_identifier) @type])
   ])
-]) (#not-any-of? @type "bool" "char" "str" "u8" "u16" "u32" "u64" "u128" "usize" "i8" "i16" "i32" "i64" "i128" "isize" "f32" "f64" "String" "Vec" "Option" "Result" "Box" "Arc" "Rc"))
-((let_declaration pattern: [(identifier) @typed (mut_pattern (identifier) @typed)] type: (generic_type type: (type_identifier) @_wrap type_arguments: (type_arguments . [
+]) (#not-any-of? @type "bool" "char" "str" "u8" "u16" "u32" "u64" "u128" "usize" "i8" "i16" "i32" "i64" "i128" "isize" "f32" "f64" "String" "Vec" "Option" "Result" "Box" "Arc" "Rc") (#not-match? @type "::(Vec|Option|Result|Box|Arc|Rc)$"))
+((let_declaration pattern: [(identifier) @typed (mut_pattern (identifier) @typed)] type: (generic_type type: [(type_identifier) @_wrap (scoped_type_identifier name: (type_identifier) @_wrap)] type_arguments: (type_arguments . [
   (type_identifier) @type
   (scoped_type_identifier) @type
   (generic_type type: [(type_identifier) @type (scoped_type_identifier) @type])
   (reference_type type: [(type_identifier) @type (scoped_type_identifier) @type])
   (dynamic_type trait: [(type_identifier) @type (scoped_type_identifier) @type])
 ]))) (#any-of? @_wrap "Box" "Arc" "Rc" "Option" "Result" "Pin" "Cow" "Ref" "RefMut")
-     (#not-any-of? @type "bool" "char" "str" "u8" "u16" "u32" "u64" "u128" "usize" "i8" "i16" "i32" "i64" "i128" "isize" "f32" "f64" "String" "Vec" "Option" "Result" "Box" "Arc" "Rc"))
+     (#not-any-of? @type "bool" "char" "str" "u8" "u16" "u32" "u64" "u128" "usize" "i8" "i16" "i32" "i64" "i128" "isize" "f32" "f64" "String" "Vec" "Option" "Result" "Box" "Arc" "Rc") (#not-match? @type "::(Vec|Option|Result|Box|Arc|Rc)$"))
 (let_declaration pattern: [(identifier) @typed (mut_pattern (identifier) @typed)] !type value: [
   (struct_expression name: [(type_identifier) @type (scoped_type_identifier) @type (generic_type_with_turbofish type: [(type_identifier) @type (scoped_identifier) @type])])
   (reference_expression value: (struct_expression name: [(type_identifier) @type (scoped_type_identifier) @type]))
@@ -283,15 +283,15 @@
     (abstract_type trait: [(type_identifier) @type (scoped_type_identifier) @type (generic_type type: [(type_identifier) @type (scoped_type_identifier) @type])])
   ])
 ] @returns
-  (#not-any-of? @type "bool" "char" "str" "u8" "u16" "u32" "u64" "u128" "usize" "i8" "i16" "i32" "i64" "i128" "isize" "f32" "f64" "String" "Vec" "Option" "Result" "Box" "Arc" "Rc"))
-([(function_item return_type: (generic_type type: (type_identifier) @_wrap type_arguments: (type_arguments . [
+  (#not-any-of? @type "bool" "char" "str" "u8" "u16" "u32" "u64" "u128" "usize" "i8" "i16" "i32" "i64" "i128" "isize" "f32" "f64" "String" "Vec" "Option" "Result" "Box" "Arc" "Rc") (#not-match? @type "::(Vec|Option|Result|Box|Arc|Rc)$"))
+([(function_item return_type: (generic_type type: [(type_identifier) @_wrap (scoped_type_identifier name: (type_identifier) @_wrap)] type_arguments: (type_arguments . [
     (type_identifier) @type
     (scoped_type_identifier) @type
     (generic_type type: [(type_identifier) @type (scoped_type_identifier) @type])
     (reference_type type: [(type_identifier) @type (scoped_type_identifier) @type])
     (dynamic_type trait: [(type_identifier) @type (scoped_type_identifier) @type (generic_type type: [(type_identifier) @type (scoped_type_identifier) @type])])
   ])))
-  (function_signature_item return_type: (generic_type type: (type_identifier) @_wrap type_arguments: (type_arguments . [
+  (function_signature_item return_type: (generic_type type: [(type_identifier) @_wrap (scoped_type_identifier name: (type_identifier) @_wrap)] type_arguments: (type_arguments . [
     (type_identifier) @type
     (scoped_type_identifier) @type
     (generic_type type: [(type_identifier) @type (scoped_type_identifier) @type])
@@ -299,7 +299,7 @@
     (dynamic_type trait: [(type_identifier) @type (scoped_type_identifier) @type (generic_type type: [(type_identifier) @type (scoped_type_identifier) @type])])
   ])))
 ] @returns (#any-of? @_wrap "Option" "Result" "Box" "Arc" "Rc" "Pin" "Cow" "Ref" "RefMut" "MutexGuard" "RwLockReadGuard" "RwLockWriteGuard" "NonNull")
-  (#not-any-of? @type "bool" "char" "str" "u8" "u16" "u32" "u64" "u128" "usize" "i8" "i16" "i32" "i64" "i128" "isize" "f32" "f64" "String" "Vec" "Option" "Result" "Box" "Arc" "Rc"))
+  (#not-any-of? @type "bool" "char" "str" "u8" "u16" "u32" "u64" "u128" "usize" "i8" "i16" "i32" "i64" "i128" "isize" "f32" "f64" "String" "Vec" "Option" "Result" "Box" "Arc" "Rc") (#not-match? @type "::(Vec|Option|Result|Box|Arc|Rc)$"))
 
 ; Operand chains: field access, indexing, references, dereferences, try `?`, `.await`, parentheses,
 ; transparent value-preserving std methods (`clone`, `unwrap`, `as_ref`, ...), and slice/collection iter adaptors (`for x in xs.iter()`).
