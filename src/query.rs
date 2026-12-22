@@ -827,9 +827,9 @@ fn through_type(db: &Connection, scope: Scope) -> rusqlite::Result<Vec<Typed>> {
             " AND (s.params IS NOT NULL OR NOT EXISTS (SELECT 1 FROM symbol o WHERE o.file = s.file AND o.container IS s.container AND o.name = s.name AND o.binding IS s.binding AND o.returns IS NOT NULL AND o.returns <> s.returns AND o.returns <> '@this' AND NOT EXISTS (SELECT 1 FROM symbol d WHERE d.file = o.file AND d.name = o.returns AND d.kind = 'class') AND NOT EXISTS (SELECT 1 FROM import oi CROSS JOIN export oe ON oe.file = oi.def_file AND oe.name = oi.def_name AND oe.from_name IS NULL AND oe.local IS NOT NULL CROSS JOIN symbol d ON d.file = oe.file AND d.name = oe.local AND d.kind = 'class' WHERE oi.file = o.file AND oi.local = o.returns)))",
         )
     };
-    // A function returning a type variable its own parameter is written with (`passes`) gives back the type it was handed. What the variable is bound by (an ancestor row of a name that is no class) is only what that type descends from.
+    // Python: a function returning a type variable its own parameter is written with (`passes`) gives back the type it was handed. What the variable is bound by (an ancestor row of a name that is no class) is only what that type descends from.
     let returned_ok = if py_files {
-        format!("{multi_ret_ok} AND (s.passes = 0 OR NOT EXISTS (SELECT 1 FROM typed v WHERE v.file = COALESCE(e.file, s.file) AND v.holder = COALESCE(e.local, s.returns) AND v.name = '' AND v.rank <> {SAME} AND NOT EXISTS (SELECT 1 FROM symbol d WHERE d.file = v.file AND d.name = v.holder AND d.kind = 'class')))")
+        format!("{multi_ret_ok} AND (s.passes = 0 OR NOT EXISTS (SELECT 1 FROM file y WHERE y.id = s.file AND {}) OR NOT EXISTS (SELECT 1 FROM typed v WHERE v.file = COALESCE(e.file, s.file) AND v.holder = COALESCE(e.local, s.returns) AND v.name = '' AND v.rank <> {SAME} AND NOT EXISTS (SELECT 1 FROM symbol d WHERE d.file = v.file AND d.name = v.holder AND d.kind = 'class')))", lang::sql_like("y.path", lang::Resolver::Python))
     } else {
         multi_ret_ok.to_string()
     };
