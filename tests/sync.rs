@@ -2890,6 +2890,11 @@ fn content_py(dice: &mut Dice) -> String {
         "def taken():\n    global g9\n    g9 = mk9()\n    one, two = pair9(); one.{}(); two.{}()\n    h = H9(); h.left.{}(); h.right.{}(); h.kept.{}(); h.first().{}()\n    with h.held() as v: v.{}()\n    g9.{}()\n    h.other.{}(); h.asked(1).{}(); h().{}()",
         name(dice), name(dice), name(dice), name(dice), name(dice), name(dice), name(dice), name(dice), name(dice), name(dice), name(dice)
     ));
+    // A name assigned again, one bound by two with statements, and positions of a written list.
+    lines.push(format!(
+        "def split9() -> Tuple[C9, {}]: ...\ndef again(flag):\n    v = C9()\n    v.{}()\n    v = v.{}()\n    v.{}()\n    if flag:\n        v = {}\n        v.{}()\n    v.{}()\n    with C9() as u: u.{}()\n    with mk9() as u: u.{}()\n    one, two = split9(); one.{}(); two.{}()",
+        ["C9", "K9", "H9"][dice.roll(3)], name(dice), name(dice), name(dice), dice.pick(&held[..5]), name(dice), name(dice), name(dice), name(dice), name(dice), name(dice)
+    ));
     lines.join("\n") + "\n"
 }
 
@@ -6071,6 +6076,43 @@ fn python_attributes_a_class_lacks_and_calls_of_its_values_are_followed() {
     fs::write(&base, "class Root:\n    def shared(self): ...\n    def id(self): ...\n").unwrap();
     bench.check(&mut index, &[base], "an ancestor gains the attribute");
     assert_eq!(lines(&index, "label"), [3, 4, 12]);
+}
+
+#[test]
+fn python_names_assigned_again_and_members_of_several_ancestors_give_one_value() {
+    let bench = Bench::new("python-again");
+    bench.write(
+        "lib/kinds.py",
+        "from typing import List, Tuple\nclass A:\n    def __enter__(self): return self\n    def run(self): ...\n    def next(self) -> \"B\": ...\n\
+         class B:\n    def __enter__(self): return self\n    def run(self): ...\n\
+         def parts() -> Tuple[A, List[int], B]: ...\ndef decorate(f): return f\n\
+         class Compiled:\n    def params(self): ...\nclass Full(Compiled):\n    def params(self): ...\n\
+         class Element:\n    def compile(self) -> Compiled: ...\nclass Query(Element):\n    def compile(self) -> Full: ...\n\
+         class Rows(Query): ...\nclass Insert(Rows, Element): ...\n",
+    );
+    bench.write(
+        "app/use.py",
+        "from lib.kinds import A, B, Insert, decorate, parts\ndef twice(flag):\n    x = A()\n    x.run()\n    x = x.next()\n    x.run()\n    if flag:\n        x = A()\n        x.run()\n    x.run()\n\
+         \x20   with A() as h:\n        h.run()\n    with B() as h:\n        h.run()\n    one, some, two = parts()\n    two.run()\n\
+         def step(): ...\nstep = decorate(step)\nstep()\ndef full(i: Insert):\n    i.compile().params()\n",
+    );
+    let index = bench.open();
+    let lines = |name: &str| -> Vec<(u64, usize)> {
+        let (kinds, mut found) = (index.db(), Vec::new());
+        for (from, line, called, _, to, _, at) in confirmed(kinds).unwrap() {
+            if from == "app/use.py" && called == name {
+                found.push((line as u64, if to == "lib/kinds.py" { at.map_or(0, |(first, _)| first) } else { 0 }));
+            }
+        }
+        found.sort();
+        found
+    };
+    // run is A's at line 4 of lib/kinds.py and B's at line 8. After the if, the name means what the same block last gave it.
+    assert_eq!(lines("run"), [(4, 4), (6, 8), (9, 4), (10, 8), (12, 4), (14, 8), (16, 8)]);
+    // A function decorated under its own name is still that function.
+    assert_eq!(lines("step").iter().map(|found| found.0).collect::<Vec<_>>(), [19]);
+    // compile is Query's before Element's, so params is Full's (line 14) alone.
+    assert_eq!(lines("params"), [(21, 14)]);
 }
 
 #[test]

@@ -54,6 +54,9 @@
   (dictionary_splat_pattern (identifier) @local.definition)
 ])
 (assignment left: (identifier) @local.definition)
+; A name assigned again means the new value for the rest of that block, and a name after `as` for that with statement.
+(expression_statement (assignment left: [(identifier) @local.definition (pattern_list (identifier) @local.definition)] right: (_))) @local.hides
+(with_statement (with_clause (with_item value: (as_pattern alias: (as_pattern_target (identifier) @local.definition))))) @local.hides.inside
 (augmented_assignment left: (identifier) @local.definition)
 (named_expression name: (identifier) @local.definition)
 (for_statement left: (identifier) @local.definition)
@@ -359,6 +362,14 @@
 (return_statement (_) @return.value) @return
 [(return_statement (identifier) @base.name) (yield (identifier) @base.name) (expression_list (identifier) @base.name) (tuple (identifier) @base.name)]
 (return_statement (none)) @return.none
+; The types a function is written to return in a list: a, b = f() with def f() -> Tuple[A, B].
+((function_definition return_type: (type (generic_type (identifier) @_tuple (type_parameter (type [
+  (identifier) @type
+  (attribute) @type
+  (string (string_content) @type.quoted)
+  (generic_type . (identifier) @type)
+  (subscript value: (attribute) @type)
+]) @returns.nth)))) (#any-of? @_tuple "Tuple" "tuple"))
 ; A function written to return a context manager of T gives a T to with f() as x.
 ((function_definition return_type: (type [
   (generic_type (identifier) @_cm (type_parameter . (type [(identifier) (attribute)] @type) .))

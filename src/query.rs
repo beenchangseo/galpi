@@ -1104,7 +1104,43 @@ fn through_type(db: &Connection, scope: Scope) -> rusqlite::Result<Vec<Typed>> {
             first.insert((call, origin), class);
         }
     }
-    let kept: Vec<&Climbed> = rows.iter().filter(|(typed, origin, class, ..)| origin.as_ref().and_then(|origin| first.get(&(typed.0, origin))).is_none_or(|&first| first == (typed.6, class.as_str()))).collect();
+    let mut stays: Vec<bool> = rows.iter().map(|(typed, origin, class, ..)| origin.as_ref().and_then(|origin| first.get(&(typed.0, origin))).is_none_or(|&first| first == (typed.6, class.as_str()))).collect();
+    // The walk also went on from what the later ancestors' members return. A call made on that value goes with them, unless a member that stays returns the same type. (call, its definitions that went)
+    let mut gone: HashMap<i64, HashSet<i64>> = HashMap::new();
+    for (row, _) in rows.iter().zip(&stays).filter(|(_, stays)| !**stays) {
+        gone.entry(row.0.0).or_default().insert(row.0.1);
+    }
+    while !gone.is_empty() {
+        let mut left: HashMap<i64, HashSet<i64>> = HashMap::new();
+        for (row, _) in rows.iter().zip(&stays).filter(|(row, stays)| **stays && gone.contains_key(&row.0.0)) {
+            left.entry(row.0.0).or_default().insert(row.0.1);
+        }
+        let mut made_on: HashMap<i64, i64> = HashMap::new();
+        for &value in gone.keys() {
+            for call in db.prepare_cached("SELECT id FROM call WHERE value = ?1")?.query_map([value], |row| row.get::<_, i64>(0))? {
+                made_on.insert(call?, value);
+            }
+        }
+        let gives = |defs: Option<&HashSet<i64>>, start: &(i64, String)| -> rusqlite::Result<bool> {
+            for &def in defs.into_iter().flatten() {
+                if returned(db, def)?.contains(start) {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        };
+        let mut next: HashMap<i64, HashSet<i64>> = HashMap::new();
+        for (row, stays) in rows.iter().zip(&mut stays).filter(|(_, stays)| **stays) {
+            let Some(value) = made_on.get(&row.0.0) else { continue };
+            let start = row.1.clone().unwrap_or_else(|| (row.0.6, row.2.clone()));
+            if gives(gone.get(value), &start)? && !gives(left.get(value), &start)? {
+                *stays = false;
+                next.entry(row.0.0).or_default().insert(row.0.1);
+            }
+        }
+        gone = next;
+    }
+    let kept: Vec<&Climbed> = rows.iter().zip(&stays).filter(|(_, stays)| **stays).map(|(row, _)| row).collect();
     // - Sibling/aliased Go calls (`far & 1 != 0`) are dropped when > 1 definition is reached (build-tag files).
     // - Rust calls reaching > 1 definition (generic impl specialization, `#[cfg]`, or overlapping trait impls) are dropped.
     // - Go calls (overlapping embedded interfaces) and calls stepping through multi-return-type Python `@overload` (`far & 4 != 0`)

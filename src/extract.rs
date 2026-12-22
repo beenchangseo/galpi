@@ -178,6 +178,11 @@ enum Role {
     /// Names bound by the same match are new variables that hide earlier bindings of the same name in the same scope from where they become visible (Rust's `let` shadowing).
     /// Without it, a name bound several times in one scope is one variable, bound where it is first visible (Go's `a, err :=` then `b, err :=`).
     LocalShadows,
+    /// A statement binding names again (Python's second `x = v`): from the next statement to the end of the block it is written in, the names mean this binding. Elsewhere, and in functions written inside, the earliest binding counts.
+    /// Not if the name is first bound with a written type or by a definition (`f = decorate(f)` is still f).
+    LocalHides,
+    /// The same, for names bound for the length of the marked statement itself (`with f() as x:`).
+    LocalHidesInside,
     /// The object of a call through an object (`a.b` in `a.b.f()`).
     Receiver,
     /// One step of the object chain: the node reading a property or element, the side being read, and the property name. Without a property name it is an element (`a[i]`).
@@ -245,6 +250,8 @@ enum Role {
     /// A function whose call gives an object that hands over the yielded value when its member is called. The rule file writes it as `returns.entered.<member>` (a Python function decorated with
     /// contextmanager is `__enter__`). With `Type`, the written type of that value.
     ReturnsEntered(String),
+    /// A type written at one position of the list of values a function is written to return (the B of `-> Tuple[A, B]`). The type is `Type`.
+    ReturnsNth,
     /// A value that is nothing (None). A name first bound to it has the value bound to it next.
     ValueNone,
     /// Values written in a row (`a, b = x, y`, `return x, y`). A name taking one of them by position (`SplitNth`) holds that value itself.
@@ -542,6 +549,7 @@ impl Rules {
                 name if name.starts_with("valued.via.") => Role::ValuedVia(format!("{}()", &name["valued.via.".len()..])),
                 name if name.starts_with("base.from.") => Role::BaseFrom(name["base.from.".len()..].to_string()),
                 name if name.starts_with("returns.entered.") => Role::ReturnsEntered(format!("{}()", &name["returns.entered.".len()..])),
+                "returns.nth" => Role::ReturnsNth,
                 "return.value" => Role::ReturnValue,
                 "return.none" => Role::ReturnNone,
                 "yields" => Role::Yields,
@@ -556,6 +564,8 @@ impl Rules {
                 "local.declaration" => Role::Declaration,
                 "local.after" => Role::LocalAfter,
                 "local.shadows" => Role::LocalShadows,
+                "local.hides" => Role::LocalHides,
+                "local.hides.inside" => Role::LocalHidesInside,
                 "local.type" => Role::LocalType,
                 "receiver" => Role::Receiver,
                 "hop" => Role::Hop,
@@ -1006,6 +1016,10 @@ fn structure<'a>(rules: &'a Rules, tree: &tree_sitter::Tree, source: &'a str, re
     let mut visible_from: HashMap<usize, usize> = HashMap::new();
     // Positions of bound names that hide earlier bindings of the same name in their scope (`Role::LocalShadows`).
     let mut shadowing: HashSet<usize> = HashSet::new();
+    // Types written at the positions of a function's returned list (`Role::ReturnsNth`): type node, position, type.
+    let mut nth_types: Vec<(Span, &str, &str)> = Vec::new();
+    // Position of a name bound again -> from where to where it hides earlier bindings (`Role::LocalHides`).
+    let mut hiding: HashMap<usize, (usize, usize)> = HashMap::new();
     let mut this_scopes: HashMap<Span, Option<(Span, Span)>> = HashMap::new();
     // Places where the type of this is written separately. If written as one name, that name.
     let mut this_typed: HashMap<Span, Option<&str>> = HashMap::new();
@@ -1166,6 +1180,8 @@ fn structure<'a>(rules: &'a Rules, tree: &tree_sitter::Tree, source: &'a str, re
         let (mut hop, mut hop_of, mut hop_key, mut base, mut base_at) = (None, None, None, None, None);
         let mut base_from: Option<(&str, &str)> = None;
         let mut answers: Option<(Node, &str)> = None;
+        let mut hides: Option<(usize, usize)> = None;
+        let mut returned_nth: Option<Node> = None;
         let (mut keep, mut keep_of) = (None, None);
         let mut written: Option<&str> = None;
         let (mut typed, mut constructed, mut field, mut extends, mut ordered, mut fixed) = (None, None, None, None, false, 0);
@@ -1204,6 +1220,8 @@ fn structure<'a>(rules: &'a Rules, tree: &tree_sitter::Tree, source: &'a str, re
                 }
                 Role::LocalAfter => after = Some(node.end_byte()),
                 Role::LocalShadows => shadows = true,
+                Role::LocalHides => hides = node.parent().map(|block| (node.end_byte(), block.end_byte())),
+                Role::LocalHidesInside => hides = Some((0, node.end_byte())),
                 Role::Receiver => receiver = Some(span(node)),
                 Role::Hop => hop = Some(span(node)),
                 Role::HopOf => hop_of = Some(span(node)),
@@ -1253,6 +1271,7 @@ fn structure<'a>(rules: &'a Rules, tree: &tree_sitter::Tree, source: &'a str, re
                 Role::Yields => yields.push(span(node)),
                 Role::Yielded => yielded.push(span(node)),
                 Role::ReturnsEntered(member) => enters = Some((node, member.as_str())),
+                Role::ReturnsNth => returned_nth = Some(node),
                 Role::ValueNone => drop(nothing.insert(span(node))),
                 Role::ValueList => drop(value_lists.insert(span(node), node)),
                 Role::LocalOutermost => outermost_names.push((node.utf8_text(text).unwrap_or(""), span(node))),
@@ -1398,6 +1417,9 @@ fn structure<'a>(rules: &'a Rules, tree: &tree_sitter::Tree, source: &'a str, re
         if shadows {
             shadowing.extend(bindings[bound_before..].iter().map(|&(_, name_at, _)| name_at));
         }
+        if let Some((from, until)) = hides {
+            hiding.extend(bindings[bound_before..].iter().map(|&(_, name_at, _)| (name_at, (from.max(name_at), until))));
+        }
         if let Some(module) = import_module {
             // The statement is the first one met going up from the module node. An import with an alias (a.b as m) is one level deeper.
             let statement = std::iter::successors(module.parent(), |node| node.parent()).find(|node| node.kind().ends_with("_statement")).unwrap_or(module);
@@ -1520,6 +1542,7 @@ fn structure<'a>(rules: &'a Rules, tree: &tree_sitter::Tree, source: &'a str, re
             }
             node.parent().map(|parent| function_parent.insert(span(node), span(parent)));
         }
+        nth_types.extend(returned_nth.zip(written).and_then(|(node, of)| Some((span(node), tuple_nth(node)?, of))));
         if let Some((node, member)) = enters {
             let known = entered.entry(span(node)).or_insert((member, None));
             known.1 = known.1.or(written);
@@ -1627,6 +1650,8 @@ fn structure<'a>(rules: &'a Rules, tree: &tree_sitter::Tree, source: &'a str, re
     let mut multi_bound: HashMap<(Option<usize>, &str), Vec<usize>> = HashMap::new();
     // (scope, name) -> (where it starts being visible, position of the bound name) of bindings that hide earlier ones. At a place, the one visible latest wins.
     let mut shadowed_by: HashMap<(Option<usize>, &str), Vec<(usize, usize)>> = HashMap::new();
+    // The same for bindings that hide earlier ones only up to a place, and only in the scope they are written in: (from, until, position).
+    let mut hidden_by: HashMap<(Option<usize>, &str), Vec<(usize, usize, usize)>> = HashMap::new();
     // Only an assignment moves out: an import or a definition in the function stays visible where it is written.
     let outermost_names: HashSet<(Option<usize>, &str)> = outermost_names.into_iter().map(|(name, at)| (scopes.around(at), name)).collect();
     for (name, name_at, around) in bindings {
@@ -1635,6 +1660,9 @@ fn structure<'a>(rules: &'a Rules, tree: &tree_sitter::Tree, source: &'a str, re
         let from = visible_from.get(&name_at).copied().unwrap_or(0);
         if shadowing.contains(&name_at) {
             shadowed_by.entry((scope, name)).or_default().push((from, name_at));
+        }
+        if let Some(&(from, until)) = hiding.get(&name_at) {
+            hidden_by.entry((scope, name)).or_default().push((from, until, name_at));
         }
         match bound.entry((scope, name)) {
             std::collections::hash_map::Entry::Vacant(slot) => {
@@ -1650,6 +1678,8 @@ fn structure<'a>(rules: &'a Rules, tree: &tree_sitter::Tree, source: &'a str, re
         }
         scope_of.insert(name_at, scope);
     }
+    let defined: HashSet<usize> = definitions.iter().filter(|d| d.kind != "variable").map(|d| d.name_at).collect();
+    hidden_by.retain(|key, _| multi_bound.get(key).is_some_and(|places| !places.iter().any(|at| defined.contains(at))) && bound.get(key).is_none_or(|(_, first)| !typed_at.contains_key(first)));
     // Uppercase constructor assignments (`x = T()`, `x = m.T()`) go directly into `typed_at` for fast 1-hop `via` lookup
     // (factory functions like `def Table() -> schema.Table` are still followed by `THROUGH_TYPE`'s seed), except when `T` is a duplicate local class
     // (kept out of `typed_at` so `valued_at` resolves `x.m()` directly against the exact visible local class definition).
@@ -1797,7 +1827,8 @@ fn structure<'a>(rules: &'a Rules, tree: &tree_sitter::Tree, source: &'a str, re
             if inner || !scope.is_some_and(|scope| own_scopes.contains(&scopes.spans[scope])) {
                 if let Some(&(_, name_at)) = bound.get(&(scope, name)).filter(|&&(from, _)| from <= here.0) {
                     let latest = shadowed_by.get(&(scope, name)).and_then(|hiding| hiding.iter().filter(|&&(from, _)| from <= here.0).max_by_key(|&&(from, at)| (from, at)));
-                    break Some(latest.map_or(name_at, |&(_, at)| at)).filter(|at| !carried.contains(at));
+                    let again = hidden_by.get(&(scope, name)).filter(|_| inner).and_then(|hiding| hiding.iter().filter(|&&(from, until, _)| from <= here.0 && here.0 < until).max());
+                    break Some(again.map(|&(.., at)| at).or(latest.map(|&(_, at)| at)).unwrap_or(name_at)).filter(|at| !carried.contains(at));
                 }
             }
             scope = scopes.parent[scope?];
@@ -3463,10 +3494,18 @@ fn structure<'a>(rules: &'a Rules, tree: &tree_sitter::Tree, source: &'a str, re
         for &value in &yielded {
             functions.around(value).map(|function| given.entry(function).or_default().1.push(value));
         }
+        let mut written_lists: HashMap<usize, Vec<(&str, &str)>> = HashMap::new();
+        for (at, position, of) in nth_types {
+            if let Some(function) = functions.around(at) {
+                given.entry(function).or_default();
+                written_lists.entry(function).or_default().push((position, of));
+            }
+        }
         // A function's own list of values: the holder of the rows taking them out one by one, named by the function and ending with '/'.
         let own = |definition: usize| format!("{}.{}/", symbols[definition].container.as_deref().unwrap_or(""), symbols[definition].name);
         let mut made: Vec<(usize, String)> = Vec::new();
         for (function, (mut returned, mut yielded, generates)) in given {
+            let positions = written_lists.remove(&function);
             let function = functions.spans[function];
             let Some(&definition) = first_at.get(&function).or_else(|| first_at.get(function_parent.get(&function)?)) else { continue };
             if shape[definition].1 {
@@ -3479,6 +3518,11 @@ fn structure<'a>(rules: &'a Rules, tree: &tree_sitter::Tree, source: &'a str, re
                     typed.push(Typed { holder: own(definition), name: member.to_string(), of, rank: 0 });
                     made.push((definition, own(definition)));
                 }
+                continue;
+            }
+            if let Some(positions) = positions {
+                typed.extend(positions.into_iter().map(|(position, of)| Typed { holder: own(definition), name: position.to_string(), of: of.to_string(), rank: 0 }));
+                made.push((definition, own(definition)));
                 continue;
             }
             if generates || returns_written.contains(&function) || symbols[definition].returns.is_some() {
