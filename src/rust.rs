@@ -3792,8 +3792,8 @@ impl RustWorkspace {
                 ws.walk_module_tree(&path, &path, None, None);
             }
         }
-        // 4. Register every `#[macro_export]` macro at its crate's root module.
-        for (file, node) in &ws.files {
+        // 4. Register every `#[macro_export]` macro at its crate's root module. Of several files with one name, the first by path has it in every process.
+        for (file, node) in ws.files.iter().collect::<BTreeMap<_, _>>() {
             if let Some(exps) = ws.exports.get(file) {
                 for mac in &exps.macro_exports {
                     ws.crate_macros.entry(node.crate_root.clone()).or_default().entry(mac.clone()).or_insert_with(|| file.clone());
@@ -3950,7 +3950,7 @@ impl RustWorkspace {
             let node = self.files.get(from)?;
             let child = node.children.get(mod_name).or_else(|| {
                 // Also support `mod foo;` inside an inline module `bar { mod foo; }` stored under `bar::foo`.
-                node.children.iter().find(|(k, _)| k.rsplit("::").next() == Some(mod_name)).map(|(_, v)| v)
+                node.children.iter().filter(|(k, _)| k.strip_suffix(mod_name).is_some_and(|within| within.ends_with("::"))).min().map(|(_, v)| v)
             })?;
             return Some((*self.path_to_id.get(child)?, Some("*".to_string())));
         }
