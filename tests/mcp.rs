@@ -852,7 +852,7 @@ fn a_file_without_a_name_gets_that_files_definitions_in_line_order() {
     committed(&dir, &[("src/shape.ts", text)]);
     let mut client = Client::handshake(&dir, &[]);
     let whole = client.find_settled(json!({ "file": "src/shape.ts" }));
-    assert_eq!(body(&whole), ["src/shape.ts: 4 definitions", "1-3 function zoom", "4-8 class Shape", "5-7 method Shape.area", "9-11 function make"]);
+    assert_eq!(body(&whole), ["src/shape.ts: 4 definitions; imported or called by no indexed file", "1-3 function zoom", "4-8 class Shape", "5-7 method Shape.area", "9-11 function make"]);
 
     let (_, first) = client.find(json!({ "file": "src/shape.ts", "limit": 3 }));
     let (omitted, cursor) = more(&first).unwrap_or_else(|| panic!("{first}"));
@@ -1363,5 +1363,63 @@ fn several_names_share_an_answer_and_the_way_between_two_is_shown_call_by_call()
     assert_eq!((top_level(&answer) + top_level(&next), next.contains("\n42| }\n"), more(&next)), (30, true, None), "{answer}{next}");
     let (_, few) = client.find(json!({ "name": "write, start, middle, Store, save, loose", "limit": 20 }));
     assert!(few.lines().count() <= 20 && few.ends_with("left out for lack of lines: Store, save, loose\n"), "{few}");
+    let _ = fs::remove_dir_all(dir);
+}
+
+/// Before reading a part of the code an agent asks what is in it and who depends on it: a folder's files with their names, most used first, and how many files import a file.
+#[test]
+fn a_folder_tells_what_is_in_it_and_a_file_who_uses_it() {
+    let dir = scratch("overview");
+    committed(
+        &dir,
+        &[
+            ("src/lib/index.ts", "export * from './dates';\nexport * from './deep/money';\n"),
+            ("src/lib/dates.ts", "type Props = { at: Date };\nfunction inner(props: Props) { return props.at; }\nexport function format(at: Date) { return inner({ at }); }\nexport function parse(text: string) { return new Date(text); }\n"),
+            ("src/lib/deep/money.ts", "const cents = (n: number) => n * 100;\nexport default cents;\n"),
+            ("src/lib/dates.test.ts", "import { format } from './dates';\nformat(new Date());\n"),
+            ("src/lib/unused.ts", "export function unused() {}\n"),
+            ("src/app.ts", "import { parse } from './lib';\nimport money from './lib/deep/money';\nexport function app() { return parse('1') && money(1); }\n"),
+            ("src/page.ts", "import { parse } from './lib/dates';\nimport { app } from './app';\nexport function page() { return parse('2') && app(); }\n"),
+            ("rules/rules.go", "package rules\n\ntype Limits struct{}\n\nfunc Load() Limits { return Limits{} }\n"),
+            ("cmd/main.go", "package main\n\nimport \"example.org/x/rules\"\n\nfunc show(l rules.Limits) {}\n"),
+            ("go.mod", "module example.org/x\n\ngo 1.22\n"),
+        ],
+    );
+    let mut client = Client::handshake(&dir, &[]);
+    let folder = client.find_settled(json!({ "file": "src/lib/" }));
+    let want = [
+        "src/lib: 5 files, 1 of them tests",
+        "imported or called from outside by 2 files (src/app.ts, src/page.ts)",
+        "(how many other files import or call it, tests not counted)",
+        "  deep/ 1 files (2) cents",
+        // `parse` has two users and comes before `format`; what only the file itself can use is counted.
+        "  dates.ts (3) parse, format; 2 more",
+        "  index.ts (1) exports from dates.ts, deep/money.ts",
+        "  unused.ts (0) unused",
+    ];
+    assert_eq!(body(&folder), want);
+    let mut asked = |arguments: Value| client.find(arguments).1;
+    assert_eq!(body(&asked(json!({ "file": "." })))[0], ".: 9 files, 1 of them tests");
+    assert_eq!(body(&asked(json!({ "file": "src/missing" }))), ["src/missing is not in the index"]);
+    // A Go file imports a package, and may name a type of it without a call.
+    assert_eq!(body(&asked(json!({ "file": "rules" })))[1], "imported or called from outside by 1 file (cmd/main.go)");
+
+    assert_eq!(body(&asked(json!({ "file": "src/lib/dates.ts" })))[0], "src/lib/dates.ts: 4 definitions; imported or called by 3 files and 1 test file");
+    assert_eq!(body(&asked(json!({ "file": "src/lib/unused.ts" })))[0], "src/lib/unused.ts: 1 definitions; imported or called by no indexed file");
+    assert_eq!(body(&asked(json!({ "file": "src/lib/dates.test.ts" })))[0], "src/lib/dates.test.ts: 0 definitions");
+    let impact = asked(json!({ "file": "src/lib/dates.ts", "show": "impact" }));
+    let want = [
+        "src/lib/dates.ts: impact: 2 direct and 0 indirect callers in 2 files, and 1 test files; 1 more import it",
+        "directly",
+        "  src/app.ts app:3",
+        "  src/page.ts page:3",
+        "import it, no call found",
+        "  src/lib/index.ts",
+    ];
+    assert_eq!(body(&impact), want);
+    assert_eq!(body(&asked(json!({ "file": "src/page.ts", "show": "calls" }))), ["src/page.ts: calls: 2 confirmed, 0 unconfirmed", "src/lib/dates.ts", "  4-4 parse | export function parse(text: string) { return new Date(text); }", "src/app.ts", "  3-3 app | export function app() { return parse('1') && money(1); }"]);
+    // A folder also narrows a name down.
+    assert_eq!(body(&asked(json!({ "name": "app", "file": "src" })))[0], "src/app.ts:3-3 function app");
+    assert_eq!(body(&asked(json!({ "name": "app", "file": "src/lib" })))[0], "no definition named \"app\" in src/lib");
     let _ = fs::remove_dir_all(dir);
 }

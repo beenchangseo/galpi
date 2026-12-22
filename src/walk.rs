@@ -103,17 +103,19 @@ enum Until<'a> {
     Reaches(&'a HashSet<i64>),
 }
 
-/// Everything that reaches the definitions `found` (of one file) through confirmed calls.
-pub(crate) fn callers(db: &Connection, found: &[&Found]) -> rusqlite::Result<Walk> {
+/// Everything that reaches the definitions `found` (of one language) through confirmed calls. Callers in the files `inside` are part of what is asked about.
+pub(crate) fn callers(db: &Connection, found: &[&Found], inside: &HashSet<i64>) -> rusqlite::Result<Walk> {
     let mut callers = Callers::new(db)?;
-    let (mut walk, definitions) = follow(&mut callers, db, found, Until::Most)?;
-    walk.unconfirmed = callers.unconfirmed(&found[0].2, &definitions)?;
+    let (mut walk, definitions) = follow(&mut callers, db, found, inside, Until::Most)?;
+    if let Some(first) = found.first() {
+        walk.unconfirmed = callers.unconfirmed(&first.2, &definitions)?;
+    }
     Ok(walk)
 }
 
 /// Where the nearest tests are, in one line, if none calls the definitions directly: a direct one is among the callers.
 pub(crate) fn nearest_tests(db: &Connection, found: &[&Found]) -> rusqlite::Result<Option<String>> {
-    let (walk, _) = follow(&mut Callers::new(db)?, db, found, Until::Test)?;
+    let (walk, _) = follow(&mut Callers::new(db)?, db, found, &HashSet::new(), Until::Test)?;
     let files: BTreeSet<&str> = walk.steps.iter().filter(|step| step.test).map(|step| step.path.as_str()).collect();
     let (Some(first), Some(last)) = (files.first(), walk.steps.last()) else { return Ok(None) };
     let more = if files.len() > 1 { format!(", {} more", files.len() - 1) } else { String::new() };
@@ -121,7 +123,7 @@ pub(crate) fn nearest_tests(db: &Connection, found: &[&Found]) -> rusqlite::Resu
 }
 
 /// The walk from the definitions `found`, and every definition whose callers it asked for. If it ends at one it was to reach, that is the last step.
-fn follow(callers: &mut Callers, db: &Connection, found: &[&Found], until: Until) -> rusqlite::Result<(Walk, Vec<i64>)> {
+fn follow(callers: &mut Callers, db: &Connection, found: &[&Found], inside: &HashSet<i64>, until: Until) -> rusqlite::Result<(Walk, Vec<i64>)> {
     let mut path_of = db.prepare_cached("SELECT path FROM file WHERE id = ?1")?;
     let mut paths: HashMap<i64, String> = HashMap::new();
     let mut arounds: HashMap<i64, Around> = HashMap::new();
@@ -184,7 +186,7 @@ fn follow(callers: &mut Callers, db: &Connection, found: &[&Found], until: Until
             };
             let name = around.map(|around| around.name.clone());
             // A definition that calls itself is not another caller.
-            if name.as_ref().is_some_and(|name| own.contains(&(site.file, name.clone()))) {
+            if inside.contains(&site.file) || name.as_ref().is_some_and(|name| own.contains(&(site.file, name.clone()))) {
                 continue;
             }
             let (to, next) = &asked[&site.symbol];
@@ -226,7 +228,7 @@ pub(crate) fn way(db: &Connection, from: Vec<Found>, to: Vec<Found>, ends: (&str
     let (from, to) = (with_members(db, from)?, with_members(db, to)?);
     let mut search = |from: &[Found], to: &[Found]| -> rusqlite::Result<Walk> {
         let wanted = from.iter().map(|row| row.0).collect();
-        let (mut walk, definitions) = follow(&mut callers, db, &to.iter().collect::<Vec<_>>(), Until::Reaches(&wanted))?;
+        let (mut walk, definitions) = follow(&mut callers, db, &to.iter().collect::<Vec<_>>(), &HashSet::new(), Until::Reaches(&wanted))?;
         if !walk.reached {
             walk.unconfirmed = callers.unconfirmed(&to[0].2, &definitions)?;
         }
@@ -415,14 +417,18 @@ impl Walk {
 }
 
 /// Whether the file, or the module `holder` in it, holds tests.
-fn is_test(path: &str, holder: Option<&str>) -> bool {
+pub(crate) fn is_test(path: &str, holder: Option<&str>) -> bool {
     static PATTERNS: LazyLock<Vec<(&str, Option<&str>)>> =
         LazyLock::new(|| include_str!("../rules/tests.txt").lines().filter(|line| !line.is_empty() && !line.starts_with('#')).map(|line| line.split_once("::").map_or((line, None), |(file, module)| (file, Some(module)))).collect());
     fn like(pattern: &str, text: &str) -> bool {
-        match pattern.split_once('*') {
-            Some((start, rest)) => text.strip_prefix(start).is_some_and(|text| text.char_indices().map(|(at, _)| at).chain([text.len()]).any(|at| like(rest, &text[at..]))),
-            None => pattern == text,
+        let Some((start, rest)) = pattern.split_once('*') else { return pattern == text };
+        let Some(mut text) = text.strip_prefix(start) else { return false };
+        let (middle, end) = rest.rsplit_once('*').unwrap_or(("", rest));
+        for piece in middle.split('*') {
+            let Some(at) = text.find(piece) else { return false };
+            text = &text[at + piece.len()..];
         }
+        text.ends_with(end)
     }
     PATTERNS.iter().any(|(file, module)| {
         let mut parts = path.rsplit('/');

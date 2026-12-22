@@ -76,14 +76,14 @@ pub fn tool_schema(fixed: Option<usize>) -> Value {
         ),
     };
     let file = format!(
-        "Path from the worktree root. A name defined in up to {SEVERAL} files gets one part per file, sharing the line limit; `file` picks one file in full. Alone, lists that file's definitions."
+        "File or folder, from the worktree root. A name defined in up to {SEVERAL} files gets one part per file, sharing the line limit; `file` picks one file in full. Alone: a file's definitions, or what is in a folder, most used first (`.` for the top)."
     );
     json!({
         "type": "object",
         "properties": {
             "name": { "type": "string", "description": "Name of a function, method, class, interface, type or enum. May be qualified: `Class.method`. Several share the limit: `A, B`. How one reaches another through calls: `A -> B`." },
             "file": { "type": "string", "description": file },
-            "show": { "type": "string", "enum": Show::ALL.map(|(name, _)| name), "description": "What to tell about `name`. `callers` (default): source and callers. `calls`: where everything it calls is defined, with signatures. `impact`: callers of callers, before changing it. `tests`: test files that reach it." },
+            "show": { "type": "string", "enum": Show::ALL.map(|(name, _)| name), "description": "What to tell about `name`, or about a `file` alone. `callers` (default): source and callers. `calls`: where everything it calls is defined, with signatures. `impact`: callers of callers, before changing it. `tests`: test files that reach it." },
             "limit": { "type": "integer", "minimum": 1, "description": limit },
             "cursor": { "type": "string", "description": "Continue the previous answer using the same arguments. A cursor printed after `name <name>` or `file <path>` goes back with those." },
             "source": { "type": "boolean", "description": "False skips the definition's source; use false for caller sweeps or long definitions. Default true." },

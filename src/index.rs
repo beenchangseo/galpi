@@ -113,7 +113,7 @@ CREATE INDEX typed_by_holder ON typed (file, holder, name);
 --   A member type whose simple name no other type in the file has is a row too: name is its path from the top-level type ('Outer.Inner'), local its simple name.
 CREATE TABLE export (file INTEGER NOT NULL, name TEXT NOT NULL, local TEXT, from_spec TEXT, from_file INTEGER, from_other TEXT, from_name TEXT);
 CREATE INDEX export_by_file ON export (file, name);
-CREATE INDEX export_by_from ON export (from_file);
+CREATE INDEX export_by_from ON export (from_file, file);
 CREATE INDEX export_by_other ON export (from_other) WHERE from_other IS NOT NULL;
 -- Imported names. target, other are the file the import string points to; def_file, def_name the definition at the end of the re-export chain.
 -- A member called through a whole-module import name (ns.f()) is one row too. name is f, local is 'ns.f'.
@@ -136,8 +136,8 @@ CREATE INDEX export_by_other ON export (from_other) WHERE from_other IS NOT NULL
 CREATE TABLE import (file INTEGER NOT NULL, spec TEXT NOT NULL, name TEXT NOT NULL, local TEXT NOT NULL,
     target INTEGER, other TEXT, def_file INTEGER, def_name TEXT);
 CREATE INDEX import_by_file ON import (file, local);
-CREATE INDEX import_by_target ON import (target);
-CREATE INDEX import_by_def ON import (def_file, def_name);
+CREATE INDEX import_by_target ON import (target, file);
+CREATE INDEX import_by_def ON import (def_file, def_name, file);
 CREATE INDEX import_by_other ON import (other) WHERE other IS NOT NULL;
 -- The empty-spec rows alone, with every column the walk reads from them (SIBLING, SIBLINGS, BRIDGE and RENAMED in query.rs). Each judging connection collects them once per chunk;
 -- without this index that read scans the whole table (vscode: 330,194 rows, 16 of them empty-spec, read by every worker of every chunk).

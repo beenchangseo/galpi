@@ -261,11 +261,12 @@ pub(crate) struct Calls {
     pub unconfirmed: Vec<(String, Vec<usize>)>,
 }
 
-/// Everything the definitions `found` (of one file) call.
+/// Everything the definitions `found` (of one file) call. A whole file is a definition of all its lines.
 pub(crate) fn calls(db: &Connection, found: &[&Found]) -> rusqlite::Result<Calls> {
     let file = found[0].1;
     let resolver = lang::of(&found[0].2).map(|lang| lang.resolver);
-    let name: String = db.prepare_cached("SELECT name FROM symbol WHERE id = ?1")?.query_row([found[0].0], |row| row.get(0))?;
+    // None when a whole file is asked about.
+    let name: Option<String> = db.prepare_cached("SELECT name FROM symbol WHERE id = ?1")?.query_row([found[0].0], |row| row.get(0)).optional()?;
     let (first, last) = (found.iter().map(|row| row.6).min(), found.iter().map(|row| row.7).max());
     let mut order: Vec<(i64, usize, String, Option<usize>)> = Vec::new();
     // The rows of one file's calls were written together, so reading them in a row is several times faster than fetching each through the index.
@@ -282,7 +283,7 @@ pub(crate) fn calls(db: &Connection, found: &[&Found]) -> rusqlite::Result<Calls
         for at in found.iter().filter(|at| (at.6..=at.7).contains(&line)) {
             inside |= at.6 < at.7 || caller == Some(at.0) || {
                 let holder: Option<Option<String>> = other.query_row([caller], |row| row.get(0)).optional()?;
-                holder.is_none_or(|holder| holder.is_some_and(|holder| holder.rsplit('.').next() == Some(&name)))
+                holder.is_none_or(|holder| holder.is_some_and(|holder| holder.rsplit('.').next() == name.as_deref()))
             };
         }
         if inside {

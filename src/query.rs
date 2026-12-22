@@ -18,7 +18,7 @@ use serde_json::{Value, json};
 use crate::{
     extract::{EITHER, MADE, NESTED, SAME, SUPERCLASS, fits},
     index::{View, fingerprint, view},
-    java_types, lang, links, rust_types, several, walk,
+    java_types, lang, links, overview, rust_types, several, walk,
 };
 
 /// Default number of answer lines given at once.
@@ -2059,12 +2059,12 @@ fn split_owner(asked: &str) -> (Option<&str>, &str) {
     asked.rsplit_once('.').map_or((None, asked), |(owner, name)| (Some(owner), name))
 }
 
-/// The definitions called `name`, in `file` if one is given.
+/// The definitions called `name`, in the file or folder `file` if one is given.
 fn named(db: &Connection, name: &str, file: Option<&str>) -> rusqlite::Result<Vec<Found>> {
     db.prepare_cached(
         "SELECT s.id, f.id, f.path, s.kind, s.container, s.binding, s.line, s.end_line, f.hash
            FROM symbol s JOIN file f ON f.id = s.file
-          WHERE s.name = ?1 AND (?2 IS NULL OR f.path = ?2) ORDER BY f.path, s.line, s.id",
+          WHERE s.name = ?1 AND (?2 IS NULL OR f.path = ?2 OR substr(f.path, 1, length(rtrim(?2, '/')) + 1) = rtrim(?2, '/') || '/') ORDER BY f.path, s.line, s.id",
     )?
     .query_map(params![name, file], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?, row.get(6)?, row.get(7)?, row.get(8)?)))?
     .collect()
@@ -2089,10 +2089,25 @@ pub(crate) fn one_name(tx: &Connection, root: &Path, request: &Request, offset: 
     let Some(asked) = &request.name else {
         // Asked without a name, the answer is that file's definition list.
         let path = request.file.as_deref().unwrap_or_default();
-        let total: Option<usize> = tx
-            .prepare_cached("SELECT (SELECT COUNT(*) FROM symbol s WHERE s.file = f.id) FROM file f WHERE f.path = ?1")?
-            .query_row([path], |row| row.get(0))
+        let file: Option<(i64, usize)> = tx
+            .prepare_cached("SELECT f.id, (SELECT COUNT(*) FROM symbol s WHERE s.file = f.id) FROM file f WHERE f.path = ?1")?
+            .query_row([path], |row| Ok((row.get(0)?, row.get(1)?)))
             .optional()?;
+        let list = match file {
+            None => overview::folder(tx, path, request.show)?,
+            Some(_) if request.show == Show::Callers => None,
+            Some((id, _)) => Some(overview::file(tx, id, path, request.show)?),
+        };
+        if let Some(list) = list {
+            let window = Window { source: false, snippets, offset, limit, lines: reply_room(&answer, limit, 0), skip_unconfirmed: false };
+            let end = list.write(tx, root, &window, &mut answer)?;
+            rest(&mut answer, end.at, end.total, request.file.as_deref());
+            return Ok(answer);
+        }
+        let total = file.map(|file| file.1);
+        if let Some((id, _)) = file {
+            answer["used_by"] = json!(overview::file_used_by(tx, id, path)?);
+        }
         // No build condition is written for files not in the index. Nothing was decided by that condition.
         if let Some(profile) = total.and_then(|_| build_profile(path)) {
             answer["build_profile"] = json!(profile);
@@ -2142,7 +2157,8 @@ pub(crate) fn one_name(tx: &Connection, root: &Path, request: &Request, offset: 
         // Asked with a file chosen, the answer is that it is not in that file. Similar names are looked up in other files too.
         if let Some(file) = &request.file {
             answer["file"] = json!(file);
-            if lang::of(file).is_none() {
+            let holds = "SELECT EXISTS (SELECT 1 FROM file WHERE substr(path, 1, length(rtrim(?1, '/')) + 1) = rtrim(?1, '/') || '/')";
+            if lang::of(file).is_none() && !tx.query_row(holds, [file], |row| row.get::<_, bool>(0))? {
                 answer["unindexed_reason"] = json!(format!("{file} is not in an indexed language; galpi indexes TS/JS, Python, Go, Java and Rust"));
             }
         } else if total == 0 && !tx.query_row("SELECT EXISTS (SELECT 1 FROM file)", [], |row| row.get::<_, bool>(0))? {
@@ -2205,8 +2221,8 @@ fn section(tx: &Connection, root: &Path, show: Show, name: &str, named: &[Found]
     let list = match show {
         Show::Callers => return one_file(tx, root, name, named, found, window, answer),
         Show::Calls => links::listing(tx, found)?,
-        Show::Impact => walk::callers(tx, found)?.impact(walk::importing(tx, found, name)?),
-        Show::Tests => walk::callers(tx, found)?.tests(walk::importing(tx, found, name)?),
+        Show::Impact => walk::callers(tx, found, &HashSet::new())?.impact(walk::importing(tx, found, name)?),
+        Show::Tests => walk::callers(tx, found, &HashSet::new())?.tests(walk::importing(tx, found, name)?),
     };
     // The definitions head the list: each, or how many when they would crowd it out.
     let heads = if found.len() <= SEVERAL { found } else { &[] };
@@ -2619,7 +2635,8 @@ pub fn render(answer: &Value) -> String {
             line!("{file} is not in the index");
             return out;
         }
-        line!("{file}: {} definitions", answer["total"]["definitions"]);
+        let used_by = answer["used_by"].as_str().map(|used_by| format!("; {used_by}")).unwrap_or_default();
+        line!("{file}: {} definitions{used_by}", answer["total"]["definitions"]);
         for row in outline {
             line!("{}-{} {} {}", row["line"], row["end_line"], text(&row["kind"]), full(&row["in"], text(&row["name"])));
         }
