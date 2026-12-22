@@ -1041,9 +1041,9 @@ impl<'a> Rules<'a> {
                 }
             };
             for method in found.of_types.get(&alias).filter(|_| known).cloned().into_iter().flatten() {
-                if let Ty::Named(Id::Repo(_, of), _) = &self.signature(&method)?.this {
-                    if **of != *alias {
-                        found.of_types.entry(of.to_string()).or_default().push(method);
+                if let Ty::Named(of, _) = &self.signature(&method)?.this {
+                    if of.own() != alias {
+                        found.of_types.entry(of.own().to_string()).or_default().push(method);
                     }
                 }
             }
@@ -1107,6 +1107,43 @@ impl<'a> Rules<'a> {
         Ok(Some(found))
     }
 
+    /// Whether a value is a reference, which types here do not say: the type it is written with does.
+    fn referenced(&mut self, expr: &str, row: &Row) -> Read<Option<bool>> {
+        let (inner, opened) = match expr.strip_prefix("q(") {
+            Some(inner) => (&inner[..inner.len() - 1], true),
+            None => (expr, false),
+        };
+        const WRITTEN: &str = "SELECT written FROM symbol WHERE id = ?1 AND substr(written, 1, 1) IN ('f', 'i', 't')";
+        let written = |id: Option<i64>, at: usize| -> Read<Option<String>> {
+            let written: Option<String> = self.db.prepare_cached(WRITTEN)?.query_row([id], |row| row.get(0)).optional()?;
+            Ok(written.as_deref().map(|written| split(written, '|')).filter(|parts| parts.len() == 9 && !parts[0].contains('a')).map(|parts| parts[at].to_string()))
+        };
+        let text = match inner.split_once('(') {
+            Some(("t", of)) => Some(of[..of.len() - 1].to_string()),
+            Some(("s", _)) => match written(row.caller, 6)?.as_deref().map(|given| split(given, ';')[0]) {
+                Some("self:own") => Some("Self".to_string()),
+                Some("self") => Some("&Self".to_string()),
+                _ => None,
+            },
+            Some(("c", at)) => {
+                let call = self.nth(row.file, &at[..at.len() - 1])?;
+                let Some(choice) = self.choose(call)? else { return Ok(None) };
+                let returns = match &choice.signature.returns {
+                    Ty::Named(_, args) if opened => args.first().cloned().unwrap_or(Ty::Unknown),
+                    of => of.clone(),
+                };
+                // What a type parameter stands for may be a reference.
+                if !matches!(returns, Ty::Named(..)) {
+                    return Ok(None);
+                }
+                written(choice.id, 7)?
+            }
+            _ => None,
+        };
+        let text = text.as_deref().and_then(|text| if opened { text.split_once('<').map(|(_, inner)| inner) } else { Some(text) });
+        Ok(text.map(|text| text.starts_with('&')))
+    }
+
     fn found(&mut self, method: &Method, of: &Ty, mut filled: Filled) -> Read<Look> {
         filled.push(("Self".into(), of.clone()));
         Ok(Look::Found(Choice { id: Some(method.id), signature: self.signature(method)?, filled }))
@@ -1122,7 +1159,7 @@ impl<'a> Rules<'a> {
 
     /// Method `name` of a type itself, before anything it dereferences to.
     /// `from` is the call: a trait's method counts only where the trait is in scope. `pinned`: `of` is what a `Pin` holds.
-    fn look(&mut self, of: &Ty, name: &str, from: &Row, pinned: bool) -> Read<Look> {
+    fn look(&mut self, of: &Ty, name: &str, from: &Row, pinned: bool, on: &str) -> Read<Look> {
         let methods = self.named_methods(name)?;
         match of {
             // `impl Trait for &T` comes before what the reference refers to.
@@ -1201,14 +1238,21 @@ impl<'a> Rules<'a> {
                 if fits.iter().any(|(method, ..)| !method.left_out) {
                     fits.retain(|(method, ..)| !method.left_out);
                 }
-                // `impl Trait for &T` too, and the method takes `self` by value: whether this one is a reference is not kept.
+                // `impl Trait for &T` too, and the method takes `self` by value: it depends on whether this one is a reference.
                 if fits.first().is_some_and(|(method, _, of_trait)| *of_trait && method.parts[6].starts_with("self:own")) {
-                    let of = self.signature(&fits[0].0)?.of.as_ref().map(|of| of.id.clone());
+                    let of_trait = self.signature(&fits[0].0)?.of.as_ref().map(|of| of.id.clone());
                     for method in methods.of_types.values().flatten().filter(|method| method.parts[3].starts_with('&')) {
                         let signature = self.signature(method)?;
-                        if matches!(signature.this, Ty::Param(_)) && signature.of.as_ref().map(|of| &of.id) == of.as_ref() {
-                            return Ok(Look::Unsure);
+                        if matches!(signature.this, Ty::Param(_)) && signature.of.as_ref().map(|of| &of.id) == of_trait.as_ref() {
+                            let mut filled = Vec::new();
+                            fit(&signature.this, of, &mut filled);
+                            fits.push((method.clone(), filled, true));
                         }
+                    }
+                    let of_reference = |(method, ..): &(Rc<Method>, Filled, bool)| method.parts[3].starts_with('&');
+                    if fits.iter().any(of_reference) && !fits.iter().all(of_reference) {
+                        let Some(referenced) = self.referenced(on, from)? else { return Ok(Look::Unsure) };
+                        fits.retain(|fit| of_reference(fit) == referenced);
                     }
                 }
                 match fits.len() {
@@ -1342,9 +1386,11 @@ impl<'a> Rules<'a> {
     /// Method `name` of a value of type `of`, through what it dereferences to.
     fn find(&mut self, of: &Ty, name: &str, from: &Row) -> Read<Option<Choice>> {
         let (mut of, mut pinned) = (of.clone(), false);
-        let mut pointed = false;
+        let (mut pointed, mut first) = (false, true);
         for _ in 0..8 {
-            match self.look(&of, name, from, pinned)? {
+            let on = if first { split(&from.expr, '|')[0] } else { "" };
+            first = false;
+            match self.look(&of, name, from, pinned, on)? {
                 // Those traits are written for pointers to what has them as well, and the pointer's method comes first.
                 Look::Found(choice) if pointed && !choice.signature.pinned && matches!(&choice.signature.of, Some(Trait { id: Id::Other(of), .. }) if others().1.contains_key(&**of)) => return Ok(None),
                 Look::Found(choice) => return Ok(Some(choice)),
@@ -1537,7 +1583,7 @@ impl<'a> Rules<'a> {
         let of = self.fill(&of, &Vec::new())?;
         // A library type has more functions of its own than `LIBRARY` lists (`Arc::from_raw`).
         let listed = matches!(&of, Ty::Named(id @ Id::Library(_), _) if !foreign(id));
-        match self.look(&of, name, row, true)? {
+        match self.look(&of, name, row, true, "")? {
             // Which `impl From<..>` is meant depends on the argument, and macros and derives write more of them.
             Look::Found(choice) if choice.id.is_none() || !listed && !choice.signature.of.as_ref().is_some_and(|of| matches!(of.id, Id::Other(_)) && !of.args.is_empty()) => Ok(Some(choice)),
             _ => given.first().map_or(Ok(None), |piece| self.by_argument(&of, name, piece, row)),

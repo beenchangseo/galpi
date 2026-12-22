@@ -8010,8 +8010,8 @@ fn rust_trait_methods_of_other_crates_types_and_blanket_impls() {
     assert_eq!(callers_of(&index, "area", "src/ext.rs"), ["src/lib.rs:5 confirmed", "src/lib.rs:9 confirmed"]);
     // `impl crate::ext::Mark for Square` brings `Mark` into scope in that `impl` only.
     assert_eq!(callers_of(&index, "Circle.seen", "src/ext.rs"), ["src/far.rs:4 confirmed", "src/lib.rs:6 confirmed", "src/far.rs:5 unconfirmed"]);
-    // By value, `circle.mark()` could be the one for `&T` as well: whether a value is a reference is not kept.
-    assert_eq!(callers_of(&index, "Circle.mark", "src/ext.rs"), ["src/lib.rs:7 unconfirmed"]);
+    // By value, `mark` is written for `&T` as well. The parameter's type says that `circle` is no reference.
+    assert_eq!(callers_of(&index, "Circle.mark", "src/ext.rs"), ["src/lib.rs:7 confirmed"]);
     // `self.size()` in the `impl` is a method `Bytes` has of its own.
     assert_eq!(callers_of(&index, "size", "src/ext.rs"), ["src/lib.rs:8 confirmed", "src/ext.rs:20 unconfirmed"]);
 }
@@ -8879,4 +8879,57 @@ fn rust_an_argument_says_which_impl_of_a_trait_is_meant() {
     fs::write(&lib, text.replace("impl From<Dog> for Any { fn from(_: Dog)", "impl From<Cow> for Any { fn from(_: Cow)")).unwrap();
     bench.check(&mut index, &[lib], "another type is taken");
     assert_eq!(found(&index), [(16, 9), (17, 10), (21, 6), (21, 8), (22, 7), (24, 12)]);
+}
+
+#[test]
+fn rust_impls_for_a_reference_and_for_an_alias_of_another_crates_type() {
+    let mut bench = Bench::new("rust-reference-impls");
+    bench.write("Cargo.toml", "[package]\nname = \"p\"\nversion = \"0.1.0\"\nedition = \"2021\"\n");
+    let lib = bench.write(
+        "src/lib.rs",
+        "pub type Node = elsewhere::Node<u8>;\n\
+         pub trait Part { fn part(self) -> u8; }\n\
+         impl<P: Part + Clone> Part for &'_ P { fn part(self) -> u8 { 1 } }\n\
+         impl Part for Node { fn part(self) -> u8 { 2 } }\n\
+         pub struct Set;\n\
+         impl IntoIterator for Set { type Item = u8; type IntoIter = std::vec::IntoIter<u8>; fn into_iter(self) -> Self::IntoIter { todo!() } }\n\
+         impl<'a> IntoIterator for &'a Set { type Item = u8; type IntoIter = std::vec::IntoIter<u8>; fn into_iter(self) -> Self::IntoIter { todo!() } }\n\
+         impl Set {\n\
+         \x20   fn borrowed(&self) { self.into_iter(); }\n\
+         \x20   fn whole(self) { self.into_iter(); }\n\
+         \x20   fn same(&self) -> &Set { self }\n\
+         }\n\
+         struct Tree { node: Node }\n\
+         impl Tree {\n\
+         \x20   fn node(&self) -> &Node { &self.node }\n\
+         \x20   fn own(&self) -> Node { todo!() }\n\
+         \x20   fn maybe(&self) -> Option<Node> { todo!() }\n\
+         \x20   fn seen(&self) -> Option<&Node> { todo!() }\n\
+         \x20   fn any<T>(&self, of: T) -> T { of }\n\
+         }\n\
+         fn calls(tree: Tree, set: Set) -> Option<u8> {\n\
+         \x20   tree.node().part();\n\
+         \x20   tree.own().part();\n\
+         \x20   tree.maybe()?.part();\n\
+         \x20   tree.seen()?.part();\n\
+         \x20   set.same().into_iter();\n\
+         \x20   tree.any(&set).into_iter();\n\
+         \x20   for (_, set) in [(1, &set)] { set.into_iter(); }\n\
+         \x20   None\n\
+         }\n",
+    );
+    let mut index = bench.open();
+    settle(&mut index);
+    // (line of the call, line of the definition)
+    let found = |index: &Index| -> Vec<(usize, usize)> {
+        let mut found: Vec<_> = confirmed(index.db()).unwrap().into_iter().filter(|(_, _, name, ..)| name == "part" || name == "into_iter").filter_map(|(_, line, .., at)| Some((line, at?.0))).collect();
+        found.sort();
+        found
+    };
+    // What `any` gives is a reference that its type does not show, and so is what the loop binds.
+    assert_eq!(found(&index), [(9, 7), (10, 6), (22, 3), (23, 4), (24, 4), (25, 3), (26, 7)]);
+    let text = fs::read_to_string(&lib).unwrap();
+    fs::write(&lib, text.replace("fn own(&self) -> Node", "fn own(&self) -> &Node")).unwrap();
+    bench.check(&mut index, &[lib], "it gives a reference now");
+    assert_eq!(found(&index), [(9, 7), (10, 6), (22, 3), (23, 3), (24, 4), (25, 3), (26, 7)]);
 }
