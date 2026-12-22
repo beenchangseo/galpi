@@ -665,7 +665,8 @@ fn through_type(db: &Connection, scope: Scope) -> rusqlite::Result<Vec<Typed>> {
                 .prepare_cached("SELECT EXISTS (SELECT 1 FROM symbol WHERE kind = 'function' AND binding = 'module' AND returns IS NOT NULL AND returns <> '@this' AND (substr(name, 1, 1) BETWEEN 'A' AND 'Z' OR substr(name, 1, 2) BETWEEN '_A' AND '_Z'))")?
                 .query_row([], |row| row.get::<_, bool>(0))?);
     // With Java: a static method that a value came from (`X.f().g()`) passes the overload gate, as in THROUGH_HOLDER_ONLY.
-    // Each step from a method's returned value is written into the trail (start, the call that made the value), so `through_type` can check that the method Java chooses there returns the type the walk went on from.
+    // Each step from a method's returned value is written into the trail (start, the call that made the value, the type the walk went on from), so `through_type` can check that the method Java chooses there returns that type.
+    // The type is written because a field read on the value (`f().x.g()`) moves the walk to another type before the next step starts.
     // The method itself is not written: same-named overloads returning one type then stay one walk row (with it, commons-lang's fluent chains multiplied rows per overload).
     let gated = if java { format!(" AND {}", THROUGH_HOLDER_ONLY.replace("c.", "k.")) } else { String::new() };
     // With Java: a value from a statically imported method (`m().f()`) comes from the method that call links to (STATIC_IMPORTED), under the same conditions.
@@ -678,7 +679,16 @@ fn through_type(db: &Connection, scope: Scope) -> rusqlite::Result<Vec<Typed>> {
         false => String::new(),
     };
     let took = TOOK.replace("{name}", "w.member");
-    let took = if java { took.replacen("THEN w.trail ELSE", "THEN w.trail || COALESCE(w.ofile, w.file) || '|' || COALESCE(w.oname, w.name) || '|' || w.call || ';' ELSE", 1) } else { took };
+    let took = match java {
+        true => took.replacen(
+            "THEN w.trail ELSE",
+            "THEN w.trail || COALESCE(w.ofile, w.file) || '|' || COALESCE(w.oname, w.name) || '|' || w.call || '|' \
+             || CASE WHEN s.returns = '@this' THEN COALESCE(w.ofile, w.file) ELSE COALESCE(e.file, s.file) END || '|' \
+             || CASE WHEN s.returns = '@this' THEN COALESCE(w.oname, w.name) ELSE COALESCE(e.local, s.returns) END || ';' ELSE",
+            1,
+        ),
+        false => took,
+    };
     let sibling = SIBLING.replace("{packaged}", if cross_file { "" } else { "0 AND " });
     // SIBLINGS avoids scanning Java's dense same-package empty-spec imports on every walk row in mixed Go+Java chunks.
     // On pure Go chunks (no Java files), direct indexed SIBLING lookups via import_by_package are faster; on chunks with no Go files, cross_file is false and the branch is skipped.
@@ -845,24 +855,25 @@ fn through_type(db: &Connection, scope: Scope) -> rusqlite::Result<Vec<Typed>> {
             continue;
         };
         let start = origin.clone().unwrap_or_else(|| (typed.6, class.clone()));
-        // Each step the walk took from a method's returned value (`{took}`, oldest first): the method Java chooses for the call that made the value must return the type the next step started from.
+        // Each step the walk took from a method's returned value (`{took}`, oldest first): the method Java chooses for the call that made the value must return the type the walk went on from.
         // Each step carries its call's argument types (file, line, types), for the choice below.
         let mut steps: Vec<(((i64, String), String, Option<usize>), Option<overload::Args>)> = Vec::new();
+        let mut next: Vec<(i64, String)> = Vec::new();
         let mut whole = true;
         for step in trail.iter().flat_map(|trail| trail.split_terminator(';')) {
-            let [ofile, oname, call] = step.split('|').collect::<Vec<_>>()[..] else { continue };
-            let (Ok(ofile), Ok(call)) = (ofile.parse(), call.parse::<i64>()) else {
+            let [ofile, oname, call, rfile, rname] = step.split('|').collect::<Vec<_>>()[..] else { continue };
+            let (Ok(ofile), Ok(call), Ok(rfile)) = (ofile.parse(), call.parse::<i64>(), rfile.parse()) else {
                 whole = false;
                 continue;
             };
+            next.push((rfile, rname.to_string()));
             let (name, given, file, line, types): (String, Option<usize>, i64, usize, Option<String>) = db
                 .prepare_cached("SELECT name, arity, file, line, args FROM call WHERE id = ?1")?
                 .query_row([call], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)))?;
             steps.push((((ofile, oname.to_string()), name, given), types.map(|types| overload::Args { file, line, types, origin: Some((ofile, oname.to_string())) })));
         }
-        let next: Vec<(i64, String)> = steps.iter().skip(1).map(|step| step.0.0.clone()).chain([start.clone()]).collect();
         let last = args.as_ref().map(|types| overload::Args { file: typed.5, line: typed.4.1, types: types.clone(), origin: Some(start.clone()) });
-        for ((key, call), then) in steps.into_iter().zip(next).chain([(((start, typed.4.5.clone(), *given), last), (0, String::new()))]) {
+        for ((key, call), then) in steps.into_iter().zip(next).chain([(((start.clone(), typed.4.5.clone(), *given), last), (0, String::new()))]) {
             if !whole {
                 break;
             }
@@ -913,7 +924,7 @@ fn through_type(db: &Connection, scope: Scope) -> rusqlite::Result<Vec<Typed>> {
                     _ => whole = false,
                 },
                 // Java's steps from a returned value, checked above.
-                [_, _, _] => {}
+                [_, _, _, _, _] => {}
                 _ => whole = false,
             }
         }
@@ -1009,6 +1020,8 @@ fn through_type(db: &Connection, scope: Scope) -> rusqlite::Result<Vec<Typed>> {
         settled.extend(outward(db, scope, &linked)?);
         settled.extend(holder_typed(db, scope, &linked)?);
         settled.extend(imported_typed(db, scope)?);
+        let linked: HashSet<i64> = settled.iter().map(|typed| typed.0).collect();
+        settled.extend(valued(db, scope, &linked)?);
     }
     Ok(settled)
 }
@@ -1038,6 +1051,51 @@ fn either(db: &Connection, holder: &(i64, String), member: &str) -> rusqlite::Re
         }
     }
     Ok(agreed)
+}
+
+/// Java calls made on another call's value (`T.f().g()`, `f().g()`, `f().x.g()`) that nothing above linked. The walk starts only from values whose method it settles itself,
+/// so a value whose method only an overload choice by argument types, a lookup in an enclosing class's ancestors or a static import settles stops it.
+/// The value's type is read from the call that makes it as `overload.rs` reads argument types (`value_type`), and the method is the one Java's rules choose there (`inherited`),
+/// by argument types when several fit the count. These read only rows, so the answer does not depend on which calls are judged together.
+fn valued(db: &Connection, scope: Scope, linked: &HashSet<i64>) -> rusqlite::Result<Vec<Typed>> {
+    // As in `outward`.
+    const TYPED: &str = "SELECT c.id, s.id, k.container, k.name, f.path, c.line, c.name, c.lexical, d.path, s.name, s.line, s.end_line, c.file, s.file
+           FROM call c CROSS JOIN symbol s ON s.id = ?2 CROSS JOIN file f ON f.id = c.file CROSS JOIN file d ON d.id = s.file LEFT JOIN symbol k ON k.id = c.caller WHERE c.id = ?1";
+    let (calls, asked, name) = match scope {
+        Scope::Named(name) => ("call c", " AND c.name = ?1", Some(name)),
+        Scope::Everything => ("call c", "", None),
+        Scope::Chunk => (CHUNK, "", None),
+    };
+    let sql = format!(
+        "SELECT c.id, c.file, f.path, c.line, c.value, c.field, c.name, c.arity, c.args FROM {calls} CROSS JOIN file f ON f.id = c.file
+          WHERE c.lexical = 0 AND c.target IS NULL AND c.value IS NOT NULL AND c.receiver IS NULL AND c.via IS NULL{asked}"
+    );
+    type Row = (i64, i64, String, usize, i64, Option<String>, String, Option<usize>, Option<String>);
+    let rows: Vec<Row> = db
+        .prepare_cached(&sql)?
+        .query_map(rusqlite::params_from_iter(name), |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?, row.get(6)?, row.get(7)?, row.get(8)?)))?
+        .collect::<Result<_, _>>()?;
+    let mut java: HashMap<i64, Option<&lang::Lang>> = HashMap::new();
+    let mut out = Vec::new();
+    for (call, file, path, line, value, field, member, given, types) in rows {
+        if linked.contains(&call) {
+            continue;
+        }
+        let Some(lang) = *java.entry(file).or_insert_with(|| lang::of(&path).filter(|lang| matches!(lang.resolver, lang::Resolver::Java))) else { continue };
+        let Some(origin) = overload::value_type(db, file, value, field.as_deref())? else { continue };
+        let mut several = false;
+        let mut def = inherited(db, lang.implicit, &origin, &member, given, &mut false, None, &mut several)?;
+        if let (None, true, Some(types)) = (def, several, types) {
+            let args = overload::Args { file, line, types, origin: Some(origin.clone()) };
+            def = inherited(db, lang.implicit, &origin, &member, given, &mut false, Some(&args), &mut false)?;
+        }
+        let Some(def) = def else { continue };
+        out.push(db.prepare_cached(TYPED)?.query_row(params![call, def], |row| {
+            let confirmed = (row.get(4)?, row.get(5)?, row.get(6)?, row.get(7)?, row.get(8)?, row.get(9)?, Some((row.get(10)?, row.get(11)?)));
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, confirmed, row.get(12)?, row.get(13)?))
+        })?);
+    }
+    Ok(out)
 }
 
 /// The types method `id` returns, resolved where it is declared as the walk resolves them (THROUGH_TYPE): (file, name) per row.
@@ -1531,7 +1589,7 @@ thread_local! {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn inherited(
+pub(crate) fn inherited(
     db: &Connection,
     implicit: &[(&str, &str, i64)],
     origin: &(i64, String),
@@ -1680,6 +1738,11 @@ fn inherited(
         .map(|&(_, _, arity)| match (member, arity) {
             (_, 0) => Some(""),
             ("equals", 1) => Some("Object"),
+            ("wait", 1) => Some("long"),
+            ("wait", 2) => Some("long;int"),
+            // An enum's compiler-made valueOf(String), and Enum's static valueOf(Class, String).
+            ("valueOf", 1) => Some("String"),
+            ("valueOf", 2) => Some("Class;String"),
             _ => None,
         })
         .collect();

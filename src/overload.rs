@@ -101,12 +101,33 @@ struct Known {
     outside_star: HashMap<i64, bool>,
     /// Ordered call IDs per file (for resolving `@<ordinal>` argument call references without ROWID dependence).
     file_calls: HashMap<i64, Vec<i64>>,
-    /// Cached resolved return type for `@<ordinal>` argument calls in a file.
-    call_type: HashMap<(i64, usize), Option<Type>>,
+    /// What a simple name written in a file means (`simple`).
+    simple: HashMap<(i64, String), Option<Base>>,
+    /// Resolved value type per call ID (`@<ordinal>` argument calls, and the calls whose values those are made on).
+    call_type: HashMap<i64, Option<Type>>,
 }
 
 thread_local! {
     static KNOWN: RefCell<Known> = RefCell::default();
+    /// How many call values are being read one inside another on this thread (`call_value`). Choosing a call's method reads its own arguments' values in a fresh `Types`,
+    /// so the depth is kept here rather than in `Known`.
+    static DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Calls nest only inside each other's arguments and objects, so no code reaches this depth; the limit guards against a cycle.
+const DEEPEST: usize = 64;
+
+/// The repository type `(file, name)` of the value that call `call` in `file` makes (`Types::call_value`), then of each field of `field` read on it (`f().x.g()`).
+/// None when it is not known, or is not a repository type.
+pub(crate) fn value_type(db: &Connection, file: i64, call: i64, field: Option<&str>) -> rusqlite::Result<Option<(i64, String)>> {
+    let mut types = Types { db, known: KNOWN.with(RefCell::take) };
+    let found = types.call_value(file, call).and_then(|of| match (of, field) {
+        (Some(Type { base: Base::Repo(at, name), dims: 0, .. }), None) => Ok(Some((at, name))),
+        (Some(Type { base: Base::Repo(at, name), dims: 0, .. }), Some(path)) => types.field_path(at, name, path),
+        _ => Ok(None),
+    });
+    KNOWN.with(|known| known.replace(types.known));
+    found
 }
 
 /// Drops what earlier `choose` calls on this thread read. Call before judging against rows that may have changed.
@@ -220,15 +241,7 @@ impl Types<'_> {
     }
 
     /// Return type of an unlinked Java method call at 0-based ordinal `ord` in `file` (`@<ordinal>` in `call.args`).
-    /// Reads the return type when every repository candidate method that fits the call's arity agrees on one written `returns` type
-    /// (covering `T.m(...)`, statically imported `m(...)`, and instance calls `obj.m(...)` whose receiver has a declared type).
-    /// Marks the returned `Type` with `open = true` since `symbol.returns` erases type arguments, so it never overrides an incompatible generic overload.
     fn call_return(&mut self, file: i64, ord: usize) -> rusqlite::Result<Option<Type>> {
-        if let Some(known) = self.known.call_type.get(&(file, ord)) {
-            return Ok(known.clone());
-        }
-        // Break any hypothetical cycle before recursing.
-        self.known.call_type.insert((file, ord), None);
         if !self.known.file_calls.contains_key(&file) {
             let ids: Vec<i64> = self
                 .db
@@ -238,19 +251,51 @@ impl Types<'_> {
             self.known.file_calls.insert(file, ids);
         }
         let Some(&call_id) = self.known.file_calls[&file].get(ord) else { return Ok(None) };
-        let Some((name, lexical, free, target, receiver, via, field, arity)) = self
+        self.call_value(file, call_id)
+    }
+
+    /// The type of the value call `call_id` in `file` returns.
+    /// Reads the return type when every repository candidate method that fits the call's arity agrees on one written `returns` type
+    /// (covering `T.m(...)`, statically imported `m(...)`, and instance calls `obj.m(...)` whose receiver has a declared type).
+    /// Otherwise, when the type the call is made on is known, the type the method Java's rules choose there returns (`member_return`):
+    /// the type the receiver's declaration wrote, a field's written type (`this.x.m()`, `x.y.m()`), the value of another call (`a.b().m()`, read the same way),
+    /// or, for a bare call looked up in the ancestors of its enclosing class, that class.
+    /// Marks the returned `Type` with `open = true` since `symbol.returns` erases type arguments, so it never overrides an incompatible generic overload.
+    fn call_value(&mut self, file: i64, call_id: i64) -> rusqlite::Result<Option<Type>> {
+        if let Some(known) = self.known.call_type.get(&call_id) {
+            return Ok(known.clone());
+        }
+        if DEPTH.get() >= DEEPEST {
+            return Ok(None);
+        }
+        // Break any hypothetical cycle before recursing.
+        self.known.call_type.insert(call_id, None);
+        DEPTH.set(DEPTH.get() + 1);
+        let found = self.call_value_read(file, call_id);
+        DEPTH.set(DEPTH.get() - 1);
+        let found = found?;
+        self.known.call_type.insert(call_id, found.clone());
+        Ok(found)
+    }
+
+    fn call_value_read(&mut self, file: i64, call_id: i64) -> rusqlite::Result<Option<Type>> {
+        type Row = (String, bool, Option<i64>, Option<i64>, Option<String>, Option<String>, Option<String>, Option<usize>, Option<i64>, usize, Option<String>);
+        let Some((name, lexical, free, target, receiver, via, field, arity, value, line, args)): Option<Row> = self
             .db
-            .prepare_cached("SELECT name, lexical, free, target, receiver, via, field, arity FROM call WHERE id = ?1")?
+            .prepare_cached("SELECT name, lexical, free, target, receiver, via, field, arity, value, line, args FROM call WHERE id = ?1")?
             .query_row([call_id], |row| {
                 Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, bool>(1)?,
-                    row.get::<_, Option<i64>>(2)?,
-                    row.get::<_, Option<i64>>(3)?,
-                    row.get::<_, Option<String>>(4)?,
-                    row.get::<_, Option<String>>(5)?,
-                    row.get::<_, Option<String>>(6)?,
-                    row.get::<_, Option<usize>>(7)?,
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                    row.get(5)?,
+                    row.get(6)?,
+                    row.get(7)?,
+                    row.get(8)?,
+                    row.get(9)?,
+                    row.get(10)?,
                 ))
             })
             .optional()?
@@ -279,7 +324,7 @@ impl Types<'_> {
                 found = resolve_ret(self, sfile, &ret, None)?;
             }
         } else if !lexical && field.is_none() {
-            if let Some(recv) = receiver {
+            if let Some(recv) = &receiver {
                 // Static call through an imported or same-package type name (`T.m(...)`).
                 if let Some(Base::Repo(tfile, tname)) = self.simple(file, &recv)? {
                     let is_enum: bool = self
@@ -300,7 +345,7 @@ impl Types<'_> {
                         }
                     }
                 }
-            } else if let Some(v) = via {
+            } else if let Some(v) = &via {
                 // Instance call on a receiver with declared type (`obj.m(...)`). Check `v`'s repo class chain when all ancestors in chain are known.
                 if let Some(Base::Repo(vfile, vname)) = self.simple(file, &v)? {
                     let (repo, _, whole) = self.ancestry(&(vfile, vname.clone()))?;
@@ -420,12 +465,89 @@ impl Types<'_> {
                 }
             }
         }
-        self.known.call_type.insert((file, ord), found.clone());
+        if found.is_none() && target.is_none() {
+            // The type the call is made on, then the method Java chooses there.
+            let on = match (lexical, &receiver, &via, &field, value) {
+                (false, None, _, None, Some(value)) => self.call_value(file, value)?.map(|of| of.base),
+                (false, None, Some(via), None, None) => self.simple(file, via)?,
+                (false, None, Some(via), Some(field), None) => self.field_type(file, via, field)?,
+                // A bare call stopped at an enclosing class that names ancestors (`via`); that class is declared in this file.
+                (true, None, Some(via), None, None) => self.simple(file, via)?.filter(|base| matches!(base, Base::Repo(at, _) if *at == file)),
+                _ => None,
+            };
+            if let Some(Base::Repo(on_file, on_name)) = on {
+                found = self.member_return(file, line, (on_file, on_name), &name, arity, args)?;
+            }
+        }
         Ok(found)
+    }
+
+    /// The type returned by the method Java's rules choose for `name` called on an instance of `origin` (`inherited` in query.rs), with the call's argument types.
+    fn member_return(&mut self, file: i64, line: usize, origin: (i64, String), name: &str, given: Option<usize>, args: Option<String>) -> rusqlite::Result<Option<Type>> {
+        let Some(java) = crate::lang::LANGS.iter().find(|lang| matches!(lang.resolver, crate::lang::Resolver::Java)) else { return Ok(None) };
+        let call = args.map(|types| Args { file, line, types, origin: Some(origin.clone()) });
+        let (mut absent, mut several) = (false, false);
+        // `inherited` may choose by argument types in a `Types` of its own: it gets what this one read, and this one gets back what it read.
+        KNOWN.with(|known| known.replace(std::mem::take(&mut self.known)));
+        let chosen = crate::query::inherited(self.db, java.implicit, &origin, name, given, &mut absent, call.as_ref(), &mut several);
+        self.known = KNOWN.with(RefCell::take);
+        let Some(id) = chosen? else { return Ok(None) };
+        let Some((at, Some(ret))) = self.db.prepare_cached("SELECT file, returns FROM symbol WHERE id = ?1")?.query_row([id], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, Option<String>>(1)?))).optional()? else {
+            return Ok(None);
+        };
+        let mut ty = if ret == "@this" { Some(Type { base: Base::Repo(origin.0, origin.1), dims: 0, args: String::new(), open: false }) } else { self.read(at, &ret)? };
+        if let Some(t) = &mut ty {
+            t.open = true;
+        }
+        Ok(ty)
+    }
+
+    /// The type of field path `field` (`x` or `x.y`) of an instance of the type `via` names in `file` (`field_path`).
+    fn field_type(&mut self, file: i64, via: &str, field: &str) -> rusqlite::Result<Option<Base>> {
+        let Some(Base::Repo(at, holder)) = self.simple(file, via)? else { return Ok(None) };
+        Ok(self.field_path(at, holder, field)?.map(|(at, holder)| Base::Repo(at, holder)))
+    }
+
+    /// The repository type of field path `field` (`x` or `x.y`) of an instance of repository type `(at, holder)`. At each step the field the type declares,
+    /// else the one its repository ancestors declare when every ancestor was read and exactly one declares it. None when a step is not known.
+    fn field_path(&mut self, mut at: i64, mut holder: String, field: &str) -> rusqlite::Result<Option<(i64, String)>> {
+        let declared = |this: &mut Self, at: i64, holder: &str, step: &str| -> rusqlite::Result<Vec<(i64, String)>> {
+            let rows: Vec<String> = this.db.prepare_cached("SELECT type FROM typed WHERE file = ?1 AND holder = ?2 AND name = ?3")?.query_map(params![at, holder, step], |row| row.get(0))?.collect::<Result<_, _>>()?;
+            Ok(rows.into_iter().map(|of| (at, of)).collect())
+        };
+        for step in field.split('.') {
+            let mut written = declared(self, at, &holder, step)?;
+            if written.is_empty() {
+                let (repo, _, whole) = self.ancestry(&(at, holder.clone()))?;
+                if !whole {
+                    return Ok(None);
+                }
+                for (above, name) in repo.into_iter().skip(1) {
+                    written.extend(declared(self, above, &name, step)?);
+                }
+            }
+            // A field whose type was not read is written with an empty type.
+            let [(of_file, of)] = &written[..] else { return Ok(None) };
+            match self.read(*of_file, of)? {
+                Some(Type { base: Base::Repo(next, name), dims: 0, .. }) if !of.is_empty() => (at, holder) = (next, name),
+                _ => return Ok(None),
+            }
+        }
+        Ok(Some((at, holder)))
     }
 
     /// A simple name: a type this file declares (one of that name), else its import row, else java.lang.
     fn simple(&mut self, file: i64, name: &str) -> rusqlite::Result<Option<Base>> {
+        let key = (file, name.to_string());
+        if let Some(known) = self.known.simple.get(&key) {
+            return Ok(known.clone());
+        }
+        let found = self.simple_read(file, name)?;
+        self.known.simple.insert(key, found.clone());
+        Ok(found)
+    }
+
+    fn simple_read(&mut self, file: i64, name: &str) -> rusqlite::Result<Option<Base>> {
         let declared: i64 = self.db.prepare_cached(&format!("SELECT count(*) FROM symbol WHERE file = ?1 AND name = ?2 AND kind IN {TYPES}"))?.query_row(params![file, name], |row| row.get(0))?;
         match declared {
             0 => {}
@@ -749,12 +871,18 @@ fn choose_in(types: &mut Types, call: &Args, ids: &[i64], made: &[Option<&str>])
         let types = types.into_iter().map(|one| one.trim_end_matches("...").to_string()).collect();
         candidates.push(Candidate { params, types, file: Some(file), rest });
     }
-    // Object's equals(Object) and the parameterless methods every type has.
+    // Object's equals(Object), wait(long) and the parameterless methods every type has, and an enum's valueOf.
     for &made in made {
         match made {
             Some("") => candidates.push(Candidate { params: Some(String::new()), types: Vec::new(), file: None, rest: false }),
-            Some("Object") => candidates.push(Candidate { params: Some("Object".to_string()), types: vec!["java.lang.Object".to_string()], file: None, rest: false }),
-            _ => return Ok(None),
+            // Parameter types are primitives or java.lang classes, written by simple name (`inherited` in query.rs).
+            Some(list) => candidates.push(Candidate {
+                params: Some(list.to_string()),
+                types: list.split(';').map(|one| if PRIMITIVES.contains(&one) { one.to_string() } else { format!("java.lang.{one}") }).collect(),
+                file: None,
+                rest: false,
+            }),
+            None => return Ok(None),
         }
     }
     // Overrides (equal params) are one signature; they must compare alike.
@@ -776,8 +904,12 @@ fn choose_in(types: &mut Types, call: &Args, ids: &[i64], made: &[Option<&str>])
         let mut read: Vec<Option<Type>> = Vec::new();
         for one in &signature.types {
             let of = if one.starts_with('?') { None } else { types.read(signature.file.unwrap_or(call.file), one)? };
-            // A parameter of the methods every type has is java.lang's whatever the calling file names Object.
-            read.push(if signature.file.is_none() { Some(Type { base: Base::Outside(one.clone()), dims: 0, args: String::new(), open: false }) } else { of });
+            // A parameter of the methods every type has is a primitive or java.lang's, whatever the calling file names Object.
+            let made = |one: &String| match PRIMITIVES.iter().find(|primitive| *primitive == one) {
+                Some(primitive) => Base::Primitive(primitive),
+                None => Base::Outside(one.clone()),
+            };
+            read.push(if signature.file.is_none() { Some(Type { base: made(one), dims: 0, args: String::new(), open: false }) } else { of });
         }
         let mut phases: [(Option<bool>, Vec<Option<Type>>); 3] = Default::default();
         for (phase, slot) in phases.iter_mut().enumerate() {

@@ -921,7 +921,8 @@ fn java_calls_through_a_receivers_declared_type_are_judged_again_when_the_file_d
 /// A Java call on a returned value (`b.one().go()`, `var r = b.one(); r.go()`, `new B().one().go()`) links to a member of the type the method Java chooses returns.
 /// Editing only the file declaring that method (B.java) relinks the untouched caller: another return type moves the links, an overload of another count returning another type
 /// leaves them (the count picks one()), a type parameter as return type drops them.
-/// When the method the walk finds first (B.one(int)) is not the one Java chooses (the inherited A.one()), nothing links; neither does a value from a static method that does not fit (B.make(1)).
+/// When the method the walk finds first (B.one(int)) is not the one Java chooses (the inherited A.one()), the call of one does not link, but the call on its value does,
+/// to a member of the type A.one() returns (`valued` in query.rs). A value from a static method that does not fit (B.make(1)) links nothing.
 /// A value from a statically imported method (`made().go()`) follows that method's return type, and moves when only its file (H.java) changes.
 #[test]
 fn java_calls_through_a_returned_value_are_judged_again_when_the_file_declaring_the_method_changes() {
@@ -962,6 +963,7 @@ fn java_calls_through_a_returned_value_are_judged_again_when_the_file_declaring_
     bench.check(&mut index, &[maker.clone()], "inherit the method Java chooses");
     let mut edges: Vec<Edge> = held("lib/src/p/R.java").into();
     edges.push(edge("app/src/x/Use.java", 10, "lib/src/p/B.java", "B"));
+    edges.extend([7, 9, 10].map(|line| edge("app/src/x/Use.java", line, "lib/src/p/R.java", "go")));
     edges.sort();
     assert_eq!(confirmed_edges(&index), edges);
     fs::write(&maker, MAKER).unwrap();
@@ -1354,6 +1356,143 @@ fn java_in_a_file_where_only_methods_changed_only_files_calling_those_names_are_
     bench.check(&mut index, &[util.clone()], "change a return type");
     assert_eq!(bench.marked, [("app/src/x/One.java".to_string(), false), ("lib/src/p/U.java".to_string(), false)]);
     assert!(confirmed_edges(&index).contains(&edge("app/src/x/One.java", 7, "lib/src/p/Q.java", "go")));
+}
+
+/// A Java call's value passed as an argument chooses among same-arity overloads by what the producing method returns, a primitive type included:
+/// through a declared type (`s.isOpen()`), a chain (`s.self().isOpen()`), a field (`h.shop.isOpen()`) and a bare call looked up in the enclosing class's ancestors (`opened()`).
+/// Editing Shop.java so isOpen returns a String leaves no overload applicable for the three calls through it, and the untouched Use.java drops those links; restoring it brings them back.
+#[test]
+fn java_a_call_value_argument_chooses_an_overload_by_the_return_type_of_the_method_it_calls() {
+    const SHOP: &str = "package p;\n\npublic class Shop {\n    public boolean isOpen() { return true; }\n    public Shop self() { return this; }\n}\n";
+    let mut bench = Bench::new("java-call-value-argument");
+    bench.write("lib/src/p/Check.java", "package p;\n\npublic class Check {\n    public static void assertTrue(boolean b) {}\n    public static void assertTrue(java.util.function.BooleanSupplier s) {}\n}\n");
+    let shop = bench.write("lib/src/p/Shop.java", SHOP);
+    bench.write("lib/src/p/Holder.java", "package p;\n\npublic class Holder {\n    public Shop shop;\n}\n");
+    bench.write("lib/src/p/Base.java", "package p;\n\npublic class Base {\n    protected boolean opened() { return true; }\n}\n");
+    bench.write(
+        "app/src/q/Use.java",
+        "package q;\n\nimport p.*;\nimport static p.Check.assertTrue;\n\nclass Use extends Base {\n    void go(Shop s, Holder h) {\n        assertTrue(s.isOpen());\n        assertTrue(s.self().isOpen());\n        assertTrue(h.shop.isOpen());\n        assertTrue(opened());\n    }\n}\n",
+    );
+    let mut index = bench.open();
+    let chosen = |index: &Index| -> Vec<u64> { confirmed_edges(index).into_iter().filter(|edge| edge.3 == "assertTrue").map(|edge| edge.1).collect() };
+    assert_eq!(chosen(&index), [8, 9, 10, 11]);
+    fs::write(&shop, SHOP.replace("public boolean isOpen()", "public String isOpen()")).unwrap();
+    bench.check(&mut index, &[shop.clone()], "isOpen returns a String");
+    assert_eq!(chosen(&index), [11]);
+    fs::write(&shop, SHOP).unwrap();
+    bench.check(&mut index, &[shop], "restore it");
+    assert_eq!(chosen(&index), [8, 9, 10, 11]);
+}
+
+/// An annotation type element is a method that takes no arguments and returns its written type: `t.value()` links to it, and `t.kind().run()` follows its return type.
+/// Editing Tag.java so kind() returns a type without run drops that link from the untouched Use.java; restoring it brings it back.
+#[test]
+fn java_annotation_elements_take_no_arguments_and_return_their_type() {
+    const TAG: &str = "package p;\n\npublic @interface Tag {\n    String value();\n    Kind kind();\n}\n";
+    let mut bench = Bench::new("java-annotation-element");
+    let tag = bench.write("lib/src/p/Tag.java", TAG);
+    bench.write("lib/src/p/Kind.java", "package p;\n\npublic class Kind {\n    public void run() {}\n}\n");
+    bench.write("lib/src/p/Other.java", "package p;\n\npublic class Other {\n}\n");
+    bench.write("app/src/q/Use.java", "package q;\n\nimport p.Tag;\n\nclass Use {\n    void go(Tag t) {\n        t.value();\n        t.kind().run();\n    }\n}\n");
+    let mut index = bench.open();
+    let linked = vec![edge("app/src/q/Use.java", 7, "lib/src/p/Tag.java", "value"), edge("app/src/q/Use.java", 8, "lib/src/p/Kind.java", "run"), edge("app/src/q/Use.java", 8, "lib/src/p/Tag.java", "kind")];
+    assert_eq!(confirmed_edges(&index), linked);
+    fs::write(&tag, TAG.replace("Kind kind()", "Other kind()")).unwrap();
+    bench.check(&mut index, &[tag.clone()], "kind returns Other");
+    assert_eq!(confirmed_edges(&index), [linked[0].clone(), linked[2].clone()]);
+    fs::write(&tag, TAG).unwrap();
+    bench.check(&mut index, &[tag], "restore it");
+    assert_eq!(confirmed_edges(&index), linked);
+}
+
+/// A record component is a field of the record with an accessor returning its type: `this.kind.run()` in the record and `r.kind().run()` elsewhere follow it.
+/// A bare call in the record body links to the method the record declares (`helper()`); a call of a compiler-made accessor (`kind()`, `r.name()`) links to nothing.
+/// Editing R.java so the component has a type without run drops the link from the untouched Use.java; restoring it brings it back.
+#[test]
+fn java_record_components_are_typed_fields_with_accessors_and_calls_in_the_record_link_to_its_methods() {
+    const R: &str = "package p;\n\npublic record R(Kind kind, String name) {\n    void go() {\n        helper();\n        kind();\n        this.kind.run();\n    }\n    void helper() {}\n}\n";
+    let mut bench = Bench::new("java-record-components");
+    let r = bench.write("lib/src/p/R.java", R);
+    bench.write("lib/src/p/Kind.java", "package p;\n\npublic class Kind {\n    public void run() {}\n}\n");
+    bench.write("lib/src/p/Other.java", "package p;\n\npublic class Other {\n}\n");
+    bench.write("app/src/q/Use.java", "package q;\n\nimport p.R;\n\nclass Use {\n    void go(R r) {\n        r.kind().run();\n        r.name();\n    }\n}\n");
+    let mut index = bench.open();
+    let linked = vec![edge("app/src/q/Use.java", 7, "lib/src/p/Kind.java", "run"), edge("lib/src/p/R.java", 5, "lib/src/p/R.java", "helper"), edge("lib/src/p/R.java", 7, "lib/src/p/Kind.java", "run")];
+    assert_eq!(confirmed_edges(&index), linked);
+    fs::write(&r, R.replace("R(Kind kind", "R(Other kind")).unwrap();
+    bench.check(&mut index, &[r.clone()], "the component is an Other");
+    assert_eq!(confirmed_edges(&index), [linked[1].clone()]);
+    fs::write(&r, R).unwrap();
+    bench.check(&mut index, &[r], "restore it");
+    assert_eq!(confirmed_edges(&index), linked);
+}
+
+/// A field read on a method's value (`a.make().out.run()`) moves the walk from the type the method returns to the field's type.
+/// The method Java chooses for make is checked against the type it returns, not the field's type, so the call links; a field of another type drops it.
+#[test]
+fn java_a_field_read_on_a_method_value_is_followed_after_the_method_is_chosen() {
+    const BOX: &str = "package p;\n\npublic class Box {\n    public Kind out;\n}\n";
+    let mut bench = Bench::new("java-value-field");
+    bench.write("lib/src/p/A.java", "package p;\n\npublic class A {\n    public Box make() { return null; }\n}\n");
+    let boxed = bench.write("lib/src/p/Box.java", BOX);
+    bench.write("lib/src/p/Kind.java", "package p;\n\npublic class Kind {\n    public void run() {}\n}\n");
+    bench.write("lib/src/p/Other.java", "package p;\n\npublic class Other {\n}\n");
+    bench.write("app/src/q/Use.java", "package q;\n\nimport p.A;\n\nclass Use {\n    void go(A a) {\n        a.make().out.run();\n    }\n}\n");
+    let mut index = bench.open();
+    let linked = vec![edge("app/src/q/Use.java", 7, "lib/src/p/A.java", "make"), edge("app/src/q/Use.java", 7, "lib/src/p/Kind.java", "run")];
+    assert_eq!(confirmed_edges(&index), linked);
+    fs::write(&boxed, BOX.replace("Kind out", "Other out")).unwrap();
+    bench.check(&mut index, &[boxed.clone()], "the field is an Other");
+    assert_eq!(confirmed_edges(&index), [linked[0].clone()]);
+    fs::write(&boxed, BOX).unwrap();
+    bench.check(&mut index, &[boxed], "restore it");
+    assert_eq!(confirmed_edges(&index), linked);
+}
+
+/// An enum has a compiler-made valueOf(String) besides a valueOf it declares. The argument types choose between them:
+/// `Style.valueOf(r)` with a Result links to the declared one, `Style.valueOf("A")` is the compiler-made one and links to nothing.
+/// Editing Style.java so the declared one takes a CharSequence, which a Result is not, drops the link from the untouched Use.java.
+#[test]
+fn java_an_enum_valueof_overload_is_chosen_against_the_compiler_made_one_by_argument_type() {
+    const STYLE: &str = "package p;\n\npublic enum Style {\n    A;\n    public static Style valueOf(Result r) { return A; }\n}\n";
+    let mut bench = Bench::new("java-enum-valueof");
+    let style = bench.write("lib/src/p/Style.java", STYLE);
+    bench.write("lib/src/p/Result.java", "package p;\n\npublic class Result {\n}\n");
+    bench.write("app/src/q/Use.java", "package q;\n\nimport p.*;\n\nclass Use {\n    void go(Result r) {\n        Style.valueOf(r);\n        Style.valueOf(\"A\");\n    }\n}\n");
+    let mut index = bench.open();
+    let linked = vec![edge("app/src/q/Use.java", 7, "lib/src/p/Style.java", "valueOf")];
+    assert_eq!(confirmed_edges(&index), linked);
+    fs::write(&style, STYLE.replace("valueOf(Result r)", "valueOf(CharSequence r)")).unwrap();
+    bench.check(&mut index, &[style.clone()], "valueOf takes a CharSequence");
+    assert_eq!(confirmed_edges(&index), Vec::<Edge>::new());
+    fs::write(&style, STYLE).unwrap();
+    bench.check(&mut index, &[style], "restore it");
+    assert_eq!(confirmed_edges(&index), linked);
+}
+
+/// A call made on a value whose method only a later pass settles links to the method of the type that value has:
+/// `Kit.engine("x").execute()`, where the argument type chooses among two engine methods, and `make().run()`, where make is found in the class's superclass.
+/// Editing Kit.java so engine(String) returns a type without execute drops that link from the untouched Use.java; restoring it brings it back.
+#[test]
+fn java_a_call_on_a_value_settled_by_a_later_pass_links_through_the_type_of_that_value() {
+    const KIT: &str = "package p;\n\npublic class Kit {\n    public static Builder engine(String id) { return null; }\n    public static Builder engine(Engine e) { return null; }\n}\n";
+    let mut bench = Bench::new("java-later-value");
+    let kit = bench.write("lib/src/p/Kit.java", KIT);
+    bench.write("lib/src/p/Engine.java", "package p;\n\npublic class Engine {\n}\n");
+    bench.write("lib/src/p/Builder.java", "package p;\n\npublic class Builder {\n    public void execute() {}\n}\n");
+    bench.write("lib/src/p/Other.java", "package p;\n\npublic class Other {\n}\n");
+    bench.write("lib/src/p/Base.java", "package p;\n\npublic class Base {\n    protected Builder make() { return null; }\n}\n");
+    bench.write("app/src/q/Use.java", "package q;\n\nimport p.*;\n\nclass Use extends Base {\n    void go() {\n        Kit.engine(\"x\").execute();\n        make().execute();\n    }\n}\n");
+    let mut index = bench.open();
+    let chosen = |index: &Index| -> Vec<(u64, String)> { confirmed_edges(index).into_iter().filter(|edge| edge.3 == "execute").map(|edge| (edge.1, edge.2)).collect() };
+    let builder = "lib/src/p/Builder.java".to_string();
+    assert_eq!(chosen(&index), [(7, builder.clone()), (8, builder.clone())]);
+    fs::write(&kit, KIT.replace("public static Builder engine(String id)", "public static Other engine(String id)")).unwrap();
+    bench.check(&mut index, &[kit.clone()], "engine(String) returns an Other");
+    assert_eq!(chosen(&index), [(8, builder.clone())]);
+    fs::write(&kit, KIT).unwrap();
+    bench.check(&mut index, &[kit], "restore it");
+    assert_eq!(chosen(&index), [(7, builder.clone()), (8, builder)]);
 }
 
 #[test]
@@ -6481,7 +6620,8 @@ fn java_overloads_crtp_static_imports_and_cross_file_args_link_and_refresh() {
     fs::write(&selectors, "package p;\npublic class Selectors {\n    public static String selectPkg(String p) { return null; }\n}\n").unwrap();
     bench.check(&mut index, &[selectors], "change return type of cross-file argument call");
     assert_eq!(callers(&index, "with", "p/BaseBuilder.java"), 0);
-    assert_eq!(callers(&index, "subOnly", "p/SubBuilder.java"), 0);
+    // No with fits a String, but both return the builder (B), so the value with gives is a SubBuilder whichever Java would take.
+    assert_eq!(callers(&index, "subOnly", "p/SubBuilder.java"), 1);
 }
 
 /// Python accuracy features:

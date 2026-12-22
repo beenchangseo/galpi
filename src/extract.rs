@@ -334,6 +334,8 @@ enum Role {
     ThisName,
     /// A node whose direct child definitions are members.
     Members,
+    /// A node outside its parent definition's body whose direct children declare fields of that definition (a Java record's component list). No member is looked up in it.
+    MembersFields,
     /// A node whose direct child definitions are members called both on instances and on the holder's name.
     MembersShared,
     /// A node wrapped one level more inside a member-holding node (a conditional in a class body). Definitions below it are members of the outer node too.
@@ -359,7 +361,8 @@ enum Role {
     Seek(Seek),
     /// A member body whose type also gets members from ancestors the engine does not read.
     MembersOpen,
-    /// A member body whose type has compiler-made members and constructors (Java records). Treated like an open body, and calls are not linked to the type itself either.
+    /// A member body whose type has compiler-made members and constructors (Java records). Calls in it are not linked in the file: a call that would look in this type
+    /// is recorded as a member of it (`Call::via`) for the query to decide, and calls to the type itself (this(...)) are not linked. Its fields are read as usual.
     MembersHidden,
     /// A place where a type name is written (Java): a type declaration name, T in `new T()`, or an object name that may be a variable (T in `T.f()`). Resolved in Java's order for type names.
     NamesType,
@@ -589,6 +592,7 @@ impl Rules {
                 "param" => Role::Param,
                 "param.rest" => Role::ParamRest,
                 "members.through" => Role::MembersThrough,
+                "members.fields" => Role::MembersFields,
                 "this.scope" => Role::ThisScope,
                 "this.typed" => Role::ThisTyped,
                 "this.name" => Role::ThisName,
@@ -1058,6 +1062,7 @@ fn structure<'a>(rules: &'a Rules, tree: &tree_sitter::Tree, source: &'a str, re
     let mut body_of: HashMap<Span, Span> = HashMap::new();
     let mut open: HashSet<Span> = HashSet::new();
     let mut hidden: HashSet<Span> = HashSet::new();
+    let mut field_lists: HashSet<Span> = HashSet::new();
     // Places where a type name is written (`Role::NamesType`) and variable names (`Role::Variable`).
     let mut type_sites: HashSet<usize> = HashSet::new();
     let mut variables: HashSet<&str> = HashSet::new();
@@ -1222,6 +1227,7 @@ fn structure<'a>(rules: &'a Rules, tree: &tree_sitter::Tree, source: &'a str, re
                 Role::Param => drop(node.parent().map(|param| params_of.entry(param.parent().and_then(|list| list.parent()).map_or((0, 0), span)).or_default().push((param.start_byte(), node.start_byte(), node)))),
                 Role::ParamRest => drop(rest_params.insert(node.start_byte())),
                 Role::MembersThrough => through.push(node),
+                Role::MembersFields => drop(field_lists.insert(span(node))),
                 Role::ThisScope => drop(this_scopes.insert(span(node), above(node))),
                 Role::ThisTyped => this_typed_at = Some(node),
                 Role::ThisName => drop(this_names.insert(node.start_byte())),
@@ -2002,7 +2008,7 @@ fn structure<'a>(rules: &'a Rules, tree: &tree_sitter::Tree, source: &'a str, re
         let mut at = node;
         loop {
             let parent = at.parent()?;
-            if members.contains(&span(parent)) {
+            if members.contains(&span(parent)) || field_lists.contains(&span(parent)) {
                 break parent.parent().and_then(|holder| first_at.get(&span(holder))).filter(|_| !statics.contains(&span(at)));
             }
             at = parent;
@@ -2206,7 +2212,7 @@ fn structure<'a>(rules: &'a Rules, tree: &tree_sitter::Tree, source: &'a str, re
     }
     let bodies = Nest::new(if seeking || !inherits.is_empty() || !qualified.is_empty() || !fielded.is_empty() { body_of.keys().copied().collect() } else { Vec::new() });
     // Where an unbound name that starts a receiver (x.f(), x.y) is a field (Java, `Role::BaseField`). Some(Some(class)): the innermost enclosing class that declares it,
-    // or that names ancestors (an inherited field). Some(None): the search stopped at a body whose fields are not read (anonymous class, enum constant body, record).
+    // or that names ancestors (an inherited field). Some(None): the search stopped at a body whose fields are not read (anonymous class, enum constant body).
     // None: no enclosing class has it, so it is a type name or a static import.
     // ponytail: a name starting uppercase is a type by Java naming convention when the search would stop without a declared field (`T.f()` in a subclass or anonymous body).
     //   An inherited field named like a type is then read as a type and not linked through.
@@ -2220,7 +2226,7 @@ fn structure<'a>(rules: &'a Rules, tree: &tree_sitter::Tree, source: &'a str, re
         let mut body = bodies.around((at, at + name.len()));
         while let Some(index) = body {
             let span = bodies.spans[index];
-            let Some(&holder) = body_of.get(&span).and_then(|holder| first_at.get(holder)).filter(|_| !hidden.contains(&span)) else {
+            let Some(&holder) = body_of.get(&span).and_then(|holder| first_at.get(holder)) else {
                 return if typelike { None } else { Some(None) };
             };
             if field_at.contains_key(&(holder, name)) {
@@ -2263,7 +2269,7 @@ fn structure<'a>(rules: &'a Rules, tree: &tree_sitter::Tree, source: &'a str, re
     };
     // The type that a call looked up in the enclosing type's ancestors (`Inherits`) is recorded as a member of. Walks bodies from the innermost out. Stops at anonymous class and enum constant bodies, whose owner is not a definition.
     // - super.f() is the superclass of the directly enclosing class.
-    // - A type that names ancestors is the answer; the query looks in that type and its ancestors (`inherited` in query.rs). A record stops the walk because it has a compiler-made method per component.
+    // - A type that names ancestors is the answer; the query looks in that type and its ancestors (`inherited` in query.rs). So is a record, which has a compiler-made method per component.
     // - A bare call stops at a type without ancestors that declares or has (Object and Enum methods) a method of that name, which is the answer, else goes to the outer type. this.f() looks only at the directly enclosing type.
     // Not recorded in a file with a syntax error outside parameter lists (`clean`): an error that hides a method would read as absent and link to a same-named ancestor method.
     let methods_in: HashSet<(Span, &str)> = definitions.iter().filter(|d| d.kind == "method").filter_map(|d| Some((d.above?.0, d.name))).collect();
@@ -2297,8 +2303,9 @@ fn structure<'a>(rules: &'a Rules, tree: &tree_sitter::Tree, source: &'a str, re
             if to_super {
                 return base_of.get(&holder).map(|&of| (of, None));
             }
-            if d.kind == "record" {
-                return None;
+            // A type with methods the engine does not read (a record's accessors) is the answer: the query links only what it declares.
+            if hidden.contains(&body) {
+                return Some((d.name, None));
             }
             if based.contains(&holder) {
                 return Some((d.name, None));
@@ -6155,15 +6162,17 @@ public class Outer<T> extends Base {
             ]
         );
         let imports: Vec<_> = facts.imports.iter().map(|import| (import.spec.as_str(), import.name.as_str(), import.local.as_str())).collect();
-        // Ancestors and types to look members up in that this file does not declare (Base, Runnable) get empty-spec rows; super(...) building a superclass from another file gets a row named super.
-        assert_eq!(imports, [("java.util.List", "List", "List"), ("", "Base", "Base"), ("", "Runnable", "Runnable"), ("", "p", "p"), ("", "Base", "super")]);
+        // Ancestors and types to look members up in that this file does not declare (Base, Runnable, and String that Tag.value returns) get empty-spec rows;
+        // super(...) building a superclass from another file gets a row named super.
+        assert_eq!(imports, [("java.util.List", "List", "List"), ("", "Base", "Base"), ("", "Runnable", "Runnable"), ("", "String", "String"), ("", "p", "p"), ("", "Base", "super")]);
         let exports: Vec<_> = facts.exports.iter().map(|export| (export.name.as_str(), export.local.as_deref())).collect();
         // The package row, the top-level type, and each member type under its path from the top-level type.
         let members = [("Outer.Api", Some("Api")), ("Outer.Api.Kept", Some("Kept")), ("Outer.Color", Some("Color")), ("Outer.Inner", Some("Inner")), ("Outer.Nested", Some("Nested"))];
         let members = members.into_iter().chain([("Outer.Point", Some("Point")), ("Outer.Tag", Some("Tag"))]);
         assert_eq!(exports, [("", Some("p")), ("Outer", Some("Outer"))].into_iter().chain(members).collect::<Vec<_>>());
         let typed: Vec<_> = facts.typed.iter().map(|t| (t.holder.as_str(), t.name.as_str(), t.of.as_str(), t.rank)).collect();
-        assert_eq!(typed, [("Outer", "", "Base", SUPERCLASS), ("Outer", "later", "Runnable", 0)]);
+        // Record components are fields (x, y), here of types that are not read.
+        assert_eq!(typed, [("Outer", "", "Base", SUPERCLASS), ("Outer", "later", "Runnable", 0), ("Point", "x", "", 0), ("Point", "y", "", 0)]);
         // The key of a call site is (line of the name, name, whether bare). this(...), super(...) and new of a type written as one name are bare calls.
         // Calls through an object, new of a dotted type, and new and super(...) through an enclosing object are not. A call spanning several lines is on the name's line.
         // Method references, array creation, enum constants with arguments and annotations are not call sites. Calls in lambda bodies and anonymous classes are.
@@ -6219,6 +6228,9 @@ public class Outer<T> extends Base {
                 (39, "call", Some(37), None, None, None),
                 // valueOf is an enum's own method (`Lang::implicit`): the enum answers, and the query looks there.
                 (49, "valueOf", None, None, Some("Color"), None),
+                // In a record the record answers (check, and the accessor x), and the query looks only at what it declares.
+                (52, "check", None, None, Some("Point"), None),
+                (53, "x", None, None, Some("Point"), None),
             ]
         );
         assert!(facts.calls.iter().all(|c| c.value.is_none() && c.arg.is_none()));
@@ -6362,7 +6374,7 @@ record R(int v) implements Api { void z() { go(); } }
 ",
         );
         assert!(!facts.unreadable);
-        // Ancestor rows. The superclass has rank SUPERCLASS, interfaces 0. Type arguments are stripped; dotted names stay as written.
+        // Ancestor rows. The superclass has rank SUPERCLASS, interfaces 0. Type arguments are stripped; dotted names stay as written. A record component is a field (v, of an unread type).
         let typed: Vec<_> = facts.typed.iter().map(|t| (t.holder.as_str(), t.name.as_str(), t.of.as_str(), t.rank)).collect();
         assert_eq!(
             typed,
@@ -6374,6 +6386,7 @@ record R(int v) implements Api { void z() { go(); } }
                 ("Child", "", "java.io.Serializable", 0),
                 ("E", "", "Api", 0),
                 ("R", "", "Api", 0),
+                ("R", "v", "", 0),
             ]
         );
         // Parameter types are joined as written without whitespace. Array dimensions after the name are part of the type; varargs get .... Constructors and types have none.
@@ -6399,7 +6412,8 @@ record R(int v) implements Api { void z() { go(); } }
         // f() and this.f() become members of the enclosing type that names ancestors (Child), even when that type declares the name (own): an ancestor's same-named method may be an overload.
         // super.f() and X.super.f() naming an enclosing class go to the superclass (Base); X.super.f() naming an interface goes to that interface (Api). The receiver names (Child, Api) are not kept.
         // Calls in an anonymous class body become members of T (Base), unless the body declares the name (own). An inner class without ancestors (Inner) goes on to the outer type.
-        // Look-alikes not recorded: Child.this.go(), a class without ancestors that declares the name (Plain, whose go() links in this file instead), enum constant bodies, records,
+        // A call in a record body becomes a member of the record (R), which has accessors the engine does not read.
+        // Look-alikes not recorded: Child.this.go(), a class without ancestors that declares the name (Plain, whose go() links in this file instead), enum constant bodies,
         // method references (super::go is not a call site). new Api() { } links to the interface declared in this file.
         let (child, base, api) = (Some("Child"), Some("Base"), Some("Api"));
         assert_eq!(
@@ -6424,7 +6438,7 @@ record R(int v) implements Api { void z() { go(); } }
                 (27, "go", None, Some(28), None),
                 (32, "go", None, None, None),
                 (32, "go", Some("E"), None, None),
-                (33, "go", None, None, None),
+                (33, "go", Some("R"), None, None),
             ]
         );
         // super(...) building a superclass from another file links through a row importing that class as super. An ancestor this file neither declares nor imports (Root) gets an empty-spec row.
@@ -6840,7 +6854,7 @@ class C<T> {
 ";
         let facts = read("p/C.java", source);
         assert!(!facts.unreadable);
-        // Each method keeps its own type, also when same-named ones return different types (two): the query follows the one it picks. Type parameters, arrays, void and primitives are not read.
+        // Each method keeps its own type, also when same-named ones return different types (two): the query follows the one it picks. Type parameters, arrays and void are not read; a primitive is (`n`).
         let returns: Vec<_> = facts.symbols.iter().filter(|s| s.kind == "method").map(|s| (s.name.as_str(), s.returns.as_deref())).collect();
         assert_eq!(
             returns,
@@ -6856,7 +6870,7 @@ class C<T> {
                 ("list", Some("java.util.List")),
                 ("dotted", Some("q.Out.In")),
                 ("v", None),
-                ("n", None),
+                ("n", Some("int")),
                 ("ret", Some("Ret")),
                 ("m", None),
                 ("d", None)

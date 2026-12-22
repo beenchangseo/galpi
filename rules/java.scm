@@ -24,8 +24,8 @@
 (method_declaration parameters: (formal_parameters (formal_parameter type: (_) @param)))
 (method_declaration parameters: (formal_parameters (formal_parameter dimensions: (_) @param)))
 (method_declaration parameters: (formal_parameters (spread_parameter [(type_identifier) (scoped_type_identifier) (generic_type) (array_type) (integral_type) (floating_point_type) (boolean_type)] @param) @param.rest))
-; An element declared in an annotation type (String value() default "") is a method to javac.
-(annotation_type_element_declaration name: (identifier) @name) @definition.method
+; An element declared in an annotation type (String value() default "") is a method to javac. It takes no arguments: its name, which has no children, is its empty parameter list (@arity, @params).
+(annotation_type_element_declaration name: (identifier) @name @arity @params) @definition.method
 (constructor_declaration name: (identifier) @name) @definition.constructor
 ; A record's compact constructor (R { ... }) is a constructor too.
 (compact_constructor_declaration name: (identifier) @name) @definition.constructor
@@ -41,8 +41,16 @@
 (interface_declaration (extends_interfaces) body: (interface_body) @members.open)
 (enum_declaration interfaces: (_) body: (enum_body) @members.open)
 (annotation_type_body) @members.open
-; A record has compiler-made accessors and a canonical constructor the engine does not read (@members.hidden). this(...) may call that constructor, so it is not linked either.
+; A record has compiler-made accessors and a canonical constructor the engine does not read (@members.hidden). this(...) may call that constructor, so it is not linked.
+; A call in its body that does not link in this file is looked up in the record by the query, which links only methods the record declares (`inherited` in query.rs).
 (record_declaration body: (class_body) @members.hidden)
+(record_declaration interfaces: (_) body: (class_body) @members.open)
+; A record component is a field of the record (its list holds fields, @members.fields) and has an accessor of the same name taking no arguments that returns the component's type (@field.call).
+(record_declaration parameters: (formal_parameters) @members.fields)
+(record_declaration parameters: (formal_parameters (formal_parameter name: (identifier) @field)))
+((record_declaration parameters: (formal_parameters (formal_parameter type: [(type_identifier) @type (scoped_type_identifier) @type (generic_type . [(type_identifier) (scoped_type_identifier)] @type)] name: (identifier) @field @field.call !dimensions)))
+  (#match? @type "^[\\w$.]+$"))
+(record_declaration parameters: (formal_parameters (formal_parameter type: (_) @declared.type name: (identifier) @declared.field !dimensions)))
 ; Methods and classes declared static are members called through the type name. Constructors are also called through the type name (new T()), not an instance.
 ; Nested interfaces, enums, records and annotation types, and classes inside interfaces, are static even without the static keyword.
 (method_declaration (modifiers "static")) @static
@@ -271,11 +279,17 @@
 (class_body (method_declaration (modifiers) @_modifiers) @access.package (#not-match? @_modifiers "(^|[ \t\n])(public|protected|private)([ \t\n]|$)"))
 (enum_body_declarations (method_declaration (modifiers) @_modifiers) @access.package (#not-match? @_modifiers "(^|[ \t\n])(public|protected|private)([ \t\n]|$)"))
 
-; Returned values. A method returns the type written before its name (@returns), with type arguments erased (Flowable<T> is Flowable). Arrays, primitive types and void are not read.
+; Returned values. A method returns the type written before its name (@returns), with type arguments erased (Flowable<T> is Flowable). Arrays and void are not read.
 ; A type parameter (<T> T f(), T of the class) is a different type at each call and is dropped (`structure` in extract.rs), as are same-named methods of one type returning different types.
 ; A call whose object is another call (g().f(), x.g().f()) looks f up in the type the definition g links to returns. That definition is the one Java's rules choose (`inherited` in query.rs).
-((method_declaration type: [(type_identifier) @type (scoped_type_identifier) @type (generic_type . [(type_identifier) (scoped_type_identifier)] @type)] !dimensions) @returns
+; An annotation type element returns its type the same way (Class<?> value()).
+(([(method_declaration type: [(type_identifier) @type (scoped_type_identifier) @type (generic_type . [(type_identifier) (scoped_type_identifier)] @type)] !dimensions)
+   (annotation_type_element_declaration type: [(type_identifier) @type (scoped_type_identifier) @type (generic_type . [(type_identifier) (scoped_type_identifier)] @type)] !dimensions)] @returns)
   (#match? @type "^[\\w$.]+$"))
+; A primitive return type is kept too: a call's value used as an argument then has that type when choosing among overloads (assertTrue(x.isEmpty()), `overload.rs`).
+; No member is looked up in it; a walk that reaches it stops there.
+([(method_declaration type: [(integral_type) (floating_point_type) (boolean_type)] @type !dimensions)
+  (annotation_type_element_declaration type: [(integral_type) (floating_point_type) (boolean_type)] @type !dimensions)] @returns)
 (method_invocation name: (identifier) @chain.name) @chain.call
 ; new T(...) is a T. An anonymous class (new T() { }) is a T too unless its body declares the called method (`extract.rs` filters overrides).
 ((object_creation_expression type: [(type_identifier) @base.new (generic_type . (type_identifier) @base.new)] arguments: (argument_list)) @base.at (#match? @base.at "^new"))
