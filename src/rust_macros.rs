@@ -1,7 +1,7 @@
 //! Rust: calls of macros the same file writes with `macro_rules!`, written out in place.
 //!
 //! What such a call makes stands in the file itself, so it is read as ordinary code: the items of `impl_ids!(A, B);`, the values its arguments are used as.
-//! Of a few well-known crates, `rules/rust-macros.rs` says what their macros make. Any other macro of another file stays closed. So does a call whose arguments fit no rule, or whose text does not parse where it stands.
+//! Of a few well-known crates, `rules/rust-macros.txt` says what their macros make. Any other macro of another file stays closed. So does a call whose arguments fit no rule, or whose text does not parse where it stands.
 //!
 //! The text written out has other lines than the file. `Grown` keeps where each part came from: what was given to the macro keeps its place, and what the macro's rule writes has the lines of the call.
 
@@ -10,7 +10,7 @@ use std::sync::LazyLock;
 
 use tree_sitter::{InputEdit, Node, Parser, Point, Tree};
 
-const LISTED: &str = include_str!("../rules/rust-macros.rs");
+const LISTED: &str = include_str!("../rules/rust-macros.txt");
 
 /// Macros that call macros are written out in turns.
 // shortcut: a macro that eats its arguments one by one stays closed after this many steps; raise it when one matters.
