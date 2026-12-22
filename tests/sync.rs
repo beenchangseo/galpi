@@ -1425,6 +1425,28 @@ fn java_record_components_are_typed_fields_with_accessors_and_calls_in_the_recor
     assert_eq!(confirmed_edges(&index), linked);
 }
 
+/// A field read on a method's value (`a.make().out.run()`) moves the walk from the type the method returns to the field's type.
+/// The method Java chooses for make is checked against the type it returns, not the field's type, so the call links; a field of another type drops it.
+#[test]
+fn java_a_field_read_on_a_method_value_is_followed_after_the_method_is_chosen() {
+    const BOX: &str = "package p;\n\npublic class Box {\n    public Kind out;\n}\n";
+    let mut bench = Bench::new("java-value-field");
+    bench.write("lib/src/p/A.java", "package p;\n\npublic class A {\n    public Box make() { return null; }\n}\n");
+    let boxed = bench.write("lib/src/p/Box.java", BOX);
+    bench.write("lib/src/p/Kind.java", "package p;\n\npublic class Kind {\n    public void run() {}\n}\n");
+    bench.write("lib/src/p/Other.java", "package p;\n\npublic class Other {\n}\n");
+    bench.write("app/src/q/Use.java", "package q;\n\nimport p.A;\n\nclass Use {\n    void go(A a) {\n        a.make().out.run();\n    }\n}\n");
+    let mut index = bench.open();
+    let linked = vec![edge("app/src/q/Use.java", 7, "lib/src/p/A.java", "make"), edge("app/src/q/Use.java", 7, "lib/src/p/Kind.java", "run")];
+    assert_eq!(confirmed_edges(&index), linked);
+    fs::write(&boxed, BOX.replace("Kind out", "Other out")).unwrap();
+    bench.check(&mut index, &[boxed.clone()], "the field is an Other");
+    assert_eq!(confirmed_edges(&index), [linked[0].clone()]);
+    fs::write(&boxed, BOX).unwrap();
+    bench.check(&mut index, &[boxed], "restore it");
+    assert_eq!(confirmed_edges(&index), linked);
+}
+
 #[test]
 fn java_an_overload_chosen_by_argument_types_is_chosen_again_when_an_import_resolving_an_argument_ancestor_or_parameter_type_changes() {
     const D: &str = "package p;\n\nimport a.Foo;\n\npublic class D {\n    public static void f(Foo x) {}\n    public static void f(Object o) {}\n    public static void f(String s) {}\n}\n";
