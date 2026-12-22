@@ -3092,6 +3092,10 @@ fn content(dice: &mut Dice) -> String {
     ));
     // A die of its own, so the seeds keep the rolls they had.
     lines.extend(untold(&mut Dice(dice.0 ^ 0x9e37_79b9_7f4a_7c15), &kinds, module));
+    // Imports by a package name. Rolled with a copy of the dice, so the seeds keep the files they had.
+    let mut aside = Dice(dice.0);
+    lines.push(format!("import {{ C as P9, {} as pk9 }} from '@x/a/m{}';", name(&mut aside), aside.roll(6)));
+    lines.push(format!("export function packaged(p: P9) {{ pk9(); p.{}(); }}", name(&mut aside)));
     lines.join("\n") + "\n"
 }
 
@@ -3312,13 +3316,37 @@ fn tinker_py(dice: &mut Dice, text: &str) -> String {
     format!("{head}{text}    k9.{}(); mk9().{}(); C9().{}()\n", dice.pick(&NAMES), dice.pick(&NAMES), dice.pick(&NAMES))
 }
 
+/// Changes a path alias, the workspace settings, or the name and entries of the package in a folder.
 fn config_ts(dice: &mut Dice, repo: &Path) -> PathBuf {
-    let config = repo.join("tsconfig.json");
-    match dice.roll(3) {
-        0 => drop(fs::remove_file(&config)),
-        n => fs::write(&config, format!(r#"{{ "compilerOptions": {{ "paths": {{ "@lib/*": ["./{}/*"] }} }} }}"#, FOLDERS[n])).unwrap(),
+    // The seeds keep the path aliases they had: which of the three changes is rolled with a copy of the dice.
+    let (mut aside, alias) = (Dice(dice.0), dice.roll(3));
+    match aside.roll(6) {
+        0 => {
+            let (name, text) = [("package.json", r#"{ "workspaces": ["*"] }"#), ("pnpm-workspace.yaml", "packages:\n  - a\n  - b\n")][aside.roll(2)];
+            let config = repo.join(name);
+            if fs::remove_file(&config).is_err() {
+                fs::write(&config, text).unwrap();
+            }
+            config
+        }
+        1 | 2 => {
+            let (folder, name) = (aside.pick(&FOLDERS), ["@x/a", "@x/a", "@x/b"][aside.roll(3)]);
+            let entries = [r#""main": "m0.js""#, r#""exports": { "./*": "./dist/*.js" }"#, r#""exports": { "./*": { "source": "./*.ts", "default": "./dist/no/*.js" } }"#][aside.roll(3)];
+            let config = repo.join(folder).join("package.json");
+            if repo.join(folder).is_dir() {
+                fs::write(&config, format!(r#"{{ "name": "{name}", {entries} }}"#)).unwrap();
+            }
+            config
+        }
+        _ => {
+            let config = repo.join("tsconfig.json");
+            match alias {
+                0 => drop(fs::remove_file(&config)),
+                n => fs::write(&config, format!(r#"{{ "compilerOptions": {{ "paths": {{ "@lib/*": ["./{}/*"] }} }} }}"#, FOLDERS[n])).unwrap(),
+            }
+            config
+        }
     }
-    config
 }
 
 /// Adds and removes package markers (__init__.py) and project markers (pyproject.toml). Whether a folder is a package and where the root is change.
@@ -4385,9 +4413,12 @@ struct Flavor {
 /// TypeScript and Python write the type of the first argument the same way.
 const RETYPED: (&str, [&str; 4]) = ("a: C9", ["a: C", "a: K", "a: alpha", "a: beta"]);
 
+/// A workspace with one package other files import by its name.
+const PLANTED_TS: &[(&str, &str)] = &[("package.json", r#"{ "workspaces": ["*"] }"#), ("a/package.json", r#"{ "name": "@x/a", "main": "dist/m0.js" }"#)];
+
 fn typescript(name: &'static str) -> Flavor {
     let define = |name: &str| format!("export function {name}() {{}}\n");
-    Flavor { name, ext: "ts", content, tinker, config: config_ts, other: |_| "data.json".to_string(), returns: "): ", define, head: "", stems: STEMS, planted: &[], by_package: false, retyped: RETYPED }
+    Flavor { name, ext: "ts", content, tinker, config: config_ts, other: |_| "data.json".to_string(), returns: "): ", define, head: "", stems: STEMS, planted: PLANTED_TS, by_package: false, retyped: RETYPED }
 }
 
 fn python(name: &'static str) -> Flavor {
@@ -7092,6 +7123,279 @@ fn an_import_written_by_another_connection_reads_indirect_config_again() {
     assert_eq!(callers_of(&watching, "target", "sub/b.ts"), ["sub/use.ts:2 confirmed"]);
 }
 
+/// Where the imports of one file lead: `import string>path`, and an empty path for an unresolved one.
+fn leads(index: &Index, file: &str) -> Vec<String> {
+    let sql = "SELECT DISTINCT i.spec || '>' || COALESCE(t.path, i.other, '') FROM import i JOIN file f ON f.id = i.file LEFT JOIN file t ON t.id = i.target WHERE f.path = ?1 ORDER BY 1";
+    index.db().prepare(sql).unwrap().query_map([file], |row| row.get(0)).unwrap().collect::<Result<_, _>>().unwrap()
+}
+
+#[test]
+fn an_import_naming_a_workspace_package_leads_to_its_source_before_an_install_and_a_build() {
+    let mut bench = Bench::new("workspace-packages");
+    let listed = bench.write("pnpm-workspace.yaml", "packages:\n  - 'packages/*'\n");
+    bench.write(".gitignore", "dist/\n");
+    // The config files name the output folder and the folder the sources start at. `src` is there too and is not the source of the entry.
+    let base = bench.write("base.json", r#"{ "compilerOptions": { "outDir": "${configDir}/dist" } }"#);
+    let config = bench.write("packages/b/tsconfig.json", "{ \"extends\": \"../../base.json\", // shared\n  \"compilerOptions\": { \"rootDir\": \"code\", } }");
+    let entry = r#"{ "name": "@x/b", "types": "dist/index.d.ts", "main": "dist/index.js" }"#;
+    let b = bench.write("packages/b/package.json", entry);
+    bench.write("packages/b/code/index.ts", "export function helper() {}\n");
+    bench.write("packages/b/src/index.ts", "export function helper() {}\n");
+    // A bundle has a name of its own, and the stub that loads it stands next to the source. One subpath has a condition for the source, one is hand-written, one is closed.
+    bench.write("packages/c/package.json", r#"{ "name": "@x/c", "version": "2.1.0", "exports": {
+        ".": { "types": "./dist/c.d.ts", "default": "./index.js" }, "./sub/*": "./dist/esm/sub/*.mjs", "./live": { "development": "./lib/live.ts", "default": "./dist/live.js" },
+        "./jsx": { "types": "./jsx/index.d.ts", "default": "./jsx/index.js" }, "./made": "./made/index.js", "./closed": null } }"#);
+    bench.write("packages/c/index.js", "module.exports = require('./dist/c.js');\n");
+    bench.write("packages/c/src/index.ts", "export function entry() {}\n");
+    bench.write("packages/c/src/sub/one.ts", "export function one() {}\n");
+    bench.write("packages/c/lib/live.ts", "export function live() {}\n");
+    bench.write("packages/c/jsx/index.d.ts", "export function jsx(): void;\n");
+    bench.write("packages/c/src/closed.ts", "export function closed() {}\n");
+    bench.write("packages/a/package.json", r#"{ "name": "@x/a", "dependencies": { "@x/b": "workspace:*", "@x/c": "workspace:^" } }"#);
+    let subpaths = ["closed", "jsx", "live", "made", "sub/one", "sub/two"].map(|name| format!("import {{ {} as i{} }} from '@x/c/{name}';\n", name.rsplit('/').next().unwrap(), name.len())).concat();
+    let user = "packages/a/src/use.ts";
+    bench.write(user, &format!("import {{ helper }} from '@x/b';\nimport {{ entry }} from '@x/c';\nimport {{ gone }} from '@x/gone';\nexport const use = () => helper(entry(gone()));\n{subpaths}"));
+    let mut index = bench.open();
+    let told = |b: &str, two: &str| {
+        let c = ["@x/c/closed>", "@x/c/jsx>packages/c/jsx/index.d.ts", "@x/c/live>packages/c/lib/live.ts", "@x/c/made>", "@x/c/sub/one>packages/c/src/sub/one.ts"];
+        [vec![format!("@x/b>{b}")], c.map(String::from).to_vec(), vec![format!("@x/c/sub/two>{two}"), "@x/c>packages/c/src/index.ts".into(), "@x/gone>".into()]].concat()
+    };
+    assert_eq!(leads(&index, user), told("packages/b/code/index.ts", ""));
+    assert_eq!(callers_of(&index, "helper", "packages/b/code/index.ts"), ["packages/a/src/use.ts:4 confirmed"]);
+    assert_eq!(callers_of(&index, "entry", "packages/c/src/index.ts"), ["packages/a/src/use.ts:4 confirmed"]);
+
+    let two = bench.write("packages/c/src/sub/two.ts", "export function two() {}\n");
+    bench.check(&mut index, &[two], "source of a subpath added");
+    let after = |b: &str| told(b, "packages/c/src/sub/two.ts");
+    assert_eq!(leads(&index, user), after("packages/b/code/index.ts"));
+    bench.write("packages/b/package.json", r#"{ "name": "@x/b", "main": "src/index.ts" }"#);
+    bench.check(&mut index, &[b.clone()], "entry changed");
+    assert_eq!(leads(&index, user), after("packages/b/src/index.ts"));
+    bench.write("packages/b/package.json", r#"{ "name": "@x/other", "main": "src/index.ts" }"#);
+    bench.check(&mut index, &[b.clone()], "package renamed");
+    assert_eq!(leads(&index, user), after(""));
+    bench.write("packages/b/package.json", entry);
+    bench.check(&mut index, &[b], "package name restored");
+    assert_eq!(leads(&index, user), after("packages/b/code/index.ts"));
+    let twin = bench.write("packages/twin/package.json", r#"{ "name": "@x/b", "main": "index.ts" }"#);
+    bench.write("packages/twin/index.ts", "export function helper() {}\n");
+    bench.check(&mut index, &[twin.parent().unwrap().to_path_buf()], "second package of the same name added");
+    assert_eq!(leads(&index, user), after(""), "nothing tells the two apart");
+    bench.write("pnpm-workspace.yaml", "packages:\n  - 'packages/*'\n  - '!packages/twin'\n");
+    bench.check(&mut index, &[listed], "the workspace leaves the second one out");
+    assert_eq!(leads(&index, user), after("packages/b/code/index.ts"));
+    bench.write("packages/b/tsconfig.json", r#"{ "extends": "../../base.json", "compilerOptions": { "rootDir": "src" } }"#);
+    bench.check(&mut index, &[config], "source folder changed");
+    assert_eq!(leads(&index, user), after("packages/b/src/index.ts"));
+    bench.write("base.json", r#"{ "compilerOptions": { "outDir": "${configDir}/dist", "rootDir": "${configDir}/code" } }"#);
+    bench.write("packages/b/tsconfig.json", r#"{ "extends": "../../base.json" }"#);
+    bench.check(&mut index, &[base, bench.repo.join("packages/b/tsconfig.json")], "source folder inherited");
+    assert_eq!(leads(&index, user), after("packages/b/code/index.ts"));
+    fs::remove_dir_all(bench.repo.join("packages/b")).unwrap();
+    bench.check(&mut index, &[bench.repo.join("packages/b")], "package removed");
+    assert_eq!(leads(&index, user), after(""));
+}
+
+#[cfg(unix)]
+#[test]
+fn links_builds_and_installed_copies_of_a_workspace_package_lead_to_what_the_compiler_takes() {
+    let mut bench = Bench::new("workspace-built");
+    bench.write("package.json", r#"{ "workspaces": ["packages/*"] }"#);
+    bench.write(".gitignore", "node_modules/\ndist/\n");
+    bench.write("packages/b/package.json", r#"{ "name": "@x/b", "version": "1.2.0", "main": "dist/index.js", "types": "dist/index.d.ts" }"#);
+    bench.write("packages/b/src/index.ts", "export function helper() {}\n");
+    bench.write("packages/b/dist/index.js", "exports.helper = function () {};\n");
+    bench.write("packages/b/dist/index.d.ts", "export declare function helper(): void;\n");
+    let a = bench.write("packages/a/package.json", r#"{ "name": "@x/a", "dependencies": { "@x/b": "^1.0.0" } }"#);
+    let user = "import { helper } from '@x/b';\nexport const use = () => helper();\n";
+    bench.write("packages/a/use.ts", user);
+    // A sample outside the workspace, and a member that asks for a version the workspace does not have.
+    bench.write("sample/package.json", r#"{ "dependencies": { "@x/b": "1.1.0" } }"#);
+    bench.write("sample/use.ts", user);
+    bench.write("packages/old/package.json", r#"{ "name": "@x/old", "dependencies": { "@x/b": "^0.9.0" } }"#);
+    bench.write("packages/old/use.ts", user);
+    let link = bench.repo.join("node_modules/@x/b");
+    fs::create_dir_all(link.parent().unwrap()).unwrap();
+    std::os::unix::fs::symlink("../../packages/b", &link).unwrap();
+    let mut index = bench.open();
+    let source = ["@x/b>packages/b/src/index.ts"];
+    let all = |index: &Index| ["packages/a/use.ts", "sample/use.ts", "packages/old/use.ts"].map(|file| leads(index, file).concat());
+    assert_eq!(all(&index), [source[0]; 3], "the member that asks for another version has not got it yet, and the compiler follows the link");
+
+    fs::remove_dir_all(bench.repo.join("packages/b/dist")).unwrap();
+    bench.check(&mut index, &[bench.repo.join("packages/b/dist")], "build removed");
+    assert_eq!(all(&index), [source[0]; 3]);
+    fs::remove_file(&link).unwrap();
+    bench.check(&mut index, &[link.clone()], "link removed");
+    assert_eq!(all(&index), [source[0], source[0], "@x/b>"]);
+
+    // An installed copy of an outside package of that name is what the compiler takes. pnpm can put a copy of the workspace's own package there.
+    bench.write("node_modules/@x/b/package.json", r#"{ "name": "@x/b", "version": "1.1.0", "types": "index.d.ts" }"#);
+    bench.write("node_modules/@x/b/index.d.ts", "export declare function helper(): void;\n");
+    bench.check(&mut index, &[link], "outside package installed");
+    assert_eq!(all(&index), ["@x/b>"; 3]);
+    bench.write("packages/a/package.json", r#"{ "name": "@x/a", "dependencies": { "@x/b": "workspace:^" } }"#);
+    bench.check(&mut index, &[a], "the workspace's own package asked for");
+    assert_eq!(all(&index), [source[0], "@x/b>", "@x/b>"]);
+    fs::remove_dir_all(bench.repo.join("node_modules")).unwrap();
+    bench.check(&mut index, &[bench.repo.join("node_modules")], "installed packages removed");
+    assert_eq!(all(&index), [source[0], source[0], "@x/b>"]);
+
+    // pnpm links only what a package.json asks for, so the sample outside the workspace gets nothing from it.
+    let listed = bench.write("pnpm-workspace.yaml", "packages:\n  - packages/*\n");
+    bench.check(&mut index, &[listed], "pnpm installs the workspace");
+    assert_eq!(all(&index), [source[0], "@x/b>", "@x/b>"]);
+    // A version range gets the published package, unless pnpm is told to link members for it or did so already.
+    let a = bench.write("packages/a/package.json", r#"{ "name": "@x/a", "dependencies": { "@x/b": "^1.0.0" } }"#);
+    bench.check(&mut index, &[a], "version range under pnpm");
+    assert_eq!(all(&index), ["@x/b>"; 3]);
+    let listed = bench.write("pnpm-workspace.yaml", "packages:\n  - packages/*\nlinkWorkspacePackages: true # all\n");
+    bench.check(&mut index, &[listed], "pnpm links members for version ranges");
+    assert_eq!(all(&index), [source[0], "@x/b>", "@x/b>"]);
+    let listed = bench.write("pnpm-workspace.yaml", "packages:\n  - packages/*\n");
+    let link = bench.repo.join("packages/a/node_modules/@x/b");
+    fs::create_dir_all(link.parent().unwrap()).unwrap();
+    std::os::unix::fs::symlink("../../../b", &link).unwrap();
+    bench.check(&mut index, &[listed, link], "link made for a reason not read here");
+    assert_eq!(all(&index), [source[0], "@x/b>", "@x/b>"]);
+}
+
+#[test]
+fn a_package_outside_a_workspace_is_reached_by_its_folder_and_not_by_its_name() {
+    let mut bench = Bench::new("package-by-folder");
+    bench.write("fixture/package.json", r#"{ "name": "yaml", "version": "2.0.0", "main": "lib/index.js" }"#);
+    bench.write("fixture/lib/index.ts", "export function parse() {}\n");
+    let app = bench.write("app/package.json", r#"{ "name": "app", "exports": "./dist/main.js", "dependencies": { "yaml": "^2.0.0" } }"#);
+    bench.write("app/src/main.ts", "import { parse } from 'yaml';\nexport function main() { parse(); }\n");
+    bench.write("app/test/main.ts", "import { main } from 'app';\nmain();\n");
+    let mut index = bench.open();
+    assert_eq!(leads(&index, "app/src/main.ts"), ["yaml>"]);
+    assert_eq!(leads(&index, "app/test/main.ts"), ["app>app/src/main.ts"], "a package with exports imports itself by name");
+    bench.write("app/package.json", r#"{ "name": "app", "dependencies": { "yaml": "file:../fixture" } }"#);
+    bench.check(&mut index, &[app], "package asked for by its folder");
+    assert_eq!(leads(&index, "app/src/main.ts"), ["yaml>fixture/lib/index.ts"]);
+    assert_eq!(leads(&index, "app/test/main.ts"), ["app>"]);
+
+    // A process that starts with one edited file reads the packages too.
+    let edited = bench.write("app/src/main.ts", "import { parse } from 'yaml';\nexport function main() { parse(); parse(); }\n");
+    let mut writer = Index::open(&bench.repo, &bench.dir.join("kept.sqlite")).unwrap();
+    assert!(!writer.sync(Scan::Paths(&[edited])).unwrap().structural);
+    assert_eq!(leads(&writer, "app/src/main.ts"), ["yaml>fixture/lib/index.ts"]);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_checkout_inside_another_one_uses_its_own_workspace_packages() {
+    let mut bench = Bench::new("workspace-inside-another");
+    // The outer checkout is installed, and `repo` is a checkout of the same repository inside it that is not.
+    for checkout in ["", "repo/"] {
+        write(&bench.dir, &format!("{checkout}package.json"), r#"{ "workspaces": ["packages/*"] }"#);
+        write(&bench.dir, &format!("{checkout}packages/b/package.json"), r#"{ "name": "@x/b", "version": "1.0.0", "main": "index.ts" }"#);
+        write(&bench.dir, &format!("{checkout}packages/b/index.ts"), "export function helper() {}\n");
+    }
+    fs::create_dir_all(bench.dir.join("node_modules/@x")).unwrap();
+    std::os::unix::fs::symlink("../../packages/b", bench.dir.join("node_modules/@x/b")).unwrap();
+    bench.write("packages/a/package.json", r#"{ "name": "@x/a", "dependencies": { "@x/b": "^1.0.0" } }"#);
+    let user = bench.write("packages/a/use.ts", "import { helper } from '@x/b';\nexport const use = () => helper();\n");
+    let mut index = bench.open();
+    assert_eq!(leads(&index, "packages/a/use.ts"), ["@x/b>packages/b/index.ts"]);
+    fs::write(&user, "import { helper } from '@x/b';\nexport const again = () => helper();\n").unwrap();
+    bench.check(&mut index, &[user], "importer edited");
+    assert_eq!(callers_of(&index, "helper", "packages/b/index.ts"), ["packages/a/use.ts:2 confirmed"]);
+}
+
+#[test]
+fn a_package_entry_that_is_built_leads_to_the_one_file_that_fits() {
+    let mut bench = Bench::new("package-entries");
+    bench.write("package.json", r#"{ "workspaces": { "packages": ["packages/*"] } }"#);
+    bench.write(".gitignore", "dist/\nlib/\n*.d.ts\n");
+    // Per package: its package.json without the name, its files, and where its entry leads.
+    let packages: [(&str, &str, &[&str], &str); 11] = [
+        ("stub", r#""main": "dist/index.js""#, &["index.js", "src/index.js"], "src/index.js"),
+        ("top", r#""main": "dist/index.js""#, &["index.ts", "src/other.ts"], "index.ts"),
+        ("named", r#""main": "dist/main.js""#, &["src/main.ts"], "src/main.ts"),
+        ("format", r#""exports": { "import": "./dist/esm/index.mjs", "require": "./dist/cjs/index.cjs" }"#, &["src/index.tsx"], "src/index.tsx"),
+        ("either", r#""main": "dist/either.js""#, &["src/either.ts", "src/index.ts"], ""),
+        ("typed", r#""types": "index.d.ts", "main": "index.js""#, &["index.js", "src/index.js"], "index.js"),
+        ("folder", r#""main": "lib""#, &["src/index.ts"], "src/index.ts"),
+        ("source", r#""main": "dist/index.js", "source": "app/start.ts""#, &["app/start.ts", "src/index.ts"], "app/start.ts"),
+        ("nothing", r#""main": "dist/index.js""#, &["grammar.txt"], ""),
+        ("generated", r#""main": "client/main.ts""#, &["src/index.ts"], ""),
+        ("browser", r#""exports": { "browser": "./dist/web.js", "default": "./dist/main.js" }"#, &["src/web.ts", "src/main.ts"], "src/main.ts"),
+    ];
+    let mut wanted = Vec::new();
+    let mut uses = String::new();
+    for (name, entry, files, target) in packages {
+        bench.write(&format!("packages/{name}/package.json"), &format!(r#"{{ "name": "@x/{name}", {entry} }}"#));
+        for file in files {
+            bench.write(&format!("packages/{name}/{file}"), "export function helper() {}\n");
+        }
+        uses += &format!("import {{ helper as {name} }} from '@x/{name}';\n");
+        wanted.push(format!("@x/{name}>{}", if target.is_empty() { String::new() } else { format!("packages/{name}/{target}") }));
+    }
+    wanted.sort();
+    bench.write("use.ts", &uses);
+    let mut index = bench.open();
+    assert_eq!(leads(&index, "use.ts"), wanted);
+
+    // The entry of a package whose build the config file describes does not depend on names.
+    let config = bench.write("packages/either/tsconfig.json", r#"{ "compilerOptions": { "outDir": "dist", "rootDir": "src" } }"#);
+    bench.check(&mut index, &[config], "config file that tells the source of the entry");
+    assert!(leads(&index, "use.ts").contains(&"@x/either>packages/either/src/either.ts".to_string()));
+}
+
+#[test]
+fn a_python_package_is_found_in_the_folder_its_build_tool_is_told_about() {
+    let mut bench = Bench::new("python-declared-folders");
+    // Per project: what pyproject.toml says, and the package. `use.py` is in none of the projects.
+    let projects = [
+        ("setuptools_find", "[tool.setuptools.packages.find]\nwhere = [\"lib\"]\n", "lib"),
+        ("setuptools_dir", "[tool.setuptools.package-dir]\n\"\" = \"lib\"\n", "lib"),
+        ("uv_root", "[tool.uv.build-backend]\nmodule-root = \"lib\"\n", "lib"),
+        ("maturin_source", "[tool.maturin]\npython-source = \"python\"\n", "python"),
+        ("pdm_dir", "[tool.pdm.build]\npackage-dir = \"lib\"\n", "lib"),
+        ("hatch_packages", "[tool.hatch.build.targets.wheel]\npackages = [\"lib/hatch_packages/\"]\n", "lib"),
+        ("poetry_from", "[tool.poetry]\npackages = [{ include = \"other\" }, { include = \"poetry_from\", from = \"lib\" }]\n", "lib"),
+    ];
+    let mut uses = String::new();
+    let mut wanted = Vec::new();
+    for (package, declared, folder) in projects {
+        bench.write(&format!("{package}-dist/pyproject.toml"), declared);
+        bench.write(&format!("{package}-dist/{folder}/{package}/__init__.py"), "def helper(): ...\n");
+        uses += &format!("import {package}\n");
+        wanted.push(format!("{package}>{package}-dist/{folder}/{package}/__init__.py"));
+    }
+    wanted.sort();
+    bench.write("use.py", &uses);
+    let mut index = bench.open();
+    assert_eq!(leads(&index, "use.py"), wanted);
+
+    let config = bench.write("hatch_packages-dist/pyproject.toml", "[tool.hatch.build.targets.wheel]\npackages = [\"hatch_packages\"]\n");
+    bench.check(&mut index, &[config], "hatch package folder changed");
+    assert!(leads(&index, "use.py").contains(&"hatch_packages>".to_string()));
+}
+
+#[test]
+fn a_rust_dependency_is_named_by_its_library_unless_it_is_renamed() {
+    let mut bench = Bench::new("rust-library-names");
+    bench.write("Cargo.toml", "[workspace]\nmembers = [\"*\"]\n[workspace.dependencies]\nshared-dist = { path = \"shared\" }\n");
+    let library = bench.write("own/Cargo.toml", "[package]\nname = \"own-dist\"\nversion = \"0.1.0\"\n[lib]\nname = \"own\"\n");
+    bench.write("own/src/lib.rs", "pub fn helper() {}\n");
+    bench.write("shared/Cargo.toml", "[package]\nname = \"shared-dist\"\nversion = \"0.1.0\"\n[lib]\nname = \"shared\"\n");
+    bench.write("shared/src/lib.rs", "pub fn helper() {}\n");
+    bench.write(
+        "app/Cargo.toml",
+        "[package]\nname = \"app\"\nversion = \"0.1.0\"\n[dependencies]\nown-dist = { path = \"../own\" }\nshared-dist.workspace = true\nrenamed = { path = \"../own\", package = \"own-dist\" }\n",
+    );
+    bench.write("app/src/lib.rs", "use own::helper as a;\nuse shared::helper as b;\nuse renamed::helper as c;\nuse own_dist::helper as d;\n");
+    let mut index = bench.open();
+    assert_eq!(leads(&index, "app/src/lib.rs"), ["own::helper>own/src/lib.rs", "own_dist::helper>", "renamed::helper>own/src/lib.rs", "shared::helper>shared/src/lib.rs"]);
+
+    fs::write(&library, "[package]\nname = \"own-dist\"\nversion = \"0.1.0\"\n").unwrap();
+    bench.check(&mut index, &[library], "library named like its package again");
+    assert_eq!(leads(&index, "app/src/lib.rs"), ["own::helper>", "own_dist::helper>own/src/lib.rs", "renamed::helper>own/src/lib.rs", "shared::helper>shared/src/lib.rs"]);
+}
+
 #[test]
 fn config_missing_when_read_is_not_recorded_if_it_is_recognized_by_name() {
     let bench = Bench::new("ts-inputs-kept");
@@ -8890,6 +9194,23 @@ fn rust_a_use_in_a_block_counts_in_that_block() {
     assert_eq!(callers_of(&index, "second", "src/two.rs"), ["src/lib.rs:7 confirmed"]);
     assert_eq!(callers_of(&index, "first", "src/one.rs"), ["src/lib.rs:11 confirmed"]);
     assert_eq!(callers_of(&index, "make", "src/one.rs"), ["src/lib.rs:10 confirmed"]);
+}
+
+/// Two star imports of a parent go through one `use` (`ast`): the second is followed like the first. A name a `use` binds hides what a star import brings, also when it leads out of the repository.
+#[test]
+fn rust_star_imports_through_the_same_use_are_all_followed() {
+    let bench = Bench::new("rust-stars");
+    bench.write("Cargo.toml", "[package]\nname = \"p\"\nversion = \"0.1.0\"\nedition = \"2021\"\n");
+    bench.write("src/lib.rs", "mod ast;\nmod prec;\n");
+    bench.write("src/ast.rs", "pub enum Logic { And(u8) }\npub enum Arith { Add(u8) }\npub fn made() {}\npub fn kept() {}\n");
+    bench.write("src/prec.rs", "mod tests;\nuse crate::ast;\nuse ast::Logic::*;\nuse ast::Arith::*;\nuse ast::*;\nuse outside::made;\n");
+    bench.write("src/prec/tests.rs", "use super::*;\nfn run() {\n    And(1);\n    Add(2);\n    kept();\n    made();\n}\n");
+    let index = bench.open();
+    let callers = |name: &str| callers_of(&index, name, "src/ast.rs");
+    assert_eq!(callers("And"), ["src/prec/tests.rs:3 confirmed"]);
+    assert_eq!(callers("Add"), ["src/prec/tests.rs:4 confirmed"]);
+    assert_eq!(callers("kept"), ["src/prec/tests.rs:5 confirmed"]);
+    assert_eq!(callers("made"), [] as [&str; 0], "`use outside::made` hides the star import's");
 }
 
 /// A path starts at a module `use super::*` brings in, and a blanket `impl` gives its trait to whatever has the bound.

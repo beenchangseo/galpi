@@ -6,6 +6,7 @@ mod go_read;
 mod go_types;
 mod java;
 mod java_types;
+mod node_packages;
 mod python_read;
 mod python_refresh;
 mod python_types;

@@ -3,9 +3,7 @@
 use std::{
     cell::RefCell,
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
-    fs,
     hash::{DefaultHasher, Hash, Hasher},
-    path::Path,
 };
 
 use toml_edit::{DocumentMut, Item, TableLike};
@@ -3423,6 +3421,18 @@ struct FileExports {
     macro_calls: Vec<String>,
 }
 
+/// What the manifests say, as one value to keep in the index. The version is in it because another version may resolve the same manifests and rows by other rules.
+pub(crate) fn fingerprint(manifests: &[(String, String)]) -> String {
+    let mut sorted: Vec<_> = manifests.iter().collect();
+    sorted.sort();
+    let mut hash = DefaultHasher::new();
+    (env!("CARGO_PKG_VERSION"), sorted).hash(&mut hash);
+    format!("{:016x}", hash.finish())
+}
+
+/// Steps one path lookup took, as hashes, with what each found. A step still under way found nothing yet, which ends star imports that lead back to themselves.
+type Steps = HashMap<u64, Option<(i64, Option<String>)>>;
+
 /// Resolves Rust `mod` declarations, `use`/`pub use` paths, and empty-spec scope lookups across Cargo workspaces.
 #[derive(Default)]
 pub(crate) struct RustWorkspace {
@@ -3453,25 +3463,14 @@ impl RustWorkspace {
     /// Builds the workspace, crate target list, and module trees from `Cargo.toml` manifests on disk
     /// and the indexed `.rs` files' export rows in SQLite.
     pub(crate) fn build(
-        root: &Path,
-        configs: &[String],
+        configs: &[(String, String)],
         rs_files: &HashMap<String, i64>,
         raw_exports: &HashMap<String, Vec<(String, Option<String>, Option<String>, Option<String>)>>,
     ) -> RustWorkspace {
         let mut ws = RustWorkspace { path_to_id: rs_files.clone(), id_to_path: rs_files.iter().map(|(path, id)| (*id, path.clone())).collect(), ..Default::default() };
 
         // 1. Parse every Cargo.toml in the repository.
-        let mut manifests: BTreeMap<String, DocumentMut> = BTreeMap::new();
-        for cfg in configs {
-            if cfg.rsplit('/').next() == Some("Cargo.toml") {
-                if let Ok(text) = fs::read_to_string(root.join(cfg)) {
-                    if let Ok(doc) = text.parse::<DocumentMut>() {
-                        let dir = parent_dir(cfg).to_string();
-                        manifests.insert(dir, doc);
-                    }
-                }
-            }
-        }
+        let manifests: BTreeMap<String, DocumentMut> = configs.iter().filter_map(|(path, text)| Some((parent_dir(path).to_string(), text.parse().ok()?))).collect();
         // Collect `[workspace.dependencies]` and `[patch.crates-io]` per workspace dir.
         let mut ws_deps: HashMap<String, HashMap<String, (String, Option<String>)>> = HashMap::new();
         let mut ws_patches: HashMap<String, HashMap<String, String>> = HashMap::new();
@@ -3539,34 +3538,36 @@ impl RustWorkspace {
             let mut collect_deps = |table: &dyn TableLike| {
                 for (dep_key, dep_val) in table.iter() {
                     let alias = dep_key.replace('-', "_");
+                    // Code names a dependency by its library (`[lib] name`), or by the key if `package` renames it.
+                    let named = |package: &str, lib: &String| if package == dep_key { lib.clone() } else { alias.clone() };
                     // Check `workspace = true`
                     let is_ws = dep_val.as_table_like().and_then(|t| t.get("workspace")).and_then(Item::as_bool).unwrap_or(false);
                     if is_ws {
                         let lookup_key = dep_val.as_table_like().and_then(|t| t.get("package")).and_then(Item::as_str).unwrap_or(dep_key);
-                        if let Some((_pkg, Some(target_dir))) = enclosing_ws.and_then(|m| m.get(lookup_key)) {
-                            if let Some((_, Some(lr))) = pkg_libs.get(target_dir) {
-                                deps.insert(alias, lr.clone());
+                        if let Some((pkg, Some(target_dir))) = enclosing_ws.and_then(|m| m.get(lookup_key)) {
+                            if let Some((lib, Some(lr))) = pkg_libs.get(target_dir) {
+                                deps.insert(named(pkg, lib), lr.clone());
                                 continue;
                             }
                         }
                         if let Some(target_dir) = enclosing_patch.and_then(|m| m.get(&lookup_key.replace('-', "_"))) {
-                            if let Some((_, Some(lr))) = pkg_libs.get(target_dir) {
-                                deps.insert(alias, lr.clone());
+                            if let Some((lib, Some(lr))) = pkg_libs.get(target_dir) {
+                                deps.insert(named(lookup_key, lib), lr.clone());
                             }
                         }
                         continue;
                     }
                     let (real_pkg, rel_path) = read_dep_entry(dep_key, dep_val).unwrap_or_else(|| (dep_key.to_string(), None));
                     if let Some(target_dir) = rel_path.as_deref().and_then(|p| join_rel(dir, p)) {
-                        if let Some((_, Some(lr))) = pkg_libs.get(&target_dir) {
-                            deps.insert(alias, lr.clone());
+                        if let Some((lib, Some(lr))) = pkg_libs.get(&target_dir) {
+                            deps.insert(named(&real_pkg, lib), lr.clone());
                             continue;
                         }
                     }
                     let real_norm = real_pkg.replace('-', "_");
                     if let Some(target_dir) = enclosing_patch.and_then(|m| m.get(&real_norm)) {
-                        if let Some((_, Some(lr))) = pkg_libs.get(target_dir) {
-                            deps.insert(alias, lr.clone());
+                        if let Some((lib, Some(lr))) = pkg_libs.get(target_dir) {
+                            deps.insert(named(&real_pkg, lib), lr.clone());
                             continue;
                         }
                     }
@@ -3884,7 +3885,7 @@ impl RustWorkspace {
 
     pub(crate) fn resolve_full(&self, from: &str, spec: &str) -> Option<(i64, Option<String>)> {
         self.outside.take();
-        self.resolve_inner_opt(from, spec, &[], None, false, 0, &mut HashSet::new())
+        self.resolve_inner_opt(from, spec, &[], None, false, 0, &mut Steps::new())
     }
 
     /// The columns `def_file` and `def_name` of an import: a definition of the repository, or only the path that a name re-exported here has outside.
@@ -3909,7 +3910,7 @@ impl RustWorkspace {
         std::iter::successors(Some(file), |file| self.files.get(*file)?.parent.as_deref()).any(|file| file == module)
     }
 
-    fn resolve_inner(&self, from: &str, spec: &str, from_uses: &[(String, String, String)], visited: &mut HashSet<u64>) -> Option<(i64, Option<String>)> {
+    fn resolve_inner(&self, from: &str, spec: &str, from_uses: &[(String, String, String)], visited: &mut Steps) -> Option<(i64, Option<String>)> {
         self.resolve_inner_opt(from, spec, from_uses, None, false, 0, visited)
     }
 
@@ -3922,14 +3923,37 @@ impl RustWorkspace {
         origin_override: Option<&str>,
         allow_parent_private: bool,
         depth: usize,
-        visited: &mut HashSet<u64>,
+        visited: &mut Steps,
     ) -> Option<(i64, Option<String>)> {
-        // Star imports lead through thousands of steps in a large crate, so a step is kept as its hash, not as two paths.
+        // Star imports lead through thousands of steps in a large crate, so a step is kept as its hash, not as its paths.
         let mut step = DefaultHasher::new();
-        (from, spec).hash(&mut step);
-        if depth > 12 || !visited.insert(step.finish()) {
+        (from, spec, origin_override, allow_parent_private).hash(&mut step);
+        let step = step.finish();
+        if depth > 12 {
             return None;
         }
+        if let Some(known) = visited.get(&step) {
+            return known.clone();
+        }
+        visited.insert(step, None);
+        let found = self.resolve_step(from, spec, from_uses, origin_override, allow_parent_private, depth, visited);
+        if found.is_some() {
+            visited.insert(step, found.clone());
+        }
+        found
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn resolve_step(
+        &self,
+        from: &str,
+        spec: &str,
+        from_uses: &[(String, String, String)],
+        origin_override: Option<&str>,
+        allow_parent_private: bool,
+        depth: usize,
+        visited: &mut Steps,
+    ) -> Option<(i64, Option<String>)> {
         if let Some(mod_name) = spec.strip_prefix("mod ") {
             let node = self.files.get(from)?;
             let child = node.children.get(mod_name).or_else(|| {
@@ -4149,7 +4173,7 @@ impl RustWorkspace {
                 }
                 // 6. Check if `head` was imported by another `use` in `from` (e.g. `use shape::solid; solid::Cube::new()`).
                 if let Some((u_spec, _, _)) = from_uses.iter().find(|(_, _, local)| local == head) {
-                    if let Some((target_id, target_exp)) = self.resolve_inner_opt(from, u_spec, &[], None, false, 0, &mut HashSet::new()) {
+                    if let Some((target_id, target_exp)) = self.resolve_inner_opt(from, u_spec, &[], None, false, 0, &mut Steps::new()) {
                         if let Some(target_path) = self.id_to_path(target_id) {
                             return Some((target_path.to_string(), 1, target_exp.filter(|e| e != "*")));
                         }
@@ -4177,7 +4201,7 @@ impl RustWorkspace {
             let origin = self.exports.get(from).and_then(|e| e.inline_uses.get(glob)).map(String::as_str);
             let path = format!("{}::{name}", glob.strip_suffix("::*").unwrap_or(glob));
             // Without the `use`s: a star import's own path does not start at a star import.
-            if let Some((id, Some(all))) = self.resolve_inner_opt(from, &path, &[], origin, true, 0, &mut HashSet::new()) {
+            if let Some((id, Some(all))) = self.resolve_inner_opt(from, &path, &[], origin, true, 0, &mut Steps::new()) {
                 found.extend(self.id_to_path(id).filter(|file| all == "*" && !found.contains(file)));
             }
         }
@@ -4202,7 +4226,7 @@ impl RustWorkspace {
         // 1. Module/crate-qualified call (`util.helper` -> `util::helper`, `shape::units.to_cm` -> `shape::units::to_cm`).
         if let Some((prefix, member)) = local.rsplit_once('.') {
             let path = format!("{prefix}::{member}");
-            let mut visited = HashSet::new();
+            let mut visited = Steps::new();
             if let Some((file_id, Some(exp))) = self.resolve_inner(from, &path, from_uses, &mut visited) {
                 if exp != "*" {
                     return Some((file_id, exp));
@@ -4212,7 +4236,7 @@ impl RustWorkspace {
         }
         // 2. Multi-segment type holder (`shape::solid::Cube`), also under the bare name an `impl shape::solid::Cube` gives its members (`name` is the path then).
         if local.contains("::") || name.contains("::") {
-            let mut visited = HashSet::new();
+            let mut visited = Steps::new();
             if let Some((file_id, Some(exp))) = self.resolve_inner(from, if local.contains("::") { local } else { name }, from_uses, &mut visited) {
                 if exp != "*" {
                     return Some((file_id, exp));
@@ -4228,7 +4252,7 @@ impl RustWorkspace {
                 let prefix = g_spec.strip_suffix("::*").unwrap_or(g_spec);
                 let candidate = format!("{prefix}::{name}");
                 let origin = self.exports.get(from).and_then(|e| e.inline_uses.get(g_spec)).map(String::as_str);
-                let mut visited = HashSet::new();
+                let mut visited = Steps::new();
                 if let Some((file_id, Some(exp))) = self.starred(|| self.resolve_inner_opt(from, &candidate, from_uses, origin, true, 0, &mut visited)) {
                     if exp != "*" && !found.contains(&(file_id, exp.clone())) {
                         found.push((file_id, exp));
@@ -4347,6 +4371,8 @@ fn resolve_mod_file(from: &str, is_root_style: bool, mod_key: &str, path_overrid
 
 #[cfg(test)]
 mod tests {
+    use std::{fs, path::Path};
+
     use super::*;
     use crate::extract::Extractor;
 
@@ -4684,7 +4710,7 @@ pub fn run() {
         write("app/tests/test/helpers.rs", "pub fn helper_fn() {}\n");
         write("app/tests/test/suite.rs", "use super::*;\nfn run() { helper_fn(); }\n");
 
-        let configs = vec!["Cargo.toml".into(), "core/Cargo.toml".into(), "app/Cargo.toml".into()];
+        let configs = ["Cargo.toml", "core/Cargo.toml", "app/Cargo.toml"].map(|path| (path.to_string(), fs::read_to_string(dir.join(path)).unwrap()));
         let rs_paths = [
             "core/src/lib.rs",
             "core/src/crate_root.rs",
@@ -4710,7 +4736,7 @@ pub fn run() {
             raw_exports.insert((*path).to_string(), rows);
         }
 
-        let ws = RustWorkspace::build(&dir, &configs, &rs_files, &raw_exports);
+        let ws = RustWorkspace::build(&configs, &rs_files, &raw_exports);
         assert_eq!(ws.resolve_spec("app/src/lib.rs", "my_core::Thing"), Some(rs_files["core/src/inner.rs"]));
         assert_eq!(ws.resolve_spec("app/src/lib.rs", "my_core::exported_mac"), Some(rs_files["core/src/inner.rs"]));
         assert_eq!(ws.resolve_spec("core/src/inner.rs", "crate::lib::*"), Some(rs_files["core/src/lib.rs"]));

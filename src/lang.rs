@@ -274,7 +274,7 @@ pub static LANGS: &[Lang] = &[
         ],
         skip_suffixes: &[".d.ts", ".d.mts", ".d.cts"],
         skip_dirs: &["node_modules"],
-        config: &["package.json", "package-lock.json", "pnpm-lock.yaml", "yarn.lock", "bun.lock", "tsconfig*.json", "jsconfig*.json"],
+        config: &["package.json", "package-lock.json", "pnpm-lock.yaml", "yarn.lock", "bun.lock", "pnpm-workspace.yaml", "lerna.json", "tsconfig*.json", "jsconfig*.json"],
         markers: &[],
         imports: Imports::ModuleRecord,
         resolver: Resolver::Oxc,
@@ -460,6 +460,13 @@ pub(crate) const RUST_MOD: &str = "mod.rs";
 pub(crate) const RUST_BUILD: &str = "build.rs";
 pub(crate) const RUST_MAIN_FILE: &str = "main.rs";
 
+/// Extensions of JavaScript and TypeScript files in the order the compiler tries them, used by `node_packages`. Declaration files are not indexed.
+pub(crate) const TS_SOURCES: [&str; 4] = ["ts", "tsx", "mts", "cts"];
+pub(crate) const TS_DECLARATIONS: [&str; 3] = ["d.ts", "d.mts", "d.cts"];
+pub(crate) const JS_SOURCES: [&str; 4] = ["js", "jsx", "mjs", "cjs"];
+/// The file an npm package or a folder stands for if its package.json names none.
+pub(crate) const JS_ENTRY: &str = "index.js";
+
 /// SQL predicate matching `file` rows (under column/alias `column`, e.g. `"path"` or `"f.path"`) whose extension belongs to `resolver`.
 pub fn sql_like(column: &str, resolver: Resolver) -> String {
     let parts: Vec<String> = LANGS
@@ -517,7 +524,7 @@ mod tests {
 
     #[test]
     fn config_files_skipped_folders_and_module_files_are_told_by_name() {
-        let config = ["package.json", "package-lock.json", "pnpm-lock.yaml", "yarn.lock", "bun.lock", "tsconfig.json", "tsconfig.build.json", "jsconfig.json"];
+        let config = ["package.json", "package-lock.json", "pnpm-lock.yaml", "yarn.lock", "bun.lock", "pnpm-workspace.yaml", "lerna.json", "tsconfig.json", "tsconfig.build.json", "jsconfig.json"];
         let markers = ["pyproject.toml", "setup.py", "setup.cfg"];
         for name in config.iter().chain(&markers).chain(&["go.mod", "go.work", "Cargo.toml"]) {
             assert!(is_config(name), "{name}");
