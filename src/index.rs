@@ -1367,23 +1367,27 @@ impl Python {
     }
 }
 
-/// Source folders `pyproject.toml` declares. Read from five places:
-/// setuptools `packages.find.where` and `package-dir`, pytest `pythonpath`, mypy `mypy_path`, pyright `extraPaths`.
+/// Source folders `pyproject.toml` declares, for an install (setuptools, uv, maturin, pdm, hatch, poetry) or for a tool that looks for modules (pytest, mypy, pyright).
 fn declared(project: &Path) -> Vec<PathBuf> {
     declared_in(project).unwrap_or_default()
 }
 
 fn declared_in(project: &Path) -> Option<Vec<PathBuf>> {
     let document = fs::read_to_string(project.join("pyproject.toml")).ok()?.parse::<toml_edit::DocumentMut>().ok()?;
+    let tool = document.as_item().get("tool")?;
+    let at = |keys: &[&str]| keys.iter().try_fold(tool, |item, key| item.get(key));
     let mut found: Vec<String> = Vec::new();
     for keys in [
         &["setuptools", "packages", "find", "where"][..],
         &["setuptools", "package-dir"],
+        &["uv", "build-backend", "module-root"],
+        &["maturin", "python-source"],
+        &["pdm", "build", "package-dir"],
         &["pytest", "ini_options", "pythonpath"],
         &["mypy", "mypy_path"],
         &["pyright", "extraPaths"],
     ] {
-        let Some(item) = keys.iter().try_fold(document.as_item().get("tool")?, |item, key| item.get(key)) else { continue };
+        let Some(item) = at(keys) else { continue };
         // Some places write several in one string. Split on spaces, colons and commas.
         match (item.as_str(), item.as_array(), item.as_table_like()) {
             (Some(text), ..) => found.extend(text.split([' ', ':', ',']).filter(|part| !part.is_empty()).map(str::to_string)),
@@ -1392,6 +1396,12 @@ fn declared_in(project: &Path) -> Option<Vec<PathBuf>> {
             _ => {}
         }
     }
+    let list = |keys: &[&str]| at(keys).and_then(|item| item.as_array()).into_iter().flatten();
+    // hatch lists the folders of the packages, and an install puts the folders above them in reach.
+    let packages = list(&["hatch", "build", "targets", "wheel", "packages"]).filter_map(|value| Path::new(value.as_str()?).parent()?.to_str());
+    // `{ include = "name", from = "folder" }`
+    let folders = list(&["poetry", "packages"]).filter_map(|value| value.as_inline_table()?.get("from")?.as_str());
+    found.extend(packages.chain(folders).map(str::to_string));
     // Tidies folder names (./src, src/). Ones pointing outside the project are kept as is. A root can be anywhere.
     Some(found.iter().map(|path| project.join(path).components().collect()).collect())
 }

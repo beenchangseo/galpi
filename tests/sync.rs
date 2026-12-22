@@ -6848,6 +6848,37 @@ fn a_package_entry_that_is_built_leads_to_the_one_file_that_fits() {
 }
 
 #[test]
+fn a_python_package_is_found_in_the_folder_its_build_tool_is_told_about() {
+    let mut bench = Bench::new("python-declared-folders");
+    // Per project: what pyproject.toml says, and the package. `use.py` is in none of the projects.
+    let projects = [
+        ("setuptools_find", "[tool.setuptools.packages.find]\nwhere = [\"lib\"]\n", "lib"),
+        ("setuptools_dir", "[tool.setuptools.package-dir]\n\"\" = \"lib\"\n", "lib"),
+        ("uv_root", "[tool.uv.build-backend]\nmodule-root = \"lib\"\n", "lib"),
+        ("maturin_source", "[tool.maturin]\npython-source = \"python\"\n", "python"),
+        ("pdm_dir", "[tool.pdm.build]\npackage-dir = \"lib\"\n", "lib"),
+        ("hatch_packages", "[tool.hatch.build.targets.wheel]\npackages = [\"lib/hatch_packages/\"]\n", "lib"),
+        ("poetry_from", "[tool.poetry]\npackages = [{ include = \"other\" }, { include = \"poetry_from\", from = \"lib\" }]\n", "lib"),
+    ];
+    let mut uses = String::new();
+    let mut wanted = Vec::new();
+    for (package, declared, folder) in projects {
+        bench.write(&format!("{package}-dist/pyproject.toml"), declared);
+        bench.write(&format!("{package}-dist/{folder}/{package}/__init__.py"), "def helper(): ...\n");
+        uses += &format!("import {package}\n");
+        wanted.push(format!("{package}>{package}-dist/{folder}/{package}/__init__.py"));
+    }
+    wanted.sort();
+    bench.write("use.py", &uses);
+    let mut index = bench.open();
+    assert_eq!(leads(&index, "use.py"), wanted);
+
+    let config = bench.write("hatch_packages-dist/pyproject.toml", "[tool.hatch.build.targets.wheel]\npackages = [\"hatch_packages\"]\n");
+    bench.check(&mut index, &[config], "hatch package folder changed");
+    assert!(leads(&index, "use.py").contains(&"hatch_packages>".to_string()));
+}
+
+#[test]
 fn a_rust_dependency_is_named_by_its_library_unless_it_is_renamed() {
     let mut bench = Bench::new("rust-library-names");
     bench.write("Cargo.toml", "[workspace]\nmembers = [\"*\"]\n[workspace.dependencies]\nshared-dist = { path = \"shared\" }\n");
