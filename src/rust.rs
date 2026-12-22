@@ -55,13 +55,16 @@ const CLOSURE_ELEM_METHODS: &[&str] = &["map", "filter", "filter_map", "flat_map
 /// Macros whose first argument is an expression and the rest a pattern. Only the expression is opened; the pattern is blanked out, since a pattern holds no call sites.
 const PATTERN_MACROS: &[&str] = &["matches", "assert_matches", "debug_assert_matches"];
 
-/// One macro call `open_macros` opens: where its path starts, its `!`, where it ends, whether it is bracketed, the line and name of the macro, and the bytes blanked out (a pattern).
+/// Macros whose argument is code to be written somewhere else, so what it calls is not known here.
+const QUOTE_MACROS: &[&str] = &["quote", "quote_spanned", "parse_quote", "parse_quote_spanned"];
+
+/// One macro call `open_macros` opens: where its path starts, its `!`, where it ends, its opening delimiter, the line and name of the macro, and the bytes blanked out (a pattern).
 #[derive(Clone)]
 struct Closed {
     start: usize,
     bang: usize,
     end: usize,
-    bracketed: bool,
+    open: u8,
     line: usize,
     name: String,
     blank: Option<(usize, usize)>,
@@ -81,7 +84,7 @@ pub(crate) struct Opened {
 /// - Calls of macros the file defines itself are written out (`rust_macros::write_out`). All else only replaces bytes with spaces, so lines and byte positions stay.
 /// - Item-level macros whose braced body is items (`cfg_rt! { pub fn spawn() {} }`) open first (`open_item_macros`): their items are read where the macro stands.
 /// - Expression-position macros (`assert_eq!(a.f(), 1)` becomes `assert_eq (a.f(), 1)`, `vec![x.g()]` becomes `     [x.g()]`). Macros inside macro arguments (`assert!(matches!(..))`) open with the outer one.
-///   A macro whose opened text does not parse as one call or array expression (a pattern, a DSL) is left as written, and `scan_token_tree` reads its arguments as before.
+///   `name! { x.f() }` becomes a block. A macro whose opened text does not parse as one call, array or block (a pattern, a DSL) is left as written, and `scan_token_tree` reads its arguments as before.
 /// None if the source does not parse.
 pub(crate) fn open_macros(parser: &mut Parser, source: &str) -> Option<Opened> {
     let own = crate::rust_macros::defined(source);
@@ -97,13 +100,18 @@ pub(crate) fn open_macros(parser: &mut Parser, source: &str) -> Option<Opened> {
         (text, original) = open_item_macros(parser, text, original, &HashSet::new());
     }
     let mut candidates = macros_to_open(&original, &text);
-    let ranges = |m: &Closed| [Some((if m.bracketed { m.start } else { m.bang }, m.bang + 1)), m.blank].into_iter().flatten();
-    // Keep a macro only if the opened text is one call (`name (..)`) or array (`[..]`) node spanning it without errors.
+    let ranges = |m: &Closed| [Some((if m.open == b'(' { m.bang } else { m.start }, m.bang + 1)), m.blank].into_iter().flatten();
+    // Keep a macro only if the opened text is one call (`name (..)`), array (`[..]`) or block node spanning it without errors.
     let parsed = |tree: &Tree, m: &Closed| {
-        let from = if m.bracketed { m.bang + 1 + text[m.bang + 1..].find('[').unwrap_or(0) } else { m.start };
-        tree.root_node().descendant_for_byte_range(from, m.end).is_some_and(|node| {
-            node.start_byte() == from && node.end_byte() == m.end && !node.has_error() && node.kind() == if m.bracketed { "array_expression" } else { "call_expression" }
-        })
+        let from = if m.open == b'(' { m.start } else { m.bang + 1 + text[m.bang + 1..].find(m.open as char).unwrap_or(0) };
+        let kind = match m.open {
+            b'(' => "call_expression",
+            b'[' => "array_expression",
+            _ => "block",
+        };
+        let node = tree.root_node().descendant_for_byte_range(from, m.end).filter(|node| node.start_byte() == from && node.end_byte() == m.end && !node.has_error() && node.kind() == kind);
+        // An item declared in the block would be taken for one of the whole function.
+        node.is_some_and(|node| kind != "block" || !node.named_children(&mut node.walk()).any(|child| child.kind().ends_with("_item")))
     };
     // Dropping a macro that did not parse can change how others parse, so this repeats until all left parse.
     for _ in 0..3 {
@@ -115,7 +123,7 @@ pub(crate) fn open_macros(parser: &mut Parser, source: &str) -> Option<Opened> {
         let before = candidates.len();
         candidates.retain(|m| parsed(&tree, m));
         if candidates.len() == before {
-            let names = candidates.into_iter().filter(|m| !m.bracketed).map(|m| (m.line, m.name)).collect();
+            let names = candidates.into_iter().filter(|m| m.open == b'(').map(|m| (m.line, m.name)).collect();
             return Some(Opened { text: opened, tree, names, grown });
         }
     }
@@ -288,14 +296,14 @@ fn push_opened(found: &mut Vec<Closed>, source: &str, start: usize, name: Node, 
         let guarded = tokens[comma..].iter().any(|t| t.kind() == "if");
         (!guarded && comma + 2 < tokens.len()).then(|| (tokens[comma].start_byte(), tokens[tokens.len() - 1].start_byte()))
     });
-    if SKIP_MACROS.contains(&word) || blank == Some(None) || !matches!(open, b'(' | b'[') || args.named_child_count() == 0 {
+    if SKIP_MACROS.contains(&word) || QUOTE_MACROS.contains(&word) || blank == Some(None) || args.named_child_count() == 0 {
         return false;
     }
     let Some(bang) = source[..args.start_byte()].rfind('!').filter(|&at| at >= name.end_byte()) else {
         return false;
     };
-    let (end, bracketed, line, name) = (args.end_byte(), open == b'[', name.start_position().row + 1, word.to_string());
-    found.push(Closed { start, bang, end, bracketed, line, name, blank: blank.flatten() });
+    let (end, line, name) = (args.end_byte(), name.start_position().row + 1, word.to_string());
+    found.push(Closed { start, bang, end, open, line, name, blank: blank.flatten() });
     true
 }
 

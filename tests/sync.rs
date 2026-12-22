@@ -8755,3 +8755,40 @@ fn rust_types_and_functions_of_well_known_crates() {
     bench.check(&mut index, &[used], "the function comes from another crate");
     assert_eq!(found(&index, "used"), of_used.into_iter().filter(|(line, ..)| *line != 13).collect::<Vec<_>>());
 }
+
+#[test]
+fn rust_braces_of_a_macro_are_read_as_a_block() {
+    let mut bench = Bench::new("rust-brace-macros");
+    bench.write("Cargo.toml", "[package]\nname = \"p\"\nversion = \"0.1.0\"\nedition = \"2021\"\n");
+    let lib = bench.write(
+        "src/lib.rs",
+        "use elsewhere::{choose, quote, wait, Node};\n\
+         struct One;\n\
+         impl One { fn go(&self) {} fn two(&self) -> Two { Two } }\n\
+         struct Two;\n\
+         impl Two { fn go(&self) {} }\n\
+         fn arms(node: Node, of: One) { choose! { match node { Node::A(it) => of.go(), _ => of.two().go() } } }\n\
+         fn value(node: Node, of: One) { let got = choose! { match node { Node::A(it) => of.two(), _ => Two } }; got.go(); }\n\
+         fn shadowed(node: Node, it: One) { choose! { match node { Node::A(it) => it.go(), _ => {} } } }\n\
+         fn quoted(of: One) { quote! { of.two().go() }; }\n\
+         fn items(of: One) { wait! { struct Own; of.two().go() } }\n\
+         fn no_block(of: One) { wait! { left = of.two().go() => {} } }\n",
+    );
+    let mut index = bench.open();
+    settle(&mut index);
+    // (line of the call, name, line of the definition)
+    let found = |index: &Index| -> Vec<(i64, String, usize)> {
+        let mut found: Vec<_> = confirmed(index.db()).unwrap().into_iter().filter_map(|(_, line, name, .., at)| Some((line as i64, name.to_string(), at?.0))).collect();
+        found.sort();
+        found
+    };
+    let row = |line: i64, name: &str, at: usize| (line, name.to_string(), at);
+    // What an arm binds is up to the macro. Quoted code runs somewhere else. A call on a variable with a written type is linked in a closed macro as well.
+    let closed = [row(9, "two", 3), row(10, "two", 3), row(11, "two", 3)];
+    let read = [row(6, "go", 3), row(6, "go", 5), row(6, "two", 3), row(7, "go", 5), row(7, "two", 3)];
+    assert_eq!(found(&index), [&read[..], &closed[..]].concat());
+    let text = fs::read_to_string(&lib).unwrap();
+    fs::write(&lib, text.replace("quote! {", "choose! {")).unwrap();
+    bench.check(&mut index, &[lib], "the code is not quoted any more");
+    assert_eq!(found(&index), [&read[..], &[row(9, "go", 5)], &closed[..]].concat());
+}
