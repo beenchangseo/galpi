@@ -472,17 +472,24 @@ const PASSING_WALK: &str = "\n        UNION
 /// The name a call's first argument has is that of a top-level class where it is defined.
 const ARG_CLASS: &str = "EXISTS (SELECT 1 FROM symbol a WHERE a.file = COALESCE(e.file, k.file) AND a.name = COALESCE(e.local, trim(k.arg, '<>^')) AND a.kind = 'class' AND a.binding = 'module')";
 
-/// A property holding an instance of a class given to what holds it (`passes = 6`), omitted where no row says so. In an object a function returned (type '^'), the class the producing call's first argument names.
+/// A property holding an instance of a class given to what holds it (`passes` 6 and 7), omitted where no row says so. In an object a function returned (type '^'), the class the producing call's first argument names.
+/// The step '^' is an instance of the class a function returned: the type argument Y of its return type X<Y> (its row '^'), where X's construct signature makes its first type parameter (row '^', '<0>').
 const GIVEN_SEED: &str = "\n        UNION
-        SELECT c.id, c.name, COALESCE(e.file, k.file), COALESCE(e.local, trim(k.arg, '<>^')), CASE WHEN instr(c.field, '.') > 0 THEN substr(c.field, instr(c.field, '.') + 1) END, NULL, NULL, 0, '', {apart_of_arg}
+        SELECT c.id, c.name, COALESCE(e.file, {given_file}), COALESCE(e.local, {given}), CASE WHEN instr(c.field, '.') > 0 THEN substr(c.field, instr(c.field, '.') + 1) END, NULL, NULL, 0, '', {apart_of_given}
           FROM made m
           CROSS JOIN call c ON c.id = m.call
           CROSS JOIN symbol s ON s.id = m.symbol
-          CROSS JOIN typed t ON t.file = s.file AND t.holder = s.name AND t.name = CASE instr(c.field, '.') WHEN 0 THEN c.field ELSE substr(c.field, 1, instr(c.field, '.') - 1) END AND t.type = '^'
+          CROSS JOIN typed t ON t.file = s.file AND t.holder = s.name AND t.name = CASE instr(c.field, '.') WHEN 0 THEN c.field ELSE substr(c.field, 1, instr(c.field, '.') - 1) END AND '^' IN (t.type, t.name)
           CROSS JOIN call k ON k.id = c.value
-          LEFT JOIN import i ON i.file = k.file AND i.local = trim(k.arg, '<>^')
+          LEFT JOIN import i ON i.file = {given_file} AND i.local = {given}
           LEFT JOIN export e ON e.file = i.def_file AND e.name = i.def_name AND e.from_name IS NULL AND e.local IS NOT NULL
-         WHERE s.passes = 6 AND s.binding IN ('module', 'local') AND k.arg LIKE '^%' AND c.target IS NULL AND {arg_class}";
+         WHERE s.binding IN ('module', 'local') AND c.target IS NULL AND CASE t.type WHEN '^' THEN k.arg LIKE '^%' AND {arg_class} ELSE
+               EXISTS (SELECT 1 FROM typed g WHERE g.file = s.file AND g.holder = s.returns AND g.name = '^' AND g.type = '<0>')
+               OR EXISTS (SELECT 1 FROM import gi CROSS JOIN export ge ON ge.file = gi.def_file AND ge.name = gi.def_name AND ge.from_name IS NULL
+                          CROSS JOIN typed g ON g.file = ge.file AND g.holder = ge.local AND g.name = '^' AND g.type = '<0>' WHERE gi.file = s.file AND gi.local = s.returns) END";
+/// The name of the class or type GIVEN_SEED goes on at, and the file it is written in.
+const GIVEN: &str = "CASE t.type WHEN '^' THEN trim(k.arg, '<>^') ELSE t.type END";
+const GIVEN_FILE: &str = "CASE t.type WHEN '^' THEN k.file ELSE t.file END";
 
 /// In a class's instance (type '^<k>'), the class a subclass passes as type argument k (`extends B<typeof X>`), found like FILLED finds a member's return type.
 const GIVEN_WALK: &str = "\n        UNION
@@ -745,7 +752,7 @@ fn through_type(db: &Connection, scope: Scope) -> rusqlite::Result<Vec<Typed>> {
     let (passes, java): (u8, bool) = match (packaged, named_scope) {
         (true, _) => db.prepare_cached("SELECT COALESCE(max(passes), 0), COALESCE(max(params IS NOT NULL), 0) FROM symbol")?.query_row([], |row| Ok((row.get(0)?, row.get(1)?)))?,
         (false, false) => (db.prepare_cached("SELECT COALESCE(max(passes), 0) FROM symbol")?.query_row([], |row| row.get(0))?, false),
-        (false, true) => (6, false),
+        (false, true) => (7, false),
     };
     // A chunk of files none of which is Java judges as an index without Java. Its calls cannot reach a Java file, so the Java-only parts of the walk below find nothing for them
     // (no gated static method in a file with a package row, `free` is set on Java calls only, and the trail's extra steps are read for Java callers only),
@@ -878,7 +885,7 @@ fn through_type(db: &Connection, scope: Scope) -> rusqlite::Result<Vec<Typed>> {
     };
     let py_dotted_star = if has_dotted_star { PY_DOTTED_STAR } else { "" };
     let (passing_seed, passing_walk) = if passing { (PASSING_SEED, if ts_files { PASSING_WALK } else { "" }) } else { ("", "") };
-    let (given_seed, given_walk) = if passing && ts_files && passes == 6 { (GIVEN_SEED, GIVEN_WALK) } else { ("", "") };
+    let (given_seed, given_walk) = if passing && ts_files { (if passes >= 6 { GIVEN_SEED } else { "" }, if passes == 7 { GIVEN_WALK } else { "" }) } else { ("", "") };
     let given_ok = if passing { GIVEN_OK } else { "" };
     // Rust writes that type in the call (`x.find::<T>()`), and the step through what a member returned takes it from there: one more branch is paid on every step.
     let (gives_file, gives) = if passing && !ts_files {
@@ -1015,6 +1022,9 @@ fn through_type(db: &Connection, scope: Scope) -> rusqlite::Result<Vec<Typed>> {
         .replace("{apart_of_returns}", &apart_of("COALESCE(e.file, s.file)", "COALESCE(e.local, s.returns)"))
         .replace("{apart_of_self_class}", &apart_of("s.file", "s.name"))
         .replace("{apart_of_static}", &apart_of("s.file", "s.name"))
+        .replace("{apart_of_given}", &apart_of(&format!("COALESCE(e.file, {GIVEN_FILE})"), &format!("COALESCE(e.local, {GIVEN})")))
+        .replace("{given_file}", GIVEN_FILE)
+        .replace("{given}", GIVEN)
         .replace("{apart_of_arg}", &apart_of("COALESCE(e.file, k.file)", "COALESCE(e.local, trim(k.arg, '<>^'))"))
         .replace("{apart_of_class}", &apart_of("w.file", FIRST))
         .replace("{apart_of_type}", &apart_of("COALESCE(e.file, t.file)", "COALESCE(e.local, t.type)"))

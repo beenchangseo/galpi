@@ -6141,6 +6141,79 @@ fn a_field_holding_an_instance_of_the_class_given_to_its_class_is_followed() {
     assert_eq!(found(&index, "lib/other.ts"), lines);
 }
 
+/// `new (mix())()` is a Y when mix is written to return X<Y> and the interface X<T> has a construct signature making its T. A construct signature making something else, an interface without one,
+/// and a return type that is not one name inside X say nothing about it.
+#[test]
+fn an_instance_of_a_class_a_function_returned_is_followed_to_the_type_the_class_makes() {
+    let mut bench = Bench::new("mixin");
+    let types = |makes: &str| {
+        format!(
+            "export interface Type<T = any> extends Function {{ new (...args: any[]): {makes}; }}\nexport interface Fixed<T> {{ new (): Other; }}\nexport interface Holder<T> {{ make(): T; }}\n\
+             export interface Other {{ size(): number; }}\n"
+        )
+    };
+    bench.write("lib/type.ts", &types("T"));
+    bench.write("lib/hook.ts", "export interface Hook { run(): void; }\nexport interface Later { run(): void; }\n");
+    let mix = |of: &str| {
+        format!(
+            "import {{ Type, Fixed, Holder }} from './type';\nimport {{ Hook, Later }} from './hook';\nexport function mix(name: string): Type<{of}> {{ return class {{}} as any; }}\n\
+             export const arrow = (): Type<Hook> => null as any;\nexport function fixed(): Fixed<Hook> {{ return null as any; }}\nexport function holder(): Holder<Hook> {{ return null as any; }}\n\
+             export function wrapped(): Type<Partial<Hook>> {{ return null as any; }}\nexport function own<T>(key: T): Type<T> {{ return null as any; }}\n"
+        )
+    };
+    bench.write("lib/mix.ts", &mix("Hook"));
+    bench.write(
+        "app/a.ts",
+        "import { mix, arrow, fixed, holder, wrapped, own } from '../lib/mix';\nexport function a() {\n const made = new (mix('a'))();\n made.run();\n new (mix('b'))().run();\n new (arrow())().run();\n\
+         \x20new (fixed())().run();\n new (holder())().run();\n new (wrapped())().run();\n new (own(1))().run();\n mix('c').run();\n}\n",
+    );
+    let mut index = bench.open();
+    let found = |index: &Index| callers_of(index, "run", "lib/hook.ts").into_iter().filter(|line| line.ends_with(" confirmed")).collect::<Vec<_>>();
+    assert_eq!(found(&index), ["app/a.ts:4 confirmed", "app/a.ts:5 confirmed", "app/a.ts:6 confirmed"]);
+    let edited = bench.write("lib/type.ts", &types("Other"));
+    bench.check(&mut index, &[edited], "the construct signature makes another type");
+    assert_eq!(found(&index), [""; 0]);
+    let edited = [bench.write("lib/type.ts", &types("T")), bench.write("lib/mix.ts", &mix("Missing"))];
+    bench.check(&mut index, &edited, "the function returns a class of another type");
+    assert_eq!(found(&index), ["app/a.ts:6 confirmed"]);
+}
+
+/// A function of an object written in a property of an object a top-level variable holds is called through the path of properties. A value spread after the property, or after the function, may overwrite it, and a variable
+/// with a written type has that type's members.
+#[test]
+fn a_function_in_a_nested_object_is_called_through_its_path() {
+    let mut bench = Bench::new("nested-objects");
+    let lib = |tail: &str| {
+        format!(
+            "const other = () => ({{}});\nexport const factory = {{\n errors: {{\n  invalid: () => 1,\n  deep: {{ worst() {{}} }},\n }},\n lost: {{ covered() {{}}, ...other(), kept() {{}} }}{tail}\n}};\n\
+             export const typed: Shape = {{ errors: {{ hidden() {{}} }} }};\n"
+        )
+    };
+    bench.write("lib/factory.ts", &lib(""));
+    bench.write(
+        "app/a.ts",
+        "import { factory, typed } from '../lib/factory';\nexport function a() {\n factory.errors.invalid();\n factory.errors.deep.worst();\n factory.lost.covered();\n factory.lost.kept();\n typed.errors.hidden();\n\
+         \x20factory.invalid();\n factory.other.invalid();\n}\n",
+    );
+    let mut index = bench.open();
+    let found = |index: &Index, name: &str| callers_of(index, name, "lib/factory.ts").into_iter().filter(|line| line.ends_with(" confirmed")).collect::<Vec<_>>();
+    assert_eq!(found(&index, "invalid"), ["app/a.ts:3 confirmed"]);
+    assert_eq!(found(&index, "worst"), ["app/a.ts:4 confirmed"]);
+    assert_eq!(found(&index, "kept"), ["app/a.ts:6 confirmed"]);
+    for name in ["covered", "hidden"] {
+        assert_eq!(found(&index, name), [""; 0], "{name}");
+    }
+    let edited = bench.write("lib/factory.ts", &lib(", ...other()"));
+    bench.check(&mut index, &[edited], "a value spread after the properties");
+    for name in ["invalid", "worst", "kept"] {
+        assert_eq!(found(&index, name), [""; 0], "{name}");
+    }
+    let edited = bench.write("lib/factory.ts", &lib("").replace(" errors: {", " faults: {"));
+    bench.check(&mut index, &[edited], "the property has another name");
+    assert_eq!(found(&index, "invalid"), [""; 0]);
+    assert_eq!(found(&index, "kept"), ["app/a.ts:6 confirmed"]);
+}
+
 /// When the receiver is a value a function returned, the member is looked up in the return type of the definition the producing call linked to, and confirmed.
 #[test]
 fn python_imports_and_types_are_followed_through_to_members() {
