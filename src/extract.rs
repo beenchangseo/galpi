@@ -4470,6 +4470,22 @@ def top(child: Child):
 ";
 
     #[test]
+    fn reads_python_generic_unions_and_self_factories() {
+        let facts = read(
+            "a.py",
+            "class M:\n    def __init__(self, out: Cap[str] | None):\n        self.out: Cap[str] | None = out\n    def go(self):\n        self.out.start()\n    def Make(self) -> Cap:\n        ...\n    def use(self, x: None | m.Cap[int]):\n        x.start()\n        made = self.Make()\n        made.start()\n",
+        );
+        let call = |line: usize, name: &str| facts.calls.iter().find(|c| c.line == line && c.name == name).unwrap();
+        // T[...] | None and None | T[...] read as T, like T | None and T[...].
+        assert_eq!((call(5, "start").via.as_deref(), call(5, "start").field.as_deref()), (Some("M"), Some("out")));
+        assert!(facts.typed.iter().any(|t| (t.holder.as_str(), t.name.as_str(), t.of.as_str()) == ("M", "out", "Cap")));
+        assert_eq!(call(9, "start").via.as_deref(), Some("m.Cap"));
+        // self.Make() is a method call, not an instance of a type named self.Make: the value goes through the method's return type.
+        let made = call(11, "start");
+        assert_eq!((made.via.as_deref(), made.value.map(|value| facts.calls[value].name.as_str())), (None, Some("Make")));
+    }
+
+    #[test]
     fn reads_python_files() {
         let facts = read("pkg/a.py", PY);
         assert!(!facts.unreadable);

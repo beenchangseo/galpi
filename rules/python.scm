@@ -114,7 +114,7 @@
   ]))
 ]))) (#any-of? @this.name "self" "cls" "mcs" "mcls" "metacls" "klass"))
 
-; Written types. Shapes read as a single name: T, m.T, "T", T | None, None | T, Optional[T], T[...].
+; Written types. Shapes read as a single name: T, m.T, "T", T | None, None | T, T[...] | None, Optional[T], T[...].
 ; Wrappers that keep the inner type as is, such as Optional (@_wrap), read as the inner type. Dotted names (m.T) are resolved by the engine through imports.
 (typed_parameter (identifier) @typed type: (type [
   (identifier) @type
@@ -122,6 +122,10 @@
   (string (string_content) @type)
   (binary_operator left: [(identifier) (attribute)] @type right: (none))
   (binary_operator left: (none) right: [(identifier) (attribute)] @type)
+  (binary_operator left: (subscript value: [(identifier) (attribute)] @type) right: (none))
+  (binary_operator left: (none) right: (subscript value: [(identifier) (attribute)] @type))
+  (union_type . (type [(identifier) @type (attribute) @type (generic_type . (identifier) @type) (subscript value: [(identifier) (attribute)] @type)]) . (type (none)) .)
+  (union_type . (type (none)) . (type [(identifier) @type (attribute) @type (generic_type . (identifier) @type) (subscript value: [(identifier) (attribute)] @type)]) .)
   (generic_type (identifier) @_wrap (type_parameter . (type [(identifier) (attribute)] @type)))
   (subscript value: (attribute attribute: (identifier) @_wrap) subscript: [(identifier) (attribute)] @type)
   (generic_type . (identifier) @type)
@@ -134,6 +138,10 @@
   (string (string_content) @type)
   (binary_operator left: [(identifier) (attribute)] @type right: (none))
   (binary_operator left: (none) right: [(identifier) (attribute)] @type)
+  (binary_operator left: (subscript value: [(identifier) (attribute)] @type) right: (none))
+  (binary_operator left: (none) right: (subscript value: [(identifier) (attribute)] @type))
+  (union_type . (type [(identifier) @type (attribute) @type (generic_type . (identifier) @type) (subscript value: [(identifier) (attribute)] @type)]) . (type (none)) .)
+  (union_type . (type (none)) . (type [(identifier) @type (attribute) @type (generic_type . (identifier) @type) (subscript value: [(identifier) (attribute)] @type)]) .)
   (generic_type (identifier) @_wrap (type_parameter . (type [(identifier) (attribute)] @type)))
   (subscript value: (attribute attribute: (identifier) @_wrap) subscript: [(identifier) (attribute)] @type)
   (generic_type . (identifier) @type)
@@ -146,6 +154,10 @@
   (string (string_content) @type)
   (binary_operator left: [(identifier) (attribute)] @type right: (none))
   (binary_operator left: (none) right: [(identifier) (attribute)] @type)
+  (binary_operator left: (subscript value: [(identifier) (attribute)] @type) right: (none))
+  (binary_operator left: (none) right: (subscript value: [(identifier) (attribute)] @type))
+  (union_type . (type [(identifier) @type (attribute) @type (generic_type . (identifier) @type) (subscript value: [(identifier) (attribute)] @type)]) . (type (none)) .)
+  (union_type . (type (none)) . (type [(identifier) @type (attribute) @type (generic_type . (identifier) @type) (subscript value: [(identifier) (attribute)] @type)]) .)
   (generic_type (identifier) @_wrap (type_parameter . (type [(identifier) (attribute)] @type)))
   (subscript value: (attribute attribute: (identifier) @_wrap) subscript: [(identifier) (attribute)] @type)
   (generic_type . (identifier) @type)
@@ -154,7 +166,7 @@
   (#match? @type "^[A-Za-z_][A-Za-z0-9_]*([.][A-Za-z_][A-Za-z0-9_]*)*$") (#not-match? @type "(^|[.])(Optional|ClassVar|Final|Annotated|Required|NotRequired|ReadOnly|InitVar)$"))
 ; A name holding a value made by calling an uppercase name (x = T(), x = m.T()) is an instance of T (or follows a factory function's return type in query.rs).
 ; For a name with a written type (x: T = U()) the written type comes first.
-((assignment left: (identifier) @typed.constructed !type right: (call function: [(identifier) @type (attribute) @type])) (#match? @type "^([A-Za-z_][A-Za-z0-9_]*[.])*_*[A-Z][A-Za-z0-9_]*$"))
+((assignment left: (identifier) @typed.constructed !type right: (call function: [(identifier) @type (attribute) @type])) (#match? @type "^([A-Za-z_][A-Za-z0-9_]*[.])*_*[A-Z][A-Za-z0-9_]*$") (#not-match? @type "^(self|cls)[.]"))
 ; Names holding values. The type is the return type of the definition linked to the call that produced the value.
 (assignment left: (identifier) @valued right: (_) @value)
 ; In with f() as x, x is what __enter__() returns on f()'s result. For async with it is __aenter__().
@@ -192,6 +204,10 @@
   (string (string_content) @type)
   (binary_operator left: [(identifier) (attribute)] @type right: (none))
   (binary_operator left: (none) right: [(identifier) (attribute)] @type)
+  (binary_operator left: (subscript value: [(identifier) (attribute)] @type) right: (none))
+  (binary_operator left: (none) right: (subscript value: [(identifier) (attribute)] @type))
+  (union_type . (type [(identifier) @type (attribute) @type (generic_type . (identifier) @type) (subscript value: [(identifier) (attribute)] @type)]) . (type (none)) .)
+  (union_type . (type (none)) . (type [(identifier) @type (attribute) @type (generic_type . (identifier) @type) (subscript value: [(identifier) (attribute)] @type)]) .)
   (generic_type (identifier) @_wrap (type_parameter . (type [(identifier) (attribute)] @type)))
   (subscript value: (attribute attribute: (identifier) @_wrap) subscript: [(identifier) (attribute)] @type)
   (generic_type . (identifier) @type)
@@ -205,6 +221,10 @@
   (string (string_content) @type)
   (binary_operator left: [(identifier) (attribute)] @type right: (none))
   (binary_operator left: (none) right: [(identifier) (attribute)] @type)
+  (binary_operator left: (subscript value: [(identifier) (attribute)] @type) right: (none))
+  (binary_operator left: (none) right: (subscript value: [(identifier) (attribute)] @type))
+  (union_type . (type [(identifier) @type (attribute) @type (generic_type . (identifier) @type) (subscript value: [(identifier) (attribute)] @type)]) . (type (none)) .)
+  (union_type . (type (none)) . (type [(identifier) @type (attribute) @type (generic_type . (identifier) @type) (subscript value: [(identifier) (attribute)] @type)]) .)
   (generic_type (identifier) @_wrap (type_parameter . (type [(identifier) (attribute)] @type)))
   (subscript value: (attribute attribute: (identifier) @_wrap) subscript: [(identifier) (attribute)] @type)
   (generic_type . (identifier) @type)
@@ -214,7 +234,7 @@
 ((assignment left: (attribute object: (identifier) @_self attribute: (identifier) @field.valued) !type right: (call function: (identifier) @type))
   (#any-of? @_self "self" "cls") (#match? @type "^_*[A-Z]"))
 ((assignment left: (attribute object: (identifier) @_self attribute: (identifier) @field.valued) !type right: (call function: (attribute) @type))
-  (#any-of? @_self "self" "cls") (#match? @type "^[A-Za-z_][A-Za-z0-9_]*([.][A-Za-z_][A-Za-z0-9_]*)*[.]_*[A-Z][A-Za-z0-9_]*$"))
+  (#any-of? @_self "self" "cls") (#match? @type "^[A-Za-z_][A-Za-z0-9_]*([.][A-Za-z_][A-Za-z0-9_]*)*[.]_*[A-Z][A-Za-z0-9_]*$") (#not-match? @type "^(self|cls)[.]"))
 ; An attribute holding a class in the class body (client_class = Client) gives an instance of that class when called.
 ((class_definition body: (block (expression_statement (assignment left: (identifier) @field.call !type right: (identifier) @type))))
   (#match? @type "^_*[A-Z]"))
@@ -229,6 +249,10 @@
     (string (string_content) @type)
     (binary_operator left: [(identifier) (attribute)] @type right: (none))
     (binary_operator left: (none) right: [(identifier) (attribute)] @type)
+    (binary_operator left: (subscript value: [(identifier) (attribute)] @type) right: (none))
+    (binary_operator left: (none) right: (subscript value: [(identifier) (attribute)] @type))
+    (union_type . (type [(identifier) @type (attribute) @type (generic_type . (identifier) @type) (subscript value: [(identifier) (attribute)] @type)]) . (type (none)) .)
+    (union_type . (type (none)) . (type [(identifier) @type (attribute) @type (generic_type . (identifier) @type) (subscript value: [(identifier) (attribute)] @type)]) .)
     (generic_type (identifier) @_wrap (type_parameter . (type [(identifier) (attribute)] @type)))
     (subscript value: (attribute attribute: (identifier) @_wrap) subscript: [(identifier) (attribute)] @type)
     (generic_type . (identifier) @type)
@@ -249,6 +273,10 @@
   (string (string_content) @type)
   (binary_operator left: [(identifier) (attribute)] @type right: (none))
   (binary_operator left: (none) right: [(identifier) (attribute)] @type)
+  (binary_operator left: (subscript value: [(identifier) (attribute)] @type) right: (none))
+  (binary_operator left: (none) right: (subscript value: [(identifier) (attribute)] @type))
+  (union_type . (type [(identifier) @type (attribute) @type (generic_type . (identifier) @type) (subscript value: [(identifier) (attribute)] @type)]) . (type (none)) .)
+  (union_type . (type (none)) . (type [(identifier) @type (attribute) @type (generic_type . (identifier) @type) (subscript value: [(identifier) (attribute)] @type)]) .)
   (generic_type (identifier) @_wrap (type_parameter . (type [(identifier) (attribute)] @type)))
   (subscript value: (attribute attribute: (identifier) @_wrap) subscript: [(identifier) (attribute)] @type)
   (generic_type . (identifier) @type)
@@ -268,7 +296,7 @@
 (return_statement) @return
 (return_statement (identifier) @returned) @return
 ((return_statement (call function: (identifier) @type)) @return (#match? @type "^_*[A-Z]"))
-((return_statement (call function: (attribute) @type)) @return (#match? @type "^[A-Za-z_][A-Za-z0-9_]*([.][A-Za-z_][A-Za-z0-9_]*)*[.]_*[A-Z][A-Za-z0-9_]*$"))
+((return_statement (call function: (attribute) @type)) @return (#match? @type "^[A-Za-z_][A-Za-z0-9_]*([.][A-Za-z_][A-Za-z0-9_]*)*[.]_*[A-Z][A-Za-z0-9_]*$") (#not-match? @type "^(self|cls)[.]"))
 (return_statement [(call) (await)] @returned.call) @return
 
 ; Imports. The engine builds imported and exported names from these. Names imported at top level are also names of that module.
