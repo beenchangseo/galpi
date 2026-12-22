@@ -3120,6 +3120,44 @@ pub fn main() {
     }
 
     #[test]
+    fn a_tuple_variant_pattern_binds_the_field_the_variant_holds() {
+        let src = r#"
+pub struct Literal;
+impl Literal {
+    pub fn token(&self) {}
+}
+pub enum Expr {
+    Lit(Literal),
+    Pair(Literal, Literal),
+    Boxed(Box<Literal>),
+    Empty,
+}
+pub fn run(e: Expr, o: Option<Literal>) {
+    match e {
+        Expr::Lit(lit) => lit.token(),
+        Expr::Pair(a, _) => a.token(),
+        _ => {}
+    }
+    if let Expr::Lit(ref l) = e {
+        l.token();
+    }
+    if let Some(l) = o {
+        l.token();
+    }
+}
+"#;
+        let facts = extract_rs(src);
+        let token: Vec<_> = facts.calls.iter().filter(|c| c.name == "token").map(|c| (c.via.as_deref(), c.field.as_deref())).collect();
+        // A variant with two fields is not read; `Some(l)` is the value the Option holds, as before.
+        assert_eq!(token, [(Some("Expr"), Some("Lit")), (None, None), (Some("Expr"), Some("Lit")), (Some("Literal"), None)]);
+        let lit = facts.typed.iter().find(|t| t.holder == "Expr" && t.name == "Lit").map(|t| t.of.as_str());
+        assert_eq!(lit, Some("Literal"));
+        let boxed = facts.typed.iter().find(|t| t.holder == "Expr" && t.name == "Boxed").map(|t| t.of.as_str());
+        assert_eq!(boxed, Some("Literal"));
+        assert!(!facts.typed.iter().any(|t| t.holder == "Expr" && t.name == "Pair"));
+    }
+
+    #[test]
     fn workspace_resolves_cross_crate_deps_zero_arg_macros_and_inline_mod_private_globs() {
         let dir = std::env::temp_dir().join(format!("galpi-rust-ws-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
