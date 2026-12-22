@@ -1651,7 +1651,8 @@ impl<'a> WalkCtx<'a> {
             let scoped_local = if self.mod_stack.is_empty() { name.clone() } else { format!("{}::{name}", self.mod_stack.join("::")) };
             self.imports.push(Import { spec: spec.clone(), name: "*".to_string(), local: scoped_local.clone() });
             if let Some(override_path) = self.path_attr(node) {
-                self.exports.push(Export { name: format!("@path:{scoped_local}"), local: Some(override_path), from: None });
+                let kind = if self.cfg_off() { "@other_path" } else { "@path" };
+                self.exports.push(Export { name: format!("{kind}:{scoped_local}"), local: Some(override_path), from: None });
             }
             self.exports.push(Export { name: format!("@mod:{scoped_local}"), local: Some(spec.clone()), from: None });
             if is_pub {
@@ -3333,8 +3334,8 @@ struct FileExports {
     direct: HashMap<String, String>,
     /// Macro-generated types inferred from top-level inherent `impl Type { ... }` blocks.
     impl_types: HashSet<String>,
-    /// Re-exports (`pub use` / `pub mod` / `pub extern crate`): exported name -> (from_spec, from_name).
-    reexports: HashMap<String, (String, String)>,
+    /// Re-exports (`pub use` / `pub mod` / `pub extern crate`): exported name -> from_spec. `#[cfg]` alternatives give a name several.
+    reexports: HashMap<String, Vec<String>>,
     /// Non-pub `use` / `extern crate` bindings in this file (`@use:<local>` -> spec).
     private_uses: HashMap<String, String>,
     /// Relative `use super::...` / `use self::...` written inside an inline module (`@inline_use:<spec>` -> inline mod prefix).
@@ -3347,6 +3348,8 @@ struct FileExports {
     private_globs: HashMap<String, Vec<String>>,
     /// File-level `#[path = "..."]` overrides recorded as `@path:<mod>`.
     path_overrides: HashMap<String, String>,
+    /// The files of modules `#[cfg]` leaves out of the build that is read (`@other_path:<mod>`). They have a place in the module tree, but a path leads there only where the build has no module of that name.
+    other_paths: Vec<(String, String)>,
     /// `mod <name>;` declarations recorded as `@mod:<name>` -> `"mod <name>"`.
     mod_decls: Vec<(String, String)>,
     /// `#[macro_export] macro_rules! name` names defined in this file.
@@ -3379,6 +3382,8 @@ pub(crate) struct RustWorkspace {
     /// Names already looked up from a crate root (`resolve_scope`), by crate root and name. Most names no `use` brings in repeat across the files of a crate.
     /// The workspace does not change once built, so an answer stays right.
     from_root: RefCell<HashMap<String, HashMap<String, Option<(i64, Option<String>)>>>>,
+    /// Where the last path looked up left the repository through a `use` or re-export in it (`crate::Rope` is `ropey::Rope`), and whether that names the path's last part itself.
+    outside: RefCell<Option<(String, bool)>>,
     /// Modules looked up through the star imports of a file (`star_module`), by file and name.
     from_stars: RefCell<HashMap<String, HashMap<String, Option<String>>>>,
 }
@@ -3593,6 +3598,8 @@ impl RustWorkspace {
                     if let Some(p) = local {
                         entry.path_overrides.insert(m.to_string(), p.clone());
                     }
+                } else if let Some(m) = name.strip_prefix("@other_path:") {
+                    entry.other_paths.extend(local.clone().map(|path| (m.to_string(), path)));
                 } else if let Some(m) = name.strip_prefix("@mod:") {
                     if let Some(spec) = local {
                         entry.mod_decls.push((m.to_string(), spec.clone()));
@@ -3616,7 +3623,7 @@ impl RustWorkspace {
                     entry.impl_types.insert(ty.to_string());
                 } else if let Some(ext_local) = name.strip_prefix("@pub_extern:") {
                     if let Some(crate_name) = local {
-                        entry.reexports.insert(ext_local.to_string(), (crate_name.clone(), "*".to_string()));
+                        entry.reexports.entry(ext_local.to_string()).or_default().push(crate_name.clone());
                     }
                 } else if let Some(mname) = name.strip_prefix("@macro_export:") {
                     entry.macro_exports.push(mname.to_string());
@@ -3634,12 +3641,12 @@ impl RustWorkspace {
                     }
                 } else if let Some(mac) = name.strip_prefix("@m_call:") {
                     entry.macro_calls.push(mac.to_string());
-                } else if let (Some(spec), Some(fname)) = (from_spec, from_name) {
+                } else if let (Some(spec), Some(_)) = (from_spec, from_name) {
                     if name == "*" || name.ends_with("::*") {
                         let prefix = name.strip_suffix("::*").unwrap_or("").to_string();
                         entry.globs.entry(prefix).or_default().push(spec.clone());
                     } else {
-                        entry.reexports.insert(name.clone(), (spec.clone(), fname.clone()));
+                        entry.reexports.entry(name.clone()).or_default().push(spec.clone());
                     }
                 } else if let Some(loc) = local {
                     entry.direct.insert(name.clone(), loc.clone());
@@ -3699,7 +3706,7 @@ impl RustWorkspace {
                         entry.mod_decls.push((mname.clone(), spec.clone()));
                     }
                     if is_pub {
-                        entry.reexports.entry(mname).or_insert((spec, "*".to_string()));
+                        entry.reexports.entry(mname).or_insert_with(|| vec![spec]);
                     }
                 }
                 for iname in add_inlines {
@@ -3712,8 +3719,7 @@ impl RustWorkspace {
                             list.push(spec);
                         }
                     } else {
-                        let item = spec.rsplit("::").next().unwrap_or(&loc).to_string();
-                        entry.reexports.entry(loc).or_insert((spec, item));
+                        entry.reexports.entry(loc).or_insert_with(|| vec![spec]);
                     }
                 }
             }
@@ -3764,6 +3770,13 @@ impl RustWorkspace {
                 to_visit.push((child_path, inline_parent));
             }
         }
+        for (mod_key, path) in self.exports.get(file).map(|e| e.other_paths.clone()).unwrap_or_default() {
+            if let Some(child_path) = resolve_mod_file(file, is_root_style, &mod_key, Some(&path), &self.path_to_id) {
+                // Without a module of that name in the build, this one is as good.
+                children.entry(mod_key.clone()).or_insert_with(|| child_path.clone());
+                to_visit.push((child_path, mod_key.rsplit_once("::").map(|(p, _)| p.to_string())));
+            }
+        }
         self.files.insert(
             file.to_string(),
             FileNode {
@@ -3811,8 +3824,30 @@ impl RustWorkspace {
     }
 
     pub(crate) fn resolve_full(&self, from: &str, spec: &str) -> Option<(i64, Option<String>)> {
-        let mut visited = HashSet::new();
-        self.resolve_inner_opt(from, spec, &[], None, false, 0, &mut visited)
+        self.outside.take();
+        self.resolve_inner_opt(from, spec, &[], None, false, 0, &mut HashSet::new())
+    }
+
+    /// The columns `def_file` and `def_name` of an import: a definition of the repository, or only the path that a name re-exported here has outside.
+    pub(crate) fn columns(&self, found: Option<(i64, String)>) -> (Option<i64>, Option<String>) {
+        match found {
+            Some((file, name)) => (Some(file), Some(name)),
+            None => (None, self.outside.take().map(|(path, _)| path)),
+        }
+    }
+
+    /// Looks a name up through a star import. A star of something outside (`use Kind::*`) may bring the name in or not: only a `use` that writes the name says where it is.
+    fn starred<T>(&self, look: impl FnOnce() -> Option<T>) -> Option<T> {
+        let left = self.outside.take();
+        let found = look();
+        let mut outside = self.outside.borrow_mut();
+        *outside = left.or_else(|| outside.take().filter(|(_, itself)| *itself));
+        found
+    }
+
+    /// Whether `file` is `module` or one of the modules in it.
+    fn lies_in(&self, file: &str, module: &str) -> bool {
+        std::iter::successors(Some(file), |file| self.files.get(*file)?.parent.as_deref()).any(|file| file == module)
     }
 
     fn resolve_inner(&self, from: &str, spec: &str, from_uses: &[(String, String, String)], visited: &mut HashSet<u64>) -> Option<(i64, Option<String>)> {
@@ -3856,7 +3891,6 @@ impl RustWorkspace {
 
         // Determine starting file, segment index, and any initial inline/enum prefix.
         let (mut cur_file, mut idx, mut inline_prefix) = self.start_file(from, spec, &segs, from_uses, origin_override)?;
-        let from_parent = self.files.get(from).and_then(|n| n.parent.as_deref());
 
         while idx < segs.len() {
             let seg = segs[idx];
@@ -3899,16 +3933,16 @@ impl RustWorkspace {
                 continue;
             }
             // 4. Check `pub use` / `pub mod` / `pub extern crate` re-exports in `cur_file`,
-            //    plus private `use` bindings when resolving in `from` or in `from`'s parent module (child modules see parent private `use`s).
-            let can_see_private = cur_file == from || from_parent == Some(cur_file.as_str()) || allow_parent_private;
-            let re_spec = exports.and_then(|e| {
-                e.reexports
-                    .get(&mod_key)
-                    .map(|(s, _)| s.clone())
-                    .or_else(|| can_see_private.then(|| e.private_uses.get(&mod_key).cloned()).flatten())
+            //    plus private `use` bindings when `from` is that module or lies inside it.
+            let can_see_private = allow_parent_private || self.lies_in(from, &cur_file);
+            let re_specs = exports.map_or(&[][..], |e| match e.reexports.get(&mod_key) {
+                Some(specs) => specs,
+                None => e.private_uses.get(&mod_key).filter(|_| can_see_private).map_or(&[], std::slice::from_ref),
             });
-            if let Some(re_spec) = re_spec {
-                if let Some((target_id, target_exp)) = self.resolve_inner_opt(&cur_file, &re_spec, &[], None, false, depth + 1, visited) {
+            if !re_specs.is_empty() {
+                let left = self.outside.borrow().is_some();
+                // Of `#[cfg]` alternatives, one the repository defines comes first.
+                if let Some((target_id, target_exp)) = re_specs.iter().rev().find_map(|re_spec| self.resolve_inner_opt(&cur_file, re_spec, &[], None, false, depth + 1, visited)) {
                     if is_last && !is_glob {
                         return Some((target_id, target_exp));
                     }
@@ -3917,6 +3951,18 @@ impl RustWorkspace {
                     inline_prefix = target_exp.filter(|e| e != "*");
                     idx += 1;
                     continue;
+                }
+                if let ([re_spec], false, false) = (re_specs, left, is_glob) {
+                    let mut outside = self.outside.borrow_mut();
+                    if outside.is_none() {
+                        let re_spec = re_spec.trim_start_matches("::");
+                        let starts_here = self.start_file(&cur_file, re_spec, &re_spec.split("::").collect::<Vec<_>>(), &[], None).is_some();
+                        *outside = (!starts_here).then(|| (re_spec.to_string(), true));
+                    }
+                    if let Some((path, itself)) = outside.as_mut() {
+                        segs[idx + 1..].iter().for_each(|seg| path.extend(["::", seg]));
+                        *itself = is_last;
+                    }
                 }
             }
             // 5. Check direct items (functions, structs, enums, traits, inline mods, enum variants, macro-generated types) in `cur_file`.
@@ -3937,7 +3983,7 @@ impl RustWorkspace {
                         let g_prefix = g_spec.strip_suffix("::*").unwrap_or(g_spec);
                         let rest = segs[idx..].join("::");
                         let candidate = if is_glob { format!("{g_prefix}::{rest}::*") } else { format!("{g_prefix}::{rest}") };
-                        if let Some(found) = self.resolve_inner_opt(&cur_file, &candidate, &[], inline_prefix.as_deref(), false, depth + 1, visited) {
+                        if let Some(found) = self.starred(|| self.resolve_inner_opt(&cur_file, &candidate, &[], inline_prefix.as_deref(), false, depth + 1, visited)) {
                             return Some(found);
                         }
                     }
@@ -3948,10 +3994,10 @@ impl RustWorkspace {
                             let g_prefix = g_spec.strip_suffix("::*").unwrap_or(g_spec);
                             let rest = segs[idx..].join("::");
                             let candidate = if is_glob { format!("{g_prefix}::{rest}::*") } else { format!("{g_prefix}::{rest}") };
-                            if let Some(found) = self.resolve_inner_opt(&cur_file, &candidate, &[], inline_prefix.as_deref(), true, depth + 1, visited) {
+                            if let Some(found) = self.starred(|| self.resolve_inner_opt(&cur_file, &candidate, &[], inline_prefix.as_deref(), true, depth + 1, visited)) {
                                 return Some(found);
                             }
-                        }
+                            }
                     }
                 }
             }
@@ -4029,7 +4075,7 @@ impl RustWorkspace {
                 }
                 // 6. Check if `head` was imported by another `use` in `from` (e.g. `use shape::solid; solid::Cube::new()`).
                 if let Some((u_spec, _, _)) = from_uses.iter().find(|(_, _, local)| local == head) {
-                    if let Some((target_id, target_exp)) = self.resolve_full(from, u_spec) {
+                    if let Some((target_id, target_exp)) = self.resolve_inner_opt(from, u_spec, &[], None, false, 0, &mut HashSet::new()) {
                         if let Some(target_path) = self.id_to_path(target_id) {
                             return Some((target_path.to_string(), 1, target_exp.filter(|e| e != "*")));
                         }
@@ -4073,6 +4119,7 @@ impl RustWorkspace {
     /// - `local = "shape::solid::Cube"` -> path `shape::solid::Cube`
     /// - `local = "Round"` / `"Cube"` -> looks up `name` across the file's glob imports (`use shape::Kind::*`, `use shape::solid::*`) and crate scope!
     pub(crate) fn resolve_scope(&self, from: &str, name: &str, local: &str, from_uses: &[(String, String, String)]) -> Option<(i64, String)> {
+        self.outside.take();
         // A path through a name that `use`s in blocks bind to different items (`clashing`, left out of `from_uses`) means neither (`mpsc::channel`, `mpsc::Sender`).
         let head = local.split(['.', ':']).next().unwrap_or(local);
         if head != local && self.exports.get(from).is_some_and(|e| e.block_uses.contains(head)) && !from_uses.iter().any(|(_, _, bound)| bound == head) {
@@ -4108,7 +4155,7 @@ impl RustWorkspace {
                 let candidate = format!("{prefix}::{name}");
                 let origin = self.exports.get(from).and_then(|e| e.inline_uses.get(g_spec)).map(String::as_str);
                 let mut visited = HashSet::new();
-                if let Some((file_id, Some(exp))) = self.resolve_inner_opt(from, &candidate, from_uses, origin, true, 0, &mut visited) {
+                if let Some((file_id, Some(exp))) = self.starred(|| self.resolve_inner_opt(from, &candidate, from_uses, origin, true, 0, &mut visited)) {
                     if exp != "*" && !found.contains(&(file_id, exp.clone())) {
                         found.push((file_id, exp));
                     }
@@ -4120,12 +4167,15 @@ impl RustWorkspace {
         }
         // 4. Fallback for cross-file `impl Type`: check crate root exports if unique.
         if let Some(node) = self.files.get(from) {
+            let outside = self.outside.take();
             let known = self.from_root.borrow().get(&node.crate_root).and_then(|names| names.get(name)).cloned();
             let found = known.unwrap_or_else(|| {
                 let found = self.resolve_full(&node.crate_root, &format!("crate::{name}"));
                 self.from_root.borrow_mut().entry(node.crate_root.clone()).or_default().insert(name.to_string(), found.clone());
                 found
             });
+            // The memo keeps no outside path, so one found here would depend on who asked first.
+            *self.outside.borrow_mut() = outside;
             if let Some((file_id, Some(exp))) = found {
                 if exp != "*" {
                     return Some((file_id, exp));

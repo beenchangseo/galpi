@@ -8015,3 +8015,67 @@ fn rust_trait_methods_of_other_crates_types_and_blanket_impls() {
     // `self.size()` in the `impl` is a method `Bytes` has of its own.
     assert_eq!(callers_of(&index, "size", "src/ext.rs"), ["src/lib.rs:8 confirmed", "src/ext.rs:20 unconfirmed"]);
 }
+
+/// Names a module gives on: a private `use` counts for every module inside, `#[cfg]` alternatives lead to the one the repository defines, and a name from another crate is that crate's under any path.
+#[test]
+fn rust_names_other_modules_import_lead_to_their_types() {
+    let mut bench = Bench::new("rust-handed-names");
+    bench.write("Cargo.toml", "[package]\nname = \"p\"\nversion = \"0.1.0\"\nedition = \"2021\"\n");
+    let root = bench.write(
+        "src/lib.rs",
+        "mod held;\n\
+         mod outer;\n\
+         mod sync {\n\
+         \x20   #[cfg(feature = \"own\")]\n\
+         \x20   pub use crate::held::Guard;\n\
+         \x20   #[cfg(not(feature = \"own\"))]\n\
+         \x20   pub use std::sync::MutexGuard as Guard;\n\
+         }\n\
+         use crate::held::Held;\n\
+         pub use ropey::Rope;\n\
+         #[cfg(unix)]\n\
+         #[path = \"unix/mod.rs\"]\n\
+         mod imp;\n\
+         #[cfg(windows)]\n\
+         #[path = \"windows.rs\"]\n\
+         mod imp;\n",
+    );
+    bench.write("src/held.rs", "pub struct Held;\nimpl Held { pub fn hold(&self) {} }\npub struct Guard;\nimpl Guard { pub fn guard(&self) {} }\n");
+    bench.write("src/outer.rs", "mod inner;\npub trait Lines { fn lines_of(&self); }\nimpl Lines for crate::Rope { fn lines_of(&self) {} }\n");
+    bench.write(
+        "src/outer/inner.rs",
+        "use super::Lines;\n\
+         use crate::Held;\n\
+         use crate::sync::Guard;\n\
+         fn run(held: Held, guard: Guard, rope: ropey::Rope, other: other::Rope) {\n\
+         \x20   held.hold();\n\
+         \x20   guard.guard();\n\
+         \x20   rope.lines_of();\n\
+         \x20   other.lines_of();\n\
+         }\n",
+    );
+    bench.write("src/unix/mod.rs", "use crate::held::Held;\npub fn start(held: Held) { held.hold(); }\n");
+    bench.write("src/windows.rs", "use crate::held::Held;\npub fn start(held: Held) { held.hold(); }\n");
+    let mut index = bench.open();
+    settle(&mut index);
+    let hold = ["src/outer/inner.rs:5 confirmed", "src/unix/mod.rs:2 confirmed", "src/windows.rs:2 confirmed"];
+    let lines = ["src/outer/inner.rs:7 confirmed", "src/outer/inner.rs:8 unconfirmed"];
+    assert_eq!(callers_of(&index, "hold", "src/held.rs"), hold);
+    assert_eq!(callers_of(&index, "guard", "src/held.rs"), ["src/outer/inner.rs:6 confirmed"]);
+    assert_eq!(callers_of(&index, "lines_of", "src/outer.rs"), lines);
+    for (from, to) in [
+        ("pub use ropey::Rope;", "pub use other::Rope;"),
+        ("pub use other::Rope;", "pub use ropey::Rope;"),
+        ("use crate::held::Held;", "use crate::held::Guard as Held;"),
+        ("use crate::held::Guard as Held;", "use crate::held::Held;"),
+    ] {
+        let text = fs::read_to_string(&root).unwrap();
+        fs::write(&root, text.replacen(from, to, 1)).unwrap();
+        bench.check(&mut index, &[root.clone()], &format!("{from} -> {to}"));
+        if to.contains("other::Rope") {
+            assert_eq!(callers_of(&index, "lines_of", "src/outer.rs"), ["src/outer/inner.rs:8 confirmed", "src/outer/inner.rs:7 unconfirmed"]);
+        }
+    }
+    assert_eq!(callers_of(&index, "hold", "src/held.rs"), hold);
+    assert_eq!(callers_of(&index, "lines_of", "src/outer.rs"), lines);
+}

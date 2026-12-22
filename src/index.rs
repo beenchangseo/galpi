@@ -2585,7 +2585,7 @@ impl Work<'_> {
             for import in &file.imports {
                 if import.spec.is_empty() {
                     let found = ws.resolve_scope(rel, &import.name, &import.local, &explicit_uses);
-                    let (def_file, def_name) = found.unzip();
+                    let (def_file, def_name) = ws.columns(found);
                     insert.execute(params![file.id, import.spec, import.name, import.local, None::<i64>, None::<&str>, def_file, def_name])?;
                 } else {
                     let clashes = clash.contains(&import.local);
@@ -2596,7 +2596,7 @@ impl Work<'_> {
                         Some((id, Some(_))) if clashes => (Some(id), None, None),
                         Some((id, Some(exp))) => (Some(id), Some(id), Some(exp)),
                         Some((id, None)) => (Some(id), None, None),
-                        None => (None, None, None),
+                        None => (None, None, ws.columns(None).1.filter(|_| !clashes)),
                     };
                     insert.execute(params![file.id, import.spec, import.name, import.local, target, None::<&str>, def_file, def_name])?;
                 }
@@ -2784,7 +2784,10 @@ impl Work<'_> {
                     None => None,
                 },
             };
-            let now = found.unzip();
+            let now = match rust_rel {
+                Some(_) if scoped.is_some() || !rs_clash[&file].contains(&local) => self.rust_workspace()?.columns(found),
+                _ => found.unzip(),
+            };
             if now != (def_file, def_name) {
                 update.execute(params![rowid, now.0, now.1])?;
                 self.touched.borrow_mut().insert(file);

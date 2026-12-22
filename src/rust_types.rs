@@ -386,7 +386,7 @@ impl<'a> Rules<'a> {
                 return Ok(Some(Id::Repo(file, path.into())));
             }
         }
-        let outside = rows.iter().map(|(_, _, spec, name)| if spec.is_empty() { name.as_str() } else { spec.as_str() }).find(|of| of.contains("::")).unwrap_or(path);
+        let outside = rows.iter().map(|(_, def, spec, name)| def.as_deref().unwrap_or(if spec.is_empty() { name } else { spec })).find(|of| of.contains("::")).unwrap_or(path);
         let of = last(outside);
         let known = !outside.contains("::") || ["std::", "core::", "alloc::"].iter().any(|of| outside.starts_with(of)) || ALIKE.contains(&of);
         Ok(Some(listed(of).filter(|_| known).unwrap_or_else(|| Id::Other(outside.into()))))
