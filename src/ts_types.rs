@@ -5057,7 +5057,7 @@ impl<'a> Rules<'a> {
         }
     }
 
-    /// The member `name` of a value. A member of a whole module is found by the row the file has for it.
+    /// The member `name` of a value. A member of a whole module is found by the row the file has for it, which it has when it writes `module.name`.
     fn taken(&mut self, of: ValueId, name: Name) -> Read<Rc<Found>> {
         let block = self.value_block[of as usize];
         let file = self.blocks[block as usize].file;
@@ -5078,9 +5078,11 @@ impl<'a> Rules<'a> {
             },
             _ => None,
         };
-        if let Some(local) = local {
-            let local = self.name(&local);
-            let Some((file, name)) = self.import(file, local)?.and_then(|import| import.def) else { return Ok(Given::dark()) };
+        let local = local.map(|local| self.name(&local));
+        if let Some(local) = local
+            && let Some(import) = self.import(file, local)?
+        {
+            let Some((file, name)) = import.def else { return Ok(Given::dark()) };
             let Some(local) = self.exported(file, name)? else { return Ok(Given::dark()) };
             return match self.decl(file, local)? {
                 Some(decl) => self.found_decl(decl),
@@ -6628,6 +6630,9 @@ function far() { return next(); } //= next 118
 function next() { return begin(); } //= begin 119
 function begin() { return new Item(); } //= Item 2
 function lost() { return outside(); } //= outside 9
+import * as whole from './b';
+const kept = whole;
+kept.made.act(); //= act b.ts:1
 ",
         ),
         (
