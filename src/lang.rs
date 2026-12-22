@@ -409,8 +409,6 @@ impl Lang {
     }
 }
 
-/// Python: classes of the standard library that give the classes written under them no property of their own.
-pub const PYTHON_PLAIN_BASES: &[&str] = &["object", "Generic", "Protocol", "ABC", "typing.Generic", "typing.Protocol", "abc.ABC"];
 /// Java: primitive types and their box classes (JLS 5.1.7).
 pub const JAVA_BOXES: &[(&str, &str)] = &[
     ("boolean", "java.lang.Boolean"),
@@ -472,6 +470,11 @@ pub fn sql_like(column: &str, resolver: Resolver) -> String {
         .map(|ext| format!("{column} LIKE '%.{ext}'"))
         .collect();
     if parts.is_empty() { "0".to_string() } else { format!("({})", parts.join(" OR ")) }
+}
+
+/// SQL for the package file of the folder a Python file or its package is in: a module is a member of its package (`beside` in python_types.rs), which no import row says.
+pub fn sql_package(column: &str) -> String {
+    format!("(rtrim(replace({column} || ';', '/__init__.py;', ';'), replace({column} || ';', '/', '')) || '__init__.py')")
 }
 
 #[cfg(test)]
