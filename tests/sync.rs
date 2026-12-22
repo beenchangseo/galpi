@@ -1382,6 +1382,27 @@ fn java_a_call_value_argument_chooses_an_overload_by_the_return_type_of_the_meth
     assert_eq!(chosen(&index), [8, 9, 10, 11]);
 }
 
+/// An annotation type element is a method that takes no arguments and returns its written type: `t.value()` links to it, and `t.kind().run()` follows its return type.
+/// Editing Tag.java so kind() returns a type without run drops that link from the untouched Use.java; restoring it brings it back.
+#[test]
+fn java_annotation_elements_take_no_arguments_and_return_their_type() {
+    const TAG: &str = "package p;\n\npublic @interface Tag {\n    String value();\n    Kind kind();\n}\n";
+    let mut bench = Bench::new("java-annotation-element");
+    let tag = bench.write("lib/src/p/Tag.java", TAG);
+    bench.write("lib/src/p/Kind.java", "package p;\n\npublic class Kind {\n    public void run() {}\n}\n");
+    bench.write("lib/src/p/Other.java", "package p;\n\npublic class Other {\n}\n");
+    bench.write("app/src/q/Use.java", "package q;\n\nimport p.Tag;\n\nclass Use {\n    void go(Tag t) {\n        t.value();\n        t.kind().run();\n    }\n}\n");
+    let mut index = bench.open();
+    let linked = vec![edge("app/src/q/Use.java", 7, "lib/src/p/Tag.java", "value"), edge("app/src/q/Use.java", 8, "lib/src/p/Kind.java", "run"), edge("app/src/q/Use.java", 8, "lib/src/p/Tag.java", "kind")];
+    assert_eq!(confirmed_edges(&index), linked);
+    fs::write(&tag, TAG.replace("Kind kind()", "Other kind()")).unwrap();
+    bench.check(&mut index, &[tag.clone()], "kind returns Other");
+    assert_eq!(confirmed_edges(&index), [linked[0].clone(), linked[2].clone()]);
+    fs::write(&tag, TAG).unwrap();
+    bench.check(&mut index, &[tag], "restore it");
+    assert_eq!(confirmed_edges(&index), linked);
+}
+
 #[test]
 fn java_an_overload_chosen_by_argument_types_is_chosen_again_when_an_import_resolving_an_argument_ancestor_or_parameter_type_changes() {
     const D: &str = "package p;\n\nimport a.Foo;\n\npublic class D {\n    public static void f(Foo x) {}\n    public static void f(Object o) {}\n    public static void f(String s) {}\n}\n";

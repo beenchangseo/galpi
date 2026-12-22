@@ -5764,8 +5764,9 @@ public class Outer<T> extends Base {
             ]
         );
         let imports: Vec<_> = facts.imports.iter().map(|import| (import.spec.as_str(), import.name.as_str(), import.local.as_str())).collect();
-        // Ancestors and types to look members up in that this file does not declare (Base, Runnable) get empty-spec rows; super(...) building a superclass from another file gets a row named super.
-        assert_eq!(imports, [("java.util.List", "List", "List"), ("", "Base", "Base"), ("", "Runnable", "Runnable"), ("", "p", "p"), ("", "Base", "super")]);
+        // Ancestors and types to look members up in that this file does not declare (Base, Runnable, and String that Tag.value returns) get empty-spec rows;
+        // super(...) building a superclass from another file gets a row named super.
+        assert_eq!(imports, [("java.util.List", "List", "List"), ("", "Base", "Base"), ("", "Runnable", "Runnable"), ("", "String", "String"), ("", "p", "p"), ("", "Base", "super")]);
         let exports: Vec<_> = facts.exports.iter().map(|export| (export.name.as_str(), export.local.as_deref())).collect();
         // The package row, the top-level type, and each member type under its path from the top-level type.
         let members = [("Outer.Api", Some("Api")), ("Outer.Api.Kept", Some("Kept")), ("Outer.Color", Some("Color")), ("Outer.Inner", Some("Inner")), ("Outer.Nested", Some("Nested"))];
