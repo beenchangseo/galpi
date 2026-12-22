@@ -455,39 +455,64 @@ fn when_any_line_other_files_read_changes_files_going_through_it_are_judged_agai
 }
 
 #[test]
-fn in_python_too_when_a_line_other_files_read_changes_files_going_through_it_are_judged_again() {
+fn in_python_the_files_whose_calls_write_the_name_of_what_changed_are_judged_again() {
     let mut bench = Bench::new("widen-py");
     bench.write("lib/__init__.py", "");
     bench.write("lib/a.py", "class A:\n    def run(self): ...\n    def both(self): ...\n");
-    bench.write("lib/b.py", "class B:\n    def both(self): ...\n");
-    // One walk step per line: the order members are picked in with several parents, an ancestor's member, a value received with `with`, a value called from a property holding a class.
-    bench.write("app/use.py", "from lib.mid import Mid\ndef use(m: Mid):\n    m.both()\n    m.run()\n    with m as held:\n        held.run()\n    m.made().run()\n");
-    const WHOLE: &str = "from .a import A\nfrom .b import B\nclass Mid(A, B):\n    made = A\n    def __enter__(self): return self\ndef helper():\n    class Other: ...\n";
+    bench.write("lib/b.py", "class B:\n    def run(self): ...\n    def both(self): ...\n");
+    bench.write("lib/rules.py", "from typing import Protocol, overload\nfrom .a import A\nfrom .b import B\nclass Closing(Protocol):\n    def close(self): ...\n@overload\ndef pick(x: Closing) -> A: ...\n@overload\ndef pick(x: object) -> B: ...\ndef pick(x): ...\n");
+    const WHOLE: &str = "from typing import NamedTuple\nfrom .a import A\nfrom .b import B\nclass Mid(A, B):\n    made = A\n    def __init__(self, x: A): self.kept = x\n    def __enter__(self): return self\n    def held(self): return self.kept\n\
+         \x20   def close(self): ...\nclass Pair(NamedTuple):\n    one: A\n    two: B\ndef give(): return Pair(A(), B())\ndef turn():\n    global late\n    late = A()\nif True:\n    hub = A()\n";
     let mid = bench.write("lib/mid.py", WHOLE);
-    let mut index = bench.open();
-    let leaning = |index: &Index| -> Vec<String> { index.dump().unwrap().into_iter().filter(|line| (line.starts_with("'tied'") || line.starts_with("'loose'")) && line.contains("'app/use.py'")).collect() };
-    assert_eq!(leaning(&index).iter().filter(|line| line.starts_with("'tied'")).count(), 4, "{:?}", leaning(&index));
-    let one_line = [
-        ("order of the written parents", "class Mid(A, B)", "class Mid(B, A)"),
-        ("type of the value received with `with`", "    def __enter__(self): return self\n", ""),
-        ("property holding a class", "made = A", "made = B"),
-        // A class with no members. Member and declared type lines stay the same; only whether names overlap changes.
-        ("whether a same-named class is also inside a function", "class Other:", "class Mid:"),
+    // Each reads one thing of lib/mid.py, by a name of its own or through what another file makes of it.
+    bench.write("app/between.py", "from lib.mid import Mid, give as given, hub as centre\nimport lib.mid as mid\ndef passed(m: Mid): return m.held()\ndef first():\n    one, two = given()\n    return one\n");
+    let users = [
+        ("app/order.py", "from lib.mid import Mid\ndef use(m: Mid):\n    m.both()\n"),
+        ("app/entered.py", "from lib.mid import Mid\ndef use(m: Mid):\n    with m as held:\n        held.run()\n"),
+        ("app/field.py", "from lib.mid import Mid\ndef use(m: Mid):\n    m.made().run()\n"),
+        ("app/given.py", "from app.between import passed\nfrom lib.mid import Mid\ndef use(m: Mid):\n    passed(m).run()\n"),
+        ("app/place.py", "from app.between import first\ndef use():\n    first().run()\n"),
+        ("app/asked.py", "from lib.mid import Mid\nfrom lib.rules import pick\ndef use(m: Mid):\n    pick(m).run()\n"),
+        ("app/module.py", "import lib.mid\nlib.mid.late.run()\n"),
+        ("app/centre.py", "from app.between import centre as c\nc.run()\n"),
+        ("app/idle.py", "from lib.a import A\nfrom lib.mid import Mid\ndef use(a: A):\n    a.run()\n"),
     ];
-    for (what, from, to) in one_line {
+    for (path, text) in users {
+        bench.write(path, text);
+    }
+    let mut index = bench.open();
+    let leaning = |index: &Index, path: &str| -> Vec<String> { index.dump().unwrap().into_iter().filter(|line| (line.starts_with("'tied'") || line.starts_with("'loose'")) && line.contains(&format!("'{path}'"))).collect() };
+    for (path, _) in &users[..8] {
+        assert!(leaning(&index, path).iter().any(|line| line.starts_with("'tied'")), "{path}: {:?}", leaning(&index, path));
+    }
+    let edits: [(&str, &str, &str, &[&str]); 8] = [
+        ("order of the written parents", "class Mid(A, B)", "class Mid(B, A)", &["app/order.py"]),
+        ("what `with` calls", "def __enter__(self): return self", "def __enter__(self): return B()", &["app/entered.py"]),
+        ("a field holding a class", "made = A", "made = B", &["app/field.py"]),
+        ("the type of a parameter a field is set to, which a method returns, which a function of another file returns", "x: A", "x: B", &["app/given.py"]),
+        ("a place of a named tuple, which another file takes apart", "one: A", "one: B", &["app/place.py"]),
+        ("a member a protocol asks for", "    def close(self): ...", "    def shut(self): ...", &["app/asked.py"]),
+        ("what a function sets a global name to", "late = A()", "late = B()", &["app/module.py"]),
+        ("a variable another file gives another name", "hub = A()", "hub = B()", &["app/centre.py"]),
+    ];
+    for (what, from, to, moved) in edits {
         assert_eq!(WHOLE.matches(from).count(), 1, "{what}");
         fs::write(&mid, WHOLE).unwrap();
         bench.check(&mut index, &[mid.clone()], &format!("{what}: before the edit"));
-        let before = leaning(&index);
+        let before: Vec<_> = moved.iter().map(|path| leaning(&index, path)).collect();
         fs::write(&mid, WHOLE.replace(from, to)).unwrap();
         bench.check(&mut index, &[mid.clone()], what);
-        assert_eq!(bench.marked, [("lib/mid.py".to_string(), true)], "{what}");
-        assert_ne!(leaning(&index), before, "{what}: judged lines of the unedited file did not change");
+        let marked: Vec<&str> = bench.marked.iter().map(|(path, _)| path.as_str()).collect();
+        for (path, before) in moved.iter().zip(before) {
+            assert_ne!(leaning(&index, path), before, "{what}: judged lines of {path} did not change");
+            assert!(marked.contains(path), "{what}: {marked:?}");
+        }
+        assert!(!marked.contains(&"app/idle.py"), "{what}: {marked:?}");
     }
-    // A body-only edit judges only that file again.
+    // An edit that changes no value judges only that file again.
     fs::write(&mid, WHOLE).unwrap();
     bench.check(&mut index, &[mid.clone()], "body only: before the edit");
-    fs::write(&mid, format!("# moved\n{WHOLE}    helper()\n")).unwrap();
+    fs::write(&mid, format!("# moved\n{WHOLE}    hub.both()\n")).unwrap();
     bench.check(&mut index, &[mid.clone()], "body only");
     assert_eq!(bench.marked, [], "body only");
 }
@@ -3021,6 +3046,20 @@ fn content_py(dice: &mut Dice) -> String {
     lines.push(format!(
         "def taken():\n    global g9\n    g9 = mk9()\n    one, two = pair9(); one.{}(); two.{}()\n    h = H9(); h.left.{}(); h.right.{}(); h.kept.{}(); h.first().{}()\n    with h.held() as v: v.{}()\n    g9.{}()\n    h.{}.{}(); h.{}(1).{}(); h().{}()",
         name(dice), name(dice), name(dice), name(dice), name(dice), name(dice), name(dice), name(dice), name(dice), name(dice), name(dice), name(dice), name(dice)
+    ));
+    // Names bound in two ways, by an import and by a definition or value: at the top of the file and in a function.
+    let one = name(dice);
+    lines.push(format!(
+        "try:\n    from {} import {} as two9\nexcept ImportError:\n    {}",
+        module(dice),
+        name(dice),
+        ["two9 = None", "def two9(): ..."][dice.roll(2)]
+    ));
+    lines.push(format!(
+        "def twice(flag, {one}):\n    two9(); {one}()\n    if flag:\n        from {} import {} as {one}\n    else:\n        {}\n    {one}(); [*{one}()]\n    {one} = mk9({one})\n    {one}()",
+        module(dice),
+        name(dice),
+        [format!("def {one}(): ..."), format!("{one} = None"), format!("from {} import {one}", module(dice))][dice.roll(3)]
     ));
     // A name assigned again, one bound by two with statements, and positions of a written list.
     lines.push(format!(
@@ -6455,6 +6494,41 @@ fn python_imports_and_types_are_followed_through_to_members() {
     );
 }
 
+/// Each line of these files that calls something ends with what its calls link to: the definitions by holder and name, with their count where it is not one. The other lines link nothing.
+#[test]
+fn python_calls_link_to_what_their_lines_say() {
+    const FILES: [(&str, &str); 8] = [
+        ("named.py", include_str!("python/named.py")),
+        ("bound.py", include_str!("python/bound.py")),
+        ("shapes.py", include_str!("python/shapes.py")),
+        ("use.py", include_str!("python/use.py")),
+        ("inferred.py", include_str!("python/inferred.py")),
+        ("exports.py", include_str!("python/exports.py")),
+        ("exported.py", include_str!("python/exported.py")),
+        ("picked.py", include_str!("python/picked.py")),
+    ];
+    let bench = Bench::new("python-lines");
+    for (path, text) in FILES {
+        bench.write(path, text);
+    }
+    let index = bench.open();
+    let mut found: std::collections::BTreeMap<(String, usize), std::collections::BTreeMap<String, usize>> = Default::default();
+    for (from, line, _, _, to, name, lines) in confirmed(index.db()).unwrap() {
+        let holder: Option<String> = lines.and_then(|(first, _)| {
+            let sql = "SELECT s.container FROM symbol s JOIN file f ON f.id = s.file WHERE f.path = ?1 AND s.name = ?2 AND s.line = ?3";
+            index.db().query_row(sql, rusqlite::params![to, name, first], |row| row.get(0)).unwrap()
+        });
+        *found.entry((from, line)).or_default().entry(holder.map_or(String::new(), |holder| holder + ".") + &name).or_default() += 1;
+    }
+    for (path, text) in FILES {
+        for (at, line) in text.lines().enumerate() {
+            let links = found.remove(&(path.to_string(), at + 1)).unwrap_or_default();
+            let links: Vec<String> = links.into_iter().map(|(name, count)| if count == 1 { name } else { format!("{name}*{count}") }).collect();
+            assert_eq!(links.join(" "), line.split_once("#> ").map_or("", |(_, said)| said), "{path}:{}: {line}", at + 1);
+        }
+    }
+}
+
 #[test]
 fn python_values_without_written_types_are_followed_through_what_gives_them() {
     let bench = Bench::new("python-held");
@@ -6520,8 +6594,8 @@ fn python_types_named_through_other_modules_aliases_and_type_variables_are_follo
     let mut index = bench.open();
     let members = |index: &Index| -> Vec<_> { confirmed_edges(index).into_iter().filter(|found| ["values", "run"].contains(&found.3.as_str())).collect() };
     let (named, alias) = (edge("app/use.py", 4, "pkg/dml.py", "values"), edge("app/use.py", 5, "pkg/dml.py", "values"));
-    // same(s) is a Sub, whose run is not the bound's: line 7 is not linked. Inside a function, x: T has the members of the bound.
-    let rest = [alias, edge("app/use.py", 6, "pkg/dml.py", "values"), edge("app/use.py", 9, "pkg/names.py", "run")];
+    // same(s) is a Sub (line 7). Inside a function, x: T has the members of the bound.
+    let rest = [alias, edge("app/use.py", 6, "pkg/dml.py", "values"), edge("app/use.py", 7, "pkg/names.py", "run"), edge("app/use.py", 9, "pkg/names.py", "run")];
     assert_eq!(members(&index), [&[named][..], &rest].concat());
     // A name on the way to the type stops leading there.
     fs::write(&registry, "from pkg import dml as _dml\nother = _dml\n").unwrap();
@@ -6542,22 +6616,23 @@ fn python_attributes_a_class_lacks_and_calls_of_its_values_are_followed() {
          func = Generator()\n\
          class Columns(Generic[K], Root):\n    def __getattr__(self, name: str) -> Function: ...\n    def keys(self): ...\n\
          class Wider(Columns[int]):\n    def label(self): ...\n\
-         class Outside(dict):\n    def __getattr__(self, name: str) -> Function: ...\n",
+         class Listed(dict):\n    def __getattr__(self, name: str) -> Function: ...\n\
+         from elsewhere import Thing\nclass Outside(Thing):\n    def __getattr__(self, name: str) -> Function: ...\n",
     );
     bench.write(
         "app/use.py",
-        "from lib.gen import Columns, Generator, Outside, Wider, func\ndef use(c: Columns, w: Wider, o: Outside):\n    func.anything(1).label()\n    func.deep.er(1).label()\n    func.known(1).over()\n    c.id.label()\n    w.id.label()\n\
-         \x20   c.keys.label()\n    c.shared.label()\n    o.id.label()\n    make = Generator()\n    make().label()\n",
+        "from lib.gen import Columns, Generator, Listed, Outside, Wider, func\ndef use(c: Columns, w: Wider, o: Outside, d: Listed):\n    func.anything(1).label()\n    func.deep.er(1).label()\n    func.known(1).over()\n    c.id.label()\n    w.id.label()\n\
+         \x20   c.keys.label()\n    c.shared.label()\n    o.id.label()\n    make = Generator()\n    make().label()\n    d.id.label()\n",
     );
     let mut index = bench.open();
     let lines = |index: &Index, name: &str| -> Vec<u64> { confirmed_edges(index).into_iter().filter(|found| found.0 == "app/use.py" && found.3 == name).map(|found| found.1).collect() };
-    // Not linked: keys is the class's own (line 8), shared an ancestor's (9), and what dict has is not read (10).
-    assert_eq!(lines(&index, "label"), [3, 4, 6, 7, 12]);
+    // Not linked: keys is the class's own (line 8), shared an ancestor's (9), and what Thing has is not known (10). A dict has no id (13).
+    assert_eq!(lines(&index, "label"), [3, 4, 6, 7, 12, 13]);
     assert_eq!(lines(&index, "over"), [5]);
     // An ancestor in another file gains the attribute.
     fs::write(&base, "class Root:\n    def shared(self): ...\n    def id(self): ...\n").unwrap();
     bench.check(&mut index, &[base], "an ancestor gains the attribute");
-    assert_eq!(lines(&index, "label"), [3, 4, 12]);
+    assert_eq!(lines(&index, "label"), [3, 4, 12, 13]);
 }
 
 #[test]
@@ -6591,8 +6666,8 @@ fn python_names_assigned_again_and_members_of_several_ancestors_give_one_value()
         found.sort();
         found
     };
-    // run is A's at line 4 of lib/kinds.py and B's at line 8. After the if, the name means what the same block last gave it.
-    assert_eq!(lines("run"), [(4, 4), (6, 8), (9, 4), (10, 8), (12, 4), (14, 8), (16, 8)]);
+    // run is A's at line 4 of lib/kinds.py and B's at line 8. After the if, the name is either.
+    assert_eq!(lines("run"), [(4, 4), (6, 8), (9, 4), (10, 4), (10, 8), (12, 4), (14, 8), (16, 8)]);
     // A function decorated under its own name is still that function.
     assert_eq!(lines("step").iter().map(|found| found.0).collect::<Vec<_>>(), [19]);
     // compile is Query's before Element's, so params is Full's (line 14) alone.
@@ -7381,7 +7456,7 @@ def run(qs: QuerySet):
     s = fixture_session()
     s.query(1).options().filter().all()
     s.query(1).tuples()
-    mixed(1).all()
+    mixed("").all()
     with SubSession() as sub:
         sub.keep().sub_only()
     t = Table()
@@ -7413,9 +7488,10 @@ def test_b():
     assert!(links.contains(&("pkg/use.py".into(), 8, "options".into(), "pkg/orm.py".into())));
     assert!(links.contains(&("pkg/use.py".into(), 8, "filter".into(), "pkg/orm.py".into())));
     assert!(links.contains(&("pkg/use.py".into(), 8, "all".into(), "pkg/orm.py".into())));
-    // Overridden method `tuples` differs between Query and RowQuery -> must NOT confirm-link.
-    assert!(!links.iter().any(|(f, l, n, _)| f == "pkg/use.py" && *l == 9 && n == "tuples"));
-    // Unread external alternative in `@overload mixed` -> must NOT confirm-link.
+    // The overload for an int gives a Query, whose tuples (line 7) is not RowQuery's.
+    let tuples: Vec<usize> = confirmed(index.db()).unwrap().into_iter().filter(|(f, l, n, ..)| f == "pkg/use.py" && *l == 9 && n == "tuples").map(|(.., lines)| lines.unwrap().0).collect();
+    assert_eq!(tuples, [7]);
+    // The overload for a str gives what no file here declares -> must NOT confirm-link.
     assert!(!links.iter().any(|(f, l, n, _)| f == "pkg/use.py" && *l == 10 && n == "all"));
     // SubSession.__enter__ (@this) and keep (@this) preserve SubSession for sub_only().
     assert!(links.contains(&("pkg/use.py".into(), 12, "keep".into(), "pkg/orm.py".into())));

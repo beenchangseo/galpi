@@ -91,6 +91,7 @@ pub struct Call {
     pub target: Option<usize>,
     /// For a call through an object, the name when the object is a single name not bound in this file (ns in `ns.f()`). An imported name or a global name.
     /// Also a top-level class of this file whose static member is looked up in its ancestors (`Role::StaticInherited`): `C.f()` or `this.f()` in a static member when C lacks a static f.
+    /// On a bare Python call of a name a function binds, which is not the one the file imports: what it is defined or imported as, empty when `expr` says that.
     pub receiver: Option<String>,
     /// The object is an instance of the type written with this name (`x.f()` with `x: T`, `this.f()` inside class T). The member is looked up in that type and its ancestors at query time.
     pub via: Option<String>,
@@ -861,7 +862,17 @@ impl Extractor {
         };
         let mut read = structure(&self.rules[at].1, &tree, source, lang.receiver_type, lang.implicit);
         let Structure { mut symbols, calls, typed, imports: ts_imports, export_equals, export_aliases, ns_exports, .. } = match lang.imports {
-            Imports::Captures => return python_facts(read),
+            Imports::Captures => {
+                // An import inside a function is there for its calls. No name is spelled like the local one it gets.
+                for (module, name) in crate::python_read::enrich(tree.root_node(), source, &mut read) {
+                    let what = Some(name.clone()).filter(|name| name != "*");
+                    if !read.imports.iter().any(|import| import.module == module && import.name == what) {
+                        let alias = Some(format!("{module}:{name}"));
+                        read.imports.push(Imported { module, name: what, alias, top: false, at: 0 });
+                    }
+                }
+                return python_facts(read);
+            }
             Imports::Packages => {
                 let file = path.file_name().and_then(|file| file.to_str()).unwrap_or_default();
                 let aside = lang.build.as_ref().is_some_and(|build| build.excludes(file, source, read.imports.iter().map(|import| import.module.as_str())));
@@ -997,9 +1008,9 @@ fn span(node: Node) -> Span {
 /// If the object's type is written, that name is recorded on the call. Types and ancestors in other files are followed at query time.
 /// What `structure` read from one file.
 #[derive(Default)]
-struct Structure {
-    symbols: Vec<Symbol>,
-    calls: Vec<Call>,
+pub(crate) struct Structure {
+    pub(crate) symbols: Vec<Symbol>,
+    pub(crate) calls: Vec<Call>,
     /// Where the name of each call starts in the source.
     called: Vec<usize>,
     typed: Vec<Typed>,
@@ -1014,7 +1025,7 @@ struct Structure {
     export_aliases: Vec<(String, String, String)>,
     ns_exports: Vec<(String, usize)>,
     /// Definitions and calls by where their names start: (into `symbols`, into `calls`).
-    named_at: (HashMap<usize, usize>, HashMap<usize, usize>),
+    pub(crate) named_at: (HashMap<usize, usize>, HashMap<usize, usize>),
     /// Blocks whose names stand in for names bound elsewhere (`Role::LocalFallback`).
     fallbacks: Vec<Span>,
     /// There was a syntax error.
@@ -1781,16 +1792,21 @@ fn structure<'a>(rules: &'a Rules, tree: &tree_sitter::Tree, source: &'a str, re
     let differs = |local: &str| brought[local].values().any(|there| Some(there) != brought[local].values().next());
     // Places of names imported inside a function and recorded as the file's. Such names follow imports like names not bound in this file.
     let mut carried: HashSet<usize> = HashSet::new();
+    // In Python, a call says itself which import inside a function or class its name means (`Call::expr`), so those are not the file's.
+    let own_imports = roles.contains(&Role::ImportFrom);
     let mut imports: Vec<Imported> = Vec::new();
     for (statement, module, name, alias, at) in imported {
         let top = scopes.around(statement).is_none();
         if !top && name != Some("*") {
             let local = binds(module, name, alias);
             bindings.push((local, at, (at, at + 1)));
-            if differs(local) {
+            if !own_imports && differs(local) {
                 continue;
             }
             carried.insert(at);
+            if own_imports {
+                continue;
+            }
         }
         imports.push(Imported { module: module.split_whitespace().collect(), name: name.map(str::to_string), alias: alias.map(str::to_string), top, at: statement.0 });
     }
@@ -1803,11 +1819,24 @@ fn structure<'a>(rules: &'a Rules, tree: &tree_sitter::Tree, source: &'a str, re
     let mut shadowed_by: HashMap<(Option<usize>, &str), Vec<(usize, usize)>> = HashMap::new();
     // The same for bindings that hide earlier ones only up to a place, and only in the scope they are written in: (from, until, position).
     let mut hidden_by: HashMap<(Option<usize>, &str), Vec<(usize, usize, usize)>> = HashMap::new();
-    // Only an assignment moves out: an import or a definition in the function stays visible where it is written.
-    let outermost_names: HashSet<(Option<usize>, &str)> = outermost_names.into_iter().map(|(name, at)| (scopes.around(at), name)).collect();
+    let defined: HashSet<usize> = definitions.iter().filter(|d| d.kind != "variable").map(|d| d.name_at).collect();
+    // An assignment to such a name binds nothing in the function. An import or a definition stays visible where it is written.
+    let outermost_names: HashSet<(Option<usize>, &str)> = outermost_names.into_iter().map(|(name, at)| (scopes.around(at), name)).filter(|(scope, _)| scope.is_some()).collect();
+    // A name an `except` only gives a value (`except ImportError: f = None`) is the one the file imports.
+    let fallback = |at: usize| fallbacks.iter().any(|&(start, end)| start <= at && at < end);
+    let brought_first: HashSet<&str> = match fallbacks.is_empty() {
+        true => HashSet::new(),
+        false => imports.iter().filter(|import| import.top && !fallback(import.at)).filter_map(|import| import.alias.as_deref().or(import.name.as_deref())).collect(),
+    };
     for (name, name_at, around) in bindings {
-        let assigned = |at: &usize| valued_at.contains_key(at) || split_at.contains_key(at);
-        let scope = scopes.around(around).filter(|scope| outermost_names.is_empty() || !outermost_names.contains(&(Some(*scope), name)) || !assigned(&name_at));
+        let scope = scopes.around(around);
+        if scope.is_none() && !defined.contains(&name_at) && brought_first.contains(name) && fallback(name_at) {
+            scope_of.insert(name_at, scope);
+            continue;
+        }
+        if !outermost_names.is_empty() && outermost_names.contains(&(scope, name)) && !carried.contains(&name_at) && !defined.contains(&name_at) {
+            continue;
+        }
         let from = visible_from.get(&name_at).copied().unwrap_or(0);
         if shadowing.get(&name_at).is_some_and(|statement| !optional.contains(statement)) {
             shadowed_by.entry((scope, name)).or_default().push((from, name_at));
@@ -1829,7 +1858,14 @@ fn structure<'a>(rules: &'a Rules, tree: &tree_sitter::Tree, source: &'a str, re
         }
         scope_of.insert(name_at, scope);
     }
-    let defined: HashSet<usize> = definitions.iter().filter(|d| d.kind != "variable").map(|d| d.name_at).collect();
+    // The same for a name a function binds more than once, where one of them is an import or a definition.
+    if own_imports {
+        for (_, places) in multi_bound.iter().filter(|((scope, _), _)| scope.is_some()) {
+            if places.iter().any(|at| carried.contains(at) || defined.contains(at)) {
+                carried.extend(places);
+            }
+        }
+    }
     hidden_by.retain(|key, _| multi_bound.get(key).is_some_and(|places| !places.iter().any(|at| defined.contains(at))) && bound.get(key).is_none_or(|(_, first)| !typed_at.contains_key(first)));
     // Uppercase constructor assignments (`x = T()`, `x = m.T()`) go directly into `typed_at` for fast 1-hop `via` lookup
     // (factory functions like `def Table() -> schema.Table` are still followed by `THROUGH_TYPE`'s seed), except when `T` is a duplicate local class
@@ -1980,7 +2016,8 @@ fn structure<'a>(rules: &'a Rules, tree: &tree_sitter::Tree, source: &'a str, re
                 if let Some(&(_, name_at)) = bound.get(&(scope, name)).filter(|&&(from, _)| from <= here.0) {
                     let latest = shadowed_by.get(&(scope, name)).and_then(|hiding| hiding.iter().filter(|&&(from, _)| from <= here.0).max_by_key(|&&(from, at)| (from, at)));
                     let again = hidden_by.get(&(scope, name)).filter(|_| inner).and_then(|hiding| hiding.iter().filter(|&&(from, until, _)| from <= here.0 && here.0 < until).max());
-                    break Some(again.map(|&(.., at)| at).or(latest.map(|&(_, at)| at)).unwrap_or(name_at)).filter(|at| !carried.contains(at));
+                    // A lambda written before the definitions a name is bound by runs after them.
+                    break Some(again.map(|&(.., at)| at).or(latest.map(|&(_, at)| at)).unwrap_or(name_at)).filter(|at| !carried.contains(at) || here.0 < *at && defined.contains(at));
                 }
             }
             scope = scopes.parent[scope?];
@@ -3687,11 +3724,9 @@ fn broken_outside(node: Node, allowed: &HashSet<Span>) -> bool {
 /// Turns what was read from one Python file into the form that goes into the graph.
 /// - A module exports every name bound at the file's top level. Names imported at the top level are the module's names too and are recorded as re-exports.
 /// - `import a.b.c` is recorded as importing a, a.b and a.b.c whole. The name used is the dotted name as is (`a.b.c.f()`).
-/// - A call through an imported name (`m.f()`, `a.b.f()`) is recorded as importing f under the name `m.f`. Then the import link follows through to the definition.
-///   If m was imported with `from p import m`, it may be submodule p.m. It is recorded as f of that module. If it is not a module, it does not resolve and there is no link.
 /// - A name bound at the top level both by an import and by a definition is one of them for other files: the one outside `except`, an import, function or class before a variable, the last of those (pyright's choice).
 fn python_facts(read: Structure) -> Facts {
-    let Structure { mut symbols, mut calls, mut typed, imports: mut read, broken, named_at, fallbacks, .. } = read;
+    let Structure { symbols, calls, imports: mut read, broken, named_at, fallbacks, .. } = read;
     let mut bound: HashMap<String, Vec<((bool, bool, usize), Option<usize>)>> = HashMap::new();
     let first = |at: usize| !fallbacks.iter().any(|&(start, end)| start <= at && at < end);
     for (index, import) in read.iter().enumerate().filter(|(_, import)| import.top && import.name.as_deref() != Some("*")) {
@@ -3714,16 +3749,12 @@ fn python_facts(read: Structure) -> Facts {
     }
     let mut imports: Vec<Import> = Vec::new();
     let mut exports: Vec<Export> = Vec::new();
-    // Name used inside this file -> import string of the module it points to. For an imported name, the string as if that name were a submodule.
-    let mut modules: HashMap<String, String> = HashMap::new();
-    let below = |module: &str, name: &str| if module.ends_with('.') { format!("{module}{name}") } else { format!("{module}.{name}") };
     let again = |name: &str, spec: &str, there: &str| Export { name: name.to_string(), local: None, from: Some((spec.to_string(), there.to_string())) };
     for import in read {
         let Imported { module, name, alias, top, .. } = import;
         match (name.as_deref(), alias) {
             (None, Some(alias)) => {
                 exports.extend(top.then(|| again(&alias, &module, "*")));
-                modules.insert(alias.clone(), module.clone());
                 imports.push(Import { spec: module, name: "*".to_string(), local: alias });
             }
             (None, None) => {
@@ -3732,7 +3763,6 @@ fn python_facts(read: Structure) -> Facts {
                 for part in module.split('.') {
                     spec = if spec.is_empty() { part.to_string() } else { format!("{spec}.{part}") };
                     exports.extend((top && !spec.contains('.')).then(|| again(&spec, &spec, "*")));
-                    modules.insert(spec.clone(), spec.clone());
                     imports.push(Import { spec: spec.clone(), name: "*".to_string(), local: spec.clone() });
                 }
             }
@@ -3743,44 +3773,16 @@ fn python_facts(read: Structure) -> Facts {
             (Some(name), alias) => {
                 let local = alias.unwrap_or_else(|| name.to_string());
                 exports.extend(top.then(|| again(&local, &module, name)));
-                modules.insert(local.clone(), below(&module, name));
                 imports.push(Import { spec: module, name: name.to_string(), local });
             }
         }
     }
     exports.extend(outermost(&symbols).filter(|export| !unexported.contains(&export.name)));
-    // In a dotted name (`a.b.f`), find the longest matching imported name, read the remaining words as submodules, and record the last word as imported from that module under its name.
-    let mut dotted: BTreeSet<String> = BTreeSet::new();
-    for call in &mut calls {
-        // A call through properties of an unbound name (`a.b.f()`) records the object as a dotted name. Queries follow it both as properties of an imported variable and as a module.
-        if call.via.as_deref() == Some("") && call.target.is_none() && call.value.is_none() && call.field.as_ref().is_some_and(|field| !field.contains(['[', '('])) {
-            (call.receiver, call.via) = (call.field.take(), None);
-        }
-        dotted.extend(call.receiver.iter().map(|receiver| format!("{receiver}.{}", call.name)));
-        // Types written with dots (`x: m.T`) are resolved the same way.
-        dotted.extend(call.via.iter().chain(&call.arg).filter(|name| name.contains('.')).cloned());
-    }
-    dotted.extend(typed.iter().map(|typed| &typed.of).chain(symbols.iter().filter_map(|symbol| symbol.returns.as_ref())).filter(|name| name.contains('.')).cloned());
-    // A written type reached through more than an imported module (`util.registry.dml.Insert` with `from .. import util`) is followed name by name, as the path of a value is: the names between may be imports or variables of other files.
-    let beyond = |of: &str| {
-        let module = of.rmatch_indices('.').find_map(|(at, _)| modules.contains_key(&of[..at]).then_some(at));
-        !of.contains(['/', '[', '(']) && module.is_some_and(|at| of[at + 1..].contains('.'))
-    };
-    typed.iter_mut().map(|typed| &mut typed.of).chain(symbols.iter_mut().filter_map(|symbol| symbol.returns.as_mut())).filter(|of| beyond(of)).for_each(|of| of.insert(0, '/'));
-    // Of a value's path (`T/x.m()`) only the type it starts at is a name; an own list of values is none.
-    let dotted: BTreeSet<String> = dotted.into_iter().filter_map(|name| name.split_once('/').map_or(Some(name.clone()), |(start, rest)| Some(start.to_string()).filter(|start| !rest.is_empty() && start.contains('.')))).collect();
-    for name in dotted {
-        let found = name.rmatch_indices('.').map(|(at, _)| at).find_map(|at| Some((modules.get(&name[..at])?, at)));
-        if let Some((module, at)) = found {
-            let (rest, last) = name[at..].rsplit_once('.').unwrap_or(("", ""));
-            imports.push(Import { spec: format!("{module}{rest}"), name: last.to_string(), local: name.clone() });
-        }
-    }
     imports.sort();
     imports.dedup();
     exports.sort();
     exports.dedup();
-    Facts { unreadable: broken, symbols, calls, typed, imports, exports }
+    Facts { unreadable: broken, symbols, calls, imports, exports, ..Facts::default() }
 }
 
 /// One export row per definition bound at the file's top level.
@@ -5200,34 +5202,6 @@ def top(child: Child):
 ";
 
     #[test]
-    fn reads_python_quoted_types_type_variables_and_casts() {
-        const BODY: &str = "T = TypeVar(\"T\", bound=\"m.Base[int]\")\ndef f(q: \"Box[int]\", c: Type[Kind], odd: \"not a type\"):\n    q.a()\n    c.b()\n    odd.c()\n    cast(\"Box[int]\", q).d()\ndef opened() -> AbstractContextManager[Box]: ...\n";
-        let typed = read("a.py", &format!("from typing import cast\n{BODY}"));
-        let via = |facts: &Facts, name: &str| facts.calls.iter().find(|c| c.name == name).unwrap().via.clone();
-        assert_eq!(["a", "b", "c", "d"].map(|name| via(&typed, name)), [Some("Box".to_string()), Some("Kind".to_string()), None, Some("Box".to_string())]);
-        assert!(typed.typed.iter().any(|t| (t.holder.as_str(), t.of.as_str(), t.rank) == ("T", "m.Base", 1)));
-        assert!(typed.typed.iter().any(|t| (t.name.as_str(), t.of.as_str()) == ("__enter__()", "Box")));
-        // Another module's cast is not typing's: its first argument is a value.
-        assert_eq!(via(&read("a.py", &format!("from lib.sql import cast\n{BODY}")), "d"), None);
-    }
-
-    #[test]
-    fn reads_python_generic_unions_and_self_factories() {
-        let facts = read(
-            "a.py",
-            "class M:\n    def __init__(self, out: Cap[str] | None):\n        self.out: Cap[str] | None = out\n    def go(self):\n        self.out.start()\n    def Make(self) -> Cap:\n        ...\n    def use(self, x: None | m.Cap[int]):\n        x.start()\n        made = self.Make()\n        made.start()\n",
-        );
-        let call = |line: usize, name: &str| facts.calls.iter().find(|c| c.line == line && c.name == name).unwrap();
-        // T[...] | None and None | T[...] read as T, like T | None and T[...].
-        assert_eq!((call(5, "start").via.as_deref(), call(5, "start").field.as_deref()), (Some("M"), Some("out")));
-        assert!(facts.typed.iter().any(|t| (t.holder.as_str(), t.name.as_str(), t.of.as_str()) == ("M", "out", "Cap")));
-        assert_eq!(call(9, "start").via.as_deref(), Some("m.Cap"));
-        // self.Make() is a method call, not an instance of a type named self.Make: the value goes through the method's return type.
-        let made = call(11, "start");
-        assert_eq!((made.via.as_deref(), made.value.map(|value| facts.calls[value].name.as_str())), (None, Some("Make")));
-    }
-
-    #[test]
     fn reads_every_python_top_level_name() {
         let facts = read(
             "a.py",
@@ -5246,67 +5220,46 @@ def top(child: Child):
         let facts = read("pkg/a.py", PY);
         assert!(!facts.unreadable);
         // Functions in a class body are methods. One written inside a conditional (late) is a member of that class too. They can be called on instances and on the class name, so their binding is Shared.
-        let got: Vec<_> = facts.symbols.iter().map(|s| (s.name.as_str(), s.kind.as_str(), s.container.as_deref(), s.binding, s.returns.as_deref())).collect();
+        let got: Vec<_> = facts.symbols.iter().map(|s| (s.name.as_str(), s.kind.as_str(), s.container.as_deref(), s.binding)).collect();
         assert_eq!(
             got,
             vec![
-                ("Base", "class", None, Some(Binding::Module), Some("Base")),
-                ("run", "method", Some("Base"), Some(Binding::Shared), None),
-                ("Child", "class", None, Some(Binding::Module), Some("Child")),
-                ("run", "method", Some("Child"), Some(Binding::Shared), None),
-                ("late", "method", Some("Child"), Some(Binding::Shared), Some("Child")),
-                ("build", "method", Some("Child"), Some(Binding::Shared), None),
-                ("make", "function", None, Some(Binding::Module), Some("Base")),
-                ("top", "function", None, Some(Binding::Module), None),
+                ("Base", "class", None, Some(Binding::Module)),
+                ("run", "method", Some("Base"), Some(Binding::Shared)),
+                ("Child", "class", None, Some(Binding::Module)),
+                ("run", "method", Some("Child"), Some(Binding::Shared)),
+                ("late", "method", Some("Child"), Some(Binding::Shared)),
+                ("build", "method", Some("Child"), Some(Binding::Shared)),
+                ("make", "function", None, Some(Binding::Module)),
+                ("top", "function", None, Some(Binding::Module)),
             ]
         );
-        // Parents record their written order. Property types are read from the written type (limit), the type of the first name assigned (repo), the type the first call assigned returns (made), and the value held in cls (shared).
-        let typed: Vec<_> = facts.typed.iter().map(|t| (t.holder.as_str(), t.name.as_str(), t.of.as_str(), t.rank)).collect();
-        assert_eq!(
-            typed,
-            vec![("Child", "", "Base", 1), ("Child", "", "Other", 2), ("Child", "limit", "int", 0), ("Child", "made", "Base", 0), ("Child", "repo", "Repo", 0), ("Child", "shared", "Base", 0)]
-        );
         let call = |line: usize, name: &str| facts.calls.iter().find(|c| c.line == line && c.name == name).unwrap();
-        // super() records its enclosing class in `via` with `outer = "super"` so C3 MRO is searched after `Child`. Optional[T] is T, and dotted types stay as written.
-        assert_eq!((call(13, "run").via.as_deref(), call(13, "run").outer.as_deref()), (Some("Child"), Some("super")));
-        assert_eq!(call(16, "save").via.as_deref(), Some("Repo"));
-        assert_eq!(call(17, "serve").via.as_deref(), Some("pkg.app.Flask"));
-        // A name imported inside a function is also an imported name. It is not settled in this file.
+        // The call says which import inside its function it means. It is not settled in this file.
         assert_eq!((call(29, "helper").lexical, call(29, "helper").target), (true, None));
-        // In a.b.f() after import a.b, the object is a.b.
-        assert_eq!(call(31, "Flask").receiver.as_deref(), Some("app"));
-        assert_eq!(call(32, "join").receiver.as_deref(), Some("os.path"));
-        assert_eq!((call(33, "save").via.as_deref(), call(33, "save").field.as_deref()), (Some("Child"), Some("repo")));
-        // x in with f() as x is the value __enter__() returns on the value f() returned.
-        let held = call(36, "run");
-        assert_eq!((held.value.map(|value| facts.calls[value].name.as_str()), held.field.as_deref()), (Some("make"), Some("__enter__()")));
+        assert_eq!((call(29, "helper").receiver.as_deref(), call(29, "helper").expr.as_deref()), (Some(""), Some("&.lazy:helper;")));
+        assert_eq!((call(30, "one").receiver.as_deref(), call(30, "one").expr.as_deref()), (None, Some("one;")));
+        assert_eq!(call(25, "Base").target.map(|index| facts.symbols[index].line), Some(7));
 
         let import = |spec: &str, name: &str, local: &str| Import { spec: spec.into(), name: name.into(), local: local.into() };
         assert_eq!(
             facts.imports,
             vec![
                 import(".", "sibling", "sibling"),
-                import(".lazy", "helper", "helper"),
+                import(".lazy", "helper", ".lazy:helper"),
                 import(".mod", "one", "one"),
                 import(".mod", "two", "second"),
-                // import os.path binds os. To follow os.path.join(), os.path and join in it are added as imported.
+                // import os.path binds os, and gives it path.
                 import("os", "*", "os"),
                 import("os.path", "*", "os.path"),
-                import("os.path", "join", "os.path.join"),
                 import("pkg", "*", ""),
                 import("pkg.app", "*", "app"),
-                import("pkg.app", "Flask", "app.Flask"),
             ]
         );
         // Every name written in a module is exported. Imported names too. Names imported inside a function (helper) are not.
         let exported: Vec<_> = facts.exports.iter().map(|e| e.name.as_str()).collect();
         assert_eq!(exported, vec!["*", "Base", "Child", "app", "make", "one", "os", "second", "sibling", "top"]);
         assert!(read("a.py", "def broken(:\n").unreadable);
-
-        // Properties with written types follow the written type. The type of the held value is not used. If none is written, one is recorded per held value.
-        let facts = read("a.py", "class A:\n    def __init__(self):\n        self.x: Base = B()\n        self.y = B()\n    def swap(self):\n        self.x = C()\n        self.y = C()\n");
-        let typed: Vec<_> = facts.typed.iter().map(|t| (t.holder.as_str(), t.name.as_str(), t.of.as_str())).collect();
-        assert_eq!(typed, vec![("A", "x", "Base"), ("A", "y", "B"), ("A", "y", "C")]);
     }
 
     const GO: &str = "\
