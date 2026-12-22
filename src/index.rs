@@ -17,7 +17,7 @@ use ignore::{IncrementalIgnore, WalkBuilder};
 use rusqlite::{Connection, ErrorCode, OpenFlags, OptionalExtension, Transaction, TransactionBehavior, config::DbConfig, params};
 
 use crate::{
-    extract::{self, Binding, Extractor, Facts, Import, MADE, NAMED},
+    extract::{self, Binding, Extractor, Facts, Import, MADE, NAMED, Symbol},
     lang::{self, Lang},
     query::{Confirmed, confirmed_with, judge, typed_links},
     rust_read::IMPL,
@@ -26,7 +26,7 @@ use crate::{
 };
 
 /// Raise this when the storage format changes. If it differs, the index is discarded and rebuilt.
-pub const FORMAT: &str = "27";
+pub const FORMAT: &str = "28";
 /// Number of calls the server tries to sort out in one `settle`. It cuts at file boundaries, so one file with many calls can exceed it. A long run delays applying edits that arrive meanwhile.
 pub const SETTLE: usize = 4000;
 /// Number of calls one worker takes when sorting in parallel. Workers open new connections and drop what they read after each write, so with little work not splitting is faster.
@@ -65,11 +65,13 @@ CREATE TABLE file (id INTEGER PRIMARY KEY AUTOINCREMENT, path TEXT NOT NULL UNIQ
 -- params holds the parameter types written on a method, for languages that tell overloads apart by parameter types (Java). Joined with commas as written, without whitespace; varargs get a trailing ....
 --   Same-named methods in an ancestor and a descendant override each other only if this text is equal. NULL when the list could not be read, and for other languages and definitions.
 -- access is the access of a Java method that is not public: '-' private, '#' protected, '~' package; otherwise NULL.
--- written is what a Java or Rust type, method or function writes, with type parameters and type arguments (`java.rs`, `rust_read.rs`). NULL for other languages.
+-- written is what a Java, Rust or Go type, method, function or (Go) variable writes, with type parameters and type arguments (`java.rs`, `rust_read.rs`, `go_read.rs`). NULL for other languages.
 CREATE TABLE symbol (id INTEGER PRIMARY KEY, file INTEGER NOT NULL, name TEXT NOT NULL, kind TEXT NOT NULL,
     container TEXT, binding TEXT, line INTEGER NOT NULL, end_line INTEGER NOT NULL, returns TEXT, passes INTEGER NOT NULL, arity INTEGER, params TEXT, access TEXT, written TEXT);
 CREATE INDEX symbol_by_file ON symbol (file, name);
 CREATE INDEX symbol_by_name ON symbol (name);
+-- Go variables whose type is that of an expression, which may name a method (`sync` 6).
+CREATE INDEX symbol_by_value ON symbol (file) WHERE substr(written, 1, 1) = '=';
 -- Calls. caller is the enclosing definition, target the definition settled within the same file.
 -- A lexical call with a NULL target is an imported or global name. Imported names are linked through imports at query time.
 -- receiver is, for a call through an object, the name when the object is a single name not bound in this file. If imported, it is linked through imports at query time.
@@ -83,7 +85,7 @@ CREATE INDEX symbol_by_name ON symbol (name);
 -- free is 1 for a Java bare method call when no enclosing or outer type declares that name and none can hold members the engine does not read; otherwise NULL.
 --   Only these calls link to statically imported methods (STATIC_IMPORTED in query.rs).
 -- outer is 'super' for a Python call through super(), whose via is the class the walk starts after; otherwise NULL.
--- expr is what a call is made on: with its arguments for Java and Rust (`java.rs`, `rust_read.rs`), for a call through an object in TypeScript and JavaScript as `ts_read.rs` describes. NULL for other languages.
+-- expr is what a call is made on: with its arguments for Java, Rust and Go (`java.rs`, `rust_read.rs`, `go_read.rs`), for a call through an object in TypeScript and JavaScript as `ts_read.rs` describes. NULL for other languages.
 CREATE TABLE call (id INTEGER PRIMARY KEY, file INTEGER NOT NULL, line INTEGER NOT NULL, name TEXT NOT NULL, lexical INTEGER NOT NULL,
     caller INTEGER, target INTEGER, receiver TEXT, via TEXT, field TEXT, value INTEGER, arg TEXT, arity INTEGER, free INTEGER, outer TEXT, expr TEXT);
 CREATE INDEX call_by_file ON call (file, name);
@@ -1092,15 +1094,20 @@ impl Index {
             // goes through an import row pointing to `(def_file, def_name)`.
             for (id, is_java, moved_names) in narrowed {
                 if !moved_names.members.is_empty() {
-                    // A method reference (`T::m`) uses the member too. Only Java's calls keep one (`expr`).
+                    // A method reference (`T::m`) or a Go method value (`x.m`) uses the member too. Only `expr` keeps one.
                     let mut calling = tx.prepare_cached("SELECT DISTINCT file FROM call WHERE name = ?1 UNION SELECT DISTINCT file FROM call WHERE instr(expr, 'm(') > 0 AND instr(expr, ';' || ?1 || ')') > 0")?;
-                    let mut callers: Vec<i64> = Vec::new();
+                    let mut valued = tx.prepare_cached("SELECT DISTINCT file FROM symbol WHERE substr(written, 1, 1) = '=' AND instr(written, ';' || ?1 || ')') > 0")?;
+                    let mut callers: Vec<(i64, bool)> = Vec::new();
                     for name in &moved_names.members {
                         for file in calling.query_map([name], |row| row.get::<_, i64>(0))? {
                             let file = file?;
                             if file != id {
-                                callers.push(file);
+                                callers.push((file, false));
                             }
+                        }
+                        // A variable whose value names it is read by other files' calls, which do not name it.
+                        for file in valued.query_map([name], |row| row.get::<_, i64>(0))? {
+                            callers.push((file?, true));
                         }
                     }
                     if !callers.is_empty() {
@@ -1110,15 +1117,16 @@ impl Index {
                             false => format!("WITH RECURSIVE hit(file) AS (SELECT ?1 {widen}) SELECT file FROM hit"),
                         };
                         let hit: HashSet<i64> = tx.prepare_cached(&sql)?.query_map([id], |row| row.get(0))?.collect::<Result<_, _>>()?;
-                        for file in callers.into_iter().filter(|file| hit.contains(file)) {
-                            mark.execute(params![file, false])?;
+                        for (file, widens) in callers.into_iter().filter(|(file, _)| hit.contains(file)) {
+                            mark.execute(params![file, widens])?;
                         }
                     }
                 }
-                // A file holding the function's value in a top-level variable (`MADE`) also widens: other files' calls through that variable read the function's return type.
+                // A file holding the function's value in a top-level variable (`MADE`, or a Go variable's expression) also widens: other files' calls through that variable read the function's return type.
                 if !moved_names.exports.is_empty() {
                     let mut importing = tx.prepare_cached(&format!(
-                        "SELECT i.file, max(EXISTS (SELECT 1 FROM typed t WHERE t.file = i.file AND t.holder = '' AND t.rank = {MADE} AND t.type = i.local))
+                        "SELECT i.file, max(EXISTS (SELECT 1 FROM typed t WHERE t.file = i.file AND t.holder = '' AND t.rank = {MADE} AND t.type = i.local)
+                                OR EXISTS (SELECT 1 FROM symbol v WHERE v.file = i.file AND substr(v.written, 1, 1) = '=' AND instr(v.written, '(' || i.local || ')') > 0))
                            FROM import i WHERE i.def_file = ?1 AND i.def_name = ?2 GROUP BY i.file"
                     ))?;
                     for name in &moved_names.exports {
@@ -1703,9 +1711,9 @@ fn settle_some(tx: &Connection, calls: usize, share: usize) -> rusqlite::Result<
     let path = PathBuf::from(tx.path().expect("the index is in a file"));
     // Widen to files that follow types through the changed files. A walk moves only to the file where an imported name is defined (def_file), so the files reached by walking that path backward are all of them.
     // If a path is gone, the file that wrote it was rewritten. If it was the path of a type name, that file is here with a widening mark (its fingerprint or that name's link changed). Paths of names used only in bodies are not walked by other files.
-    // In languages that write members in a different file from the type, the walk goes one place further: from the file defining the type to the file that attached members to it (SIBLING in `query.rs`).
+    // In languages that write members in a different file from the type, a call goes one place further: from the file defining the type to the file that attached members to it (`methods` in `go_types.rs`).
     // So from a file that attached members, widen to the file defining that type too. Files without a package row (languages that do not write one) look once per file and end.
-    // From a file that gives a type another name (an alias), also widen to the file defining that type. The walk goes from that type through the alias to the file that attached members under the alias name (RENAMED in `query.rs`).
+    // From a file that gives a type another name (an alias), also widen to the file defining that type: another file attaches members under the alias name.
     // Files whose rows other files read are unchanged (seed 0) do not widen.
     // Java static imports (their rows have a target but no def_file) are followed too: a bare call's overload choice among statically imported methods is judged here (`choose_bare` in java_types.rs),
     // a walk can start from the method a static import supplies (`made().go()`), and a bare call no enclosing class answers links to a statically imported method.
@@ -1972,8 +1980,10 @@ fn narrow_moved(tx: &Connection, file: i64, before: &Read, exports_changed: bool
             _ => "",
         }
     }
+    /// Names, and names with what they are taken through (`p.T`), as import rows have them.
     fn words(rows: &[&Vec<Value>]) -> HashSet<String> {
-        rows.iter().flat_map(|row| row.iter()).flat_map(|value| text(value).split(|c: char| !(c.is_alphanumeric() || c == '_' || c == '$'))).filter(|word| !word.is_empty()).map(str::to_string).collect()
+        let whole = rows.iter().flat_map(|row| row.iter()).flat_map(|value| text(value).split(|c: char| !(c.is_alphanumeric() || matches!(c, '_' | '$' | '.'))));
+        whole.flat_map(|word| word.split('.').chain([word])).filter(|word| !word.is_empty()).map(str::to_string).collect()
     }
     if is_java && exports_changed {
         return Ok(None);
@@ -1983,6 +1993,11 @@ fn narrow_moved(tx: &Connection, file: i64, before: &Read, exports_changed: bool
     let fixed_sym = |row: &&Vec<Value>| matches!(text(&row[1]), "class" | "interface" | "enum" | "record" | "annotation") || (text(&row[3]) == "module" && !func_sym(row));
     let fixed_syms = |read: &Read| read[0].iter().filter(fixed_sym).cloned().collect::<Vec<_>>();
     if before[1] != after[1] || fixed_syms(before) != fixed_syms(&after) {
+        return Ok(None);
+    }
+    // These rows do not tell which of several types of one name a member moved between.
+    let types: Vec<&str> = after[0].iter().filter(fixed_sym).map(|row| text(&row[0])).collect();
+    if is_java && types.windows(2).any(|two| two[0] == two[1]) {
         return Ok(None);
     }
     let params = |read: &Read| read[0].iter().any(|row| row[7] != Value::Null);
@@ -2009,6 +2024,10 @@ fn narrow_moved(tx: &Connection, file: i64, before: &Read, exports_changed: bool
     if is_java && members.iter().any(|name| old_members.get(name).into_iter().chain(new_members.get(name)).flatten().any(|row| interfaces.contains(text(&row[2])))) {
         return Ok(None);
     }
+    // `for x := range v.m` (Go) reads the parameter of a method that takes one function, and no call is named m.
+    if members.iter().any(|name| old_members.get(name).into_iter().chain(new_members.get(name)).flatten().any(|row| text(&row[9]).starts_with("(func("))) {
+        return Ok(None);
+    }
     let mut changed_funcs = moved(&old_funcs, &new_funcs);
     let mut exports = BTreeSet::new();
 
@@ -2022,6 +2041,7 @@ fn narrow_moved(tx: &Connection, file: i64, before: &Read, exports_changed: bool
         .chain(before[1].iter().flat_map(|row| [text(&row[0]), text(&row[1])]))
         .chain(before[1].iter().filter(made).map(|row| text(&row[2])))
         .chain(before[1].iter().filter_map(|row| led(text(&row[2]))))
+        .chain(before[0].iter().filter(fixed_sym).filter_map(|row| text(&row[9]).strip_prefix('=')).flat_map(|value| value.split(|c: char| !(c.is_alphanumeric() || c == '_'))))
         .filter(|name| !name.is_empty())
         .collect();
 
@@ -2155,10 +2175,10 @@ fn forget(tx: &Connection, file: i64) -> rusqlite::Result<()> {
 /// Records files to sort again. Files already deleted are not recorded. A widening mark (seed 1), once recorded, stays.
 const MARK: &str = "INSERT INTO stale (file, seed) SELECT id, ?2 FROM file WHERE id = ?1 ON CONFLICT (file) DO UPDATE SET seed = MAX(seed, excluded.seed)";
 
-/// When file `file` attached members to another file's type, the files defining that type. A walk comes from those files to this file's members (SIBLING in `query.rs`).
+/// When file `file` attached members to another file's type, the files defining that type. Calls come from those files to this file's members (`methods` in `go_types.rs`).
 /// When that path disappears (member deleted, file deleted, dropped from the build, the row that found the type points elsewhere), calls that came through that file must be sorted again, but once it is gone which file it was is unknown.
 /// The def of sorted rows (tied) does not find them all either: calls that reached two or more definitions and were not confirmed are not there. So this is read before deleting or changing the path.
-/// Also includes the file of a type when the file gave that type another name (an alias). A walk goes from that file through the alias to the file that attached members under the alias name (RENAMED in `query.rs`).
+/// Also includes the file of a type when the file gave that type another name (an alias): another file attaches members under the alias name.
 fn hosts(tx: &Connection, file: i64) -> rusqlite::Result<Vec<i64>> {
     let rust_like = lang::sql_like("f.path", lang::Resolver::Rust);
     tx.prepare_cached(&format!(
@@ -2192,11 +2212,20 @@ fn led(of: &str) -> Option<&str> {
 /// - Return types of exported top-level definitions, and whether they return their first argument's type. It is the type of the value another file gets by calling that function.
 /// - Written types (properties, ancestors, top-level variables).
 ///
-/// The row a member-attaching file writes to find the type in its package (the row SIBLING in `query.rs` walks back) is not here. Whether that row exists is decided by this file's members and exported names,
+/// The row a member-attaching file writes to find the type in its package (the row `methods` in `go_types.rs` goes back on) is not here. Whether that row exists is decided by this file's members and exported names,
 /// but a file dropped from the build leaves its members as they were and just does not write that row. Where that row points is decided by other files too. So the row's end (`hosts`) is compared separately before and after the edit (6 in `sync`).
 ///
 /// Line numbers, calls, inner definitions and top-level definitions that are not exported are not included. Walks do not read them from other files. If walks read more, add it here too. If something is left out, an edit is taken as body-only and passed over, and unedited files' sorted rows go stale.
 fn shape(facts: &Facts) -> i64 {
+    // Where a file declares several types of one name, `java_types.rs` tells by lines whose a member is: the types around each.
+    let types: Vec<&Symbol> = facts.symbols.iter().filter(|symbol| symbol.written.is_some() && matches!(symbol.kind.as_str(), "class" | "interface" | "enum" | "record" | "annotation")).collect();
+    let mut names = HashSet::new();
+    let paths: Vec<(&Symbol, String)> = if types.iter().all(|of| names.insert(&of.name)) {
+        Vec::new()
+    } else {
+        let around = |inner: &Symbol| types.iter().filter(|of| of.line <= inner.line && inner.end_line <= of.end_line).map(|of| of.name.as_str()).collect::<Vec<_>>().join(".");
+        facts.symbols.iter().filter(|symbol| symbol.binding.is_some()).map(|symbol| (symbol, around(symbol))).collect()
+    };
     let exported: HashSet<&str> = facts.exports.iter().filter_map(|export| export.local.as_deref()).chain(facts.typed.iter().filter_map(|typed| led(&typed.of))).collect();
     let mut seen: Vec<(u8, Option<&str>, &str, Option<&str>, Option<&str>, u32)> = Vec::new();
     for export in &facts.exports {
@@ -2226,17 +2255,22 @@ fn shape(facts: &Facts) -> i64 {
             seen.push((7, symbol.container.as_deref(), &symbol.name, symbol.params.as_deref(), symbol.access, symbol.arity.map_or(u32::MAX, |arity| arity as i32 as u32)));
         }
     }
-    // What `java_types.rs` reads of a Java type, method or constructor (type parameters, ancestors and fields with type arguments).
+    // What `java_types.rs`, `rust_types.rs` and `go_types.rs` read of a definition.
     for symbol in &facts.symbols {
         if let Some(written) = &symbol.written {
             seen.push((10, symbol.container.as_deref(), &symbol.name, Some(written), None, 0));
         }
     }
-    // What `rust_types.rs` reads of a Rust type or function.
-    for symbol in &facts.symbols {
-        if let Some(written) = &symbol.written {
-            seen.push((9, symbol.container.as_deref(), &symbol.name, Some(written), None, 0));
+    // A Go name defined twice is neither definition (`go_types.rs`).
+    let mut once = HashSet::new();
+    for symbol in facts.symbols.iter().filter(|symbol| packaged && symbol.arity.is_none() && matches!(symbol.binding, Some(Binding::Module | Binding::Member))) {
+        if !once.insert((&symbol.container, &symbol.name)) {
+            seen.push((13, symbol.container.as_deref(), &symbol.name, None, None, 0));
         }
+    }
+    for (symbol, path) in &paths {
+        seen.push((11, Some(path), &symbol.name, symbol.written.as_deref(), symbol.access, symbol.binding.map_or(0, |of| of as u32)));
+        seen.push((12, Some(path), &symbol.name, Some(symbol.kind.as_str()), None, 0));
     }
     // class, enum and annotation in a file with a package row are Java's. Their presence tells them from interfaces.
     // A top-level class elsewhere: walks go from a call on its name to its static side (STATIC_CLASS in query.rs).
@@ -2530,7 +2564,7 @@ impl Work<'_> {
                 // A path a top-level variable's value was made by (`T.m()`, `.x.m()`) starts at a type or name resolved the same way.
                 let paths = facts.typed.iter().filter_map(|typed| led(&typed.of).or_else(|| typed.of.strip_suffix("()")?.split('.').next()).map(str::to_string));
                 let mut names: HashSet<String> = facts.typed.iter().map(|typed| typed.of.trim_start_matches('^').to_string()).chain(paths).chain(returns).collect();
-                // Java and Rust: every type a definition writes is read through this file's imports too (`java_types.rs`, `rust_types.rs`).
+                // Java, Rust and Go: every type a definition writes is read through this file's imports too (`java_types.rs`, `rust_types.rs`, `go_types.rs`).
                 let written = facts.symbols.iter().filter_map(|symbol| symbol.written.as_deref());
                 match path.to_str().and_then(lang::of).map(|lang| lang.resolver) {
                     Some(lang::Resolver::Rust) => {
@@ -2542,6 +2576,12 @@ impl Work<'_> {
                         // A star import, which has no local name, decides what a name no row links means.
                         if facts.symbols.iter().any(|symbol| symbol.written.is_some()) {
                             names.insert(String::new());
+                        }
+                    }
+                    Some(lang::Resolver::Go) => {
+                        for name in written.flat_map(|text| text.split(|c: char| !(c.is_alphanumeric() || matches!(c, '_' | '.')))) {
+                            // `p.X` is also X of a variable p.
+                            names.extend(name.split_once('.').into_iter().map(|(first, _)| first).chain([name]).filter(|name| !name.is_empty()).map(str::to_string));
                         }
                     }
                     _ => {}

@@ -1,13 +1,14 @@
 import java.lang.reflect.*;
 import java.nio.file.*;
-import java.net.URI;
+import java.net.*;
 import java.util.*;
 import java.util.stream.*;
 
 /**
- * Prints the public and protected API of standard library packages for rules/java-library.txt, which src/java_types.rs reads.
+ * Prints the public and protected API of packages of the standard library and of published libraries for rules/java-library.txt, which src/java_types.rs reads.
  * A type is `#kind name<T:Bound> supertypes` (the superclass first), a field `.name type`, a method `name flags <T>return(parameters)`.
  * Flags are s (static), p (protected) and a (abstract). `%T` is a type variable of the class, `^T` one of the method, `?+B` is `? extends B` and `?-B` is `? super B`.
+ * An argument is `module/package`, or `file.jar/package` for a jar in /jars. Classes are loaded without running their code.
  * Usage: measure/java-library/library.sh (Docker, JDK 21).
  */
 public class Library {
@@ -61,13 +62,19 @@ public class Library {
     public static void main(String[] args) throws Exception {
         StringBuilder out = new StringBuilder();
         FileSystem fs = FileSystems.getFileSystem(URI.create("jrt:/"));
+        List<URL> jars = new ArrayList<>();
+        try (Stream<Path> s = Files.list(Path.of("/jars"))) {
+            for (Path jar : s.toList()) jars.add(jar.toUri().toURL());
+        }
+        ClassLoader loader = new URLClassLoader(jars.toArray(URL[]::new), ClassLoader.getPlatformClassLoader());
         for (String pkg : args) {
-            String module = pkg.substring(0, pkg.indexOf('/')), p = pkg.substring(pkg.indexOf('/') + 1);
+            String from = pkg.substring(0, pkg.indexOf('/')), p = pkg.substring(pkg.indexOf('/') + 1);
+            Path root = from.endsWith(".jar") ? FileSystems.newFileSystem(Path.of("/jars", from)).getPath("/") : fs.getPath("modules", from);
             List<String> names;
-            try (Stream<Path> s = Files.list(fs.getPath("modules", module, p.replace('.', '/')))) {
+            try (Stream<Path> s = Files.list(root.resolve(p.replace('.', '/')))) {
                 names = s.map(f -> f.getFileName().toString()).filter(f -> f.endsWith(".class") && !f.contains("$") && !f.contains("-")).sorted().toList();
             }
-            for (String n : names) print(Class.forName(p + "." + n.substring(0, n.length() - 6), false, null), out);
+            for (String n : names) print(Class.forName(p + "." + n.substring(0, n.length() - 6), false, loader), out);
         }
         // A type whose ancestors are not all listed never surely lacks a supertype: add them from any package, public or not.
         while (!above.isEmpty()) write(above.poll(), out);

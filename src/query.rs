@@ -18,7 +18,7 @@ use serde_json::{Value, json};
 use crate::{
     extract::{EITHER, MADE, NESTED, SAME, SUPERCLASS, fits},
     index::{View, fingerprint, view},
-    java_types, lang, rust_types, ts_types,
+    go_types, java_types, lang, rust_types, ts_types,
 };
 
 /// Default number of answer lines given at once.
@@ -696,9 +696,13 @@ fn through_type(db: &Connection, scope: Scope) -> rusqlite::Result<Vec<Typed>> {
                 .query_row([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, matches!(scope, Scope::Everything))))?
         }
     };
-    // Rust calls are linked by the types the code writes (`rust_typed`). The walk below neither reads nor keeps them.
-    if rust_files && !(java_files || go_files || py_files || ts_files) {
-        return rust_typed(db, scope);
+    // Go and Rust calls are linked by the types the code writes (`go_typed`, `rust_typed`). The walk below does not keep them.
+    let mut by_types = if go_files { go_typed(db, scope)? } else { Vec::new() };
+    if rust_files {
+        by_types.extend(rust_typed(db, scope)?);
+    }
+    if !(java_files || py_files || ts_files) {
+        return Ok(by_types);
     }
     if ts_files && !(java_files || go_files || py_files || rust_files) {
         return ts_typed(db, scope);
@@ -1163,9 +1167,9 @@ fn through_type(db: &Connection, scope: Scope) -> rusqlite::Result<Vec<Typed>> {
     if java_files {
         settled.extend(java_typed(db, scope, &linked)?);
     }
-    if rust_files {
-        settled.retain(|typed| !lang::of(&typed.4.0).is_some_and(|lang| matches!(lang.resolver, lang::Resolver::Rust)));
-        settled.extend(rust_typed(db, scope)?);
+    if go_files || rust_files {
+        settled.retain(|typed| !lang::of(&typed.4.0).is_some_and(|lang| matches!(lang.resolver, lang::Resolver::Go | lang::Resolver::Rust)));
+        settled.extend(by_types);
     }
     if ts_files {
         settled.retain(|typed| !lang::of(&typed.4.0).is_some_and(|lang| matches!(lang.resolver, lang::Resolver::Oxc)));
@@ -1276,37 +1280,73 @@ fn written_in(scope: &Scope, resolver: lang::Resolver) -> String {
     }
 }
 
-/// Java calls nothing above linked, by the types of their receivers and arguments with type arguments (`java_types.rs`).
-fn java_typed(db: &Connection, scope: Scope, linked: &HashSet<i64>) -> rusqlite::Result<Vec<Typed>> {
+/// The row of a call that type rules link to a definition.
+fn typed_to(db: &Connection, call: i64, def: i64) -> rusqlite::Result<Typed> {
     const TYPED: &str = "SELECT c.id, s.id, k.container, k.name, f.path, c.line, c.name, c.lexical, d.path, s.name, s.line, s.end_line, c.file, s.file
            FROM call c CROSS JOIN symbol s ON s.id = ?2 CROSS JOIN file f ON f.id = c.file CROSS JOIN file d ON d.id = s.file LEFT JOIN symbol k ON k.id = c.caller WHERE c.id = ?1";
+    db.prepare_cached(TYPED)?.query_row(params![call, def], |row| {
+        let confirmed = (row.get(4)?, row.get(5)?, row.get(6)?, row.get(7)?, row.get(8)?, row.get(9)?, Some((row.get(10)?, row.get(11)?)));
+        Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, confirmed, row.get(12)?, row.get(13)?))
+    })
+}
+
+/// Go calls through a value by the types the code writes (`go_types.rs`).
+fn go_typed(db: &Connection, scope: Scope) -> rusqlite::Result<Vec<Typed>> {
+    let ours = written_in(&scope, lang::Resolver::Go);
+    let (calls, asked, name) = match scope {
+        Scope::Named(name) => ("call c", " AND c.name = ?1", Some(name)),
+        Scope::Everything => ("call c", "", None),
+        Scope::Chunk => (CHUNK, "", None),
+    };
+    let rows: Vec<(i64, i64, String, String)> = db
+        .prepare_cached(&format!(
+            "SELECT c.id, c.file, c.name, c.expr FROM {calls} WHERE c.target IS NULL AND c.expr IS NOT NULL{asked}{ours}"
+        ))?
+        .query_map(rusqlite::params_from_iter(name), |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)))?
+        .collect::<Result<_, _>>()?;
+    let mut rules = go_types::Rules::new(db);
+    let mut out = Vec::new();
+    for (call, file, name, expr) in rows {
+        if let Some(def) = rules.link(file, &expr, &name)? {
+            out.push(typed_to(db, call, def)?);
+        }
+    }
+    Ok(out)
+}
+
+/// Java calls nothing above linked, by the types of their receivers and arguments with type arguments (`java_types.rs`).
+fn java_typed(db: &Connection, scope: Scope, linked: &HashSet<i64>) -> rusqlite::Result<Vec<Typed>> {
     let ours = written_in(&scope, lang::Resolver::Java);
     let (calls, asked, name) = match scope {
         Scope::Named(name) => ("call c", " AND c.name = ?1", Some(name)),
         Scope::Everything => ("call c", "", None),
         Scope::Chunk => (CHUNK, "", None),
     };
-    /// The columns of a call that `settled_sql` below reads.
-    type Asked = (i64, String, Option<String>, Option<i64>, Option<i64>);
+    /// The columns of a call that `settled_sql` and `made_sql` below read, and whether it is `new T()`.
+    type Asked = (i64, String, Option<String>, Option<i64>, Option<i64>, bool);
     let rows: Vec<(i64, Asked)> = db
-        .prepare_cached(&format!("SELECT c.id, c.file, c.name, c.receiver, c.arity, c.free FROM {calls} WHERE c.target IS NULL AND c.expr IS NOT NULL{asked}{ours}"))?
-        .query_map(rusqlite::params_from_iter(name), |row| Ok((row.get(0)?, (row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?))))?
+        .prepare_cached(&format!("SELECT c.id, c.file, c.name, c.receiver, c.arity, c.free, substr(c.expr, 1, 2) = 'k(' FROM {calls} WHERE c.target IS NULL AND c.expr IS NOT NULL{asked}{ours}"))?
+        .query_map(rusqlite::params_from_iter(name), |row| Ok((row.get(0)?, (row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?, row.get(6)?))))?
         .collect::<Result<_, _>>()?;
-    // Calls other queries link (THROUGH_HOLDER, STATIC_IMPORTED) are theirs.
+    // Calls other queries link (THROUGH_HOLDER, STATIC_IMPORTED, and for `new T()` IMPORTED and MEMBER_TYPE) are theirs.
     let settled_sql = format!("SELECT {} OR EXISTS (SELECT 1 FROM import i JOIN symbol s ON s.file = i.target AND s.name = c.name AND substr(i.spec, -length('.' || s.container || '.' || i.name)) = '.' || s.container || '.' || i.name
            WHERE i.file = c.file AND (c.name = i.name OR i.name = '*') AND {STATIC_IMPORTED_ONLY}) FROM call c WHERE c.id = ?1", receiver_settled());
+    // A plain JOIN: the call is known here, and those two start from the definition.
+    let made_sql = format!("SELECT {} OR EXISTS (SELECT 1 FROM {} WHERE c.id = ?1 AND {IMPORTED_ONLY}) OR EXISTS (SELECT 1 FROM {} WHERE c.id = ?1 AND {MEMBER_TYPE_ONLY}) FROM call c WHERE c.id = ?1",
+        receiver_settled(), IMPORTED.replace("CROSS ", ""), MEMBER_TYPE.replace("CROSS ", ""));
     let mut rules = java_types::Rules::new(db);
     let mut settled: HashMap<Asked, bool> = HashMap::new();
     let mut out = Vec::new();
     for (call, asked) in rows {
-        if linked.contains(&call) || !rules.has_method(&asked.1)? {
+        let made = asked.5;
+        if linked.contains(&call) || !(if made { rules.has_type(&asked.1)? } else { rules.has_method(&asked.1)? }) {
             continue;
         }
         let Some(def) = rules.link(call)? else { continue };
         let theirs = match settled.get(&asked) {
             Some(&known) => known,
             None => {
-                let found = db.prepare_cached(&settled_sql)?.query_row([call], |row| row.get(0))?;
+                let found = db.prepare_cached(if made { &made_sql } else { &settled_sql })?.query_row([call], |row| row.get(0))?;
                 settled.insert(asked, found);
                 found
             }
@@ -1314,10 +1354,7 @@ fn java_typed(db: &Connection, scope: Scope, linked: &HashSet<i64>) -> rusqlite:
         if theirs {
             continue;
         }
-        out.push(db.prepare_cached(TYPED)?.query_row(params![call, def], |row| {
-            let confirmed = (row.get(4)?, row.get(5)?, row.get(6)?, row.get(7)?, row.get(8)?, row.get(9)?, Some((row.get(10)?, row.get(11)?)));
-            Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, confirmed, row.get(12)?, row.get(13)?))
-        })?);
+        out.push(typed_to(db, call, def)?);
     }
     Ok(out)
 }
@@ -1422,8 +1459,7 @@ fn shallowest(db: &Connection, origin: &(i64, String), member: &str, sibling: &s
 
 /// The definition that method `member`, called on an instance of type `origin`, refers to under Java's rules. None when it cannot be pinned to one.
 /// - The class chain (origin, its superclass, that one's superclass, ...) comes first, interfaces after. The superclass is the ancestor row with rank `SUPERCLASS`.
-/// - A class in the chain that the repository does not have means no link (the user's "chain" rule): it may have a same-named overload. Interfaces that cannot be read are skipped.
-///   Exception (the user's "only one" rule): a call starting at a class whose own superclass is unread links to that class's method when the class declares exactly one method of that name and it fits.
+/// - An ancestor that is not one type of the repository means no link here: it may have a same-named overload. `java_types.rs` knows the JDK's, and has the user's rules for the others.
 /// - Collect the methods of that name from the chain and the interfaces that fit the call's argument count `given` (the overload gate, `fits` in extract.rs).
 ///   Equal written parameter types (`params`) are overrides and count as one signature. Two or more fitting signatures: no link.
 ///   A method whose parameter list could not be read counts as a signature different from every other.
@@ -1435,8 +1471,8 @@ fn shallowest(db: &Connection, origin: &(i64, String), member: &str, sibling: &s
 /// - A name that is two or more types in one file is ambiguous: no link.
 /// Rows read from other files (ancestors, parameter types of same-named methods, kinds of types) are all part of `shape` in index.rs.
 /// - Calls it leaves unlinked, two or more fitting signatures among them, go to `java_types.rs`.
-/// Ancestor rows of a type as `inherited` reads them: (is superclass, the type read, is outside the repository).
-type Above = Vec<(bool, Option<(i64, String)>, bool)>;
+/// Ancestor rows of a type as `inherited` reads them: (is superclass, the type read).
+type Above = Vec<(bool, Option<(i64, String)>)>;
 
 thread_local! {
     /// What `inherited` read per type (its kind, its ancestor rows), kept on the thread until the next `through_type` starts.
@@ -1454,8 +1490,6 @@ fn inherited(db: &Connection, implicit: &[(&str, &str, i64)], origin: &(i64, Str
            LEFT JOIN import i ON i.file = t.file AND i.local = t.first
            LEFT JOIN export e ON e.file = i.def_file AND e.name = i.def_name AND e.from_name IS NULL AND e.local IS NOT NULL";
     const NESTED_IN: &str = "SELECT count(*) FROM symbol WHERE file = ?1 AND container = ?2 AND name = ?3 AND kind IN ('class', 'interface', 'enum', 'record', 'annotation')";
-    const ANYWHERE: &str = "SELECT EXISTS (SELECT 1 FROM symbol WHERE name = ?1 AND kind IN ('class', 'interface', 'enum', 'record', 'annotation'))";
-    const PACKAGE: &str = "SELECT EXISTS (SELECT 1 FROM export WHERE name = '' AND local = ?1)";
     const QUALIFIED: &str = "SELECT p.file FROM export p CROSS JOIN export t ON t.file = p.file AND t.name = ?2 AND t.from_name IS NULL WHERE p.name = '' AND p.local = ?1";
     const KINDS: &str = "SELECT kind FROM symbol WHERE file = ?1 AND name = ?2 AND kind IN ('class', 'interface', 'enum', 'record', 'annotation')";
     const METHODS: &str = "SELECT id, params, arity FROM symbol WHERE file = ?1 AND container = ?2 AND name = ?3 AND kind = 'method' AND binding IS NOT NULL";
@@ -1469,10 +1503,8 @@ fn inherited(db: &Connection, implicit: &[(&str, &str, i64)], origin: &(i64, Str
         READ.with(|read| read.borrow_mut().0.insert(at.clone(), found.clone()));
         Ok(found)
     };
-    // Per ancestor row: (is superclass, the type read, is outside the repository). A name resolving to two places, or a type that is not unique, is unread.
-    // An unread name is outside the repository (JDK, libraries) when no repository type has its last segment as its name; otherwise it may be in the repository.
-    // A package-qualified name (java.util.concurrent.Future) is outside the repository when the repository has no such package.
-    // ponytail: a first segment starting lowercase is taken as a package (Java naming convention). Code naming a lowercase class as an ancestor reads that class as outside the repository.
+    // Per ancestor row: (is superclass, the type read). A name resolving to two places, or a type that is not unique, is unread.
+    // ponytail: a first segment starting lowercase is taken as a package (Java naming convention).
     let above = |at: &(i64, String)| -> rusqlite::Result<Above> {
         if let Some(known) = READ.with(|read| read.borrow().1.get(at).cloned()) {
             return Ok(known);
@@ -1508,14 +1540,7 @@ fn inherited(db: &Connection, implicit: &[(&str, &str, i64)], origin: &(i64, Str
                 Some(to) if to.0 == at.0 && rest.is_empty() && !first.starts_with(|c: char| c.is_ascii_lowercase()) => inherited_type(db, at, first)?,
                 _ => None,
             };
-            let last = rest.rsplit('.').next().filter(|last| !last.is_empty()).unwrap_or(first);
-            let package = format!("{first}.{rest}").rsplit_once('.').map(|(package, _)| package.to_string()).filter(|_| !rest.is_empty() && first.starts_with(|c: char| c.is_ascii_lowercase()));
-            let outside = to.is_none()
-                && match package {
-                    Some(package) => !db.prepare_cached(PACKAGE)?.query_row([package], |row| row.get::<_, bool>(0))?,
-                    None => !db.prepare_cached(ANYWHERE)?.query_row([last], |row| row.get::<_, bool>(0))?,
-                };
-            out.push((*rank == SUPERCLASS, to, outside));
+            out.push((*rank == SUPERCLASS, to));
         }
         READ.with(|read| read.borrow_mut().1.insert(at.clone(), out.clone()));
         Ok(out)
@@ -1528,17 +1553,8 @@ fn inherited(db: &Connection, implicit: &[(&str, &str, i64)], origin: &(i64, Str
         let parents: Vec<_> = above(chain.last().unwrap_or(origin))?.into_iter().filter(|(class, ..)| *class).collect();
         match &parents[..] {
             [] => break,
-            [(_, Some(parent), _)] if seen.insert(parent.clone()) => chain.push(parent.clone()),
-            [(_, Some(_), _)] => break,
-            // The user's "only one" exception: a call, bare or through a receiver whose type is this class, links to the method the class declares when it declares exactly one method of that name
-            // and it fits the argument count, even though the class's superclass is unread. A same-named overload there is the known risk (netty `Log4J2Logger.isEnabled`).
-            [(_, None, _)] if chain.len() == 1 => {
-                let own: Vec<(i64, Option<String>, Option<i64>)> = db.prepare_cached(METHODS)?.query_map(params![origin.0, origin.1, member], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?.collect::<Result<_, _>>()?;
-                return Ok(match own[..] {
-                    [(id, _, arity)] if fits(arity, given) => Some(id),
-                    _ => None,
-                });
-            }
+            [(_, Some(parent))] if seen.insert(parent.clone()) => chain.push(parent.clone()),
+            [(_, Some(_))] => break,
             _ => return Ok(None),
         }
     }
@@ -1547,17 +1563,11 @@ fn inherited(db: &Connection, implicit: &[(&str, &str, i64)], origin: &(i64, Str
     let mut parents: HashMap<(i64, String), Vec<(i64, String)>> = HashMap::new();
     let mut todo: std::collections::VecDeque<(i64, String)> = chain.iter().cloned().collect();
     while let Some(at) = todo.pop_front() {
-        for (class, to, outside) in above(&at)? {
+        for (class, to) in above(&at)? {
             if class {
                 continue;
             }
-            // An unread interface that may be in the repository may have the name; unknown.
-            let Some(to) = to else {
-                if outside {
-                    continue;
-                }
-                return Ok(None);
-            };
+            let Some(to) = to else { return Ok(None) };
             parents.entry(at.clone()).or_default().push(to.clone());
             if seen.insert(to.clone()) {
                 interfaces.push(to.clone());

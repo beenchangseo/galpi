@@ -3,9 +3,10 @@
 //! `settle` answers the calls the other passes of `through_type` (query.rs) left unlinked. It reads the type of an expression as the Java Language Specification gives it, with type arguments:
 //! a method's return type for the receiver's type arguments, type parameters inferred from the arguments (JLS 18, without the bounds a target type adds), a lambda parameter from the functional interface it is made for.
 //! - Every relation between types is true, false or unknown. When an unknown one could change the answer, no method is chosen and the value has no known type.
-//! - Types outside the repository are known when `rules/java-library.txt` lists them (the JDK's public API). Any other outside type has unknown members.
+//! - Types outside the repository are known when `rules/java-library.txt` lists them (the public API of the JDK and of some published libraries). Any other outside type has unknown members.
 //! - Methods are chosen as JLS 15.12.2 does: strict, then loose, then variable arity; then the most specific.
-//! - A link follows the user's rules in `inherited` (query.rs): no link when the class chain leaves the repository, unless the class at its start declares the only method of that name.
+//! - A link follows the user's rules in `inherited` (query.rs): no link when the class chain reaches a class nothing here knows, unless the class at its start declares the only method of that name.
+//!   A class `rules/java-library.txt` lists is known: its public and protected methods are all there, and no others can be called.
 //!
 //! These read only rows `shape` (index.rs) covers, so the answer does not depend on which calls are judged together.
 use std::collections::{HashMap, HashSet};
@@ -25,7 +26,8 @@ type Args = Rc<[Ty]>;
 
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
 enum Id {
-    /// A type of the repository: (file, name).
+    /// A type of the repository: (file, `Declared::key`), or (file, `#L.M:Type`) for an anonymous class.
+    /// An intersection type is (file, `&key of the class around&A&B`), of file 0 when the list writes it. Its one type argument is its first part.
     Repo(i64, Rc<str>),
     /// A type of `LIBRARY`, by position.
     Library(usize),
@@ -167,6 +169,22 @@ fn opened(expr: &str) -> (char, &str) {
     (letter, expr.get(2..expr.len().saturating_sub(1)).unwrap_or(""))
 }
 
+/// A type a file declares, or a method that declares local types: they are found from inside it as member types are from inside a class.
+struct Declared {
+    id: i64,
+    /// Empty for a method.
+    name: Rc<str>,
+    /// Its name, or name@id for a method and for one of several types of that name.
+    key: Rc<str>,
+    /// The key of the innermost one around it.
+    around: Option<Rc<str>>,
+    /// Declared in a method or a block, so no other place names it.
+    local: bool,
+    lines: (i64, i64),
+    /// No other type of its name shares a line with it, so lines tell whose a member is.
+    apart: bool,
+}
+
 /// Where written names are resolved.
 #[derive(Clone)]
 enum Scope {
@@ -190,7 +208,7 @@ struct Info {
 struct Lineage {
     chain: Vec<(Id, Args)>,
     interfaces: Vec<(Id, Args)>,
-    /// The first class of the chain that is outside the repository (other than Object, Enum and Record): its position.
+    /// The class of the chain that is outside the repository and not in `LIBRARY`: its position. It is the last one read.
     leaves: Option<usize>,
     /// An ancestor whose members are unknown: a class, an interface, one that may be in the repository.
     unread_class: bool,
@@ -227,8 +245,6 @@ struct Members {
     candidates: Vec<Candidate>,
     /// A type has a method of that name, whatever its count.
     named: bool,
-    /// The class chain leaves the repository.
-    leaves: bool,
     /// Members were not all read.
     unread: bool,
 }
@@ -244,6 +260,14 @@ struct Row {
     target: Option<i64>,
     expr: Option<Rc<str>>,
     within: Option<Rc<str>>,
+}
+
+/// The written type a call makes.
+fn made(row: &Row) -> Option<&str> {
+    match opened(split(row.expr.as_deref()?, '|')[0]) {
+        ('k', of) => Some(of),
+        _ => None,
+    }
 }
 
 enum Argument<'e> {
@@ -278,7 +302,7 @@ pub(crate) struct Rules<'a> {
     packages: HashMap<i64, Option<String>>,
     /// Package name → its files.
     files: Option<HashMap<String, Vec<i64>>>,
-    arounds: HashMap<(i64, Rc<str>), Option<Rc<str>>>,
+    types: HashMap<i64, Rc<[Declared]>>,
     named: HashMap<String, bool>,
     declared: HashMap<String, bool>,
     depth: usize,
@@ -287,6 +311,22 @@ pub(crate) struct Rules<'a> {
 }
 
 type Read<T> = rusqlite::Result<T>;
+
+/// The lines and the type of `#L.M:Type` (java.rs).
+fn declared_on(name: &str) -> Option<(Vec<i64>, &str)> {
+    let (lines, of) = name.strip_prefix('#')?.split_once(':')?;
+    Some((lines.split('.').map(str::parse).collect::<Result<_, _>>().ok()?, of))
+}
+
+fn holds(outer: (i64, i64), inner: (i64, i64)) -> bool {
+    outer.0 <= inner.0 && inner.1 <= outer.1
+}
+
+/// The innermost of `types` around something at `lines` whose holder is named `container`. No type has that name when it is in an anonymous class: then it is the innermost of all.
+fn innermost<'t>(types: &'t [Declared], container: &str, lines: (i64, i64)) -> Option<&'t Declared> {
+    let around = || types.iter().rev().filter(|of| holds(of.lines, lines));
+    around().find(|of| *of.name == *container).or_else(|| around().next())
+}
 
 fn all(each: impl IntoIterator<Item = Option<bool>>) -> Option<bool> {
     let mut known = Some(true);
@@ -384,7 +424,7 @@ impl<'a> Rules<'a> {
             values: HashMap::new(),
             packages: HashMap::new(),
             files: None,
-            arounds: HashMap::new(),
+            types: HashMap::new(),
             named: HashMap::new(),
             declared: HashMap::new(),
             depth: 0,
@@ -392,9 +432,19 @@ impl<'a> Rules<'a> {
         }
     }
 
-    /// The definition call `call` refers to, when these rules decide it.
+    /// The definition call `call` refers to, when these rules decide it. `new T()` refers to T, whichever constructor it is.
     pub(crate) fn link(&mut self, call: i64) -> Read<Option<i64>> {
+        let row = self.row(call)?;
+        if let Some((row, of)) = row.as_ref().and_then(|row| Some((row, made(row)?))) {
+            let Ty::Class(Id::Repo(file, key), _) = self.created(row, of)? else { return Ok(None) };
+            return Ok(self.types(file)?.iter().find(|of| of.key == key).map(|of| of.id));
+        }
         Ok(self.choose(call)?.and_then(|choice| choice.link))
+    }
+
+    /// Whether the repository has a type of this name: no other `new T()` can link.
+    pub(crate) fn has_type(&mut self, name: &str) -> Read<bool> {
+        self.anywhere(name)
     }
 
     /// Whether the repository has a method of this name: no other call can link.
@@ -411,6 +461,9 @@ impl<'a> Rules<'a> {
 
     /// Reads a written type. `infer`: `^T` is a parameter of the method being called.
     fn parse(&mut self, scope: &Scope, text: &str, infer: bool) -> Read<Ty> {
+        if let (true, Scope::File(file, _)) = (text.starts_with('#'), scope) {
+            return Ok(Ty::Class(Id::Repo(*file, text.into()), Rc::new([])));
+        }
         let mut at = 0;
         self.parse_at(scope, text, &mut at, infer)
     }
@@ -436,7 +489,7 @@ impl<'a> Rules<'a> {
                 *at = end;
                 if bytes.get(*at) == Some(&b'{') {
                     *at += 1;
-                    let bound = if bytes.get(*at) == Some(&b'}') { object() } else { self.parse_at(scope, text, at, false)? };
+                    let bound = if bytes.get(*at) == Some(&b'}') { object() } else { self.bound_at(scope, text, at, false)? };
                     *at += 1;
                     Ty::Variable(mark as char, name, Some(bound).filter(|bound| *bound != Ty::Unknown).map(Rc::new))
                 } else if mark == b'^' && infer {
@@ -476,7 +529,7 @@ impl<'a> Rules<'a> {
                         "void" => Ty::Primitive("void"),
                         "null" => Ty::Null,
                         "*" | "" => Ty::Unknown,
-                        _ => match self.resolve(scope, name)? {
+                        _ => match self.meant(scope, name, own)? {
                             None => Ty::Unknown,
                             Some(id) if own => {
                                 let vars = self.info(&id)?.map(|info| info.vars.clone()).unwrap_or_default();
@@ -493,6 +546,44 @@ impl<'a> Rules<'a> {
             of = if of == Ty::Unknown { of } else { Ty::Array(Rc::new(of)) };
         }
         Ok(of)
+    }
+
+    /// Reads a type parameter's bound, `A&B` included.
+    fn bound_at(&mut self, scope: &Scope, text: &str, at: &mut usize, infer: bool) -> Read<Ty> {
+        let start = *at;
+        let first = self.parse_at(scope, text, at, infer)?;
+        if !text[*at..].starts_with('&') {
+            return Ok(first);
+        }
+        while text[*at..].starts_with('&') {
+            *at += 1;
+            self.parse_at(scope, text, at, infer)?;
+        }
+        let (file, within) = match scope {
+            Scope::File(file, within) => (*file, within.as_deref().unwrap_or("")),
+            Scope::Library => (0, ""),
+        };
+        Ok(Ty::Class(Id::Repo(file, format!("&{within}&{}", &text[start..*at]).into()), Rc::new([first])))
+    }
+
+    /// The superclass and interfaces of a class with these ancestors, whose first may be either.
+    fn above(&mut self, mut parts: Vec<Ty>) -> Read<(Option<Ty>, Vec<Ty>)> {
+        let implements = match parts.first() {
+            Some(Ty::Class(up, _)) => self.info(up)?.is_some_and(|up| matches!(up.kind.as_str(), "interface" | "annotation")),
+            _ => false,
+        };
+        let superclass = if implements { object() } else { parts.remove(0) };
+        Ok((Some(superclass), parts))
+    }
+
+    /// The type a written name means, `own` when it names a class around (`C<@>`).
+    fn meant(&mut self, scope: &Scope, name: &str, own: bool) -> Read<Option<Id>> {
+        if let (true, Scope::File(file, within)) = (own, scope) {
+            if let Some(found) = self.enclosing(*file, within, name)? {
+                return Ok(Some(found));
+            }
+        }
+        self.resolve(scope, name)
     }
 
     /// The type a written name means. None when it may be a type of the repository that is not known.
@@ -543,7 +634,8 @@ impl<'a> Rules<'a> {
             let files = if among.is_empty() { Vec::new() } else { declaring(db, among, parts[end])? };
             let among = !among.is_empty();
             if let [only] = files[..] {
-                return Ok(Some((Id::Repo(only, parts[end].into()), end + 1)));
+                let top = self.types(only)?.iter().find(|of| of.around.is_none() && *of.name == *parts[end]).map(|of| of.key.clone());
+                return Ok(top.map(|key| (Id::Repo(only, key), end + 1)));
             }
             if let Some(&at) = library().by_name.get(parts[..=end].join(".").as_str()).filter(|_| files.is_empty()) {
                 return Ok(Some((Id::Library(at), end + 1)));
@@ -591,12 +683,10 @@ impl<'a> Rules<'a> {
 
     fn own_nested(&mut self, of: &Id, inner: &str) -> Read<Option<Id>> {
         Ok(match of {
-            Id::Repo(file, name) => {
-                let count: i64 = self
-                    .db
-                    .prepare_cached(&format!("SELECT count(*) FROM symbol WHERE file = ?1 AND name = ?3 AND container = ?2 AND kind IN {KINDS}"))?
-                    .query_row(params![file, &**name, inner], |row| row.get(0))?;
-                (count == 1).then(|| Id::Repo(*file, inner.into()))
+            Id::Repo(file, key) => {
+                let types = self.types(*file)?;
+                let mut found = types.iter().filter(|of| !of.local && *of.name == *inner && of.around.as_ref() == Some(key));
+                found.next().filter(|_| found.next().is_none()).map(|of| Id::Repo(*file, of.key.clone()))
             }
             Id::Library(at) => library().by_name.get(format!("{}.{inner}", library().types[*at].name).as_str()).map(|&at| Id::Library(at)),
             Id::Outside(_) => None,
@@ -604,11 +694,25 @@ impl<'a> Rules<'a> {
     }
 
     fn simple(&mut self, file: i64, within: &Option<Rc<str>>, name: &str) -> Read<Option<Id>> {
-        let declared: i64 = self.db.prepare_cached(&format!("SELECT count(*) FROM symbol WHERE file = ?1 AND name = ?2 AND kind IN {KINDS}"))?.query_row(params![file, name], |row| row.get(0))?;
-        match declared {
-            0 => {}
-            1 => return Ok(Some(Id::Repo(file, name.into()))),
-            _ => return Ok(None),
+        let types = self.types(file)?;
+        if types.iter().any(|of| *of.name == *name) {
+            // Local to a method around, a member of a class around, its own or inherited, from the innermost out, else the top-level one (JLS 6.4.1).
+            let mut around = within.clone();
+            while let Some(at) = around {
+                let mut own = types.iter().filter(|of| *of.name == *name && of.around.as_ref() == Some(&at));
+                match (own.next(), own.next()) {
+                    (Some(of), None) => return Ok(Some(Id::Repo(file, of.key.clone()))),
+                    (Some(_), Some(_)) => return Ok(None),
+                    _ => {}
+                }
+                if let Some(found) = self.nested(&Id::Repo(file, at.clone()), name)? {
+                    return Ok(Some(found));
+                }
+                around = self.around(file, &at)?;
+            }
+            if let Some(of) = types.iter().find(|of| *of.name == *name && of.around.is_none()) {
+                return Ok(Some(Id::Repo(file, of.key.clone())));
+            }
         }
         // Rows are written for capitalized names only, so a refresh would not follow this one.
         if name.starts_with(|c: char| c.is_ascii_lowercase()) {
@@ -635,7 +739,15 @@ impl<'a> Rules<'a> {
             .query_map(params![file, name], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
             .collect::<Result<_, _>>()?;
         match rows.first() {
-            Some((_, Some(at), Some(local))) => return Ok(Some(Id::Repo(*at, local.as_str().into()))),
+            Some((spec, Some(at), Some(local))) => {
+                let types = self.types(*at)?;
+                let mut named = types.iter().filter(|of| *of.name == *local.as_str());
+                return match (named.next(), named.next()) {
+                    (Some(of), None) => Ok(Some(Id::Repo(*at, of.key.clone()))),
+                    _ if spec.is_empty() => Ok(types.iter().find(|of| *of.name == *local.as_str() && of.around.is_none()).map(|of| Id::Repo(*at, of.key.clone()))),
+                    _ => self.imported(spec, true),
+                };
+            }
             Some((spec, ..)) if !spec.is_empty() => return self.imported(spec, false),
             Some((_, Some(_), None)) => return Ok(None),
             _ => {}
@@ -666,7 +778,7 @@ impl<'a> Rules<'a> {
         if self.anywhere(name)? {
             return Ok(None);
         }
-        // With one package imported on demand that is neither the repository's nor the JDK's, the type is that package's: the same name an import of the type alone gives.
+        // With one package imported on demand that is neither the repository's nor listed, the type is that package's: the same name an import of the type alone gives.
         let mut from = Vec::new();
         for (spec, _) in stars.iter().filter(|(spec, _)| !spec.starts_with("static ")) {
             let package = spec.trim_end_matches(".*");
@@ -690,16 +802,55 @@ impl<'a> Rules<'a> {
         Ok(found)
     }
 
-    /// The class around class `name` of a file. None for a top-level one, and when a method holds it.
-    fn around(&mut self, file: i64, name: &str) -> Read<Option<Rc<str>>> {
-        let key = (file, Rc::from(name));
-        if let Some(known) = self.arounds.get(&key) {
+    /// The class around class `key` of a file.
+    fn around(&mut self, file: i64, key: &str) -> Read<Option<Rc<str>>> {
+        Ok(self.types(file)?.iter().find(|of| *of.key == *key).and_then(|of| of.around.clone()))
+    }
+
+    /// The types a file declares and the methods that declare local ones, outer ones first.
+    fn types(&mut self, file: i64) -> Read<Rc<[Declared]>> {
+        if let Some(known) = self.types.get(&file) {
             return Ok(known.clone());
         }
-        let found: Option<String> = self.db.prepare_cached(&format!("SELECT container FROM symbol WHERE file = ?1 AND name = ?2 AND kind IN {KINDS}"))?.query_row(params![file, name], |row| row.get(0)).optional()?.flatten();
-        let found: Option<Rc<str>> = found.filter(|found| found != name).map(Rc::from);
-        self.arounds.insert(key, found.clone());
+        type Line = (i64, String, Option<String>, bool, (i64, i64));
+        let read = |kinds: &str| -> Read<Vec<Line>> {
+            self.db
+                .prepare_cached(&format!("SELECT id, name, container, container IS NOT NULL AND binding IS NULL, line, end_line FROM symbol WHERE file = ?1 AND kind IN {kinds}"))?
+                .query_map([file], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, (row.get(4)?, row.get(5)?))))?
+                .collect()
+        };
+        let mut rows = read(KINDS)?;
+        if rows.iter().any(|row| row.3) {
+            let methods = read("('method', 'constructor')")?;
+            let around = |of: &Line| methods.iter().filter(|method| of.2.as_ref() == Some(&method.1) && holds(method.4, of.4)).max_by_key(|method| (method.4 .0, -method.4 .1));
+            let found: HashSet<i64> = rows.iter().filter(|row| row.3).filter_map(|row| Some(around(row)?.0)).collect();
+            rows.extend(methods.into_iter().filter(|method| found.contains(&method.0)).map(|method| (method.0, String::new(), method.2, false, method.4)));
+        }
+        rows.sort_by_key(|row| (row.4 .0, -row.4 .1, row.0));
+        let mut out: Vec<Declared> = Vec::new();
+        for (id, name, container, local, lines) in &rows {
+            let twins = || rows.iter().filter(|other| other.1 == *name && other.0 != *id);
+            let key = if name.is_empty() || twins().next().is_some() { format!("{name}@{id}") } else { name.clone() };
+            let around = container.as_deref().and_then(|container| innermost(&out, container, *lines)).map(|up| up.key.clone());
+            let apart = twins().all(|other| other.4 .1 < lines.0 || lines.1 < other.4 .0);
+            out.push(Declared { id: *id, name: name.as_str().into(), key: key.into(), around, local: *local, lines: *lines, apart });
+        }
+        let found: Rc<[Declared]> = out.into();
+        self.types.insert(file, found.clone());
         Ok(found)
+    }
+
+    /// The innermost of the classes around class `within`, itself first, named `name`.
+    fn enclosing(&mut self, file: i64, within: &Option<Rc<str>>, name: &str) -> Read<Option<Id>> {
+        let types = self.types(file)?;
+        let mut at = within.clone();
+        while let Some(of) = at.and_then(|key| types.iter().find(|of| of.key == key)) {
+            if *of.name == *name {
+                return Ok(Some(Id::Repo(file, of.key.clone())));
+            }
+            at = of.around.clone();
+        }
+        Ok(None)
     }
 
     fn vars(&mut self, scope: &Scope, text: &str, infer: bool) -> Read<Vec<(Rc<str>, Ty)>> {
@@ -712,12 +863,7 @@ impl<'a> Rules<'a> {
             let mut bound = object();
             if text[at..].starts_with(':') {
                 at += 1;
-                bound = self.parse_at(scope, text, &mut at, infer)?;
-                while text[at..].starts_with('&') {
-                    at += 1;
-                    self.parse_at(scope, text, &mut at, infer)?;
-                    bound = Ty::Unknown;
-                }
+                bound = self.bound_at(scope, text, &mut at, infer)?;
             }
             if text[at..].starts_with(',') {
                 at += 1;
@@ -752,14 +898,33 @@ impl<'a> Rules<'a> {
                 let fields = of.members.iter().filter_map(|line| line.strip_prefix('.')?.split_once(' ')).map(|(name, of)| (name.to_string(), (of.to_string(), false))).collect();
                 Ok(Some(Info { kind: of.kind.to_string(), vars, superclass, interfaces: above, fields, scope: Scope::Library }))
             }
+            Id::Repo(file, name) if name.starts_with('#') => {
+                let Some((lines, of)) = declared_on(name) else { return Ok(None) };
+                let within = self.types(*file)?.iter().rev().find(|of| holds(of.lines, (lines[0], lines[0]))).map(|of| of.key.clone());
+                let scope = Scope::File(*file, within);
+                let up = self.parse(&scope, of, false)?;
+                let (superclass, interfaces) = self.above(vec![up])?;
+                Ok(Some(Info { kind: "class".to_string(), vars: Vec::new(), superclass, interfaces, fields: HashMap::new(), scope }))
+            }
+            // It has the members of a class that is all of its parts (JLS 4.9).
+            Id::Repo(file, name) if name.starts_with('&') => {
+                let Some((within, text)) = name[1..].split_once('&') else { return Ok(None) };
+                let scope = if *file == 0 { Scope::Library } else { Scope::File(*file, Some(within).filter(|within| !within.is_empty()).map(Rc::from)) };
+                let (mut parts, mut at) = (Vec::new(), 0);
+                while at < text.len() {
+                    // What its type variables stand for is not known here.
+                    parts.push(filled(&self.parse_at(&scope, text, &mut at, true)?, &|_, _| Some(Ty::Unknown)));
+                    at += 1;
+                }
+                let (superclass, interfaces) = self.above(parts)?;
+                Ok(Some(Info { kind: "class".to_string(), vars: vec![("".into(), object())], superclass, interfaces, fields: HashMap::new(), scope }))
+            }
             Id::Repo(file, name) => {
-                let rows: Vec<(String, Option<String>, Option<String>)> = self
-                    .db
-                    .prepare_cached(&format!("SELECT kind, container, written FROM symbol WHERE file = ?1 AND name = ?2 AND kind IN {KINDS}"))?
-                    .query_map(params![file, &**name], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
-                    .collect::<Result<_, _>>()?;
-                let [(kind, container, Some(written))] = &rows[..] else { return Ok(None) };
-                let outer = Scope::File(*file, container.as_deref().map(Rc::from));
+                let types = self.types(*file)?;
+                let Some(of) = types.iter().find(|of| of.key == *name && of.apart && !of.name.is_empty()) else { return Ok(None) };
+                let (kind, written): (String, Option<String>) = self.db.prepare_cached("SELECT kind, written FROM symbol WHERE id = ?1")?.query_row([of.id], |row| Ok((row.get(0)?, row.get(1)?)))?;
+                let Some(written) = written else { return Ok(None) };
+                let outer = Scope::File(*file, of.around.clone());
                 let mut parts = written.split('|');
                 let head = parts.next().unwrap_or("");
                 let mut depth = 0;
@@ -810,7 +975,6 @@ impl<'a> Rules<'a> {
         let own: Args = info.vars.iter().map(|(name, _)| Ty::Variable('%', name.clone(), None)).collect();
         let mut out = Lineage { chain: vec![(id.clone(), own)], ..Lineage::default() };
         let mut seen: HashSet<Id> = HashSet::from([id.clone()]);
-        let ends = |id: &Id| matches!(id, Id::Library(at) if matches!(library().types[*at].name, "java.lang.Object" | "java.lang.Enum" | "java.lang.Record"));
         loop {
             let (at, args) = out.chain[out.chain.len() - 1].clone();
             let Some(info) = self.info(&at)? else {
@@ -821,7 +985,7 @@ impl<'a> Rules<'a> {
             let Some(up) = &info.superclass else { break };
             match filled(up, &given(&info.vars, &args)) {
                 Ty::Class(up, args) if seen.insert(up.clone()) => {
-                    if out.leaves.is_none() && !matches!(up, Id::Repo(..)) && !ends(&up) {
+                    if let Id::Outside(_) = up {
                         out.leaves = Some(out.chain.len());
                     }
                     out.chain.push((up, args));
@@ -924,6 +1088,14 @@ impl<'a> Rules<'a> {
             },
             (Ty::Array(_), Ty::Class(Id::Library(at), _)) => Some(matches!(library().types[*at].name, "java.lang.Cloneable" | "java.io.Serializable")),
             (Ty::Array(_), _) | (_, Ty::Array(_)) => Some(false),
+            (_, Ty::Class(other @ Id::Repo(_, name), _)) if name.starts_with('&') => {
+                let Some(info) = self.info(other)? else { return Ok(None) };
+                let mut each = Vec::new();
+                for part in info.superclass.iter().chain(&info.interfaces) {
+                    each.push(self.sub(of, part)?);
+                }
+                all(each)
+            }
             (Ty::Class(one, args), Ty::Class(other, wanted)) => match self.seen_as(one, args, other)? {
                 (Some(args), _) => self.contains(&args, wanted)?,
                 (None, true) => Some(false),
@@ -985,6 +1157,8 @@ impl<'a> Rules<'a> {
 
     fn erased(&self, of: &Ty, vars: &[(Rc<str>, Ty)], depth: usize) -> Ty {
         match of {
+            // The erasure of an intersection is its first part's (JLS 4.6).
+            Ty::Class(Id::Repo(_, name), args) if name.starts_with('&') => self.erased(&args[0], vars, depth),
             Ty::Class(id, _) => Ty::Class(id.clone(), Rc::new([])),
             Ty::Array(inner) => Ty::Array(Rc::new(self.erased(inner, vars, depth))),
             Ty::Variable(_, _, Some(bound)) if depth < 4 => self.erased(bound, vars, depth + 1),
@@ -1015,14 +1189,32 @@ impl<'a> Rules<'a> {
                 }
             }
             Id::Repo(file, class) => {
-                let constructor = name == "new";
-                let rows: Vec<(i64, Option<String>, Option<String>, Option<String>)> = self
-                    .db
-                    .prepare_cached("SELECT id, binding, access, written FROM symbol WHERE file = ?1 AND name = ?3 AND container = ?2 AND kind = ?4 AND binding IS NOT NULL")?
-                    .query_map(params![file, &**class, if constructor { &**class } else { name }, if constructor { "constructor" } else { "method" }], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)))?
-                    .collect::<Result<_, _>>()?;
-                let scope = Scope::File(*file, Some(class.clone()));
-                for (id, binding, access, written) in rows {
+                type Row = (i64, Option<String>, Option<String>, Option<String>, i64);
+                let read = |row: &rusqlite::Row| -> Read<Row> { Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)) };
+                let (rows, scope): (Vec<Row>, Scope) = if let Some((lines, _)) = declared_on(class) {
+                    let mut rows: Vec<Row> = self
+                        .db
+                        .prepare_cached("SELECT id, binding, access, written, line FROM symbol WHERE file = ?1 AND name = ?2 AND kind = 'method' AND binding IS NULL")?
+                        .query_map(params![file, name], read)?
+                        .filter(|row| row.as_ref().is_ok_and(|row| lines.contains(&row.4)))
+                        .collect::<Result<_, _>>()?;
+                    // Another anonymous class declares one on the same line: whose is whose is not known.
+                    if rows.len() > lines.len() {
+                        rows.iter_mut().for_each(|row| row.3 = None);
+                    }
+                    (rows, self.info(id)?.map_or(Scope::File(*file, None), |info| info.scope.clone()))
+                } else {
+                    let constructor = name == "new";
+                    let types = self.types(*file)?;
+                    let Some(of) = types.iter().find(|of| of.key == *class) else { return Ok(Rc::new(out)) };
+                    let rows = self
+                        .db
+                        .prepare_cached("SELECT id, binding, access, written, line FROM symbol WHERE file = ?1 AND name = ?3 AND container = ?2 AND kind = ?4 AND binding IS NOT NULL AND (?5 OR line BETWEEN ?6 AND ?7)")?
+                        .query_map(params![file, &*of.name, if constructor { &*of.name } else { name }, if constructor { "constructor" } else { "method" }, of.key == of.name, of.lines.0, of.lines.1], read)?
+                        .collect::<Result<_, _>>()?;
+                    (rows, Scope::File(*file, Some(class.clone())))
+                };
+                for (id, binding, access, written, _) in rows {
                     let mut method = match &written {
                         Some(written) => self.method(&scope, written)?,
                         None => Method { id: None, vars: Vec::new(), params: Vec::new(), rest: false, returns: Ty::Unknown, fixed: false, bare: false, access: ' ', read: false },
@@ -1081,7 +1273,7 @@ impl<'a> Rules<'a> {
     fn members(&mut self, id: &Id, args: &Args, name: &str, file: i64) -> Read<Members> {
         let lineage = self.lineage(id)?;
         let info = self.info(id)?;
-        let mut out = Members { candidates: Vec::new(), named: false, leaves: lineage.leaves.is_some(), unread: lineage.unread_class || lineage.unread_here };
+        let mut out = Members { candidates: Vec::new(), named: false, unread: lineage.unread_class || lineage.unread_here };
         let Some(info) = info else { return Ok(out) };
         let own = given(&info.vars, args);
         let interface = matches!(info.kind.as_str(), "interface" | "annotation");
@@ -1213,10 +1405,12 @@ impl<'a> Rules<'a> {
                     }
                 }
                 Id::Repo(file, class) => {
+                    let types = self.types(*file)?;
+                    let Some(of) = types.iter().find(|of| of.key == *class) else { continue };
                     let found: Vec<String> = self
                         .db
-                        .prepare_cached("SELECT DISTINCT name FROM symbol WHERE file = ?1 AND container = ?2 AND kind = 'method' AND (written IS NULL OR written LIKE '!%')")?
-                        .query_map(params![file, &**class], |row| row.get(0))?
+                        .prepare_cached("SELECT DISTINCT name FROM symbol WHERE file = ?1 AND container = ?2 AND kind = 'method' AND (written IS NULL OR written LIKE '!%') AND (?3 OR line BETWEEN ?4 AND ?5)")?
+                        .query_map(params![file, &*of.name, of.key == of.name, of.lines.0, of.lines.1], |row| row.get(0))?
                         .collect::<Result<_, _>>()?;
                     names.extend(found.into_iter().filter(|name| !names.contains(name)).collect::<Vec<_>>());
                 }
@@ -1259,16 +1453,26 @@ impl<'a> Rules<'a> {
         if let Some(known) = self.rows.get(&call) {
             return Ok(known.clone());
         }
-        let found = self
+        type Asked = (i64, String, Option<i64>, Option<String>, Option<(i64, Option<String>, (i64, i64))>);
+        let found: Option<Asked> = self
             .db
-            .prepare_cached("SELECT c.file, c.name, c.target, c.expr, s.kind, s.name, s.container FROM call c LEFT JOIN symbol s ON s.id = c.caller WHERE c.id = ?1")?
+            .prepare_cached("SELECT c.file, c.name, c.target, c.expr, s.id, s.container, s.line, s.end_line FROM call c LEFT JOIN symbol s ON s.id = c.caller WHERE c.id = ?1")?
             .query_row([call], |row| {
-                let (kind, name, container): (Option<String>, Option<String>, Option<String>) = (row.get(4)?, row.get(5)?, row.get(6)?);
-                let within = if matches!(kind.as_deref(), Some("method" | "constructor")) { container } else { name };
-                Ok(Row { file: row.get(0)?, name: row.get(1)?, target: row.get(2)?, expr: row.get::<_, Option<String>>(3)?.map(Rc::from), within: within.map(Rc::from) })
+                let caller = match row.get(4)? {
+                    Some(id) => Some((id, row.get(5)?, (row.get(6)?, row.get(7)?))),
+                    None => None,
+                };
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, caller))
             })
-            .optional()?
-            .map(Rc::new);
+            .optional()?;
+        let found = match found {
+            Some((file, name, target, expr, caller)) => {
+                let types = self.types(file)?;
+                let within = caller.and_then(|(id, container, lines)| types.iter().find(|of| of.id == id).or_else(|| innermost(&types, container.as_deref()?, lines))).map(|of| of.key.clone());
+                Some(Rc::new(Row { file, name, target, expr: expr.map(Rc::from), within }))
+            }
+            None => None,
+        };
         self.rows.insert(call, found.clone());
         Ok(found)
     }
@@ -1308,7 +1512,11 @@ impl<'a> Rules<'a> {
         let parts = split(inner, ';');
         match letter {
             't' => value(self.parse(&scope, inner, false)?),
-            's' => Ok((self.parse(&scope, inner, false)?, true)),
+            's' => match (self.parse(&scope, inner, false)?, inner.rsplit_once('.')) {
+                // A qualified name's last part may be a field (JLS 6.5.2).
+                (Ty::Unknown, Some((of, name))) if !inner.contains('<') => self.eval_read(row, &format!("f(s({of});{name})"), alone),
+                (of, _) => Ok((of, true)),
+            },
             'c' => match self.ordinal(row.file, inner)? {
                 Some(call) => value(self.call_value(call, alone)?),
                 None => value(Ty::Unknown),
@@ -1330,6 +1538,11 @@ impl<'a> Rules<'a> {
                         None => Ty::Unknown,
                     }
                 }
+            }),
+            'i' => value(self.created(row, expr)?),
+            'x' if parts.len() == 2 => value(match (self.value(row, parts[0], true)?, self.value(row, parts[1], true)?) {
+                (Ty::Class(id, args), Ty::Class(to, _)) => self.seen_as(&id, &args, &to)?.0.map_or(Ty::Unknown, |args| Ty::Class(to, args)),
+                _ => Ty::Unknown,
             }),
             'x' => value(match self.value(row, inner, true)? {
                 Ty::Class(id, args) => {
@@ -1442,7 +1655,7 @@ impl<'a> Rules<'a> {
         let settled = local || name.starts_with(|c: char| c.is_ascii_uppercase()) && name.contains(|c: char| c.is_ascii_lowercase());
         for level in &parts[1..] {
             let of = match level.get(..2) {
-                Some("C:") => self.parse(&Scope::File(row.file, None), &format!("{}<@>", &level[2..]), false)?,
+                Some("C:") => self.parse(&Scope::File(row.file, row.within.clone()), &format!("{}<@>", &level[2..]), false)?,
                 Some("A:") => self.parse(&scope, &level[2..], false)?,
                 _ => return self.eval(row, level, true),
             };
@@ -1518,7 +1731,7 @@ impl<'a> Rules<'a> {
         if let Some(of) = self.common(call)? {
             return Ok(of);
         }
-        let Some(choice) = self.choose(call)? else { return Ok(self.undecided.remove(&call).unwrap_or(Ty::Unknown)) };
+        let Some(choice) = self.choose(call)? else { return Ok(self.undecided.get(&call).cloned().unwrap_or(Ty::Unknown)) };
         let candidate = &choice.candidate;
         if !mentions(&candidate.returns) {
             return Ok(upper(&candidate.returns));
@@ -1543,6 +1756,18 @@ impl<'a> Rules<'a> {
         match &*row.name {
             "toString" => return Ok(Some(listed("java.lang.String", Vec::new()))),
             "hashCode" => return Ok(Some(Ty::Primitive("int"))),
+            // The class around, whose level is written only when it may declare the name.
+            "getClass" if opened(expr).0 == 'b' => {
+                let mut at = row.within.clone();
+                while let Some(method) = at.as_ref().filter(|key| key.starts_with('@')).cloned() {
+                    at = self.around(row.file, &method)?;
+                }
+                let of = match opened(expr).1.split(';').next().and_then(|level| level.strip_prefix("A:")) {
+                    Some(of) => self.parse(&Scope::File(row.file, row.within.clone()), of, false)?,
+                    None => at.map_or(Ty::Unknown, |key| Ty::Class(Id::Repo(row.file, key), Rc::new([]))),
+                };
+                return Ok(Some(listed("java.lang.Class", vec![Ty::Wild('+', Rc::new(of))])));
+            }
             _ if matches!(opened(expr).0, 'b' | 'k') => return Ok(None),
             _ => {}
         }
@@ -1800,8 +2025,7 @@ impl<'a> Rules<'a> {
         match letter {
             'b' => self.choose_bare(&row, inner, &arguments),
             'k' => {
-                let of = self.parse(&Scope::File(row.file, row.within.clone()), inner, false)?;
-                let Ty::Class(id @ Id::Repo(..), args) = of else { return Ok(None) };
+                let Ty::Class(id @ Id::Repo(..), args) = self.created(&row, inner)? else { return Ok(None) };
                 let methods = self.of_type(&id, "new")?;
                 let vars = self.info(&id)?.map(|info| info.vars.clone()).unwrap_or_default();
                 let args = if args.is_empty() && !vars.is_empty() { Rc::new([Ty::Unknown]) as Args } else { args };
@@ -1823,24 +2047,20 @@ impl<'a> Rules<'a> {
 
     /// Chooses among the members of the type the lookup starts from, under the user's rules for class chains that leave the repository (`inherited` in query.rs).
     fn choose_in(&mut self, row: &Row, id: &Id, members: Members, arguments: &[&str], named: bool) -> Read<Option<Choice>> {
-        let start = if let Id::Repo(..) = id { self.lineage(id)?.leaves } else { None };
-        let outside = start.is_some();
-        if outside || members.unread {
+        if members.unread {
             // The one method of that name the class declares, when the class's own superclass is the one outside.
             let own: Vec<&Candidate> = members.candidates.iter().filter(|one| one.owner == *id).collect();
-            if let ([only], Some(1)) = (&own[..], start) {
+            if let ([only], Some(1)) = (&own[..], self.lineage(id)?.leaves) {
                 if fits(only, arguments.len()) {
                     let candidate = (*only).clone();
                     let link = candidate.method.id;
                     return Ok(Some(Choice { candidate, link }));
                 }
             }
-            if members.unread {
-                return Ok(None);
-            }
+            return Ok(None);
         }
         let Some(candidate) = self.pick(row, members.candidates, arguments)? else { return Ok(None) };
-        let link = candidate.method.id.filter(|_| !outside && !candidate.doubled && (!named || candidate.method.fixed));
+        let link = candidate.method.id.filter(|_| !candidate.doubled && (!named || candidate.method.fixed));
         Ok(Some(Choice { candidate, link }))
     }
 
@@ -1850,14 +2070,8 @@ impl<'a> Rules<'a> {
         let mut alone = false;
         for level in levels.split(';').filter(|level| !level.is_empty()) {
             let of = match level.get(..2) {
-                Some("C:") => self.parse(&Scope::File(row.file, None), &format!("{}<@>", &level[2..]), false)?,
+                Some("C:") => self.parse(&Scope::File(row.file, row.within.clone()), &format!("{}<@>", &level[2..]), false)?,
                 Some("A:") => self.parse(&Scope::File(row.file, row.within.clone()), &level[2..], false)?,
-                Some("R:") => {
-                    let returns = self.parse(&Scope::File(row.file, row.within.clone()), &level[2..], false)?;
-                    let method = Method { id: None, vars: Vec::new(), params: vec![Ty::Unknown; arguments.len()], rest: false, returns: returns.clone(), fixed: false, bare: false, access: ' ', read: true };
-                    let candidate = Candidate { params: method.params.clone(), method: Rc::new(method), owner: Id::Outside("".into()), returns, vars: Vec::new(), in_chain: true, doubled: false };
-                    return Ok(Some(Choice { candidate, link: None }));
-                }
                 _ => return Ok(None),
             };
             let at = self.instance(&of);
@@ -1873,8 +2087,8 @@ impl<'a> Rules<'a> {
                 }
                 return self.choose_in(row, &id, members, arguments, false);
             }
-            // A class outside the repository on the way may have the name. The list says so of its own.
-            if members.unread || members.leaves && matches!(id, Id::Repo(..)) {
+            // A class outside the repository on the way may have the name.
+            if members.unread {
                 return Ok(None);
             }
         }
@@ -1912,7 +2126,8 @@ impl<'a> Rules<'a> {
 
     /// JLS 15.12.2.
     fn pick(&mut self, row: &Row, mut candidates: Vec<Candidate>, arguments: &[&str]) -> Read<Option<Candidate>> {
-        if let Some(target) = row.target {
+        // The target of `new T()` is T, not a constructor.
+        if let Some(target) = row.target.filter(|_| made(row).is_none()) {
             return Ok(candidates.into_iter().find(|one| one.method.id == Some(target)));
         }
         candidates.retain(|one| !one.method.read || fits(one, arguments.len()));
@@ -1978,9 +2193,16 @@ impl<'a> Rules<'a> {
                     best.push(one);
                 }
             }
-            // An unknown one does not matter when the most specific of all surely applies.
+            // An unknown one does not matter when the most specific of all surely applies, or does wherever any other does: one of them must.
             if let [only] = best[..] {
-                if sure || applies[only][phase] == Some(true) {
+                let mut surely = sure || applies[only][phase] == Some(true);
+                if !surely && possible == applicable {
+                    surely = true;
+                    for &other in applicable.iter().filter(|&&other| other != only) {
+                        surely = surely && self.follows(row, &candidates[only], &candidates[other], &read, phase)?;
+                    }
+                }
+                if surely {
                     return Ok(Some(candidates.swap_remove(only)));
                 }
             }
@@ -1991,6 +2213,17 @@ impl<'a> Rules<'a> {
         let possible = if possible.is_empty() { (0..candidates.len()).collect() } else { possible };
         self.alike = self.shared(possible.iter().map(|&at| &candidates[at]))?;
         Ok(None)
+    }
+
+    /// The type `new` makes: the one written, or for `outer.new T()` (`i(E;T)`) the member type T of outer's type (JLS 15.9.1).
+    fn created(&mut self, row: &Row, of: &str) -> Read<Ty> {
+        let Some(inner) = of.strip_prefix("i(").and_then(|of| of.strip_suffix(')')) else { return self.parse(&Scope::File(row.file, row.within.clone()), of, false) };
+        let [outer, name] = split(inner, ';')[..] else { return Ok(Ty::Unknown) };
+        let outer = self.value(row, outer, true)?;
+        let Some((outer, _)) = self.instance(&outer) else { return Ok(Ty::Unknown) };
+        let Some(id) = self.nested(&outer, name.split('<').next().unwrap_or(name))? else { return Ok(Ty::Unknown) };
+        let generic = self.info(&id)?.is_some_and(|info| !info.vars.is_empty());
+        Ok(Ty::Class(id, if generic { Rc::new([Ty::Unknown]) as Args } else { Rc::new([]) }))
     }
 
     /// The class every one of these methods returns: the call's value is one, whichever is chosen. Its type arguments may differ.
@@ -2108,8 +2341,39 @@ impl<'a> Rules<'a> {
         })
     }
 
+    /// Whether `one` takes every argument that `other` does, as far as the type arguments no one knows decide it.
+    fn follows(&mut self, row: &Row, one: &Candidate, other: &Candidate, arguments: &[Argument], phase: usize) -> Read<bool> {
+        let (one, other) = (alike(one, other), alike(other, one));
+        for (index, argument) in arguments.iter().enumerate() {
+            let of = |one: &Candidate| if phase < 2 { one.params.get(index).cloned() } else { taken_apart(one, index) };
+            let (Some(mine), Some(theirs)) = (of(&one), of(&other)) else { return Ok(false) };
+            let (mine, theirs) = (self.open(&mine, &one.vars, 0), self.open(&theirs, &other.vars, 0));
+            if mine == theirs || self.accepts(row, argument, &mine, phase > 0)? == Some(true) {
+                continue;
+            }
+            // A `mine` hands all its type arguments on to `theirs`, and the argument is some `mine`: it is a `theirs` with those arguments only as this `mine`.
+            let (Argument::Value(Ty::Class(of, args)), Ty::Class(mine, with), Ty::Class(theirs, wanted)) = (argument, &mine, &theirs) else { return Ok(false) };
+            let Some(info) = self.info(mine)? else { return Ok(false) };
+            let vars: Args = info.vars.iter().map(|(name, _)| Ty::Variable('%', name.clone(), None)).collect();
+            let handed = self.seen_as(mine, &vars, theirs)?.0;
+            if self.seen_as(of, args, mine)?.0.is_none() || !handed.is_some_and(|handed| vars.iter().all(|var| handed.contains(var))) || self.seen_as(mine, with, theirs)?.0.as_ref() != Some(wanted) {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
     /// Whether `one` is more specific than `other` for the arguments (JLS 15.12.2.5).
     fn specific(&mut self, row: &Row, one: &Candidate, other: &Candidate, arguments: &[Argument], rest: bool) -> Read<Option<bool>> {
+        let found = self.specific_as(row, one, other, arguments, rest)?;
+        if found.is_some() || one.owner != other.owner {
+            return Ok(found);
+        }
+        // What holds for the class's own type variables holds for whatever they stand for.
+        Ok(self.specific_as(row, &alike(one, other), &alike(other, one), arguments, rest)?.filter(|is| *is))
+    }
+
+    fn specific_as(&mut self, row: &Row, one: &Candidate, other: &Candidate, arguments: &[Argument], rest: bool) -> Read<Option<bool>> {
         let count = if rest { arguments.len().max(one.params.len()).max(other.params.len()) } else { arguments.len() };
         let mut each = Vec::new();
         for index in 0..count {
@@ -2133,10 +2397,12 @@ impl<'a> Rules<'a> {
                     Some(Argument::Value(Ty::Unknown)) | None => None,
                     Some(_) => Some(!matches!(mine, Ty::Primitive(_))),
                 },
+                // `theirs` takes the argument, whose type is `mine`.
+                _ if matches!(arguments.get(index), Some(Argument::Value(of)) if *of == mine) => Some(true),
                 _ => self.sub(&mine, &theirs)?,
             };
             if let (Some(argument @ (Argument::Lambda { .. } | Argument::Reference { .. })), false) = (arguments.get(index), found == Some(true)) {
-                found = self.closer(row, argument, &mine, &theirs)?;
+                found = if self.sub(&theirs, &mine)? == Some(true) { Some(false) } else { self.closer(row, argument, &mine, &theirs)? };
             }
             each.push(found);
         }
@@ -2174,6 +2440,11 @@ impl<'a> Rules<'a> {
             _ => self.sub(&mine, &theirs)?,
         })
     }
+}
+
+/// `one` with the parameter types as its class writes them, when `other` is of the same class: then a type variable is one type in both.
+fn alike(one: &Candidate, other: &Candidate) -> Candidate {
+    if one.owner == other.owner { Candidate { params: one.method.params.clone(), vars: one.method.vars.clone(), ..one.clone() } } else { one.clone() }
 }
 
 /// Whether a method takes this many arguments.
@@ -2221,6 +2492,9 @@ class M {
     static <T> T either(T one, T other) { return null; }
     static <T extends R> T bounded() { return null; }
     static <T extends R & Mark> T crossed() { return null; }
+    static <T extends Built & Has & Comparable<T>> T faces(T one) { return null; }
+    static <T extends R & Mark> void only(T one) {}
+    static <T extends Q> void only(T one) {}
     static <T> T call(Supplier<T> by) { return null; }
     static <T> T made(Class<T> of) { return null; }
     static <A, B> B through(A a, Function<A, B> by) { return null; }
@@ -2252,6 +2526,7 @@ class F {
     void own() {}
 }
 class Far extends org.ext.Base { void only() {} void two() {} void two(int x) {} }
+class Listed extends Thread { void two() {} void two(int x) {} void setName(R r) {} }
 record Pair(R left, List<Q> right) {}
 enum Kind { ONE; void k() {} }
 interface Has { static void fixed() {} default void given() {} }
@@ -2261,34 +2536,65 @@ class Chain<U extends Chain<U>> { static <V extends Chain<V>> V start() { return
 class Link extends Chain<Link> {}
 interface Built { void b(); }
 class Near { void lone() {} void pair() {} void pair(int x) {} }
+class Nest { static class In { In() {} In(int x) {} } class Held { void h() {} } static class Own { Own(Function<R, Q> by) {} } interface Face {} }
+class Kid extends Nest {}
+interface Sub<T> { void on(T t); }
+interface FastSub<T> extends Sub<T> {}
+interface PairSub<T, U> extends Sub<T> {}
+class Taken<T, U> implements FastSub<T>, PairSub<T, U> { Taken(T t, U u) {} public void on(T t) {} }
+class Source<T> {
+    void to(Sub<? super T> by) {}
+    void to(FastSub<? super T> by) {}
+    void to(Runnable by) {}
+    void two(Sub<? super T> by) {}
+    void two(PairSub<? super T, R> by) {}
+    void made(Built by, Sub<T> of) {}
+    void made(FastBuilt by, Sub<T> of) {}
+    static void out(org.ext.A a, int x) {}
+    static void out(org.ext.B b, int x) {}
+}
+interface FastBuilt extends Built {}
+class Marked extends R implements Mark {}
+class Rest { static R rest(@Deprecated Object x, final R @p.Mark ... all) { return all[0]; } static Q rest(Object x) { return null; } }
 ";
 
-    /// Each case is a statement, a method it calls, and the line of `TYPES` that call must link to (its start), or "" for no link.
+    /// Each case is a statement, a method it calls, and the line of `TYPES` that call must link to (its start), or "" for no link. An import's link has no line: the definition's name.
     fn check(what: &str, cases: &[(&str, &str, &str)]) {
+        check_with("", what, cases);
+    }
+
+    /// `imports`: more imports of the calling file, on one line.
+    fn check_with(imports: &str, what: &str, cases: &[(&str, &str, &str)]) {
+        let body: String = cases.iter().map(|(statement, ..)| format!("        {{ {statement} }}\n")).collect();
+        let head = "package p;\nimport java.util.*;IMPORTS\nclass Use {\n    void use(R r, S s, Q q, List<R> rs, List<? extends R> up, List<? super R> down, List raw, Box<R> box, Both<R, Q> both, Map<R, List<Q>> map, R[] array, int i, Integer boxed, boolean yes, Object o) {\n".replace("IMPORTS", imports);
+        let links = links(what, &format!("{head}{body}    }}\n}}\n"));
+        let types: Vec<&str> = TYPES.lines().map(str::trim).collect();
+        for (at, (statement, name, want)) in cases.iter().enumerate() {
+            let line = head.lines().count() + 1 + at;
+            let got: Vec<&str> = links.iter().filter(|link| link.1 == line && link.2 == *name).map(|link| link.6.map_or(link.5.as_str(), |(from, _)| types[from - 1])).collect();
+            match want.is_empty() {
+                true => assert!(got.is_empty(), "{what}: {statement}: {name} must not link, got {got:?}"),
+                false => assert!(got.len() == 1 && got[0].starts_with(want), "{what}: {statement}: {name} must link to {want}, got {got:?}"),
+            }
+        }
+    }
+
+    /// The links of p/Use.java with this text.
+    fn links(what: &str, text: &str) -> Vec<crate::query::Confirmed> {
         let dir = std::env::temp_dir().join(format!("galpi-java-types-{}-{what}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("p")).unwrap();
         std::fs::write(dir.join("p/Types.java"), TYPES).unwrap();
         // In its own header, Outer's member Built is not in scope yet: the name is the package's interface.
         std::fs::write(dir.join("p/Outer.java"), "package p; abstract class Outer implements Built { Outer built() { return this; } static class Built {} }").unwrap();
-        let body: String = cases.iter().map(|(statement, ..)| format!("        {{ {statement} }}\n")).collect();
-        let head = "package p;\nimport java.util.*;\nclass Use {\n    void use(R r, S s, Q q, List<R> rs, List<? extends R> up, List<? super R> down, List raw, Box<R> box, Both<R, Q> both, Map<R, List<Q>> map, R[] array, int i, Integer boxed, boolean yes, Object o) {\n";
-        std::fs::write(dir.join("p/Use.java"), format!("{head}{body}    }}\n}}\n")).unwrap();
+        std::fs::write(dir.join("p/Use.java"), text).unwrap();
         let mut index = Index::open(&dir, &dir.join("index.sqlite")).unwrap();
         index.sync(Scan::Everything).unwrap();
         while !index.settle(usize::MAX, SHARE).unwrap() {}
-        let links = confirmed(index.db()).unwrap();
-        let types: Vec<&str> = TYPES.lines().map(str::trim).collect();
-        for (at, (statement, name, want)) in cases.iter().enumerate() {
-            let line = head.lines().count() + 1 + at;
-            let got: Vec<&str> = links.iter().filter(|link| link.0 == "p/Use.java" && link.1 == line && link.2 == *name).filter_map(|link| link.6).map(|(from, _)| types[from - 1]).collect();
-            match want.is_empty() {
-                true => assert!(got.is_empty(), "{what}: {statement}: {name} must not link, got {got:?}"),
-                false => assert!(got.len() == 1 && got[0].starts_with(want), "{what}: {statement}: {name} must link to {want}, got {got:?}"),
-            }
-        }
+        let links = confirmed(index.db()).unwrap().into_iter().filter(|link| link.0 == "p/Use.java").collect();
         drop(index);
         let _ = std::fs::remove_dir_all(&dir);
+        links
     }
 
     #[test]
@@ -2339,10 +2645,27 @@ class Near { void lone() {} void pair() {} void pair(int x) {} }
             &[
                 ("M.<R>same(null).r();", "r", "class R "),
                 ("M.bounded().r();", "r", "class R "),
-                // Two bounds are not read.
-                ("M.crossed().r();", "r", ""),
+                ("M.crossed().r();", "r", "class R "),
+                ("M.faces(null).b();", "b", "interface Built "),
+                ("M.only(new Marked());", "only", "static <T extends R & Mark>"),
+                ("M.only(q);", "only", "static <T extends Q>"),
+                ("M.only(r);", "only", ""),
             ],
         );
+        let text = "package p;
+class Use<T extends R & Mark> {
+    T item;
+    void go() {
+        item.r(); //= r class R
+        M.only(item); //= only static <T extends R & Mark>
+    }
+    <V extends Has & Comparable<V>> void with(V v) {
+        v.given(); //= given interface Has
+        M.only(v); //= only
+    }
+}
+";
+        check_marked("both-bounds", text);
     }
 
     #[test]
@@ -2463,6 +2786,209 @@ class Near { void lone() {} void pair() {} void pair(int x) {} }
     }
 
     #[test]
+    fn a_qualified_super_is_the_superclass_of_a_class_around_or_an_interface_of_this_one() {
+        check(
+            "super",
+            &[
+                ("class In extends Box<R> implements Has { In() { super(null); } void in() { Runnable by = new Runnable() { public void run() { In.super.get().r(); } }; } }", "r", "class R "),
+                ("class Of extends R implements Has { void given() {} void of() { Has.super.given(); } }", "given", "interface Has "),
+            ],
+        );
+    }
+
+    #[test]
+    fn variable_arity_with_an_annotation_before_the_dots_is_read() {
+        check("rest", &[("Rest.rest(o, r, r).r();", "r", "class R "), ("Rest.rest(o).q();", "q", "class Q ")]);
+    }
+
+    /// `check` wants one link per call, so a type two queries find (an import's, a holder's) must not be linked twice.
+    #[test]
+    fn a_constructor_call_links_to_its_type_once_however_the_type_is_named() {
+        check_with(
+            "import p.Nest.Own;",
+            "made",
+            &[
+                ("new R();", "R", "R"),
+                ("new Nest.In(1);", "In", "class Nest "),
+                ("new Nest.Face() {};", "Face", "class Nest "),
+                ("new Own(null);", "Own", "class Nest "),
+                ("new Kid.In();", "In", "class Nest "),
+                ("new Kid.Face() {};", "Face", "class Nest "),
+                ("new Kid().new Held();", "Held", "class Nest "),
+                ("Kid kid = null; kid.new Held().h();", "h", "class Nest "),
+                ("class Held {} new Kid().new Held();", "Held", "class Nest "),
+                ("new Own(x -> x.toQ()).hashCode();", "toQ", "class R "),
+                ("new Kid.Gone();", "Gone", ""),
+            ],
+        );
+    }
+
+    #[test]
+    fn types_of_one_name_in_a_file_are_told_apart_by_what_is_around_them() {
+        let text = "package p;
+class Use {
+    static class A {
+        static class In { R to() { return null; } In self() { return null; } }
+        In in;
+    }
+    static class B {
+        static class In { Q to() { return null; } }
+        In in;
+        void own() { mine(new In()); } //= mine void mine(In in)
+        void mine(In in) {}
+        void mine(A.In in) {}
+    }
+    static class C extends A {
+        void inherited() { new In().to().r(); } //= r class R
+    }
+    void members(A a, B b, B.In c) {
+        a.in.self().to(); //= to static class In { R
+        b.in.to(); //= to static class In { Q
+        c.to().q(); //= q class Q
+        new A.In().to().r(); //= r class R
+        new In().to(); //= to
+    }
+    void left() {
+        class Local { R to() { return null; } }
+        new Runnable() {
+            public void run() {
+                new Local().to(); //= to class Local { R
+            }
+        };
+    }
+    void right() {
+        class Local { Q to() { return null; } }
+        new Local().to(); //= to class Local { Q
+    }
+    void both() {
+        { class Local { R to() { return null; } } }
+        { class Local { Q to() { return null; } } }
+        new Local().to(); //= to
+    }
+}
+";
+        check_marked("twins", text);
+    }
+
+    #[test]
+    fn a_bare_get_class_and_a_field_of_a_qualified_type_have_types() {
+        let text = "package p;
+class Use {
+    static R kept;
+    class In {}
+    void here() {
+        class Local {}
+        M.made(getClass()).here(); //= here void here() {
+        p.Use.kept.r(); //= r class R
+        p.Use.gone.r(); //= r
+        new R() { void in() { M.made(getClass()).r(); } }; //= r class R
+    }
+}
+";
+        check_marked("own-class", text);
+    }
+
+    #[test]
+    fn a_method_an_anonymous_class_declares_is_linked_under_the_rules_of_a_named_class() {
+        let text = "package p;
+enum Mode {
+    ON {
+        void start() { set(null); } //= set void set(R r) {}
+        void set(R r) {}
+        void set(int of) {}
+    };
+    void start() {}
+}
+class Use {
+    Runnable field = new Runnable() {
+        public void run() { step(); this.step(); } //= step private void step() {}
+        private void step() {}
+    };
+    void near(R r) {}
+    void go(R r, Q q) {
+        new Near() {
+            void lone() {}
+            void pair(R r) {}
+            void in() {
+                lone(); //= lone void lone() {}
+                pair(r); //= pair void pair(R r) {}
+                pair(1); //= pair class Near {
+                near(r); //= near void near(R r) {}
+            }
+        }.in(); //= in void in() {
+        new org.ext.Task() {
+            void one(R r) {}
+            void two(R r) {}
+            void two() {}
+            void in() {
+                one(r); //= one void one(R r) {}
+                two(r); //= two
+            }
+        };
+        new Box<R>(r) {
+            R get() { return null; }
+            void in() {
+                get().r(); //= r class R
+                new Box<Q>(q) { Q get() { return null; } void in() { get().q(); } }; //= q class Q
+            }
+        };
+    }
+}
+";
+        check_marked("anonymous", text);
+    }
+
+    /// A line's `//= name want`: the line its calls of that name must link to starts with `want`; without `want` they must not link.
+    fn check_marked(what: &str, text: &str) {
+        let links = links(what, text);
+        let lines: Vec<&str> = text.lines().map(str::trim).collect();
+        let types: Vec<&str> = TYPES.lines().map(str::trim).collect();
+        for (at, line) in lines.iter().enumerate() {
+            let Some((code, case)) = line.split_once("//= ") else { continue };
+            let (name, want) = case.split_once(' ').unwrap_or((case, ""));
+            let got: Vec<&str> = links.iter().filter(|link| link.1 == at + 1 && link.2 == name).filter_map(|link| Some(if link.4 == "p/Use.java" { lines[link.6?.0 - 1] } else { types[link.6?.0 - 1] })).collect();
+            match want.is_empty() {
+                true => assert!(got.is_empty(), "{line}: got {got:?}"),
+                false => assert!(got.len() == code.matches(&format!("{name}(")).count() && got.iter().all(|got| got.starts_with(want)), "{line}: got {got:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn a_published_librarys_signatures_apply_where_its_type_is_imported() {
+        let calls = [
+            ("verify(r).r();", "r"),
+            ("verify(r, times(2)).r();", "r"),
+            ("inOrder(r).verify(r).r();", "r"),
+            ("doThrow(new Error()).when(r).r();", "r"),
+            ("mock(R.class).r();", "r"),
+            ("ArgumentCaptor<R> kept = null; kept.getValue().r();", "r"),
+        ];
+        let with = |want| calls.map(|(statement, name)| (statement, name, want));
+        check_with("import static org.mockito.Mockito.*;import org.mockito.*;", "published", &with("class R "));
+        check_with("import static org.example.Mockito.*;import org.example.*;", "unlisted", &with(""));
+        check("unimported", &with(""));
+        // Assert's members are known, so its star import leaves `same` to M.
+        check_with("import static org.junit.Assert.*;import static p.M.*;", "assert", &[("same(r).r();", "r", "class R "), ("assertThrows(Error.class, null).getMessage();", "assertThrows", "")]);
+    }
+
+    #[test]
+    fn an_unknown_type_argument_does_not_hide_the_most_specific_method_when_it_cannot_decide() {
+        check(
+            "unsure",
+            &[
+                ("Source<R> source = null; source.to(new Taken<>(null, null));", "to", "void to(FastSub<"),
+                ("new Source<>().to(new Taken<>(null, null));", "to", "void to(FastSub<"),
+                // Only U tells whether the PairSub fits.
+                ("Source<R> source = null; source.two(new Taken<>(null, null));", "two", ""),
+                ("Source<R> source = null; source.made(() -> {}, new Taken<>(null, null));", "made", "void made(FastBuilt"),
+                ("org.ext.A a = null; Source.out(a, 1);", "out", "static void out(org.ext.A"),
+                ("org.ext.C c = null; Source.out(c, 1);", "out", ""),
+            ],
+        );
+    }
+
+    #[test]
     fn past_an_anonymous_class_of_an_outside_type_only_a_method_declared_alone_is_linked() {
         let within = |of: &str| format!("new Near() {{ void in() {{ new {of}() {{ void go() {{ lone(); pair(); }} }}; }} }};");
         check("alone", &[(&within("org.ext.Task"), "lone", "class Near "), (&within("org.ext.Task"), "pair", ""), (&within("Runnable"), "pair", "class Near ")]);
@@ -2496,9 +3022,13 @@ class Near { void lone() {} void pair() {} void pair(int x) {} }
         check(
             "rules",
             &[
-                // The class chain leaves the repository: only the one method of that name the class declares.
+                // The class chain reaches a class nothing knows: only the one method of that name the class declares.
                 ("new Far().only();", "only", "class Far "),
                 ("new Far().two();", "two", ""),
+                // Every method of a class the library list has is known.
+                ("new Listed().two();", "two", "class Listed "),
+                ("new Listed().setName(r);", "setName", "class Listed "),
+                ("new Listed().setName(\"a\");", "setName", ""),
                 ("F.own();", "own", ""),
                 ("new Uses().given();", "given", "interface Has "),
                 ("Uses.fixed();", "fixed", ""),

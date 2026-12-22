@@ -764,7 +764,7 @@ fn java_changing_a_methods_parameter_count_picks_again_for_calls_in_other_files(
 }
 
 /// Java calls looked up in the enclosing type's ancestors (f(), this.f(), super.f(), f() in an anonymous class) are re-judged when only the file declaring the ancestor changes.
-/// The callers (Child.java, Use.java) stay as they are. A same-named overload in an ancestor, a superclass extending a class outside the repository, or a vanished ancestor means no link.
+/// The callers (Child.java, Use.java) stay as they are. A same-named overload in an ancestor, a superclass extending an unknown class, or a vanished ancestor means no link.
 /// Use.java looks a member up in a type from another file (Child), the same path a call through a declared type (x.f()) takes.
 #[test]
 fn java_calls_to_inherited_methods_are_judged_again_when_the_file_declaring_the_ancestor_changes() {
@@ -818,10 +818,14 @@ fn java_calls_to_inherited_methods_are_judged_again_when_the_file_declaring_the_
     bench.check(&mut index, &[api.clone(), base.clone()], "reverted");
     assert_eq!(confirmed_edges(&index), first);
 
-    // The superclass extends a class outside the repository. Whether that class has a same-named overload is unknown, so nothing links,
-    // except super.go(): its receiver's type is Base itself, which declares exactly one go (the user's "only one" rule).
+    // The superclass extends a class of the JDK, whose methods are listed: none is named like these.
     fs::write(&base, BASE.replace("implements Api", "extends java.util.ArrayList<String> implements Api")).unwrap();
-    bench.check(&mut index, &[base.clone()], "superclass extends a class outside the repository");
+    bench.check(&mut index, &[base.clone()], "superclass extends a listed class");
+    assert_eq!(confirmed_edges(&index), first);
+    // The superclass extends a class nothing here knows. Whether that class has a same-named overload is unknown, so nothing links,
+    // except super.go(): its receiver's type is Base itself, which declares exactly one go (the user's "only one" rule).
+    fs::write(&base, BASE.replace("implements Api", "extends org.ext.Rows<String> implements Api")).unwrap();
+    bench.check(&mut index, &[base.clone()], "superclass extends an unknown class");
     assert_eq!(confirmed_edges(&index), [edge("src/b/Child.java", 9, "src/a/Base.java", "go"), edge("src/b/Use.java", 5, "src/b/Child.java", "Child")]);
     fs::write(&base, BASE).unwrap();
     bench.check(&mut index, &[base.clone()], "reverted");
@@ -1154,11 +1158,11 @@ fn java_super_calls_link_to_the_constructors_of_different_ancestors_per_file() {
     assert_eq!(confirmed_edges(&index), [to_a, to_c]);
 }
 
-/// A Java class whose superclass the repository does not have (`extends Exception`) links a bare call to its own method when it declares exactly one method of that name
+/// A Java class whose superclass is unknown (outside the repository and not in `rules/java-library.txt`) links a bare call to its own method when it declares exactly one method of that name
 /// and the argument count fits (the user's "only one" rule). A second method of that name in the class drops the link; removing it brings the link back.
 #[test]
 fn java_a_bare_call_links_with_an_unread_ancestor_when_the_enclosing_class_has_the_only_method() {
-    const OWN: &str = "package p;\n\nclass Failure extends Exception {\n    private static String format(String fmt) { return fmt; }\n    static String make(String fmt) {\n        return format(fmt);\n    }\n}\n";
+    const OWN: &str = "package p;\n\nclass Failure extends org.ext.Failed {\n    private static String format(String fmt) { return fmt; }\n    static String make(String fmt) {\n        return format(fmt);\n    }\n}\n";
     let mut bench = Bench::new("java-only-one");
     let own = bench.write("src/p/Failure.java", OWN);
     let mut index = bench.open();
@@ -1172,12 +1176,12 @@ fn java_a_bare_call_links_with_an_unread_ancestor_when_the_enclosing_class_has_t
     assert_eq!(confirmed_edges(&index), linked);
 }
 
-/// The "only one" rule holds for a call through a receiver too: `f.format(..)` on a parameter typed `Failure` (whose superclass `Exception` is unread) links to Failure's only format.
+/// The "only one" rule holds for a call through a receiver too: `f.format(..)` on a parameter typed `Failure` (whose superclass is unknown) links to Failure's only format.
 /// A receiver typed `Sub extends Failure` does not: Sub declares no format, and the rule covers only the class the receiver's type names.
 /// A second format in Failure.java drops the link from the untouched Use.java; removing it brings the link back.
 #[test]
 fn java_a_call_through_a_receiver_links_with_an_unread_ancestor_when_the_receiver_type_has_the_only_method() {
-    const OWN: &str = "package p;\n\npublic class Failure extends Exception {\n    public String format(String fmt) { return fmt; }\n}\n";
+    const OWN: &str = "package p;\n\npublic class Failure extends org.ext.Failed {\n    public String format(String fmt) { return fmt; }\n}\n";
     let mut bench = Bench::new("java-only-one-member");
     let own = bench.write("lib/src/p/Failure.java", OWN);
     bench.write("lib/src/p/Sub.java", "package p;\n\npublic class Sub extends Failure {\n}\n");
@@ -1194,7 +1198,7 @@ fn java_a_call_through_a_receiver_links_with_an_unread_ancestor_when_the_receive
 }
 
 /// A Java class that names a superclass may still call a statically imported method by name: every enclosing class and its whole chain are read and none has a method of that name.
-/// A class whose superclass is unread (`extends RuntimeException`) may inherit one, so its call is not linked.
+/// A class whose superclass is unknown (Other) may inherit one, so its call is not linked. RuntimeException is listed and has none (Listed).
 /// An overload added to the holder (Help.java) is still resolved when the argument type selects one (`check("a")`), while an unread argument (`check(o.unknown())`) drops;
 /// an inherited method of that name, of any argument count, added to the superclass (Base.java) shadows the static import and drops both.
 #[test]
@@ -1205,10 +1209,12 @@ fn java_a_class_declaring_ancestors_links_to_a_static_imported_method_when_no_an
     let help = bench.write("lib/src/p/Help.java", HELP);
     let base = bench.write("lib/src/p/Base.java", BASE);
     bench.write("app/src/x/Use.java", "package x;\n\nimport static p.Help.check;\n\nimport p.Base;\n\nclass Use extends Base {\n    class In {\n        void go(Object o) {\n            check(\"a\");\n            check(o.unknown());\n        }\n    }\n}\n");
-    bench.write("app/src/x/Other.java", "package x;\n\nimport static p.Help.check;\n\nclass Other extends RuntimeException {\n    void go() {\n        check(\"b\");\n    }\n}\n");
+    bench.write("app/src/x/Other.java", "package x;\n\nimport static p.Help.check;\n\nclass Other extends org.ext.Failed {\n    void go() {\n        check(\"b\");\n    }\n}\n");
+    bench.write("app/src/x/Listed.java", "package x;\n\nimport static p.Help.check;\n\nclass Listed extends RuntimeException {\n    void go() {\n        check(\"c\");\n    }\n}\n");
     let mut index = bench.open();
-    let both = vec![edge("app/src/x/Use.java", 10, "lib/src/p/Help.java", "check"), edge("app/src/x/Use.java", 11, "lib/src/p/Help.java", "check")];
-    let typed_only = vec![edge("app/src/x/Use.java", 10, "lib/src/p/Help.java", "check")];
+    let listed = edge("app/src/x/Listed.java", 7, "lib/src/p/Help.java", "check");
+    let both = vec![listed.clone(), edge("app/src/x/Use.java", 10, "lib/src/p/Help.java", "check"), edge("app/src/x/Use.java", 11, "lib/src/p/Help.java", "check")];
+    let typed_only = vec![listed.clone(), edge("app/src/x/Use.java", 10, "lib/src/p/Help.java", "check")];
     assert_eq!(confirmed_edges(&index), both);
     fs::write(&help, HELP.replace("    public static void check(String s) {}", "    public static void check(String s) {}\n    public static void check(Object o) {}")).unwrap();
     bench.check(&mut index, &[help.clone()], "add an overload to the holder");
@@ -1218,7 +1224,7 @@ fn java_a_class_declaring_ancestors_links_to_a_static_imported_method_when_no_an
     assert_eq!(confirmed_edges(&index), both);
     fs::write(&base, BASE.replace("{\n}", "{\n    protected void check(int a, int b) {}\n}")).unwrap();
     bench.check(&mut index, &[base.clone()], "add a method of that name to the superclass");
-    assert_eq!(confirmed_edges(&index), Vec::<Edge>::new());
+    assert_eq!(confirmed_edges(&index), [listed]);
     fs::write(&base, BASE).unwrap();
     bench.check(&mut index, &[base], "remove that one");
     assert_eq!(confirmed_edges(&index), both);
@@ -1387,6 +1393,52 @@ fn java_calls_in_a_class_extending_an_inner_type_inherited_by_the_outer_class_ar
     assert_eq!(confirmed_edges(&index), linked);
 }
 
+/// `new Mid.In()` where Mid inherits the member type In from A links to In, in a file that names neither A nor its file.
+#[test]
+fn java_a_constructor_call_of_an_inherited_member_type_is_judged_again_when_the_files_giving_it_change() {
+    const BASE: &str = "package p;\n\npublic class A {\n    public static class In {}\n}\n";
+    const MID: &str = "package p;\n\npublic class Mid extends A {}\n";
+    let mut bench = Bench::new("java-new-inherited");
+    let base = bench.write("lib/src/p/A.java", BASE);
+    let mid = bench.write("lib/src/p/Mid.java", MID);
+    bench.write("app/src/q/B.java", "package q;\n\nimport p.Mid;\n\nclass B {\n    void go() {\n        new Mid.In();\n    }\n}\n");
+    let mut index = bench.open();
+    let to = |file: &'static str| vec![edge("app/src/q/B.java", 7, file, "In")];
+    assert_eq!(confirmed_edges(&index), to("lib/src/p/A.java"));
+    for (file, before, after, want, what) in [
+        (&base, BASE, BASE.replace("class In", "class Out"), vec![], "rename the member type"),
+        (&mid, MID, MID.replace(" extends A", ""), vec![], "drop the superclass"),
+        (&mid, MID, MID.replace("{}", "{ public static class In {} }"), to("lib/src/p/Mid.java"), "declare the member type nearer"),
+    ] {
+        fs::write(file, after).unwrap();
+        bench.check(&mut index, &[file.clone()], what);
+        assert_eq!(confirmed_edges(&index), want, "{what}");
+        fs::write(file, before).unwrap();
+        bench.check(&mut index, &[file.clone()], "restore it");
+        assert_eq!(confirmed_edges(&index), to("lib/src/p/A.java"), "{what}, restored");
+    }
+}
+
+/// Two member types of one name in a file: `java_types.rs` tells by lines whose a member is. The rows of a method moved from one to the other stay the same.
+#[test]
+fn java_calls_on_one_of_two_member_types_of_one_name_are_judged_again_when_a_method_moves_between_them() {
+    const TWO: &str = "package p;\n\npublic class T {\n    public static class A {\n        public static class In {\n            public void m() {}\n        }\n    }\n    public static class B {\n        public static class In {\n        }\n    }\n}\n";
+    let mut bench = Bench::new("java-twin-members");
+    let two = bench.write("lib/src/p/T.java", TWO);
+    bench.write("app/src/q/Use.java", "package q;\n\nimport p.T;\n\nclass Use {\n    void go(T.A.In a, T.B.In b) {\n        a.m();\n        b.m();\n    }\n}\n");
+    let mut index = bench.open();
+    let from = |line| vec![edge("app/src/q/Use.java", line, "lib/src/p/T.java", "m")];
+    assert_eq!(confirmed_edges(&index), from(7));
+    let method = "            public void m() {}\n";
+    let moved = TWO.replace(method, "").replacen("        }\n    }\n}", &format!("{method}        }}\n    }}\n}}"), 1);
+    fs::write(&two, moved).unwrap();
+    bench.check(&mut index, &[two.clone()], "move the method to the other type");
+    assert_eq!(confirmed_edges(&index), from(8));
+    fs::write(&two, TWO).unwrap();
+    bench.check(&mut index, &[two], "move it back");
+    assert_eq!(confirmed_edges(&index), from(7));
+}
+
 /// A Java class may name its superclass package-qualified (`extends p.A`) with no import row, so widening from A.java never reaches B.java.
 /// The walk reaches I.m through the import of I; `inherited` reads A too. A method m added to A.java, which changes no type name, takes the call from I.m
 /// (`java_types.rs` links it when the walk cannot climb to it), and removing it gives the call back to I.m.
@@ -1436,7 +1488,7 @@ fn java_calls_through_an_imported_inner_type_are_judged_again_when_the_file_decl
 
 /// A Java bare method call links to a statically imported method when no enclosing type has the name (STATIC_IMPORTED in query.rs).
 /// Editing the file that declares the method breaks or restores links from files that were not edited, because links are computed at query time
-/// from import rows, definitions and typed rows. No link when several static imports can supply the name, one resolves outside the repository,
+/// from import rows, definitions and typed rows. No link when several static imports can supply the name, one is of an unknown class,
 /// the name has two methods, the holder has a superclass, or an enclosing type has the name.
 #[test]
 fn java_editing_the_file_declaring_a_static_imported_method_links_its_calls_again() {
@@ -1447,7 +1499,7 @@ fn java_editing_the_file_declaring_a_static_imported_method_links_its_calls_agai
     bench.write("app/src/x/Star.java", "package x;\n\nimport static p.C.*;\nimport static p.D.n;\n\nclass Star {\n    void a() { m(); n(); }\n}\n");
     bench.write("app/src/x/Two.java", "package x;\n\nimport static p.C.*;\nimport static p.D.*;\n\nclass Two {\n    void a() { m(); }\n}\n");
     bench.write("app/src/x/Shadow.java", "package x;\n\nimport static p.C.m;\nimport static p.D.*;\n\nclass Shadow {\n    void a() { m(); }\n}\n");
-    bench.write("app/src/x/Out.java", "package x;\n\nimport static p.C.*;\nimport static org.junit.Assert.*;\n\nclass Out {\n    void a() { m(); }\n}\n");
+    bench.write("app/src/x/Out.java", "package x;\n\nimport static p.C.*;\nimport static org.ext.Checks.*;\n\nclass Out {\n    void a() { m(); }\n}\n");
     bench.write("app/src/x/Own.java", "package x;\n\nimport static p.C.m;\n\nclass Own {\n    void m(int x) {}\n    class In { void a() { m(); } }\n}\n");
     let mut index = bench.open();
     // "caller file:line name>definition file:line"
@@ -1463,7 +1515,7 @@ fn java_editing_the_file_declaring_a_static_imported_method_links_its_calls_agai
         "app/src/x/Star.java:7 n>lib/src/p/D.java:5",
     ];
     let d_only = ["app/src/x/Star.java:7 n>lib/src/p/D.java:5"];
-    assert_eq!(linked(&index), both, "no link for Two (C.* and D.* both supply m), Out (a * outside the repository) or Own (an enclosing type has m); Shadow links to C.m (single-static-import shadows D.*)");
+    assert_eq!(linked(&index), both, "no link for Two (C.* and D.* both supply m), Out (a * of an unknown class) or Own (an enclosing type has m); Shadow links to C.m (single-static-import shadows D.*)");
 
     for (text, what, want) in [
         // Overloads are told apart by argument count: m(int) does not fit m(), but varargs m(int...) does.
@@ -2181,7 +2233,7 @@ fn go_calls_through_a_value_a_call_returned_are_judged_again_when_the_return_typ
     bench.write("q/q.go", "package q\n\nimport \"example.com/m/p\"\n\nfunc Q() {\n\ty := p.G()\n\tx, ok := y.M(), true\n\tx.N()\n\tw := y.M()\n\tw.N()\n\tp.G().M().N()\n}\n");
     let mut index = bench.open();
     // The confirmed links when the file defining G is g and G returns T (chained), the file confirming M is m, and the files defining N on the values M and Own return are n and own.
-    // In a declaration with two values (q.go line 7), x receives no value. M on that line links and N on line 8 never links.
+    // In a declaration with two values (q.go line 7), x receives the first.
     let linked = |g: Option<&str>, chained: bool, m: Option<&str>, n: Option<&str>, own: Option<&str>| -> Vec<Edge> {
         let mut edges: Vec<Edge> = g.into_iter().flat_map(|g| [edge("p/use.go", 4, g, "G"), edge("p/use.go", 7, g, "G"), edge("q/q.go", 6, g, "G"), edge("q/q.go", 11, g, "G")]).collect();
         let through = |file: &'static str, lines: &[u64], to: Option<&str>, name: &str| -> Vec<Edge> { to.into_iter().flat_map(|to| lines.iter().map(move |&line| edge(file, line, to, name))).collect() };
@@ -2193,7 +2245,7 @@ fn go_calls_through_a_value_a_call_returned_are_judged_again_when_the_return_typ
             edges.extend(through("p/use.go", &[5, 7], m, "M"));
             edges.extend(through("q/q.go", &[7, 9, 11], m, "M"));
             edges.extend(through("p/use.go", &[6, 7], n, "N"));
-            edges.extend(through("q/q.go", &[10, 11], n, "N"));
+            edges.extend(through("q/q.go", &[8, 10, 11], n, "N"));
         }
         edges.sort();
         edges
@@ -2201,7 +2253,7 @@ fn go_calls_through_a_value_a_call_returned_are_judged_again_when_the_return_typ
     let (g_at, m_at, u, v) = (Some("p/g.go"), Some("p/m.go"), Some("p/u.go"), Some("p/v.go"));
     let first = linked(g_at, true, m_at, u, u);
     assert_eq!(confirmed_edges(&index), first);
-    assert_eq!(callers_of(&index, "N", "p/u.go"), ["p/lit.go:5 confirmed", "p/lit.go:6 confirmed", "p/use.go:6 confirmed", "p/use.go:7 confirmed", "q/q.go:10 confirmed", "q/q.go:11 confirmed", "q/q.go:8 unconfirmed"]);
+    assert_eq!(callers_of(&index, "N", "p/u.go"), ["p/lit.go:5 confirmed", "p/lit.go:6 confirmed", "p/use.go:6 confirmed", "p/use.go:7 confirmed", "q/q.go:8 confirmed", "q/q.go:10 confirmed", "q/q.go:11 confirmed"]);
 
     // The method lies outside the file that defines the type. Changing the type it returns judges again calls three files away (use.go looks up only G; G is in g.go, T in t.go, M in m.go).
     fs::write(&m, M.replace("*U", "*V")).unwrap();
@@ -2214,9 +2266,13 @@ fn go_calls_through_a_value_a_call_returned_are_judged_again_when_the_return_typ
     bench.check(&mut index, &[m.clone()], "that method's return type restored");
     assert_eq!(confirmed_edges(&index), first);
     // The same goes for a method declared in the file that defines the type.
-    fs::write(&kind, KIND.replace("*U", "(V, error)")).unwrap();
+    fs::write(&kind, KIND.replace("*U", "V")).unwrap();
     bench.check(&mut index, &[kind.clone()], "type returned by a method in the type's file changed");
     assert_eq!(confirmed_edges(&index), linked(g_at, true, m_at, u, v));
+    // Several values together have no methods.
+    fs::write(&kind, KIND.replace("*U", "(V, error)")).unwrap();
+    bench.check(&mut index, &[kind.clone()], "a second result written on that method");
+    assert_eq!(confirmed_edges(&index), linked(g_at, true, m_at, u, None));
     fs::write(&kind, KIND).unwrap();
     bench.check(&mut index, &[kind.clone()], "that method's return type restored");
 
@@ -2251,14 +2307,10 @@ fn go_calls_through_a_value_a_call_returned_are_judged_again_when_the_return_typ
     bench.check(&mut index, &[twin.clone()], "file declaring the same method returning another type added");
     assert_eq!(confirmed_edges(&index), linked(g_at, true, None, None, u));
     assert_eq!(callers_of(&index, "N", "p/v.go"), ["p/lit.go:5 unconfirmed", "p/use.go:6 unconfirmed", "p/use.go:7 unconfirmed", "q/q.go:8 unconfirmed", "q/q.go:10 unconfirmed", "q/q.go:11 unconfirmed"]);
-    // When both methods return the same type, the value's type is the same whichever file is in the build. M is not confirmed and N links to that type's method.
+    // The same when both methods return the same type.
     fs::write(&twin, format!("//go:build !tiny\n\n{M}")).unwrap();
     bench.check(&mut index, &[twin.clone()], "both files' methods return the same type");
-    let mut same = linked(g_at, true, None, None, u);
-    same.extend(linked(g_at, true, m_at, u, u).into_iter().filter(|link| link.3 == "N"));
-    same.sort();
-    same.dedup();
-    assert_eq!(confirmed_edges(&index), same);
+    assert_eq!(confirmed_edges(&index), linked(g_at, true, None, None, u));
     assert_eq!(callers_of(&index, "M", "p/m.go"), ["p/lit.go:5 unconfirmed", "p/use.go:5 unconfirmed", "p/use.go:7 unconfirmed", "q/q.go:7 unconfirmed", "q/q.go:9 unconfirmed", "q/q.go:11 unconfirmed"]);
     // Nothing continues from a method declared by a file excluded from the build. Only methods of files that stay in the build are considered.
     let aside = bench.repo.join("p/m_windows.go");
@@ -2314,10 +2366,16 @@ fn go_calls_through_a_package_variable_declared_from_a_call_are_judged_again_whe
     fs::write(&mk, MK.replace("*T", "*U")).unwrap();
     bench.check(&mut index, &[mk.clone()], "type the function returns changed");
     assert_eq!(confirmed_edges(&index), linked(at, u));
-    // With several results, the variable is not declared from one value. A single name takes the first.
+    // Several results need as many names. One name is not declared from them, two are.
     fs::write(&mk, MK.replace("*T", "(*U, error)")).unwrap();
     bench.check(&mut index, &[mk.clone()], "the function returns several values");
+    assert_eq!(confirmed_edges(&index), linked(at, None));
+    fs::write(&held, HELD.replace("Shared", "Shared, err")).unwrap();
+    bench.check(&mut index, &[held.clone()], "variable declared with a second name for the second value");
     assert_eq!(confirmed_edges(&index), linked(at, u));
+    fs::write(&held, HELD).unwrap();
+    bench.check(&mut index, &[held.clone()], "second name removed");
+    assert_eq!(confirmed_edges(&index), linked(at, None));
     fs::write(&mk, MK.replace("*T", "[]T")).unwrap();
     bench.check(&mut index, &[mk.clone()], "the function returns a slice");
     assert_eq!(confirmed_edges(&index), linked(at, None));
@@ -2359,7 +2417,7 @@ fn go_calls_through_the_value_of_calling_a_function_value_are_judged_again_when_
     bench.write("go.mod", "module example.com/m\n");
     bench.write("p/t.go", "package p\n\ntype T struct{}\n\nfunc (t *T) M() {}\n");
     bench.write("p/u.go", "package p\n\ntype U struct{}\n\nfunc (u *U) M() {}\n");
-    // The value of calling a variable holding a method value. Even when an embedded type has a field of the same name (a named function type), it is not linked as the value of calling that field.
+    // The value of calling a variable holding a method value. An embedded type has a field of the same name (a named function type), which the method hides.
     bench.write("p/mv.go", "package p\n\ntype EV struct{ Get F }\ntype MV struct{ EV }\n\nfunc (MV) Get() *U { return nil }\n\nfunc mv(m MV) {\n\tg := m.Get\n\tg().M()\n}\n");
     // A package whose last segment equals the standard library's sync. Its OnceValue returns a function whose result differs from the function it receives.
     bench.write("sync/sync.go", "package sync\n\nfunc OnceValue[A any](f func() A) func() int { return nil }\n");
@@ -2369,7 +2427,7 @@ fn go_calls_through_the_value_of_calling_a_function_value_are_judged_again_when_
     let mut index = bench.open();
     // The confirmed links where M on the values of calling the field, the named function type and the variable holding a literal links to `to`, and with `once` M on the value of calling the variable declared with sync.OnceValue links to `to` too.
     let linked = |to: Option<&str>, once: bool| -> Vec<Edge> {
-        let mut edges = vec![edge("p/use.go", 6, "p/decl.go", "Mk"), edge("p/use.go", 7, "p/decl.go", "Once"), edge("q/q.go", 8, "p/decl.go", "Mk"), edge("q/q.go", 9, "p/decl.go", "Once")];
+        let mut edges = vec![edge("p/mv.go", 10, "p/u.go", "M"), edge("p/use.go", 6, "p/decl.go", "Mk"), edge("p/use.go", 7, "p/decl.go", "Once"), edge("q/q.go", 8, "p/decl.go", "Mk"), edge("q/q.go", 9, "p/decl.go", "Once")];
         if let Some(to) = to {
             edges.extend([4, 5, 6].into_iter().chain(once.then_some(7)).map(|line| edge("p/use.go", line, to, "M")));
             edges.extend([6, 7, 8].into_iter().chain(once.then_some(9)).map(|line| edge("q/q.go", line, to, "M")));
@@ -2390,7 +2448,7 @@ fn go_calls_through_the_value_of_calling_a_function_value_are_judged_again_when_
     fs::write(&decl, DECL).unwrap();
     bench.check(&mut index, &[decl.clone()], "result type restored");
     assert_eq!(confirmed_edges(&index), first);
-    // If sync is not the standard library package, the value of calling that variable is not read. Nor is it when imported under another name.
+    // If sync is not the standard library package, its OnceValue is the one to read.
     fs::write(&decl, DECL.replace("\"sync\"", "\"example.com/m/sync\"")).unwrap();
     bench.check(&mut index, &[decl.clone()], "sync replaced by a package at another path");
     let mut other = linked(t, false);
@@ -2398,7 +2456,7 @@ fn go_calls_through_the_value_of_calling_a_function_value_are_judged_again_when_
     assert_eq!(confirmed_edges(&index), other);
     fs::write(&decl, DECL.replace("\"sync\"", "s \"sync\"").replace("sync.OnceValue", "s.OnceValue")).unwrap();
     bench.check(&mut index, &[decl.clone()], "sync imported under another name");
-    assert_eq!(confirmed_edges(&index), linked(t, false));
+    assert_eq!(confirmed_edges(&index), first);
     fs::write(&decl, DECL).unwrap();
     bench.check(&mut index, &[decl.clone()], "import restored");
     assert_eq!(confirmed_edges(&index), first);
@@ -2446,10 +2504,10 @@ fn go_calls_through_a_type_written_at_the_call_are_judged_again_when_the_file_de
     fs::write(&kind, "package p\n\nfunc T(z struct{}) *U { return nil }\n").unwrap();
     bench.check(&mut index, &[kind.clone()], "type became a function of the same name");
     assert_eq!(confirmed_edges(&index), linked("p/t.go", None, u, None));
-    // The type becomes an alias. The walk goes to the type the alias points to. An alias is not written as returning its own name, so calls on the converted value do not link.
+    // The type becomes another name for U.
     fs::write(&kind, "package p\n\ntype T = U\n").unwrap();
     bench.check(&mut index, &[kind.clone()], "type became an alias");
-    assert_eq!(confirmed_edges(&index), linked("p/t.go", u, None, u));
+    assert_eq!(confirmed_edges(&index), linked("p/t.go", u, u, u));
     fs::write(&kind, KIND).unwrap();
     bench.check(&mut index, &[kind.clone()], "type restored");
     assert_eq!(confirmed_edges(&index), first);
@@ -2502,7 +2560,7 @@ fn go_calls_through_fields_embedded_types_and_package_variables_are_judged_again
     bench.write("p/i.go", "package p\n\ntype I interface {\n\tDo()\n}\n\ntype J interface {\n\tI\n}\n\nfunc useJ(j J) {\n\tj.Do()\n}\n");
     // The type parameter T is not the package's T. Fields and embeddings written with that name do not reach T's methods.
     bench.write("p/box.go", "package p\n\ntype Box[T any] struct {\n\tv T\n\tT\n}\n\nfunc useBox(b *Box[int]) {\n\tb.v.M()\n\tb.T.M()\n\tb.M()\n}\n");
-    // A struct declared inside a function is not the package's struct of the same name. Calls through values of that type do not link.
+    // A struct declared inside a function is not the package's struct of the same name.
     bench.write("p/local.go", "package p\n\nfunc local() {\n\ttype S struct{ F *U }\n\tvar s S\n\ts.F.M()\n}\n");
     // Call a method of the embedded type that only a file excluded from the build declares (Only). Even when that file appears, the walk does not go up to link it.
     bench.write("p/only.go", "package p\n\nfunc only(s *S) {\n\ts.Only()\n}\n");
@@ -2510,7 +2568,7 @@ fn go_calls_through_fields_embedded_types_and_package_variables_are_judged_again
     // The confirmed links when the file defining M through field F is m, the file defining Own called on S's value is own, the file defining Own called through the embedded Base's name is named, and the file defining M through the variable Held is held.
     let linked = |m: Option<&str>, own: Option<&str>, named: Option<&str>, held: Option<&str>| -> Vec<Edge> {
         let through = |sites: &[(&str, u64)], to: Option<&str>, name: &str| -> Vec<Edge> { to.into_iter().flat_map(|to| sites.iter().map(move |&(file, line)| edge(file, line, to, name))).collect() };
-        let mut edges = vec![edge("p/bound.go", 4, "p/u.go", "M"), edge("p/bound.go", 9, "p/u.go", "M"), edge("p/w.go", 12, "p/base.go", "Own"), edge("p/i.go", 12, "p/i.go", "Do")];
+        let mut edges = vec![edge("p/bound.go", 4, "p/u.go", "M"), edge("p/bound.go", 9, "p/u.go", "M"), edge("p/local.go", 6, "p/u.go", "M"), edge("p/w.go", 12, "p/base.go", "Own"), edge("p/i.go", 12, "p/i.go", "Do")];
         edges.extend(through(&[("p/use.go", 4), ("p/use.go", 8), ("q/q.go", 6)], m, "M"));
         edges.extend(through(&[("p/use.go", 5), ("q/q.go", 7)], own, "Own"));
         edges.extend(through(&[("p/use.go", 6)], named, "Own"));
@@ -2600,7 +2658,7 @@ fn go_calls_through_fields_embedded_types_and_package_variables_are_judged_again
     fs::write(&held, HELD.replace("var Held T", "var Held U")).unwrap();
     bench.check(&mut index, &[held.clone()], "same variable declared again with another type");
     assert_eq!(confirmed_edges(&index), linked(t, base, base, None));
-    assert_eq!(callers_of(&index, "M", "p/u.go"), ["p/bound.go:4 confirmed", "p/bound.go:9 confirmed", "p/box.go:9 unconfirmed", "p/box.go:10 unconfirmed", "p/box.go:11 unconfirmed", "p/call.go:4 unconfirmed", "p/imp.go:6 unconfirmed", "p/local.go:6 unconfirmed", "q/q.go:8 unconfirmed"]);
+    assert_eq!(callers_of(&index, "M", "p/u.go"), ["p/bound.go:4 confirmed", "p/bound.go:9 confirmed", "p/local.go:6 confirmed", "p/box.go:9 unconfirmed", "p/box.go:10 unconfirmed", "p/box.go:11 unconfirmed", "p/call.go:4 unconfirmed", "p/imp.go:6 unconfirmed", "q/q.go:8 unconfirmed"]);
     fs::remove_file(&moved).unwrap();
     bench.check(&mut index, &[moved.clone()], "first declaration removed");
     assert_eq!(confirmed_edges(&index), linked(t, base, base, u));
@@ -2666,16 +2724,16 @@ fn go_with_several_embedded_types_a_call_links_to_the_only_method_at_the_shallow
         (vec![(&a, Some(nested))], "method and field moved to a type the embedded type embeds", linked(deep, deep, t, t, None)),
         (vec![(&more, Some(both))], "same method written on a shallower type", linked(rb, rb, u, t, None)),
         (vec![(&b, Some(held))], "same field written on a shallower type", linked(rb, rb, u, u, None)),
-        // If the same name shallower is a function-typed field, the name is not a method.
-        (vec![(&more, None), (&b, Some("package r\n\ntype B struct {\n\tM   func()\n\tGet func() *U\n}\n"))], "same-named function-typed field written on a shallower type", linked(None, None, None, t, None)),
+        // If the same name shallower is a function-typed field, the name is not a method. Calling the field gives what its type returns.
+        (vec![(&more, None), (&b, Some("package r\n\ntype B struct {\n\tM   func()\n\tGet func() *U\n}\n"))], "same-named function-typed field written on a shallower type", linked(None, None, u, t, None)),
         (vec![(&b, Some(B)), (&kind, Some("package p\n\nimport \"example.com/m/r\"\n\ntype S struct {\n\tA\n\tr.B\n\tM func()\n}\n"))], "same-named function-typed field written on the outer struct", linked(None, deep, t, t, None)),
         // If an unread type is shallower or at the same depth, nothing wins. It is unknown whether that type has the name. Deeper, it does not matter.
         (vec![(&kind, Some(outside))], "type from outside the repository embedded at a shallower depth", none.clone()),
         (vec![(&a, Some(A))], "method raised to the depth of the outside type", none.clone()),
         (vec![(&kind, Some(S)), (&b, Some("package r\n\nimport \"io\"\n\ntype B struct {\n\tio.Reader\n}\n"))], "outside type moved deeper", first.clone()),
-        // A name given to a struct and an alias keep the underlying type's fields and embedded types as they are. Those are not read, so it is an unread type. A form that can only have methods counts as read.
-        (vec![(&b, Some("package r\n\ntype B Hidden\n\ntype Hidden struct {\n\tM func()\n}\n"))], "embedded type changed to a name given to another struct", none.clone()),
-        (vec![(&b, Some("package r\n\ntype B = Hidden\n\ntype Hidden struct {\n\tM func()\n}\n"))], "embedded type changed to an alias", none.clone()),
+        // A name given to a struct and an alias keep the underlying type's fields and embedded types as they are.
+        (vec![(&b, Some("package r\n\ntype B Hidden\n\ntype Hidden struct {\n\tM func()\n}\n"))], "embedded type changed to a name given to another struct", linked(None, pa, t, t, None)),
+        (vec![(&b, Some("package r\n\ntype B = Hidden\n\ntype Hidden struct {\n\tM func()\n}\n"))], "embedded type changed to an alias", linked(None, pa, t, t, None)),
         (vec![(&b, Some("package r\n\ntype B []int\n"))], "embedded type changed to a name given to a slice", first.clone()),
         // A type reached by two paths at one depth gives two.
         (vec![(&b, Some(B)), (&a, Some("package p\n\ntype A struct {\n\t*Deep\n}\n")), (&kind, Some("package p\n\ntype S struct {\n\tA\n\tC\n}\n"))], "two types embed the same type", none.clone()),
@@ -2742,9 +2800,8 @@ fn go_a_method_written_on_an_alias_name_is_a_method_of_the_type_the_alias_points
         (vec![(&alias, Some(ALIAS))], "alias written again", first.clone()),
         (vec![(&alias, Some("package p\n\ntype TA = V\n"))], "alias points to another file's type", linked(t, by, by, (t, t))),
         (vec![(&alias, Some("package p\n\ntype (\n\tTA = *U\n)\n"))], "alias points to a pointer", first.clone()),
-        // For a method written on an alias of an alias, only those in the file declaring the alias are found. Those in other files (meth.go) are not, so the type has unknown methods. The walk does not go up to embedded types either.
-        (vec![(&alias, Some("package p\n\ntype TA = TB\n\ntype TB = U\n"))], "alias of an alias", linked(None, t, by, (None, None))),
-        (vec![(&alias, Some("package p\n\ntype TA = TB\n\ntype TB = U\n\nfunc (TA) Own() {}\n")), (&meth, Some(EMPTY))], "another method written in that file on the alias of the alias", linked(None, t, None, (at, at))),
+        (vec![(&alias, Some("package p\n\ntype TA = TB\n\ntype TB = U\n"))], "alias of an alias", first.clone()),
+        (vec![(&alias, Some("package p\n\ntype TA = TB\n\ntype TB = U\n\nfunc (TA) Own() {}\n")), (&meth, Some(EMPTY))], "another method written in that file on the alias of the alias", linked(t, t, t, (at, at))),
         (vec![(&alias, Some(ALIAS)), (&meth, Some(METH))], "back to one alias", first.clone()),
         // Written on the type's name or in the file declaring the alias, it is the same method.
         (vec![(&meth, Some(on_kind))], "method rewritten on the type's name", first.clone()),
@@ -2771,6 +2828,80 @@ fn go_a_method_written_on_an_alias_name_is_a_method_of_the_type_the_alias_points
     }
 }
 
+/// What a Go call is made on may get its type from a declaration in another file that the calling file does not name, or names without saying what it takes from it.
+/// Each such declaration is in a file of its own (d0.go, d1.go, ...), and one call of its package and one of another depend on it. It gives type A (a.go), then B (b.go), goes away, and comes back.
+#[test]
+fn go_calls_are_judged_again_when_a_declaration_their_type_comes_from_changes() {
+    // The declaration, with `@` for the type, and the function calling M, with `~` where another package writes `p.`.
+    const KINDS: [(&str, &str); 16] = [
+        ("const C0 @ = 1", "func u() { ~C0.M() }"),
+        ("const (\n\tC1 = @(iota)\n\tD1\n)", "func u() { ~D1.M() }"),
+        ("func C2() (error, @) { return nil, 0 }", "func u() { _, x := ~C2(); x.M() }"),
+        ("func C3() (x @) { return }", "func u() { ~V3.M() }"),
+        ("func C4[T any](x T) (y @) { return }", "func u() { ~C4(1).M() }"),
+        ("type C5 []@", "func u(y ~C5) { for _, x := range y { x.M() } }"),
+        ("type C6 map[@]int", "func u(y ~C6) { for x := range y { x.M() } }"),
+        ("type C7 int\n\nfunc (C7) Next() (x @) { return }", "func u(y ~C7) { f := y.Next; f().M() }"),
+        ("type C8 int\n\nfunc (C8) Next() (x @) { return }", "func u() { ~V8().M() }"),
+        ("type C9 int\n\nfunc (C9) All(yield func(@) bool) {}", "func u(y ~C9) { for x := range y.All { x.M() } }"),
+        ("var C10 = func() (x @) { return }", "func u() { ~C10().M() }"),
+        ("type C11 struct {\n\tDo func() @\n}", "func u(y ~C11) { y.Do().M() }"),
+        ("type C12 interface {\n\tGet() @\n}", "func u[T ~C12](y T) { y.Get().M() }"),
+        ("type C13[T any] struct {\n\tIn T\n\tOf @\n}", "func u(y ~C13[int]) { y.Of.M() }"),
+        ("type C14 = @", "func u(y ~C14) { y.M() }"),
+        ("type C15 struct {\n\t@\n}", "func u(y ~C15) { y.M() }"),
+    ];
+    let mut bench = Bench::new("go-declared-elsewhere");
+    bench.write("go.mod", "module example.com/m\n");
+    let own = |of: &str| format!("package p\n\ntype {of} int\n\nfunc ({of}) M() {{}}\n");
+    let a = bench.write("p/a.go", &own("A"));
+    bench.write("p/b.go", &own("B"));
+    bench.write("p/v.go", "package p\n\nvar V3 = C3()\n\nvar V8 = C8(1).Next\n");
+    let declared = |at: usize, of: &str| format!("package p\n\n{}\n", KINDS[at].0.replace('@', of));
+    let files: Vec<PathBuf> = (0..KINDS.len()).map(|at| bench.write(&format!("p/d{at}.go"), &declared(at, "A"))).collect();
+    for (at, (_, calling)) in KINDS.iter().enumerate() {
+        let calling = calling.replace("func u", &format!("func u{at}"));
+        bench.write(&format!("p/u{at}.go"), &format!("package p\n\n{}\n", calling.replace('~', "")));
+        bench.write(&format!("q/u{at}.go"), &format!("package q\n\nimport \"example.com/m/p\"\n\n{}\n", calling.replace('~', "p.")));
+    }
+    let mut index = bench.open();
+    let linked = |to: &[Option<&str>]| -> Vec<Edge> {
+        let mut edges: Vec<Edge> = to.iter().enumerate().filter_map(|(at, to)| Some((at, (*to)?))).flat_map(|(at, to)| [edge(&format!("p/u{at}.go"), 3, to, "M"), edge(&format!("q/u{at}.go"), 5, to, "M")]).collect();
+        edges.sort();
+        edges
+    };
+    let through = |index: &Index| -> Vec<Edge> { confirmed_edges(index).into_iter().filter(|edge| edge.3 == "M").collect() };
+    let mut to = vec![Some("p/a.go"); KINDS.len()];
+    assert_eq!(through(&index), linked(&to));
+    for (at, file) in files.iter().enumerate() {
+        for (of, there) in [("B", Some("p/b.go")), ("", None), ("A", Some("p/a.go"))] {
+            fs::write(file, if of.is_empty() { "package p\n".to_string() } else { declared(at, of) }).unwrap();
+            to[at] = there;
+            let what = format!("{} with the type {of:?}", KINDS[at].0);
+            bench.check(&mut index, std::slice::from_ref(file), &what);
+            assert_eq!(through(&index), linked(&to), "{what}");
+        }
+    }
+    // A name declared twice is no type, and one no file declares neither.
+    let moved = bench.repo.join("p/moved.go");
+    let turns = [
+        (vec![(&a, Some(format!("{}\ntype A int\n", own("A"))))], "type declared twice", None),
+        (vec![(&a, Some(own("A")))], "type declared once again", Some("p/a.go")),
+        (vec![(&a, None)], "file declaring the type deleted", None),
+        (vec![(&moved, Some(own("A")))], "type declared in another file", Some("p/moved.go")),
+    ];
+    for (edits, what, there) in turns {
+        for (path, text) in &edits {
+            match text {
+                Some(text) => fs::write(path, text).unwrap(),
+                None => fs::remove_file(path).unwrap(),
+            }
+        }
+        bench.check(&mut index, &edits.iter().map(|(path, _)| (*path).clone()).collect::<Vec<_>>(), what);
+        assert_eq!(through(&index), linked(&vec![there; KINDS.len()]), "{what}");
+    }
+}
+
 /// A random number generator that gives the same numbers for the same seed.
 struct Dice(u64);
 
@@ -2793,7 +2924,7 @@ const FOLDERS: [&str; 3] = ["a", "b", "c"];
 const GO_NAMES: [&str; 4] = ["Alpha", "Beta", "gamma", "delta"];
 /// Type and method names used for calls through a value's type in Go files. They overlap no other name, so types, methods and calls with these names appear only in the one-per-line forms `content_go` writes.
 const GO_TYPES: [&str; 2] = ["T0", "T1"];
-/// The end of a first result's type in `typed_go` when it is the first of several results, followed by the `*` written before that type.
+/// The end of a first result's type in `typed_go` when it is the first of several results.
 const LISTED: &str = "+";
 /// The type of a first result without that end.
 fn first_of(of: &str) -> &str {
@@ -2808,6 +2939,8 @@ const GO_GIVERS: [&str; 2] = ["R0", "R1"];
 const GO_STRUCTS: [&str; 2] = ["S0", "S1"];
 const GO_FACES: [&str; 2] = ["J0", "J1"];
 const GO_VARS: [&str; 2] = ["G0", "g1"];
+/// Names of the methods in the lines `loose_go` writes. The model `linked_by_package` works out does not follow those lines: they are only compared with the graph indexed from scratch.
+const GO_LOOSE: [&str; 2] = ["N0", "N1"];
 /// A name a targeted edit writes in place of a return type. No file defines it.
 const RETURNED: [&str; 4] = ["C", "K", "alpha", "beta"];
 /// File names used by the random edit tests. Only the first four exist at the start.
@@ -3179,7 +3312,7 @@ fn content_go(dice: &mut Dice) -> String {
         return "package p\n\nfunc broken( {\n".to_string();
     }
     // Build lines and C are picked with the side random generator. Rolling more dice here would change every later edit for the same seed.
-    let mut side = Dice(dice.0 ^ 0x9E37_79B9_7F4A_7C15);
+    let mut side = Dice(dice.0 ^ 0x36FB_EFAA_6FB1_25E3);
     // One in six writes a build line. Three of those are lines the build the index reads excludes. Writing them more often would miss some kinds of linked rows (`GO_ROWS`) for the set seeds.
     let build = if side.roll(6) == 0 { side.pick(&GO_BUILDS).0 } else { "" };
     let mut lines = vec![format!("{build}package {}", dice.pick(&["a", "a", "a", "a", "a", "a", "b", "a_test"]))];
@@ -3247,6 +3380,8 @@ fn content_go(dice: &mut Dice) -> String {
     // Calls through a value's type. A type, its methods, and functions calling those methods through a receiver or parameter are written one per line. `typed_go` reads these forms back from the source.
     // Methods are written in files that do not define the type too, becoming methods of a type another file of the same package defines. Forms whose type the engine does not read (slices, variadic parameters, names hidden by type parameters) are mixed in too.
     // These too are picked with the side random generator.
+    // The imported folder is picked leaning to the two folders that hold files from the start.
+    let near = ["a", "a", "b", "b", "c"];
     for n in 0..side.roll(7) {
         let (of, method, star) = (*side.pick(&GO_TYPES), *side.pick(&GO_METHODS), ["", "*"][side.roll(2)]);
         let line = match side.roll(12) {
@@ -3258,7 +3393,7 @@ fn content_go(dice: &mut Dice) -> String {
             9 | 10 => {
                 let named = side.roll(2) == 0;
                 if named {
-                    lines.insert(1, format!("import t{n} \"example.com/x/{}\"", side.pick(&FOLDERS)));
+                    lines.insert(1, format!("import t{n} \"example.com/x/{}\"", side.pick(&near)));
                 }
                 format!("func u{n}(v9 {star}{}.{of}) {{ v9.{method}() }}", if named { format!("t{n}") } else { side.pick(&spaces).clone() })
             }
@@ -3270,7 +3405,7 @@ fn content_go(dice: &mut Dice) -> String {
     // Forms whose value or type the engine does not read (the second name on the left, slices, results hidden by type parameters) and forms where the declared type comes before the value (var v9 T = F()) are mixed in too. These too are picked with the side random generator.
     // Names are picked leaning to the first ones. Picked evenly, the definition producing the value, its type and that type's methods rarely mesh.
     let skewed = |side: &mut Dice, names: &[&'static str; 2]| names[(side.roll(4) == 0) as usize];
-    for n in 0..side.roll(12) {
+    for n in 0..side.roll(14) {
         let (of, to, star) = (skewed(&mut side, &GO_TYPES), skewed(&mut side, &GO_TYPES), ["", "*"][side.roll(2)]);
         let (maker, giver) = (skewed(&mut side, &GO_FUNCS), skewed(&mut side, &GO_GIVERS));
         // One in four calls a method that returns a value.
@@ -3278,7 +3413,7 @@ fn content_go(dice: &mut Dice) -> String {
         // One in three is a type and function of another package. Half of those import that package with a name.
         let through = match side.roll(6) {
             0 => {
-                lines.insert(1, format!("import s{n} \"example.com/x/{}\"", side.pick(&FOLDERS)));
+                lines.insert(1, format!("import s{n} \"example.com/x/{}\"", side.pick(&near)));
                 format!("s{n}.")
             }
             1 => format!("{}.", side.pick(&spaces)),
@@ -3321,13 +3456,11 @@ fn content_go(dice: &mut Dice) -> String {
     // Calls through fields, embedded types and package top-level variables. Structs and interfaces, methods on them, variables, and functions calling methods through them are written one per line. `typed_go` reads these forms back too.
     // Fields whose type the engine does not read (slices, function types, names hidden by type parameters), structs with two embedded types, and parameters and imports that bind a variable's name are mixed in too.
     // Picked with a third random generator. Rolling the first two more would change the earlier lines for the same seed.
-    // The mixing value (8) was chosen so that the 150 steps of the set seeds meet every kind of row these lines produce (`GO_ROWS`). Of sixteen values tried, two met them all.
+    // The mixing values (this one, the one of the side generator and the one of `loose_go`) were chosen so that the 150 steps of the set seed meet every kind of row these lines produce (`GO_ROWS`). Of forty pairs tried for the other two, one met them all.
     let mut more = Dice(dice.0 ^ 8);
     let wide: Vec<&str> = GO_TYPES.into_iter().chain(GO_STRUCTS).collect();
     // Variable names this file has already bound. A file declares a name once or gives it to an import once.
     let mut bound: Vec<&str> = Vec::new();
-    // The imported folder is picked leaning to the two folders that hold files from the start.
-    let near = ["a", "a", "b", "b", "c"];
     for n in 0..more.roll(12) {
         let (of, star) = (skewed(&mut more, &GO_STRUCTS), ["", "*"][more.roll(2)]);
         // Field and variable types are picked leaning to types with methods. Mixing structs evenly rarely reaches a method through a field.
@@ -3455,7 +3588,99 @@ fn content_go(dice: &mut Dice) -> String {
     if dice.roll(3) == 0 {
         lines.push(format!("var (\n\tk = 1\n\thook = func() {{ {}() }}\n)", name(dice)));
     }
+    loose_go(&mut Dice(dice.0 ^ 23), &mut lines);
+    // A name defined twice in a file has no type and no method. Three files in four keep the first definition of each.
+    if more.roll(4) > 0 {
+        let mut seen: HashSet<String> = HashSet::new();
+        lines.retain(|line| {
+            let mut words = line.split([' ', '(', '[', '*', ')']).filter(|word| !word.is_empty());
+            let name = match (words.next(), words.next(), words.next(), words.next()) {
+                (Some("type"), Some(name), ..) => name.to_string(),
+                (Some("func"), Some(name), ..) if GO_FUNCS.contains(&name) || name.starts_with('K') => name.to_string(),
+                (Some("func"), Some("r7" | "r9" | "b7"), Some(of), Some(method)) => format!("{of}.{}", if method == "E]" { "N" } else { method }),
+                _ => return true,
+            };
+            seen.insert(name)
+        });
+    }
     lines.join("\n") + "\n"
+}
+
+/// Lines whose types come from further away: constants, types declared over other types, generic types and functions, function values and method values, elements and keys, ranges over functions, and variables declared from any of them.
+/// Each kind of definition is in one file of three or four, so that the files of a package often declare a name once. One file in two has calls of every form.
+fn loose_go(dice: &mut Dice, lines: &mut Vec<String>) {
+    // A name of another package one time in four.
+    let far = |dice: &mut Dice, lines: &mut Vec<String>, name: &str| match dice.roll(4) {
+        0 => {
+            let at = lines.len();
+            lines.insert(1, format!("import i{at} \"example.com/x/{}\"", dice.pick(&["a", "a", "b", "b", "c"])));
+            format!("i{at}.{name}")
+        }
+        _ => name.to_string(),
+    };
+    let (of, other) = if dice.roll(2) == 0 { ("L0", "L1") } else { ("L1", "L0") };
+    let to = far(dice, lines, other);
+    let method = |dice: &mut Dice, of: &str, name: &str, to: &str| match dice.roll(3) {
+        0 => format!("func (r7 *{of}) {name}(yield func(*{to}) bool) {{}}"),
+        _ => format!("func (r7 *{of}) {name}() *{to} {{ return nil }}"),
+    };
+    let methods: Vec<String> = GO_LOOSE.iter().map(|name| method(dice, of, name, &to)).collect();
+    match dice.roll(8) {
+        // The comment keeps `typed_go` from reading it.
+        0..=2 => {
+            lines.push(format!("type {of} struct {{ f7 *{to}; h7 func() *{to}; m7 map[{of}]*{to}; *{to} }} // loose"));
+            lines.extend(methods);
+            if dice.roll(3) > 0 {
+                lines.push(format!("type {other} {}{of}", ["[]*", "func() *"][dice.roll(2)]));
+                lines.extend(GO_LOOSE.map(|name| method(dice, other, name, of)));
+            }
+        }
+        3 => lines.push(format!("type {of} {}{to}", ["", "= ", "= *", "[]*", "func() *"][dice.roll(5)])),
+        4 => lines.extend(methods),
+        _ => {}
+    }
+    if dice.roll(4) == 0 {
+        lines.push(["func K0() (*L0, *L1) { return }", "func K0[E any](x7 E) E { return x7 }"][dice.roll(2)].to_string());
+        lines.push(format!("func K1({} {{ return }}", [format!("x7 {of}) *B0[*{to}]"), format!(") func() *{to}"), format!("x7 *{of}) *{to}")][dice.roll(3)]));
+    }
+    if dice.roll(4) == 0 {
+        lines.push(format!("type B0[E any] struct {{ e7 E; f7 *{to} }} // loose\nfunc (b7 *B0[E]) N0() E {{ return b7.e7 }}"));
+    }
+    if dice.roll(4) == 0 {
+        lines.push([format!("const C0 {to} = 1"), format!("const (\n\tC0 {of} = iota\n\tC2\n)")][dice.roll(2)].clone());
+    }
+    if dice.roll(4) == 0 {
+        for (held, other) in [("V0", "V1"), ("V1", "V0")] {
+            let make = *dice.pick(&["K0", "K1"]);
+            let (make, other) = (far(dice, lines, make), far(dice, lines, other));
+            let value = [format!("{make}(C0)"), format!("{other}.N0()"), format!("{other}.N1"), format!("func() *{to} {{ return nil }}"), format!("map[{of}]*{to}{{}}"), format!("{other}.f7"), format!("&{to}{{}}"), format!("&{to}{{}}")];
+            lines.push(format!("var {held} = {}", dice.pick(&value)));
+        }
+        lines.push("var V2, V3 = K0()".to_string());
+    }
+    if dice.roll(2) == 0 {
+        return;
+    }
+    let (method, make, held) = (*dice.pick(&GO_LOOSE), *dice.pick(&["K0", "K1"]), *dice.pick(&["V0", "V1"]));
+    let (to, make, held) = (far(dice, lines, "L1"), far(dice, lines, make), far(dice, lines, held));
+    let used = [
+        format!("a7.{method}().N1()"),
+        format!("g7 := a7.{method}; g7().N0()"),
+        format!("for x7 := range a7.{method} {{ x7.N0() }}"),
+        format!("a7.f7.{method}(); a7.h7().N1()"),
+        "for x7, y7 := range a7.m7 { x7.N0(); y7.N1() }".to_string(),
+        format!("{make}(a7).{method}()"),
+        format!("x7, y7 := {make}(); x7.N0(); y7.N1()"),
+        format!("C0.{method}(); C2.N0()"),
+        format!("{held}.{method}(); {held}().N0(); {held}[a7].N1(); V3.N0()"),
+        format!("{to}(a7).{method}()"),
+        format!("B0[*{to}]{{}}.N0().{method}()"),
+        format!("a7[0].{method}(); a7().N1()"),
+        format!("switch x7 := any(a7).(type) {{ case *{to}: x7.{method}(); default: x7.N1() }}"),
+    ];
+    for (form, used) in used.iter().enumerate() {
+        lines.push(format!("func y{form}(a7 {}{}) {{ {used} }}", ["", "*"][dice.roll(2)], dice.pick(&["L0", "L1"])));
+    }
 }
 
 /// Where a value came from: a declared type (None for a form the engine does not read), the value of a function call (as called: `F0`, `s3.F0`),
@@ -3464,6 +3689,8 @@ fn content_go(dice: &mut Dice) -> String {
 enum Origin {
     Written(Option<String>),
     Made(String),
+    /// The first value of a function call, for the first of two names.
+    First(String),
     Held(String),
 }
 
@@ -3476,17 +3703,16 @@ const WIDE: [&str; 4] = ["on a struct or interface", "through a field", "by a na
 /// What `typed_go` read from one file. Definitions are in the order written.
 #[derive(Default)]
 struct Typed {
-    /// Types defined at top level.
-    types: HashSet<String>,
+    /// Types defined at top level, each as often as it is defined.
+    types: Vec<String>,
     /// (owner, name, type declared for the first result) of methods.
     methods: Vec<(String, String, Option<String>)>,
     /// (name, type declared for the first result) of top-level functions (`GO_FUNCS`).
     funcs: Vec<(String, Option<String>)>,
     calls: Vec<Reached>,
-    /// (owner, name, declared type, is ancestor) of fields. An embedded type is a field called by the type's last name and also an ancestor.
-    /// Interfaces embedded in interfaces, and the declared type of a top-level variable whose type was read, are written as ancestors with an empty name. The engine writes a variable's type as that variable's ancestor.
+    /// (owner, name, declared type, is embedded) of fields. An embedded type is a field called by the type's last name. Interfaces embedded in interfaces have an empty name.
     fields: Vec<(String, String, Option<String>, bool)>,
-    /// Types defined as interfaces. Even with several embedded, all are ancestors.
+    /// Types defined as interfaces.
     faces: HashSet<String>,
     /// (name, where the value came from) of top-level variables (`GO_VARS`).
     vars: Vec<(String, Origin)>,
@@ -3496,8 +3722,8 @@ struct Typed {
 
 /// Reads back from source the parts of calls through a value's type that `content_go` wrote one per line. Lines the engine wrote are not read.
 /// Also reads struct fields and embedded types, interfaces embedded in interfaces, declared types of top-level variables, and names given to imports.
-/// Of declared types, keeps only the forms the engine chose to read. One `*` is stripped. Slices, variadic parameters and names hidden by type parameters have no type.
-/// Only the first result is read, marked when it is the first of several (`LISTED`). Statements in a function are read in order, recording for each name where its value came from. If a declaration writes a type, that is the type even with a value, and the second name on the left receives no value.
+/// Of declared types, keeps only those that can have methods. One `*` is stripped. Slices, variadic parameters and names hidden by type parameters have no type.
+/// Only the first result is read, marked when it is the first of several (`LISTED`). Statements in a function are read in order, recording for each name where its value came from. If a declaration writes a type, that is the type even with a value. The second name on the left is an error, which has none of these methods.
 fn typed_go(text: &str) -> Typed {
     let mut read = Typed::default();
     let called = |body: &str, by: &str| body.split_once(&format!("{{ {by}.")).and_then(|(_, rest)| rest.split_once("()")).map(|(member, _)| member.to_string());
@@ -3507,18 +3733,17 @@ fn typed_go(text: &str) -> Typed {
     };
     // A slice written where other files read (results, fields, top-level variables) has the written text itself as its type. That type has no methods, and what is looked up in the package is the element's name.
     let wide = |written: &str| named(written).or_else(|| written.starts_with("[]").then(|| written.to_string()));
-    // The type of the first result written after the parameter list. A list of several results is the engine's return type, which is its first result where a value is used,
-    // but same-named definitions are compared (`one`) by the list's text: `(T0, error)` differs from `T0` and from `(*T0, error)`. Such a type ends in `+` or `+*` (`LISTED`), dropped where a walk stands on it.
+    // The type of the first result written after the parameter list, ending in `LISTED` if there are more.
     let given = |after: &str| {
         after.split_once(" {").and_then(|(written, _)| {
             let several = written.starts_with('(') && written.contains(',');
             let first = written.trim_start_matches('(').split([',', ')']).next().unwrap().trim_start_matches("z9 ");
-            wide(first).map(|of| if several { of + LISTED + if first.starts_with('*') { "*" } else { "" } } else { of })
+            wide(first).map(|of| if several { of + LISTED } else { of })
         })
     };
     for (at, line) in text.lines().enumerate() {
         if let Some(name) = line.strip_prefix("type ").and_then(|rest| rest.strip_suffix(" struct{}")).filter(|name| GO_TYPES.contains(name)) {
-            read.types.insert(name.to_string());
+            read.types.push(name.to_string());
         } else if let Some((written, rest)) = line.strip_prefix("func (r9 ").and_then(|rest| rest.split_once(") ")) {
             let of = written.trim_start_matches('*').to_string();
             let (name, after) = rest.split_once("() ").unwrap();
@@ -3536,15 +3761,15 @@ fn typed_go(text: &str) -> Typed {
             let (name, hidden) = name.split_once('[').map_or((name, None), |(name, bound)| (name, Some(bound.trim_end_matches(" any]"))));
             // Function types are not read. Names hidden by type parameters are not read either.
             let seen = |written: &str| wide(written).filter(|of| !of.contains('(') && hidden != Some(of.trim_start_matches("[]")));
-            read.types.insert(name.to_string());
+            read.types.push(name.to_string());
             for member in members.split("; ") {
                 read.fields.push(match member.split_once(' ') {
                     Some((field, written)) => (name.to_string(), field.to_string(), seen(written), false),
-                    None => (name.to_string(), member.rsplit(['.', '*']).next().unwrap().to_string(), seen(member), seen(member).is_some()),
+                    None => (name.to_string(), member.rsplit(['.', '*']).next().unwrap().to_string(), seen(member), true),
                 });
             }
         } else if let Some((name, members)) = line.strip_prefix("type ").and_then(|rest| rest.strip_suffix(" }")).and_then(|rest| rest.split_once(" interface { ")) {
-            read.types.insert(name.to_string());
+            read.types.push(name.to_string());
             read.faces.insert(name.to_string());
             for member in members.split("; ") {
                 match member.strip_suffix("()") {
@@ -3558,9 +3783,6 @@ fn typed_go(text: &str) -> Typed {
                 None => Origin::Written(wide(rest)),
                 Some(value) => literal(value).map_or_else(|| Origin::Made(value.trim_end_matches("()").to_string()), |of| Origin::Written(wide(&of))),
             };
-            if let Origin::Written(Some(of)) = &origin {
-                read.fields.push((name.to_string(), String::new(), Some(of.clone()), true));
-            }
             read.vars.push((name.to_string(), origin));
         } else if let Some(rest) = line.strip_prefix("import ") {
             let (alias, path) = rest.split_once(' ').map_or((None, rest), |(alias, path)| (Some(alias), path));
@@ -3633,11 +3855,11 @@ fn typed_go(text: &str) -> Typed {
                         Some((origin, over, if by.contains("function") { "by a name declared from a function" } else { "by a name declared from a method" }))
                     }
                 };
-                // A declaration with a written type is that type. Only the first name on the left receives the value.
+                // A declaration with a written type is that type.
                 let bound = match names.split_once(' ') {
                     Some((name, written)) if !name.ends_with(',') => Some((name, (Origin::Written(named(written)), Vec::new(), "local"))),
                     Some(("_,", name)) => Some((name, (Origin::Written(None), Vec::new(), "second name"))),
-                    Some((name, _)) => made.map(|made| (name.trim_end_matches(','), made)),
+                    Some((name, _)) => made.map(|(origin, over, by)| (name.trim_end_matches(','), (if let Origin::Made(called) = origin { Origin::First(called) } else { origin }, over, by))),
                     None => made.filter(|_| !names.is_empty()).map(|made| (names, made)),
                 };
                 held.extend(bound);
@@ -3654,6 +3876,156 @@ fn typed_go(text: &str) -> Typed {
         }
     }
     read
+}
+
+/// A type: the file defining it and its name there. When no file, several files or one file twice define it, the file it is written in and the text written.
+type Stand = (String, String);
+
+/// What a name after a value refers to.
+#[derive(Clone)]
+struct Found {
+    /// The file declaring it, its owner, and which of the owner's declarations of that name in the file it is.
+    at: (String, String, usize),
+    /// The type a field has or a method returns.
+    gives: Option<String>,
+    method: bool,
+    /// A method declared outside the file defining the type.
+    beside: bool,
+    /// Which embedding it was reached through.
+    through: Option<&'static str>,
+}
+
+enum Own {
+    Is(Found),
+    Lacks(Vec<Option<Stand>>),
+    Twice,
+    Unread,
+}
+
+/// Go's rule for the name after a value, worked out from what `typed_go` read.
+struct Selectors<'a> {
+    sources: &'a std::collections::HashMap<String, (String, bool, Typed)>,
+    /// The file defining a name as a file writes it.
+    reach: &'a dyn Fn(&str, &str) -> Option<String>,
+}
+
+impl Selectors<'_> {
+    fn read(&self, file: &str) -> &Typed {
+        &self.sources[file].2
+    }
+
+    fn defined(&self, file: &str, name: &str) -> usize {
+        let read = self.read(file);
+        read.types.iter().chain(read.funcs.iter().map(|made| &made.0)).chain(read.vars.iter().map(|held| &held.0)).filter(|own| *own == name).count()
+    }
+
+    fn stand(&self, file: &str, of: &str) -> Stand {
+        let name = of.rsplit('.').next().unwrap();
+        (self.reach)(file, of).filter(|found| self.defined(found, name) == 1).map_or((file.to_string(), of.to_string()), |found| (found, name.to_string()))
+    }
+
+    /// A value a call gives: its only one, or the first of several when as many names take them.
+    fn given(&self, file: &str, of: &str, first: bool) -> Option<Stand> {
+        (of.contains(LISTED) == first).then(|| self.stand(file, first_of(of)))
+    }
+
+    /// Every method of that name on a type. Methods are written in the file defining the type and in others that find that type by its name. A type without one definition has those the file writing it declares.
+    fn methods(&self, at: &Stand, member: &str) -> Vec<Found> {
+        let (file, name) = at;
+        let beside = self.sources.iter().filter(|(other, source)| *other != file && source.1 && self.defined(file, name) == 1 && self.defined(other, name) == 0 && (self.reach)(other, name).as_ref() == Some(file));
+        std::iter::once(file)
+            .chain(beside.map(|(other, _)| other))
+            .flat_map(|holder| {
+                let declared = self.read(holder).methods.iter().filter(|method| method.0 == *name && method.1 == member);
+                declared.enumerate().map(move |(nth, method)| Found { at: (holder.clone(), name.clone(), nth), gives: method.2.clone(), method: true, beside: holder != file, through: None })
+            })
+            .collect()
+    }
+
+    /// What the type itself says of the name. An interface has the methods of those it embeds, each looked through once (`seen`).
+    fn own(&self, at: &Stand, member: &str, seen: &mut Vec<Stand>) -> Own {
+        let (file, name) = at;
+        let read = self.read(file);
+        let fields = read.fields.iter().filter(|field| field.0 == *name && field.1 == member).enumerate();
+        let mut named = self.methods(at, member);
+        if named.is_empty() && self.defined(file, name) == 1 {
+            named.extend(fields.map(|(nth, field)| Found { at: (file.clone(), name.clone(), nth), gives: field.2.clone(), method: false, beside: false, through: None }));
+        }
+        match named.len() {
+            0 if self.defined(file, name) != 1 => return Own::Unread,
+            0 => {}
+            1 => return Own::Is(named.remove(0)),
+            _ => return Own::Twice,
+        }
+        let embedded: Vec<Option<Stand>> = read.fields.iter().filter(|field| field.0 == *name && field.3).map(|field| Some(self.stand(file, field.2.as_ref()?))).collect();
+        if !read.faces.contains(name) {
+            return Own::Lacks(embedded);
+        }
+        let (mut found, mut unread): (Option<Found>, bool) = (None, false);
+        for of in embedded {
+            if of.as_ref().is_some_and(|of| seen.contains(of)) {
+                continue;
+            }
+            seen.extend(of.clone());
+            match of.map_or(Own::Unread, |of| self.own(&of, member, seen)) {
+                Own::Is(other) if found.as_ref().is_some_and(|found| found.at != other.at) => return Own::Twice,
+                Own::Is(other) => found = Some(Found { through: Some("an interface to an embedded interface"), ..other }),
+                Own::Lacks(_) => {}
+                Own::Twice => return Own::Twice,
+                Own::Unread => unread = true,
+            }
+        }
+        found.map_or(if unread { Own::Unread } else { Own::Lacks(Vec::new()) }, Own::Is)
+    }
+
+    /// The one method or field of that name at the shallowest depth, and why there is one or none. A type that is not read at that depth or above may have the name too.
+    fn find(&self, from: &Stand, member: &str) -> (Option<Found>, Vec<&'static str>) {
+        let (mut level, mut seen, mut several): (Vec<(Stand, bool)>, Vec<Stand>, bool) = (vec![(from.clone(), false)], Vec::new(), false);
+        while !level.is_empty() {
+            let (mut found, mut below, mut unread): (Vec<Found>, Vec<(Stand, bool)>, bool) = Default::default();
+            for (at, twice) in &level {
+                match self.own(at, member, &mut Vec::new()) {
+                    Own::Is(_) if *twice => return (None, vec!["several embedded types, none or several at the shallowest depth"]),
+                    Own::Is(one) => found.push(one),
+                    Own::Twice => return (None, vec!["held back"]),
+                    Own::Unread => return (None, vec!["a type that is not read"]),
+                    Own::Lacks(embedded) => {
+                        several |= embedded.len() > 1;
+                        unread |= embedded.contains(&None);
+                        for of in embedded.into_iter().flatten() {
+                            match below.iter_mut().find(|known| known.0 == of) {
+                                Some(known) => known.1 = true,
+                                None => below.push((of, *twice)),
+                            }
+                        }
+                    }
+                }
+            }
+            match found.len() {
+                0 if unread => return (None, vec!["a type that is not read"]),
+                0 => {}
+                1 => {
+                    let mut one = found.remove(0);
+                    let embeds = self.read(&from.0).fields.iter().any(|field| field.0 == from.1 && field.3);
+                    let note = match seen.is_empty() {
+                        true if embeds && !one.method => Some("climb stopped by a field of that name"),
+                        true if embeds && one.beside => Some("climb stopped by a method in a sibling file"),
+                        true => None,
+                        false => several.then_some("several embedded types, the shallowest one taken"),
+                    };
+                    if !seen.is_empty() {
+                        one.through = Some("a struct to an embedded type");
+                    }
+                    return (Some(one), note.into_iter().collect());
+                }
+                _ => return (None, vec!["several embedded types, none or several at the shallowest depth"]),
+            }
+            seen.extend(level.into_iter().map(|(at, _)| at));
+            below.retain(|(of, _)| !seen.contains(of));
+            level = below;
+        }
+        (None, Vec::new())
+    }
 }
 
 /// Shifts lines and, three times in four, edits only bodies: adds three calls at the end of one existing function's body. Top-level names and members stay, so the lines other files read from this file stay the same.
@@ -4225,22 +4597,14 @@ fn random_rust_edits_leave_a_graph_equal_to_the_reindexed_graph() {
 /// - A file the build the index reads excludes exports no names and writes no empty-path lines. Other files export every definition bound at top level and write such a line for every call to or through an unbound name.
 ///     Which files are excluded is worked out again from the paths and content on disk (`set_aside`).
 /// - Imports point only at folders that directly hold indexed Go files. Reaching a file by another language's way (side.d.ts) or an empty folder fails.
-/// - Calls through a value's type (types in `GO_TYPES`, methods in `GO_METHODS`) are worked out again from source and compared (`typed_go`), not from lines the engine wrote. Type definitions, methods, calls and build exclusion come from source.
+/// - Calls through a value's type (types in `GO_TYPES`, `GO_STRUCTS` and `GO_FACES`, methods in `GO_METHODS` and `GO_GIVERS`) are worked out again from source by the language's rule (`typed_go`, `Selectors`), not from lines the engine wrote.
 ///     Only two things come from the earlier stage's rows: the folder an import points to, and the package name a folder can be imported under.
-///         - Lines asking to look up a type name in the package are written by files that stay in the build: one per type written on a receiver and one per method owner, none for types the file defines. Their answers are found by the same rule as function names.
-///         - The call links to the method of the file defining the type and to methods of other files that found that type in the same file. If the type is not found, it links to a method on a type of that name in the calling file.
-///         - When a method outside the type's defining file gets in and two or more definitions are reached, nothing is linked.
-///         - A variable declared with a type inside a function starts from that type. A variable declared by one call, and a call directly through a value a call returned, start from the type written for the first result of the definition that call linked to.
-///             Functions are found by the rules for bare calls and calls through package names, and the return type name is looked up in the file defining that function. For a value a method returned, it is looked up in the file declaring that method.
-///         - Continuing from a value a method returned also considers methods outside the file defining the type. When a value through such a method reaches two or more definitions, nothing is linked.
-///         - When same-named definitions in one file return different types, the value is not followed. Return type names are also written as lines asking for a lookup in the package.
-///         - A call through fields steps, from the receiver's type, to each field's declared type in turn. A field's type name is looked up in the file defining the struct. The walk stops at a field whose type cannot be read.
-///             An embedded type is a field called by the type's last name. A call through a name declared holding one field is the same as a call through that field.
-///         - When the type lacks the method or field, the walk goes up to embedded types. A struct goes up only when it embeds exactly one type, and an interface goes up through every embedded interface.
-///             It does not go up when the file defining the type or another file of the same package has that method, or a field of that name exists. Methods of files excluded from the build hide nothing.
-///         - An unbound receiver name is looked up as a variable of the same package. A variable this file declares follows its declaration (including one declared by a call), and another file's variable has only its declared type read.
-///             If the name looks like an imported package's name (a given name, the last path segment), it is not looked up. A name written after it (`e3.G0`) is looked up in that package like a type name, and if a variable is found, the walk goes up to its declared type.
-///             The lines asking to look up those names are worked out from source and compared too. A variable two files declare is looked up in neither.
+///         - A type name is looked up from the file it is written in, like a function's name. A name that file or the one found defines twice is no type. Its only methods are those written beside it in the same file.
+///         - A call links to the one method at the shallowest depth of embedding. None when that depth has two of the name, when it is a field, and when a type at that depth or above is not read.
+///         - A variable has the type it is declared with, else that of its value. A call gives its only result, and as many names as there are results take one each.
+///         - A name not bound in the file is a variable of the same package, unless it looks like an imported package's name. A name written after a package's (`e3.G0`) is that package's variable.
+///     A file may ask for more names than these calls need: those its other declarations and calls write. Their answers follow the same rule.
+/// - Of the lines `loose_go` writes, only which were linked is recorded. What they link to is checked against the graph indexed from scratch.
 fn linked_by_package(index: &Index, what: &str) -> Vec<String> {
     use std::collections::{BTreeSet, HashMap};
     let count = |sql: &str| -> i64 { index.db().query_row(sql, [], |row| row.get(0)).unwrap() };
@@ -4257,17 +4621,16 @@ fn linked_by_package(index: &Index, what: &str) -> Vec<String> {
     let type_names: Vec<&str> = GO_TYPES.into_iter().chain(RETURNED).chain(GO_STRUCTS).chain(GO_FACES).chain(GO_VARS).collect();
     // The owners of methods on types this file does not define are looked up in the package too. When a targeted edit deletes only a type declaration, `GO_NAMES` names get such lines too.
     let owner = "EXISTS (SELECT 1 FROM symbol s WHERE s.file = i.file AND s.binding = 'member' AND s.container = i.name AND i.local = i.name)";
-    // Unbound receiver names are looked up too. They may be variables another file of the same package declares. If fields were gone through, it is the first name of the path.
-    // A call through a field after an imported package's name (p.x.M()) looks up `p.x` as that package's name. That line is the name the call wrote as the receiver's type (via).
-    let named = "i.local = i.name AND EXISTS (SELECT 1 FROM call c WHERE c.file = i.file AND (c.receiver = i.name OR (c.via = '' AND (c.field = i.name OR c.field LIKE i.name || '.%'))))";
-    let through = "EXISTS (SELECT 1 FROM call c WHERE c.file = i.file AND c.via = i.local)";
+    // So are the names in what a call is made on, a definition is written with, or a constant's type is, and the type an alias names, under the alias's name.
+    let noted = "(EXISTS (SELECT 1 FROM call c WHERE c.file = i.file AND instr(c.expr, i.local)) OR EXISTS (SELECT 1 FROM symbol s WHERE s.file = i.file AND (instr(s.written, i.local) OR s.name = i.local AND instr(s.written, i.name))) OR EXISTS (SELECT 1 FROM typed t WHERE t.file = i.file AND instr(t.type, i.local)))";
     let uncalled = format!(
-        "SELECT COUNT(*) FROM import i WHERE i.spec = '' AND i.name NOT IN ('{}') AND NOT {owner} AND NOT ({named}) AND NOT {through}
+        "SELECT COUNT(*) FROM import i WHERE i.spec = '' AND i.name NOT IN ('{}') AND NOT {owner} AND NOT {noted}
             AND NOT EXISTS (SELECT 1 FROM call c WHERE {asks} AND (({unbound} AND i.local = c.name) OR i.local = c.receiver || '.' || c.name))",
         type_names.join("', '")
     );
     assert_eq!(count(&uncalled), 0, "{what}: looks up in the package a name never called or gone through unbound and not the owner of a method this file declares");
-    let bound = "SELECT COUNT(*) FROM import i JOIN export e ON e.file = i.file AND e.name <> '' AND i.local = e.name || '.' || i.name WHERE i.spec = ''";
+    // A constant is no definition here, so a call through one is looked up like one through an unbound name.
+    let bound = "SELECT COUNT(*) FROM import i JOIN export e ON e.file = i.file AND e.name <> '' AND i.local = e.name || '.' || i.name JOIN symbol s ON s.file = e.file AND s.name = e.name AND s.binding = 'module' WHERE i.spec = ''";
     assert_eq!(count(bound), 0, "{what}: looks up in the package a call through a name bound at this file's top level");
     let folder = |path: &str| path.rsplit_once('/').map_or("", |(folder, _)| folder).to_string();
     type Row = (String, String, Option<String>, Option<String>, Option<String>);
@@ -4310,13 +4673,18 @@ fn linked_by_package(index: &Index, what: &str) -> Vec<String> {
     };
     // Lines asking to look up a type name in the package: (file, name called in this file, defining file)
     let mut typed_rows: BTreeSet<(String, String, Option<String>)> = BTreeSet::new();
-    // (calling file, through a receiver, name, defining file)
-    let mut pointed: HashSet<(String, bool, String, String)> = HashSet::new();
+    // (calling file, through a receiver, name, defining file), and those of names the file calls. A line written for a type has no call.
+    let (mut pointed, mut reached): (HashSet<(String, bool, String, String)>, Vec<(String, bool, String, String)>) = Default::default();
+    let called: HashSet<(String, String)> = rows("SELECT DISTINCT f.path, COALESCE(c.receiver || '.', '') || c.name, NULL, NULL, NULL FROM call c JOIN file f ON f.id = c.file WHERE (c.lexical = 1 AND c.target IS NULL) OR c.receiver IS NOT NULL").into_iter().map(|row| (row.0, row.1)).collect();
     let asked = "SELECT f.path, i.name, p.local, d.path, i.local FROM import i JOIN file f ON f.id = i.file LEFT JOIN export p ON p.file = i.file AND p.name = '' LEFT JOIN file d ON d.id = i.def_file WHERE i.spec = ''";
     for (path, name, clause, got, local) in rows(asked) {
         let (clause, local) = (clause.unwrap(), local.unwrap());
         if type_names.contains(&name.as_str()) {
             typed_rows.insert((path, local, got));
+            continue;
+        }
+        // The line of `type L0 = L1` is not a name written in the file. Only `loose_go` writes one.
+        if name.starts_with('L') && local.starts_with('L') && name != local {
             continue;
         }
         let imports = whole.get(&path).map_or(&[][..], Vec::as_slice);
@@ -4325,7 +4693,7 @@ fn linked_by_package(index: &Index, what: &str) -> Vec<String> {
         let own = (folder(&path), clause, name.clone());
         let (found, kind) = match through {
             None => match defined.get(&own) {
-                Some(files_of) if written[&own] > files_of.len() => (&files_of[..], format!("asked, defined in {} and in files set aside", files(files_of))),
+                Some(files_of) if written.get(&own).is_some_and(|count| *count > files_of.len()) => (&files_of[..], format!("asked, defined in {} and in files set aside", files(files_of))),
                 Some(own) => (&own[..], format!("asked, defined in {}", files(own))),
                 None => {
                     if written.contains_key(&own) {
@@ -4356,25 +4724,34 @@ fn linked_by_package(index: &Index, what: &str) -> Vec<String> {
         let want = if let [one] = found { Some(one.clone()) } else { None };
         assert_eq!(got, want, "{what}: the file defining {name}, called as {local} by {path}, is {found:?} ({kind})");
         kinds.insert(kind);
-        pointed.extend(got.map(|to| (path, through.is_some(), name, to)));
+        let by_call = called.contains(&(path.clone(), local.clone()));
+        let row = got.map(|to| (path, through.is_some(), name, to));
+        reached.extend(row.clone().filter(|_| by_call));
+        pointed.extend(row);
     }
     let mut across: HashSet<(String, bool, String, String)> = HashSet::new();
     // Calls linked to methods are checked separately below.
     let member = |name: &str| GO_METHODS.contains(&name) || GO_GIVERS.contains(&name);
-    for (file, _, name, lexical, to, defined, _) in confirmed(index.db()).unwrap().into_iter().filter(|link| link.0 != link.4 && !member(&link.2)) {
+    for (file, _, name, lexical, to, defined, _) in confirmed(index.db()).unwrap().into_iter().filter(|link| link.0 != link.4 && !member(&link.2) && !GO_LOOSE.contains(&link.2.as_str())) {
         assert!(defined == name && pointed.contains(&(file.clone(), !lexical, name.clone(), to.clone())), "{what}: {name} in {file} links to {defined} in {to}, not the definition found in the package");
         kinds.insert(format!("call across files {}", if lexical { "by name" } else { "through a package" }));
         across.insert((file, !lexical, name, to));
     }
-    // Check the reverse too. For every line pointing to another file's definition, the call that made that line be written is a confirmed link.
-    let unconfirmed: Vec<_> = pointed.iter().filter(|link| link.0 != link.3 && !across.contains(*link)).collect();
+    // Which lines of `loose_go` have a call linked to a method in another file.
+    for (file, line, ..) in confirmed(index.db()).unwrap().into_iter().filter(|link| link.0 != link.4 && GO_LOOSE.contains(&link.2.as_str())) {
+        let text = fs::read_to_string(index.root().join(file)).unwrap();
+        kinds.extend(text.lines().nth(line - 1).and_then(|line| line.strip_prefix("func y")?.split('(').next()).map(|form| format!("further away {form}, linked")));
+    }
+    let texts = |sql: &str| -> HashSet<String> { index.db().prepare(sql).unwrap().query_map([], |row| row.get(0)).unwrap().collect::<Result<_, _>>().unwrap() };
+    // Check the reverse too. For every line pointing to another file's definition, the call of that name is a confirmed link.
+    let unconfirmed: Vec<_> = reached.iter().filter(|link| link.0 != link.3 && !across.contains(*link)).collect();
     assert!(unconfirmed.is_empty(), "{what}: definition found in the package but no confirmed link: {unconfirmed:?}");
     let packages = "SELECT COUNT(*) FROM file f WHERE f.path LIKE '%.go' AND (SELECT COUNT(*) FROM export e WHERE e.file = f.id AND e.name = '' AND e.local <> '') <> 1";
     assert_eq!(count(packages), 0, "{what}: a Go file does not have exactly one package line");
     let strange = "SELECT COUNT(*) FROM export e WHERE e.local IS NULL OR e.from_spec IS NOT NULL OR e.from_file IS NOT NULL OR e.from_other IS NOT NULL OR e.from_name IS NOT NULL
-                      OR (e.name <> '' AND (e.local <> e.name OR NOT EXISTS (SELECT 1 FROM symbol s WHERE s.file = e.file AND s.name = e.name AND s.binding = 'module')))";
-    assert_eq!(count(strange), 0, "{what}: exports something that is not a top-level definition of the file");
-    let texts = |sql: &str| -> HashSet<String> { index.db().prepare(sql).unwrap().query_map([], |row| row.get(0)).unwrap().collect::<Result<_, _>>().unwrap() };
+                      OR (e.name <> '' AND (e.local <> e.name OR NOT EXISTS (SELECT 1 FROM symbol s WHERE s.file = e.file AND s.name = e.name AND s.binding = 'module')
+                          AND NOT EXISTS (SELECT 1 FROM typed t WHERE t.file = e.file AND t.holder = '' AND t.name = e.name)))";
+    assert_eq!(count(strange), 0, "{what}: exports something that is neither a top-level definition of the file nor a constant with a type");
     let named = texts("SELECT f.path FROM export e JOIN file f ON f.id = e.file WHERE e.name <> ''");
     let unnamed = texts("SELECT f.path FROM symbol s JOIN file f ON f.id = s.file WHERE s.binding = 'module' AND NOT EXISTS (SELECT 1 FROM export e WHERE e.file = s.file AND e.name = s.name)");
     let mut aside: HashSet<String> = HashSet::new();
@@ -4401,7 +4778,7 @@ fn linked_by_package(index: &Index, what: &str) -> Vec<String> {
     assert!(unasked.is_subset(&aside), "{what}: a file that stays in the build calls or goes through unbound names but has no lookup line: {:?}", unasked.difference(&aside).collect::<Vec<_>>());
     kinds.extend((!unasked.is_empty()).then(|| "set aside with an unbound call, no row".to_string()));
     // Whether it is a type, function or variable this file defines at top level. The three never share names.
-    let defines = |read: &Typed, name: &str| read.types.contains(name) || read.funcs.iter().any(|made| made.0 == name) || read.vars.iter().any(|held| held.0 == name);
+    let defines = |read: &Typed, name: &str| read.types.iter().any(|of| of == name) || read.funcs.iter().any(|made| made.0 == name) || read.vars.iter().any(|held| held.0 == name);
     // (folder, package name, name) → files that define that type, function or variable and stay in the build
     let mut typed_in: HashMap<(String, String, String), Vec<&String>> = Default::default();
     for (path, (clause, _, read)) in sources.iter().filter(|(_, source)| source.1) {
@@ -4440,246 +4817,119 @@ fn linked_by_package(index: &Index, what: &str) -> Vec<String> {
         };
         if let [one] = found { Some(one.to_string()) } else { None }
     };
-    // The type, when same-named definitions in one file write exactly one type for their first result. When same-named definitions return different types, the engine follows none of them.
-    fn one<'a>(given: impl Iterator<Item = &'a Option<String>>) -> Option<&'a String> {
-        let of: BTreeSet<&String> = given.flatten().collect();
-        if of.len() == 1 { of.into_iter().next() } else { None }
-    }
-    let declared = |file: &str, name: &str, member: &str| -> Vec<&Option<String>> { sources[file].2.methods.iter().filter(|method| method.0 == name && method.1 == member).map(|method| &method.2).collect() };
-    // Where the walk stands: (file, type name, came through a value returned by a method outside the type's defining file). If the type was found, it is that name in the defining file; if not, it is the written text in the file where it was written.
-    type Stand = (String, String, bool);
-    let stand = |file: &str, of: &str, far: bool| -> Stand { reach(file, of).map_or((file.to_string(), of.to_string(), far), |found| (found, of.rsplit('.').next().unwrap().to_string(), far)) };
-    // Files declaring methods on the type at that place, and whether each is outside the file defining the type. Outside files are those that found that type name in the same file and stay in the build.
-    let holders = |(file, name, _): &Stand| -> Vec<(String, bool)> {
-        let beside = sources.iter().filter(|(other, source)| source.1 && !source.2.types.contains(name) && reach(other, name).as_ref() == Some(file));
-        std::iter::once((file.clone(), false)).chain(beside.map(|(other, _)| (other.clone(), true))).collect()
-    };
-    // The types written on the fields of that name declared on the type at that place.
-    let fields = |at: &Stand, name: &str| -> Vec<&Option<String>> { sources[&at.0].2.fields.iter().filter(|field| field.0 == at.1 && field.1 == name).map(|field| &field.2).collect() };
-    // The type names the type at that place declares as ancestors, and whether each is embedded in a struct. A type embedded in a struct is one layer deeper; an interface embedded in an interface and a type written on a variable are at the same depth.
-    let embedded = |at: &Stand| -> (BTreeSet<&String>, bool) {
-        let read = &sources[&at.0].2;
-        (read.fields.iter().filter(|field| field.0 == at.1 && field.3).filter_map(|field| field.2.as_ref()).collect(), !read.faces.contains(&at.1) && !read.vars.iter().any(|held| held.0 == at.1))
-    };
-    // The place holding what name `member` at place `from` refers to by Go's selector rule. Only when exactly one exists at the shallowest depth. Methods and fields are counted together.
-    // Types linked at the same depth form one group. A type reached by two paths at one depth gives two. When a type not found in the package is at that depth or shallower, it refers to nothing.
-    let nearest = |from: &Stand, member: &str| -> Option<(String, String)> {
-        let has = |at: &Stand| !fields(at, member).is_empty() || holders(at).iter().any(|(holder, _)| !declared(holder, &at.1, member).is_empty());
-        let (mut level, mut seen, mut unread): (Vec<(Stand, bool)>, BTreeSet<Stand>, bool) = (vec![((from.0.clone(), from.1.clone(), false), false)], Default::default(), false);
-        while !level.is_empty() {
-            let (mut found, mut below, mut deeper, mut stood): (Vec<Option<Stand>>, std::collections::BTreeMap<Stand, (usize, bool)>, bool, BTreeSet<Stand>) = Default::default();
-            for (start, twice) in &level {
-                let (mut todo, mut unit, mut hits): (Vec<Stand>, BTreeSet<Stand>, Vec<Stand>) = (vec![start.clone()], Default::default(), Vec::new());
-                while let Some(at) = todo.pop() {
-                    if seen.contains(&at) || !unit.insert(at.clone()) {
-                        continue;
-                    }
-                    if has(&at) {
-                        hits.push(at);
-                        continue;
-                    }
-                    let (names, nested) = embedded(&at);
-                    for of in names {
-                        match (nested, reach(&at.0, of).is_some()) {
-                            (true, true) => {
-                                let known = below.entry(stand(&at.0, of, false)).or_default();
-                                *known = (known.0 + 1, known.1 || *twice);
-                            }
-                            (true, false) => deeper = true,
-                            (false, true) => todo.push(stand(&at.0, of, false)),
-                            (false, false) => unread = true,
-                        }
-                    }
-                }
-                stood.extend(unit);
-                found.extend(match hits.len() {
-                    0 => None,
-                    1 if !twice => Some(hits.pop()),
-                    _ => Some(None),
-                });
-            }
-            if !found.is_empty() {
-                return found.pop().flatten().filter(|_| found.is_empty() && !unread).map(|at| (at.0, at.1));
-            }
-            seen.extend(stood);
-            unread |= deeper;
-            level = below.into_iter().map(|(at, (paths, twice))| (at, twice || paths > 1)).collect();
-        }
-        None
-    };
-    // Go up through ancestors to the place where the member is to be found. Stop there if the type or another file of the same package has that method or a field of that name exists. When looking for a field, only fields count.
-    // A place stopped at after passing a struct with two or more embedded types is kept only when it is the place `nearest` points to. Each starting place goes up separately. The same place can give different answers depending on where it started.
-    // Each place stopped at is tagged with the type it started going up from (the empty string if it did not go up), and the reasons for not going up are returned with it.
-    let settle = |from: &BTreeSet<Stand>, member: &str, field: bool| -> (Vec<(Stand, &'static str)>, Vec<&'static str>) {
-        let (mut here, mut notes): (Vec<(Stand, &'static str)>, Vec<&'static str>) = Default::default();
-        for origin in from {
-            let (mut todo, mut seen): (Vec<(Stand, &'static str, bool)>, BTreeSet<(Stand, bool)>) = (vec![(origin.clone(), "", false)], Default::default());
-            while let Some((at, climbed, wide)) = todo.pop() {
-                if !seen.insert((at.clone(), wide)) {
-                    continue;
-                }
-                let methods: Vec<bool> = holders(&at).into_iter().filter(|(holder, _)| !declared(holder, &at.1, member).is_empty()).map(|(_, beside)| beside).collect();
-                let (names, nested) = embedded(&at);
-                if (!field && !methods.is_empty()) || !fields(&at, member).is_empty() {
-                    if !names.is_empty() && !field {
-                        notes.extend(match methods[..] {
-                            [] => Some("climb stopped by a field of that name"),
-                            _ if methods.iter().all(|beside| *beside) => Some("climb stopped by a method in a sibling file"),
-                            _ => None,
-                        });
-                    }
-                    // To step onto a field, what the name refers to must be a field, not a method.
-                    if !wide || (nearest(origin, member).is_some_and(|(file, name)| (file, name) == (at.0.clone(), at.1.clone())) && !(field && !methods.is_empty())) {
-                        notes.extend((wide && !field && !methods.is_empty()).then_some("several embedded types, the shallowest one taken"));
-                        here.push((at, climbed));
-                    } else {
-                        notes.push(if nearest(origin, member).is_some() { "several embedded types, a shallower one hides it" } else { "several embedded types, none or several at the shallowest depth" });
-                    }
-                } else {
-                    let read = &sources[&at.0].2;
-                    let from = match climbed {
-                        "" if read.faces.contains(&at.1) => "an interface to an embedded interface",
-                        "" if read.vars.iter().any(|held| held.0 == at.1) => "a variable of another package to its type",
-                        "" => "a struct to an embedded type",
-                        climbed => climbed,
-                    };
-                    let wide = wide || (nested && names.len() > 1);
-                    todo.extend(names.into_iter().map(|of| (stand(&at.0, of, at.2), from, wide)));
-                }
-            }
-        }
-        (here, notes)
-    };
-    // Where the value starts and, for an unbound name, where that name's variable was found. For the value of a function call, the return type is looked up in the file defining that function.
-    // A bare call to a function this file defines linked to the definition written first; otherwise it is the definition in the file found in the package.
-    // An unbound name follows the declaration if this file declares the variable. Otherwise it is looked up in the same package when it does not look like an imported package's name. Another file's variable has its declared type read, or the value of the call it was declared from.
-    // A name written after an imported package's name (e3.G0) is looked up by the same line as a type name. If a variable is found, the walk goes up to the type written as that variable's ancestor, or starts at what the call it was declared from returns.
-    let start = |path: &str, origin: &Origin| -> (BTreeSet<Stand>, &'static str) {
-        let made = |file: &str, called: &str| -> Vec<&Option<String>> { sources[file].2.funcs.iter().filter(|made| made.0 == called.rsplit('.').next().unwrap()).map(|made| &made.1).collect() };
-        let from = |file: &str, origin: &Origin| -> Option<(String, String)> {
+    let rule = Selectors { sources: &sources, reach: &reach };
+    // The type of the value a call starts from, and for an unbound name where that name's variable was found. The type a function returns, and the one a variable is declared with, is looked up in the file declaring it.
+    // An unbound name follows the declaration if this file declares the variable. Otherwise it is looked up in the same package when it does not look like an imported package's name.
+    // A name written after an imported package's name (e3.G0) is looked up in that package. If it is a type there, a call through it names that type's method.
+    let start = |path: &str, origin: &Origin| -> (Option<Stand>, &'static str) {
+        let made = |file: &str, called: &str, first: bool| -> Option<Stand> {
+            let (at, name) = (reach(file, called)?, called.rsplit('.').next().unwrap());
+            let [made] = sources[&at].2.funcs.iter().filter(|made| made.0 == name).collect::<Vec<_>>()[..] else { return None };
+            rule.given(&at, made.1.as_ref()?, first)
+        };
+        let from = |file: &str, origin: &Origin| -> Option<Stand> {
             match origin {
-                Origin::Written(of) => of.clone().map(|of| (file.to_string(), of)),
-                Origin::Made(called) => match made(file, called).first().filter(|_| !called.contains('.')) {
-                    Some(first) => (*first).clone().filter(|_| one(made(file, called).into_iter()).is_some()).map(|of| (file.to_string(), first_of(&of).to_string())),
-                    None => reach(file, called).and_then(|file| one(made(&file, called).into_iter()).map(|of| (file.clone(), first_of(&of).to_string()))),
-                },
+                Origin::Written(of) => of.as_ref().map(|of| rule.stand(file, of)),
+                Origin::Made(called) => made(file, called, false),
+                Origin::First(called) => made(file, called, true),
                 Origin::Held(_) => None,
             }
         };
+        let Origin::Held(written) = origin else { return (from(path, origin), "") };
         let (clause, _, read) = &sources[path];
-        let (given, note) = match origin {
-            Origin::Held(written) => match (written.rsplit_once('.'), read.vars.iter().find(|held| held.0 == *written)) {
-                (None, Some(own)) => (from(path, &own.1), if matches!(own.1, Origin::Made(_)) { "declared from a call in its own file" } else { "in its own file" }),
-                (None, None) if read.named.contains(written.as_str()) => (None, "whose name an import binds"),
-                (None, None) => match reach(path, written) {
-                    Some(file) => {
-                        let declared = sources[&file].2.vars.iter().find(|held| held.0 == *written).map(|held| &held.1).filter(|origin| !matches!(origin, Origin::Held(_)));
-                        (declared.and_then(|origin| from(&file, origin)), if folder(&file) == folder(path) { "in a sibling file" } else { "in a package imported with a dot" })
-                    }
-                    None if typed_in.get(&(folder(path), clause.clone(), written.clone())).is_some_and(|files| files.len() > 1) => (None, "in several files"),
-                    None => (None, "in no file"),
-                },
-                (Some((through, _)), _) if !read.named.contains(through) => (None, "behind a name no import carries"),
-                (Some((_, name)), _) => {
-                    let file = reach(path, written);
-                    match file.as_ref().and_then(|file| sources[file].2.vars.iter().find(|held| held.0 == name)).map(|held| &held.1) {
-                        // A variable declared from a call starts at what that call returns, looked up in the variable's file.
-                        Some(origin @ Origin::Made(_)) => (from(file.as_ref().unwrap(), origin), "in another package, declared from a call"),
-                        found => (Some((path.to_string(), written.clone())), [Some("in another package"), Some("named like a type of another package"), None][file.map_or(2, |_| found.is_none() as usize)].unwrap_or("in no package")),
-                    }
-                }
+        let declared = |file: &str| sources[file].2.vars.iter().find(|held| held.0 == written.rsplit('.').next().unwrap()).map(|held| &held.1);
+        let through = written.rsplit_once('.').map(|(through, _)| through);
+        if let (None, Some(own)) = (through, declared(path)) {
+            return (from(path, own), if matches!(own, Origin::Made(_)) { "declared from a call in its own file" } else { "in its own file" });
+        }
+        match (through, reach(path, written)) {
+            (None, _) if read.named.contains(written.as_str()) => (None, "whose name an import binds"),
+            (None, Some(file)) => (declared(&file).and_then(|origin| from(&file, origin)), if folder(&file) == folder(path) { "in a sibling file" } else { "in a package imported with a dot" }),
+            (None, None) if typed_in.get(&(folder(path), clause.clone(), written.clone())).is_some_and(|files| files.len() > 1) => (None, "in several files"),
+            (None, None) => (None, "in no file"),
+            (Some(through), _) if !read.named.contains(through) => (None, "behind a name no import carries"),
+            (Some(_), None) => (None, "in no package"),
+            (Some(_), Some(file)) => match declared(&file) {
+                Some(origin) => (from(&file, origin), if matches!(origin, Origin::Made(_)) { "in another package, declared from a call" } else { "in another package" }),
+                None => (Some(rule.stand(path, written)), "named like a type of another package"),
             },
-            origin => (from(path, origin), ""),
-        };
-        (given.into_iter().map(|(file, of)| stand(&file, &of, false)).collect(), note)
+        }
     };
     let (mut rows, mut links): (BTreeSet<(String, String, Option<String>)>, BTreeSet<(String, usize, String, String)>) = Default::default();
     for (path, (clause, kept, read)) in &sources {
-        // Type names looked up in the package: types written on receivers, method owners, types functions and methods return, and types written on fields, embedded types and variables. Types this file defines are not written.
+        // Type names looked up in the package: types written on receivers, method owners, types functions and methods return, and types written on fields and embedded types. Types this file defines are not written.
         // Unbound receiver names are looked up too. If one looks like an imported package's name it is not looked up, and a name written after it (e3.G0) is looked up in that package.
-        // A call through a value a method returned does not write the receiver's type. A call through fields only does.
         let asks = |written: &String| type_names.contains(&written.rsplit('.').next().unwrap()) && written.rsplit_once('.').map_or(!read.named.contains(written.as_str()), |(through, _)| read.named.contains(through));
-        let via = read.calls.iter().filter(|call| call.2.iter().all(|hop| hop.starts_with('.'))).filter_map(|call| match &call.1 {
+        let via = read.calls.iter().filter_map(|call| match &call.1 {
             Origin::Written(of) => of.as_ref(),
             Origin::Held(written) => Some(written).filter(|written| asks(written)),
-            Origin::Made(_) => None,
+            Origin::Made(_) | Origin::First(_) => None,
         });
-        let returned = read.funcs.iter().filter_map(|made| one(read.funcs.iter().filter(|other| other.0 == made.0).map(|other| &other.1)));
-        let returned = returned.chain(read.methods.iter().filter_map(|method| one(declared(path, &method.0, &method.1).into_iter())));
+        let returned = read.funcs.iter().filter_map(|made| made.1.as_ref()).chain(read.methods.iter().filter_map(|method| method.2.as_ref()));
         let written = via.chain(read.methods.iter().map(|method| &method.0)).chain(returned).chain(read.fields.iter().filter_map(|field| field.2.as_ref()));
         rows.extend(written.map(|of| first_of(of.trim_start_matches("[]"))).filter(|of| *kept && !defines(read, of)).map(|of| (path.clone(), of.to_string(), reach(path, of))));
         for (line, origin, over, member, by) in &read.calls {
-            let (mut stands, held) = start(path, origin);
-            let mut notes: Vec<&'static str> = Vec::new();
+            let (mut at, held) = start(path, origin);
+            let mut far = false;
             for hop in over {
-                stands = match hop.strip_prefix('.') {
-                    // Go through a field. Go up to where a field of that name is declared and step onto the type written there. The walk stops at a field whose type cannot be read.
-                    Some(name) => {
-                        let (here, _) = settle(&stands, name, true);
-                        let next: BTreeSet<Stand> = here.iter().flat_map(|(at, _)| fields(at, name).into_iter().flatten().map(|of| stand(&at.0, of, at.2)).collect::<Vec<_>>()).collect();
-                        notes.extend((!here.is_empty() && next.is_empty()).then_some("stopped at a field whose type is not read"));
-                        next
+                let Some(from) = &at else { break };
+                let found = rule.find(from, hop.trim_start_matches('.')).0;
+                at = match found.filter(|found| found.method != hop.starts_with('.')) {
+                    // A field whose type cannot have methods is a type too, one without any.
+                    Some(Found { method: false, at: (file, ..), gives, .. }) => {
+                        kinds.extend(gives.as_ref().is_none_or(|of| of.starts_with("[]")).then(|| "stopped at a field whose type has no methods".to_string()));
+                        gives.map(|of| rule.stand(&file, &of))
                     }
-                    // For each method gone through, step onto the type that method returns. Going through a method outside the type's defining file carries that mark along.
-                    None => {
-                        let (here, _) = settle(&stands, hop, false);
-                        here.iter().flat_map(|(at, _)| holders(at).into_iter().filter_map(|(holder, beside)| one(declared(&holder, &at.1, hop).into_iter()).map(|of| stand(&holder, first_of(of), beside || at.2))).collect::<Vec<_>>()).collect()
+                    Some(Found { at: (file, ..), gives, beside, .. }) => {
+                        far |= beside;
+                        gives.and_then(|of| rule.given(&file, &of, false))
                     }
+                    None => None,
                 };
             }
-            // At each place stood on, find that type's method, going up to ancestors if it is missing. When a method outside the type's defining file, or a value returned by one, gets in and two or more definitions are reached, nothing is linked.
-            let (here, stops) = settle(&stands, member, false);
-            notes.extend(stops);
-            // Reached definitions are counted as (file, owner, ordinal in that file). Even in one file, a different owner is a different definition.
-            let (mut found, mut beside, mut flagged, mut climbed): (BTreeSet<(String, String, usize)>, bool, bool, Option<&str>) = Default::default();
-            for (at, from) in &here {
-                for (holder, outside) in holders(at) {
-                    let count = declared(&holder, &at.1, member).len();
-                    found.extend((0..count).map(|nth| (holder.clone(), at.1.clone(), nth)));
-                    beside |= count > 0 && outside;
-                    flagged |= count > 0 && (outside || at.2);
-                    climbed = climbed.or(Some(*from).filter(|from| count > 0 && !from.is_empty()));
-                }
-            }
-            let owners: BTreeSet<(&String, &String)> = found.iter().map(|(file, owner, _)| (file, owner)).collect();
-            let to: BTreeSet<&String> = found.iter().map(|(file, ..)| file).filter(|_| (!flagged || found.len() == 1) && owners.len() == 1).collect();
-            links.extend(to.iter().map(|to| (path.clone(), *line, member.clone(), (*to).clone())));
-            let outcome = if !to.is_empty() { "linked" } else if found.len() > 1 { "held back" } else { "not linked" };
-            kinds.extend(notes.iter().map(|note| note.to_string()));
-            kinds.extend(climbed.filter(|_| !to.is_empty()).map(|from| format!("climbed from {from}, linked")));
+            let (found, notes) = at.as_ref().map_or_else(Default::default, |at| rule.find(at, member));
+            let (one, held_back) = (found.filter(|found| found.method), notes.contains(&"held back"));
+            let to = one.as_ref().map(|found| &found.at.0);
+            links.extend(to.map(|to| (path.clone(), *line, member.clone(), to.clone())));
+            kinds.extend(one.as_ref().and_then(|found| found.through).map(|from| format!("climbed from {from}, linked")));
+            kinds.extend(at.as_ref().filter(|at| to.is_some() && rule.defined(&at.0, &at.1) != 1).map(|_| "a type without one definition, linked".to_string()));
+            kinds.extend(notes.iter().filter(|_| !held_back).map(|note| note.to_string()));
+            let outcome = if to.is_some() { "linked" } else if held_back { "held back" } else { "not linked" };
             let kind = match (origin, over.is_empty()) {
                 (Origin::Held(_), _) => format!("package variable {held}, {outcome}"),
                 _ if WIDE.contains(by) => format!("call {by}, {outcome}"),
-                (Origin::Written(None), true) if *by == "second name" => "value call by the second name of a declaration, no value read".to_string(),
+                (Origin::Written(None), true) if *by == "second name" => "value call by the second name of a declaration, an error".to_string(),
                 (Origin::Written(None), true) => "typed call, no type read".to_string(),
                 (Origin::Written(Some(of)), true) => {
-                    let at = stands.first().unwrap();
-                    let lost = sources.iter().any(|(other, source)| !source.1 && folder(other) == folder(&at.0) && !declared(other, &at.1, member).is_empty());
-                    match to.first() {
-                        Some(to) if *to == path => format!("typed call by a {by}, method in the same file"),
+                    let at = at.as_ref().unwrap();
+                    let lost = sources.iter().any(|(other, source)| !source.1 && folder(other) == folder(&at.0) && source.2.methods.iter().any(|method| method.0 == at.1 && method.1 == *member));
+                    match to {
+                        Some(to) if to == path => format!("typed call by a {by}, method in the same file"),
                         Some(_) if of.contains('.') => format!("typed call by a {by}, method in another package"),
                         Some(_) => format!("typed call by a {by}, method in a sibling file"),
-                        None if beside => "typed call held back, method in several files".to_string(),
+                        None if held_back => "typed call held back, several methods".to_string(),
                         None if !of.contains('.') && typed_in.get(&(folder(path), clause.clone(), of.clone())).is_some_and(|files| files.len() > 1) => "typed call, type in several files".to_string(),
                         None if lost => "typed call, method only in a file set aside".to_string(),
                         None => "typed call, no method".to_string(),
                     }
                 }
                 _ => {
-                    let far = stands.iter().any(|at| at.2);
-                    if !to.is_empty() && matches!(origin, Origin::Made(called) if called.contains('.')) {
+                    if to.is_some() && matches!(origin, Origin::Made(called) | Origin::First(called) if called.contains('.')) {
                         kinds.insert("value call linked, the function in another package".to_string());
                     }
-                    kinds.extend((far && !to.is_empty()).then(|| "value call linked after a method written beside its type".to_string()));
-                    kinds.extend((far && to.is_empty() && found.len() > 1).then(|| "value call held back after a method written beside its type".to_string()));
-                    let outcome = if !to.is_empty() { "linked" } else if found.len() > 1 { "held back" } else if stands.is_empty() { "no value" } else { "no method" };
-                    format!("value call {by}, {outcome}")
+                    kinds.extend((far && to.is_some()).then(|| "value call linked after a method written beside its type".to_string()));
+                    format!("value call {by}, {}", if at.is_none() { "no value" } else if outcome == "not linked" { "no method" } else { outcome })
                 }
             };
             kinds.insert(kind);
         }
     }
-    assert_eq!(typed_rows, rows, "{what}: lines asking for type name lookups differ from those worked out from source");
+    // A file may look up more names than calls go through: those an expression or a declaration it wrote down needs. Their answers follow the same rule.
+    let unwritten: Vec<_> = rows.difference(&typed_rows).collect();
+    assert!(unwritten.is_empty(), "{what}: lines asking for type name lookups are missing or answer otherwise: {unwritten:?}");
+    for (path, local, got) in &typed_rows {
+        assert_eq!(*got, reach(path, local), "{what}: the file defining {local}, looked up by {path}");
+    }
     let through_types: BTreeSet<_> = confirmed(index.db()).unwrap().into_iter().filter(|link| member(&link.2)).map(|(file, line, name, _, to, ..)| (file, line, name, to)).collect();
     // If they differ, show the line the call is written on too.
     let differing: Vec<String> = through_types.symmetric_difference(&links).map(|(file, line, ..)| format!("{file}:{line} {}", fs::read_to_string(index.root().join(file)).unwrap().lines().nth(line - 1).unwrap_or_default())).collect();
@@ -4710,14 +4960,15 @@ fn linked_by_package(index: &Index, what: &str) -> Vec<String> {
 /// Unlinked ones are included too: a method two files declare so it is not confirmed, a type two files define, a method only in an excluded file, a missing method, and forms whose type the engine does not read.
 /// Calls through a variable declared with a type inside a function include ones linked to a method of the same file and of another file of the same package.
 /// Calls through a value a call returned include four forms: through a name that received the value a function or method returned, and directly through that value. Each form includes linked, missing-method and unknown-value-type cases.
-/// Links through a value another package's function returned, links through a value a method outside the type's defining file returned, cases unconfirmed because two such methods exist, and the second name of a declaration receiving no value are included too.
+/// Links through a value another package's function returned, links through a value a method outside the type's defining file returned, and the second name of a declaration, which is an error, are included too.
 /// Calls on values of struct or interface types include linked calls made directly, through a field, through a name declared holding a field, and through a value a method returned.
-/// Also included: links made by going up to embedded types (structs, interfaces, a variable of another package), cases where a method in another file of the same package or a same-named field stopped the walk going up,
-/// links to the one shallowest method after going up from a struct with two or more embedded types and cases with no such one, and walks stopped at a field whose type cannot be read.
+/// Also included: links to methods of embedded types (of structs, of interfaces), cases where a method in another file of the same package or a same-named field is less deep than the embedded type's,
+/// links to the one shallowest method of a struct with two or more embedded types and cases with no such one, and fields whose type has no methods.
+/// Every form `loose_go` writes has a call linked to another file ("further away").
 /// Calls through package top-level variables include ones linked with the variable in the same file, in another file of the same package, or in another package, and ones linked to a variable declared by a call in the same file.
 /// Ones two files declare, ones no file declares, ones whose name an import binds, and ones written after a name that was not imported are included as unlinked.
 /// An engine that resolves no imports, binds no names or links nothing across files is caught here.
-const GO_ROWS: [&str; 94] = [
+const GO_ROWS: [&str; 106] = [
     "asked, a dot import defines it in a file that does not export it", "asked, a dot import defines it in one file", "asked, a dot import defines it in several files",
     "asked, defined in no file", "asked, defined in one file", "asked, defined in several files",
     "asked, defined in one file and in files set aside", "asked, defined only in files set aside",
@@ -4730,21 +4981,22 @@ const GO_ROWS: [&str; 94] = [
     "through an alias, defined in no file", "through an alias, defined in one file", "through an alias, defined in several files",
     "typed call by a parameter, method in a sibling file", "typed call by a parameter, method in another package", "typed call by a parameter, method in the same file",
     "typed call by a receiver, method in a sibling file", "typed call by a receiver, method in the same file",
-    "typed call held back, method in several files", "typed call, method only in a file set aside", "typed call, no method", "typed call, no type read", "typed call, type in several files",
-    "typed call by a local, method in a sibling file", "typed call by a local, method in the same file",
+    "typed call held back, several methods", "typed call, method only in a file set aside", "typed call, no method", "typed call, no type read", "typed call, type in several files",
+    "typed call by a local, method in a sibling file", "typed call by a local, method in the same file", "a type without one definition, linked", "a type that is not read",
     "value call by a name declared from a function, linked", "value call by a name declared from a function, no method", "value call by a name declared from a function, no value",
-    "value call by a name declared from a method, held back", "value call by a name declared from a method, linked", "value call by a name declared from a method, no method", "value call by a name declared from a method, no value",
+    "value call by a name declared from a method, linked", "value call by a name declared from a method, no method", "value call by a name declared from a method, no value",
     "value call on a function's result, linked", "value call on a function's result, no method", "value call on a function's result, no value",
     "value call on a method's result, linked", "value call on a method's result, no method", "value call on a method's result, no value",
-    "value call by the second name of a declaration, no value read", "value call linked, the function in another package",
-    "value call linked after a method written beside its type", "value call held back after a method written beside its type",
+    "value call by the second name of a declaration, an error", "value call linked, the function in another package", "value call linked after a method written beside its type",
     "call on a struct or interface, linked", "call on a struct or interface, not linked", "call on a struct or interface, held back",
     "call through a field, linked", "call through a field, not linked", "call by a name declared from a field, linked", "call after a method of a struct or interface, linked",
-    "climbed from a struct to an embedded type, linked", "climbed from an interface to an embedded interface, linked", "climbed from a variable of another package to its type, linked",
-    "climb stopped by a method in a sibling file", "climb stopped by a field of that name", "several embedded types, the shallowest one taken", "several embedded types, none or several at the shallowest depth", "stopped at a field whose type is not read",
+    "climbed from a struct to an embedded type, linked", "climbed from an interface to an embedded interface, linked",
+    "climb stopped by a method in a sibling file", "climb stopped by a field of that name", "several embedded types, the shallowest one taken", "several embedded types, none or several at the shallowest depth", "stopped at a field whose type has no methods",
     "package variable in its own file, linked", "package variable in a sibling file, linked", "package variable in another package, linked",
     "package variable declared from a call in its own file, linked", "package variable in several files, not linked", "package variable in no file, not linked",
     "package variable whose name an import binds, not linked", "package variable behind a name no import carries, not linked",
+    "further away 0, linked", "further away 1, linked", "further away 2, linked", "further away 3, linked", "further away 4, linked", "further away 5, linked", "further away 6, linked",
+    "further away 7, linked", "further away 8, linked", "further away 9, linked", "further away 10, linked", "further away 11, linked", "further away 12, linked",
 ];
 
 /// Seed and step count. Environment variables can change them. A failure reports the seed and step.
@@ -5224,8 +5476,12 @@ fn targeted_edit(dice: &mut Dice, flavor: &Flavor, index: &Index) -> Option<(&'s
             Some(("definition other files call deleted", vec![edit(&file, &kept)?]))
         }
         1 => {
-            // Go type definitions are also written as returning their own name (conversion). Such a line has no return type to edit, so it is not picked.
-            let returning = rows("SELECT f.path, s.line, s.returns FROM symbol s JOIN file f ON f.id = s.file WHERE s.returns IS NOT NULL AND s.kind NOT IN ('type', 'interface') ORDER BY 1, 2, 3");
+            // Go's result is what its signature has after the parameters.
+            let returning = rows(
+                "SELECT f.path, s.line, s.returns FROM symbol s JOIN file f ON f.id = s.file WHERE s.returns IS NOT NULL AND s.kind NOT IN ('type', 'interface')
+                 UNION ALL SELECT f.path, s.line, substr(s.written, instr(s.written, ')') + 1) AS result FROM symbol s JOIN file f ON f.id = s.file WHERE f.path LIKE '%.go' AND s.kind IN ('function', 'method') AND result <> ''
+                 ORDER BY 1, 2, 3",
+            );
             if returning.is_empty() || dice.roll(2) == 0 {
                 let typed = rows("SELECT path, 0, '' FROM file ORDER BY 1");
                 let (from, to) = (flavor.retyped.0, *dice.pick(&flavor.retyped.1));

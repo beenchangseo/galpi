@@ -2,6 +2,8 @@ pub mod extract;
 pub mod index;
 pub mod install;
 pub mod lang;
+mod go_read;
+mod go_types;
 mod java;
 mod java_types;
 pub mod query;

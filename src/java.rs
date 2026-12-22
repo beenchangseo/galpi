@@ -4,13 +4,13 @@
 //!
 //! Types are written without whitespace and annotations. `%T` is a type variable of a class, `^T` one of a method, `?`, `?+B` (extends) and `?-B` (super) are wildcards,
 //! `<*>` are type arguments not written (`new C<>()`), and `*` is a type not read. In an expression a type variable carries its bound: `%T{Foo}`, or `%T{}` without one.
-//! - A type: `<T:Bound,U>+Super<%T>;Interface|field Type|*component Type`. `+` marks the superclass. An enum's constants are fields of the enum's type.
+//! - A type: `<T:Bound&Bound,U>+Super<%T>;Interface|field Type|*component Type`. `+` marks the superclass. An enum's constants are fields of the enum's type.
 //! - A method: `!<R:Bound>Return(Param;Param...)`. `!` marks a method without a body. A constructor returns nothing.
 //!
 //! `Call::expr` is what the call is made on, then `|` and one piece per argument (after a `<A,B>` piece when type arguments are written). What it is made on is an expression, `b(LEVELS)` for a bare call,
-//! or `k(Type)` for a constructor. LEVELS are the classes around the place, innermost first, that may have the name: `C:Name`, `A:Type` for an anonymous class of Type, `R:Type` when an anonymous class
-//! declares a method of that name returning Type. An expression is one of:
-//! - `t(Type)` a value, `s(Type)` a type name, `c(N)` the value of the file's Nth call, `f(E;name)` a field, `a(E)` an array's element, `e(E)` what a for loop takes from E, `x(E)` E's superclass (super)
+//! or `k(Type)` for a constructor. LEVELS are the classes around the place, innermost first, that may have the name: `C:Name`, or `A:Type` for an anonymous class of Type.
+//! `#L.M:Type` is the anonymous class of Type itself: it declares methods of the called name on lines L and M. An expression is one of:
+//! - `t(Type)` a value, `s(Type)` a type name, `c(N)` the value of the file's Nth call, `f(E;name)` a field, `a(E)` an array's element, `e(E)` what a for loop takes from E, `x(E)` E's superclass (super), `x(E;I)` E's interface I (I.super), `i(E;Type)` an instance of the member type of E's type (outer.new Inner())
 //! - `n(name;LEVELS;E)` a name no scope around declares, looked up in LEVELS first and then E if there is one
 //! - `l(KIND;COUNT;i|x;E...)` a lambda: v returns nothing, r returns a value, b fits both; its parameter count; parameters without types (i) or with; the values it returns
 //! - `m(E;name)` a method reference, `q(E;E)` a conditional, `o(+|-;E;E)` an operator, `p(N;I;J)` parameter J of the lambda that is argument I of call N, `z(E;J)` parameter J of a lambda made for type E, `u()` not read
@@ -33,8 +33,8 @@ struct Level {
     /// Whether it names an ancestor, which may have members this file does not show.
     open: bool,
     fields: HashMap<String, String>,
-    /// Method name → the return type when the class declares one method of that name.
-    methods: HashMap<String, Option<String>>,
+    /// Method name → the lines its declarations start on, as in `#L.M:Type`.
+    methods: HashMap<String, String>,
     /// How many local names were in scope where the class starts.
     locals: usize,
 }
@@ -185,12 +185,7 @@ impl<'t> Reader<'_, 't> {
             bounds.push(child(one, "type_bound"));
         }
         for (index, bound) in bounds.into_iter().enumerate() {
-            // T extends A & B is not read.
-            self.generics[from + index].2 = match bound.map(children).as_deref() {
-                None => String::new(),
-                Some([one]) => self.ty(*one, false),
-                Some(_) => "*".to_string(),
-            };
+            self.generics[from + index].2 = bound.map(children).unwrap_or_default().into_iter().map(|one| self.ty(one, false)).collect::<Vec<_>>().join("&");
         }
         let written: Vec<String> = self.generics[from..].iter().map(|(name, _, bound)| if bound.is_empty() { name.to_string() } else { format!("{name}:{bound}") }).collect();
         format!("<{}>", written.join(","))
@@ -263,7 +258,7 @@ impl<'t> Reader<'_, 't> {
             .into_iter()
             .map(|(name, _, of)| match name.strip_prefix('*') {
                 Some(component) => {
-                    methods.entry(component.to_string()).or_insert(None);
+                    methods.entry(component.to_string()).or_default();
                     (component.to_string(), of)
                 }
                 None => (name, of),
@@ -314,17 +309,16 @@ impl<'t> Reader<'_, 't> {
         }
     }
 
-    fn methods(&mut self, body: Option<Node<'t>>) -> HashMap<String, Option<String>> {
-        let mut out: HashMap<String, Option<String>> = HashMap::new();
+    fn methods(&self, body: Option<Node<'t>>) -> HashMap<String, String> {
+        let mut out: HashMap<String, String> = HashMap::new();
         for member in Self::members(body) {
             if !matches!(member.kind(), "method_declaration" | "annotation_type_element_declaration") {
                 continue;
             }
-            let (Some(name), Some(of)) = (member.child_by_field_name("name"), member.child_by_field_name("type")) else { continue };
-            let name = self.text(name).to_string();
-            let generic = member.child_by_field_name("type_parameters").is_some();
-            let of = if generic || out.contains_key(&name) { None } else { Some(self.declared(of, member, true)) };
-            out.insert(name, of);
+            let Some(name) = member.child_by_field_name("name") else { continue };
+            let lines = out.entry(self.text(name).to_string()).or_default();
+            let mark = if lines.is_empty() { "" } else { "." };
+            lines.push_str(&format!("{mark}{}", member.start_position().row + 1));
         }
         out
     }
@@ -337,7 +331,7 @@ impl<'t> Reader<'_, 't> {
         let mut params: Vec<String> = Vec::new();
         let mut whole = true;
         if let Some(list) = node.child_by_field_name("parameters") {
-            whole = !list.has_error();
+            whole = list.children(&mut list.walk()).all(|one| !one.has_error() || self.annotated_rest(one).is_some());
             params = self.parameters(list);
         }
         if let Some(index) = node.child_by_field_name("name").and_then(|name| self.symbol_at.get(&name.start_byte())).filter(|_| (whole || of.is_some()) && node.kind() != "compact_constructor_declaration") {
@@ -362,7 +356,8 @@ impl<'t> Reader<'_, 't> {
     /// Puts written parameters in scope and returns their types.
     fn parameters(&mut self, list: Node<'t>) -> Vec<String> {
         let mut params = Vec::new();
-        for one in children(list) {
+        // Errors count as extras, which `children` leaves out.
+        for one in list.named_children(&mut list.walk()) {
             match one.kind() {
                 "formal_parameter" => {
                     let (Some(of), Some(name)) = (one.child_by_field_name("type"), one.child_by_field_name("name")) else { continue };
@@ -379,10 +374,25 @@ impl<'t> Reader<'_, 't> {
                     let of = self.ty(of, true);
                     self.locals.push((self.text(name), format!("t({of}[])")));
                 }
+                "ERROR" => {
+                    let Some((of, name)) = self.annotated_rest(one) else { continue };
+                    params.push(format!("{}...", self.ty(of, false)));
+                    let of = self.ty(of, true);
+                    self.locals.push((self.text(name), format!("t({of}[])")));
+                }
                 _ => {}
             }
         }
         params
+    }
+
+    /// The type and the name in `T @A ... x`. The grammar reads it as an error: T, then the annotation `@A.x` with two dots skipped.
+    fn annotated_rest(&self, error: Node<'t>) -> Option<(Node<'t>, Node<'t>)> {
+        let parts: Vec<Node> = children(error).into_iter().filter(|part| part.kind() != "modifiers").collect();
+        let [of, annotation] = parts[..] else { return None };
+        let path = annotation.child_by_field_name("name").filter(|_| error.is_error() && annotation.kind() == "marker_annotation")?;
+        let (scope, name) = (path.child_by_field_name("scope")?, path.child_by_field_name("name")?);
+        (self.text[scope.end_byte()..name.start_byte()].trim() == "...").then_some((of, name))
     }
 
     fn scoped(&mut self, nodes: Vec<Node<'t>>) {
@@ -736,21 +746,27 @@ impl<'t> Reader<'_, 't> {
         let mut cursor = node.walk();
         let above = node.children(&mut cursor).any(|part| part.kind() == "super");
         let mut out = match object {
-            // super.f(), and T.super.f(), which is not read.
             Some(object) if above => match self.levels.last() {
                 Some(level) if object.kind() == "super" && level.anonymous => format!("t({})", level.of),
                 Some(_) if object.kind() == "super" => format!("x(t({}))", self.this(None).unwrap_or_default()),
-                _ => NONE.to_string(),
+                // T.super.f(): the superclass of the class T around, else this class's interface T (JLS 15.12.1).
+                Some(_) => match (self.this(Some(self.text(object))), self.this(None)) {
+                    (Some(of), _) => format!("x(t({of}))"),
+                    (None, Some(this)) => format!("x(t({this});t({}))", self.ty(object, false)),
+                    _ => NONE.to_string(),
+                },
+                None => NONE.to_string(),
             },
-            // An anonymous class's own method is not found through its type.
-            Some(object) if object.kind() == "this" && self.levels.last().is_some_and(|level| level.anonymous && level.methods.contains_key(called)) => NONE.to_string(),
-            Some(object) => self.expr(object, None),
+            Some(object) => match self.levels.last().filter(|level| level.anonymous && object.kind() == "this").and_then(|level| Some((level.methods.get(called)?, &level.of))) {
+                Some((lines, of)) => format!("t(#{lines}:{of})"),
+                None => self.expr(object, None),
+            },
             None => {
                 let mut levels: Vec<String> = Vec::new();
                 for level in self.levels.iter().rev() {
                     let has = level.methods.get(called);
                     match (level.anonymous, has) {
-                        (true, Some(of)) => levels.push(format!("R:{}", of.as_deref().unwrap_or("*"))),
+                        (true, Some(lines)) => levels.push(format!("A:#{lines}:{}", level.of)),
                         (true, None) => levels.push(format!("A:{}", level.of)),
                         (false, Some(_)) => levels.push(format!("C:{}", level.of)),
                         (false, None) if level.open => levels.push(format!("C:{}", level.of)),
@@ -775,9 +791,10 @@ impl<'t> Reader<'_, 't> {
 
     fn creation(&mut self, node: Node<'t>) -> String {
         let Some(of) = node.child_by_field_name("type") else { return NONE.to_string() };
-        // outer.new T()
-        children(node).into_iter().take_while(|part| part.id() != of.id()).filter(|part| !part.kind().ends_with("annotation") && part.kind() != "type_arguments").for_each(|part| self.visit(part));
+        // outer.new T(): T is a member type of outer's type.
+        let outer = children(node).into_iter().take_while(|part| part.id() != of.id()).find(|part| !part.kind().ends_with("annotation") && part.kind() != "type_arguments").map(|part| self.expr(part, None));
         let written = self.ty(of, true);
+        let value = outer.as_ref().map_or_else(|| format!("t({written})"), |outer| format!("i({outer};{written})"));
         let mut last = of;
         while !matches!(last.kind(), "type_identifier" | "identifier") {
             let parts = children(last);
@@ -785,7 +802,7 @@ impl<'t> Reader<'_, 't> {
             last = *next;
         }
         let call = self.call_index.get(&last.start_byte()).copied();
-        let mut out = format!("k({written})");
+        let mut out = format!("k({})", if outer.is_some() { &value } else { &written });
         self.arguments(node.child_by_field_name("arguments"), call, &mut out);
         if let Some(call) = call {
             self.exprs.push((call, out));
@@ -795,11 +812,11 @@ impl<'t> Reader<'_, 't> {
             let methods = self.methods(Some(body));
             self.anonymous(written.clone(), body);
             let called = node.parent().filter(|parent| parent.kind() == "method_invocation").and_then(|parent| parent.child_by_field_name("name")).map(|name| self.text(name));
-            if called.is_some_and(|called| methods.contains_key(called)) {
-                return NONE.to_string();
+            if let Some(lines) = called.and_then(|called| methods.get(called)) {
+                return format!("t(#{lines}:{written})");
             }
         }
-        format!("t({written})")
+        value
     }
 
     fn lambda(&mut self, node: Node<'t>, target: Option<Target>) -> String {
