@@ -452,6 +452,9 @@ fn named(patterns: &[&str], name: &str) -> bool {
     })
 }
 
+/// Python's constructor. Calling the class runs it.
+pub(crate) const PYTHON_CONSTRUCTOR: &str = "__init__";
+
 /// Standard Rust file names and suffix used by `rust::RustWorkspace` (kept in `lang.rs` so extensions live in one file).
 pub(crate) const RUST_EXT: &str = ".rs";
 pub(crate) const RUST_LIB: &str = "src/lib.rs";

@@ -17,18 +17,18 @@ use ignore::{IncrementalIgnore, WalkBuilder};
 use rusqlite::{Connection, ErrorCode, OpenFlags, OptionalExtension, Transaction, TransactionBehavior, config::DbConfig, params};
 
 use crate::{
-    extract::{self, Binding, Extractor, Facts, Import, MADE, NAMED, Symbol},
+    extract::{self, Binding, Extractor, Facts, Import, Late, MADE, NAMED, Symbol},
     lang::{self, Lang},
     node_packages::NodePackages,
     python_refresh,
-    query::{Confirmed, confirmed_with, judge, typed_links},
+    query::{Confirmed, Judged, confirmed_with, judge, typed_links},
     rust_read::IMPL,
     rust::RustWorkspace,
     typescript::TypeScriptImports,
 };
 
 /// Raise this when the storage format changes. If it differs, the index is discarded and rebuilt.
-pub const FORMAT: &str = "31";
+pub const FORMAT: &str = "32";
 /// Number of calls the server tries to sort out in one `settle`. It cuts at file boundaries, so one file with many calls can exceed it. A long run delays applying edits that arrive meanwhile.
 pub const SETTLE: usize = 4000;
 /// Number of calls one worker takes when sorting in parallel. Workers open new connections and drop what they read after each write, so with little work not splitting is faster.
@@ -123,9 +123,9 @@ CREATE TABLE typing (file INTEGER NOT NULL, name TEXT NOT NULL, text TEXT NOT NU
 -- A Java file also writes one row with name '' holding its package clause's name as local (no row without a package clause). Each top-level type is a row whose name and local are that name.
 --   A Java package is this name, not a folder. Files in several folders with different source roots can be one package.
 --   A member type whose simple name no other type in the file has is a row too: name is its path from the top-level type ('Outer.Inner'), local its simple name.
-CREATE TABLE export (file INTEGER NOT NULL, name TEXT NOT NULL, local TEXT, from_spec TEXT, from_file INTEGER, from_other TEXT, from_name TEXT);
+CREATE TABLE export (file INTEGER NOT NULL, name TEXT NOT NULL, local TEXT, from_spec TEXT, from_file INTEGER, from_other TEXT, from_name TEXT, late INTEGER);
 CREATE INDEX export_by_file ON export (file, name);
-CREATE INDEX export_by_from ON export (from_file);
+CREATE INDEX export_by_from ON export (from_file, file);
 CREATE INDEX export_by_other ON export (from_other) WHERE from_other IS NOT NULL;
 -- Imported names. target, other are the file the import string points to; def_file, def_name the definition at the end of the re-export chain.
 -- A member called through a whole-module import name (ns.f()) is one row too, except in Python. name is f, local is 'ns.f'.
@@ -146,11 +146,12 @@ CREATE INDEX export_by_other ON export (from_other) WHERE from_other IS NOT NULL
 --   Some rows are not import statements: spec is '' and name, local are a type name the file uses but does not declare (T in new T(), T.f()). Only files with a package line have them.
 --     def is the top-level type of that name in the same package, else the type from the only star-imported package that has it (`java_scope`). target and other are empty.
 --     So new T() and T.f() link the same way as calls through import {C}. Rows importing a member type are linked separately by MEMBER_TYPE in query.rs.
+-- late says that the import does not load the other file when this one loads (`extract::Late`). It holds for a re-export too. NULL if it does.
 CREATE TABLE import (file INTEGER NOT NULL, spec TEXT NOT NULL, name TEXT NOT NULL, local TEXT NOT NULL,
-    target INTEGER, other TEXT, def_file INTEGER, def_name TEXT);
+    target INTEGER, other TEXT, def_file INTEGER, def_name TEXT, late INTEGER);
 CREATE INDEX import_by_file ON import (file, local);
-CREATE INDEX import_by_target ON import (target);
-CREATE INDEX import_by_def ON import (def_file, def_name);
+CREATE INDEX import_by_target ON import (target, file);
+CREATE INDEX import_by_def ON import (def_file, def_name, file);
 CREATE INDEX import_by_other ON import (other) WHERE other IS NOT NULL;
 -- The empty-spec rows alone, with every column the walk reads from them (SIBLING, SIBLINGS, BRIDGE and RENAMED in query.rs). Each judging connection collects them once per chunk;
 -- without this index that read scans the whole table (vscode: 330,194 rows, 16 of them empty-spec, read by every worker of every chunk).
@@ -159,9 +160,11 @@ CREATE INDEX import_by_package ON import (def_file, def_name, file, local, name)
 CREATE TABLE typescript_input (path TEXT PRIMARY KEY) WITHOUT ROWID;
 -- Calls through an object, sorted ahead by which way the query answers them. Call call of file file called name name.
 -- tied are calls confirmed as members of file def by following written types, name being the member's; loose are unconfirmed calls that could not be settled anywhere.
+-- holder is the container of the definition a tied call reaches ('' for none), which tells same-named members of one file apart.
 -- Calls of the same name on the same file, line and enclosing definition keep one row. That is how the query's answer counts them.
+-- A tied line that reaches several holders of one file has a row for each, numbered by again from 0. So the rows with again 0 count the lines that reach the name.
 -- loose_file is the number of loose rows per name and file. Common names have many unconfirmed calls, so they are not counted per query but read in path order, the order of the answer.
-CREATE TABLE tied (def INTEGER NOT NULL, name TEXT NOT NULL, file INTEGER NOT NULL, call INTEGER NOT NULL, PRIMARY KEY (def, name, file, call)) WITHOUT ROWID;
+CREATE TABLE tied (def INTEGER NOT NULL, name TEXT NOT NULL, file INTEGER NOT NULL, call INTEGER NOT NULL, again INTEGER NOT NULL, holder TEXT NOT NULL, PRIMARY KEY (def, name, file, call, again)) WITHOUT ROWID;
 CREATE INDEX tied_by_file ON tied (file);
 CREATE TABLE loose (name TEXT NOT NULL, file INTEGER NOT NULL, call INTEGER NOT NULL, PRIMARY KEY (name, file, call)) WITHOUT ROWID;
 CREATE TABLE loose_file (name TEXT NOT NULL, path TEXT NOT NULL, file INTEGER NOT NULL, n INTEGER NOT NULL, PRIMARY KEY (name, path)) WITHOUT ROWID;
@@ -382,10 +385,8 @@ fn seed(root: &Path, db: &Path) -> Result<Option<PathBuf>, Error> {
         return Err(format!("{} is in the way", beside(db, "-wal").display()).into());
     }
     let root = fs::canonicalize(root)?;
-    let listed = Command::new("git").arg("-C").arg(&root).args(["worktree", "list", "--porcelain"]).output();
-    let Some(listed) = listed.ok().filter(|listed| listed.status.success()) else { return Ok(None) };
-    let found = worktrees(&String::from_utf8_lossy(&listed.stdout)).into_iter().filter_map(|(path, head)| Some((fs::canonicalize(path).ok()?, head)));
-    let Some(donors) = donors(&root, found.collect()) else { return Ok(None) };
+    let Some(found) = listed(&root) else { return Ok(None) };
+    let Some(donors) = donors(&root, found) else { return Ok(None) };
     let staged = db.with_file_name(format!("{STAGED}{}", std::process::id()));
     let mut skipped = Vec::new();
     for donor in donors {
@@ -402,6 +403,17 @@ fn seed(root: &Path, db: &Path) -> Result<Option<PathBuf>, Error> {
         }
     }
     if skipped.is_empty() { Ok(None) } else { Err(skipped.join("; ").into()) }
+}
+
+/// The worktrees of the repository `root` is a worktree of, by canonical path. None if git does not say.
+fn listed(root: &Path) -> Option<Vec<(PathBuf, Option<String>)>> {
+    let listed = Command::new("git").arg("-C").arg(root).args(["worktree", "list", "--porcelain"]).output().ok().filter(|listed| listed.status.success())?;
+    Some(worktrees(&String::from_utf8_lossy(&listed.stdout)).into_iter().filter_map(|(path, head)| Some((fs::canonicalize(path).ok()?, head))).collect())
+}
+
+/// Whether both folders are worktrees of one repository. Both are canonical.
+pub(crate) fn siblings(ours: &Path, other: &Path) -> bool {
+    listed(ours).is_some_and(|found| found.iter().any(|(path, _)| path == ours) && found.iter().any(|(path, _)| path == other))
 }
 
 /// (folder, checked-out commit) from `git worktree list --porcelain`. Repository-only entries (bare) are left out.
@@ -955,7 +967,7 @@ impl Index {
                     }
                 }
             }
-            rewritten.push(Rewritten { id, path, calls: facts.calls.len(), imports: facts.imports, exports_changed, types_moved, kept, hosts, read, told, exports_before, written });
+            rewritten.push(Rewritten { id, path, calls: facts.calls.len(), imports: facts.imports, late: facts.late, exports_changed, types_moved, kept, hosts, read, told, exports_before, written });
         }
         report.modified = rewritten.len() - report.added.min(rewritten.len());
 
@@ -1268,20 +1280,21 @@ impl Index {
             "SELECT 'typed', f.path, t.holder, t.name, t.type FROM typed t JOIN file f ON f.id = t.file".to_string(),
             "SELECT 'typing', f.path, t.name, t.text FROM typing t JOIN file f ON f.id = t.file".to_string(),
             format!(
-                "SELECT 'export', f.path, e.name, e.local, e.from_spec, {}, e.from_other, e.from_name
+                "SELECT 'export', f.path, e.name, e.local, e.from_spec, {}, e.from_other, e.from_name, e.late
                    FROM export e JOIN file f ON f.id = e.file LEFT JOIN file g ON g.id = e.from_file",
                 path("g", "e.from_file")
             ),
             format!(
-                "SELECT 'import', f.path, i.spec, i.name, i.local, {}, i.other, {}, i.def_name
+                "SELECT 'import', f.path, i.spec, i.name, i.local, {}, i.other, {}, i.def_name, i.late
                    FROM import i JOIN file f ON f.id = i.file LEFT JOIN file t ON t.id = i.target LEFT JOIN file d ON d.id = i.def_file",
                 path("t", "i.target"),
                 path("d", "i.def_file")
             ),
             // Sorted calls. Which call remained as the representative is not written. Same line and same enclosing definition mean the same row. A function may call a definition under another name.
-            "SELECT 'tied', h.name, f.path, CASE WHEN f.id IS NULL OR c.id IS NULL OR d.id IS NULL THEN '!broken' END, c.line, k.container, k.name, d.path
+            "SELECT 'tied', h.name, f.path, CASE WHEN f.id IS NULL OR c.id IS NULL OR d.id IS NULL OR s.id IS NULL THEN '!broken' END, c.line, k.container, k.name, d.path, h.holder, h.again
                FROM tied h LEFT JOIN file f ON f.id = h.file LEFT JOIN call c ON c.id = h.call AND c.file = h.file
-               LEFT JOIN symbol k ON k.id = c.caller LEFT JOIN file d ON d.id = h.def"
+               LEFT JOIN symbol k ON k.id = c.caller LEFT JOIN file d ON d.id = h.def
+               LEFT JOIN symbol s ON s.id = (SELECT min(id) FROM symbol WHERE file = h.def AND name = h.name AND COALESCE(container, '') = h.holder)"
                 .to_string(),
             "SELECT 'loose', h.name, f.path, CASE WHEN f.id IS NULL OR c.id IS NULL THEN '!broken' END, c.line, k.container, k.name
                FROM loose h LEFT JOIN file f ON f.id = h.file LEFT JOIN call c ON c.id = h.call AND c.file = h.file AND c.name = h.name
@@ -1851,13 +1864,13 @@ fn settle_some(tx: &Connection, calls: usize, share: usize) -> rusqlite::Result<
         }),
     };
     {
-        let mut tie = tx.prepare_cached("INSERT INTO tied (def, name, file, call) VALUES (?1, ?2, ?3, ?4)")?;
+        let mut tie = tx.prepare_cached("INSERT INTO tied (def, name, file, call, again, holder) VALUES (?1, ?2, ?3, ?4, ?5, ?6)")?;
         let mut loosen = tx.prepare_cached("INSERT INTO loose (name, file, call) VALUES (?1, ?2, ?3)")?;
         let mut count = tx.prepare_cached("INSERT INTO loose_file (name, path, file, n) SELECT ?1, path, id, ?3 FROM file WHERE id = ?2")?;
         let mut totals: BTreeMap<(String, i64), usize> = BTreeMap::new();
         for (name, file, call, def) in judged.into_iter().collect::<Result<Vec<_>, _>>()?.into_iter().flatten() {
             match def {
-                Some(def) => drop(tie.execute(params![def, name, file, call])?),
+                Some((def, again, holder)) => drop(tie.execute(params![def, name, file, call, again, holder])?),
                 None => {
                     loosen.execute(params![name, file, call])?;
                     *totals.entry((name, file)).or_default() += 1;
@@ -1874,6 +1887,12 @@ fn settle_some(tx: &Connection, calls: usize, share: usize) -> rusqlite::Result<
     }
     let done = !tx.query_row("SELECT EXISTS (SELECT 1 FROM stale)", [], |row| row.get::<_, bool>(0))?;
     Ok(done)
+}
+
+/// Files whose sorted calls may be from before the last edits, those that widening would still add included.
+pub(crate) fn waiting(db: &Connection) -> rusqlite::Result<BTreeSet<i64>> {
+    let widen = widen_sql();
+    db.prepare_cached(&format!("WITH RECURSIVE hit(file) AS (SELECT file FROM stale WHERE seed = 1 {widen}) SELECT file FROM stale UNION SELECT file FROM hit"))?.query_map([], |row| row.get(0))?.collect()
 }
 
 /// The recursive part of widening (`settle_some`): from the files in `hit`, the files whose walk goes through them.
@@ -2242,7 +2261,7 @@ fn narrow_moved(tx: &Connection, file: i64, before: &Read, exports_changed: bool
 const JUDGE_CACHE: &str = "PRAGMA cache_size = -16384;";
 
 /// Sorts out the calls of a few files.
-fn judge_some<'a>(db: &Connection, files: impl Iterator<Item = &'a i64>) -> rusqlite::Result<Vec<(String, i64, i64, Option<i64>)>> {
+pub(crate) fn judge_some<'a>(db: &Connection, files: impl Iterator<Item = &'a i64>) -> rusqlite::Result<Vec<Judged>> {
     in_chunks(db, files, judge)
 }
 
@@ -2427,6 +2446,7 @@ struct Rewritten {
     /// Number of calls in this file.
     calls: usize,
     imports: Vec<Import>,
+    late: Late,
     exports_changed: bool,
     /// A Java file whose declared types (name, kind) differ from before the rewrite (`declared_types`).
     types_moved: bool,
@@ -2747,7 +2767,7 @@ impl Work<'_> {
             insert.execute(params![id, name, text])?;
         }
         let mut insert = tx.prepare_cached(
-            "INSERT INTO export (file, name, local, from_spec, from_file, from_other, from_name) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            "INSERT INTO export (file, name, local, from_spec, from_file, from_other, from_name, late) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
         )?;
         for export in &facts.exports {
             let (spec, there) = export.from.as_ref().map_or((None, None), |(spec, there)| (Some(spec), Some(there)));
@@ -2756,7 +2776,8 @@ impl Work<'_> {
                 _ => ImportTarget::Unresolved,
             };
             let (from_file, from_other) = target.columns();
-            insert.execute(params![id, export.name, export.local, spec, from_file, from_other, there])?;
+            let late = export.from.as_ref().and_then(|from| facts.late.get(from));
+            insert.execute(params![id, export.name, export.local, spec, from_file, from_other, there, late])?;
         }
         if is_rust {
             return Ok((false, kept, hosts, Some(before)));
@@ -2987,12 +3008,12 @@ impl Work<'_> {
 
     fn put_imports(&self, memo: &mut Memo, file: &Rewritten) -> rusqlite::Result<()> {
         let mut insert = self.tx.prepare_cached(
-            "INSERT INTO import (file, spec, name, local, target, other, def_file, def_name) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            "INSERT INTO import (file, spec, name, local, target, other, def_file, def_name, late) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
         )?;
         let rel = file.path.strip_prefix(self.root).ok().and_then(Path::to_str).unwrap_or_default();
         if lang::of(rel).is_some_and(|lang| matches!(lang.resolver, lang::Resolver::Rust)) {
             for (import, (target, def_file, def_name)) in file.imports.iter().zip(self.rust_links(rel, &file.imports)?) {
-                insert.execute(params![file.id, import.spec, import.name, import.local, target, None::<&str>, def_file, def_name])?;
+                insert.execute(params![file.id, import.spec, import.name, import.local, target, None::<&str>, def_file, def_name, None::<u8>])?;
             }
             return Ok(());
         }
@@ -3007,7 +3028,8 @@ impl Work<'_> {
                 false => self.define(memo, target, other, &import.name)?.map_or_else(|| self.member(target, &import.spec, &import.name), |found| Ok(Some(found)))?,
             };
             let (def_file, def_name) = found.unzip();
-            insert.execute(params![file.id, import.spec, import.name, import.local, target, other, def_file, def_name])?;
+            let late = file.late.get(&(import.spec.clone(), import.name.clone()));
+            insert.execute(params![file.id, import.spec, import.name, import.local, target, other, def_file, def_name, late])?;
         }
         Ok(())
     }

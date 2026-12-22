@@ -15,7 +15,7 @@ use galpi::{
 const USAGE: &str = "usage:
   galpi serve [--root <dir>] [--db <file>] [--limit <n>]   MCP server on stdin/stdout
   galpi index [--root <dir>] [--db <file>]         build or refresh the index
-  galpi find [<name>] [--file <path>] [--limit <n>] [--cursor <c>] [--no-source] [--no-snippets] [--root <dir>] [--db <file>]
+  galpi find [<name>] [--file <path>] [--show <what>] [--diff <commit>] [--limit <n>] [--cursor <c>] [--no-source] [--no-snippets] [--root <dir>] [--db <file>]
   galpi status [--root <dir>] [--db <file>] [--json] show index and agent registration status without modifying anything
   galpi edges [--root <dir>] [--db <file>]         print each file's import edges, one JSON object per line
   galpi calls [--root <dir>] [--db <file>]         print each file's definitions and calls, one JSON object per line
@@ -119,7 +119,7 @@ fn run() -> Result<(), Error> {
         }
         "find" => {
             let mut arguments = serde_json::Map::new();
-            for key in ["file", "cursor"] {
+            for key in ["file", "cursor", "show", "diff"] {
                 arguments.extend(option(&mut args, &format!("--{key}"))?.map(|value| (key.to_string(), value.into())));
             }
             if let Some(limit) = option(&mut args, "--limit")? {

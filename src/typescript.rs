@@ -1,4 +1,4 @@
-//! Tells the refresh side which config files TypeScript and JavaScript import resolution read.
+//! What only TypeScript needs: which config files import resolution read (for the refresh side), and which imports the compiler leaves in the file it writes.
 use std::{
     collections::BTreeSet,
     fs, io,
@@ -6,9 +6,12 @@ use std::{
     sync::{Arc, Mutex},
 };
 
+use tree_sitter::Node;
+
 use oxc_resolver::{FileMetadata, FileSystem, FileSystemOs, ResolveError, ResolveOptions, ResolverGeneric, TsConfig, TsconfigDiscovery};
 
 use crate::{
+    extract::{DECORATED, DROPPED, LOADED},
     lang,
     node_packages::{Indexed, NodePackages},
 };
@@ -127,7 +130,69 @@ impl TypeScriptImports {
         (outputs, from)
     }
 
+    /// From which of `extract::Late` on the project of `file` keeps an import in what it compiles to.
+    pub(super) fn keeps(&self, file: &Path) -> u8 {
+        let Ok(Some(config)) = self.resolver.find_tsconfig(file) else { return LOADED };
+        let options = &config.compiler_options;
+        let on = |option: Option<bool>| option == Some(true);
+        if on(options.verbatim_module_syntax) || on(options.preserve_value_imports) || options.imports_not_used_as_values.as_deref().is_some_and(|what| what != "remove") {
+            DROPPED
+        } else if on(options.emit_decorator_metadata) {
+            DECORATED
+        } else {
+            LOADED
+        }
+    }
+
     pub(super) fn take_reads(&self) -> BTreeSet<String> {
         std::mem::take(&mut *self.reading.lock().unwrap())
     }
+}
+
+/// How the import of the name `local` loads: the compiler keeps it only if the name is used as a value somewhere.
+pub(super) fn used(root: Node, source: &str, local: &str) -> u8 {
+    let word = |c: char| c.is_alphanumeric() || matches!(c, '_' | '$');
+    let mut how = DROPPED;
+    for (at, _) in source.match_indices(local) {
+        let end = at + local.len();
+        if source[..at].ends_with(word) || source[end..].starts_with(word) {
+            continue;
+        }
+        let Some(node) = root.descendant_for_byte_range(at, end).filter(|node| node.byte_range() == (at..end)) else { continue };
+        match node.kind() {
+            "identifier" | "shorthand_property_identifier" => {
+                // `typeof a.b` and `a.b.T` are types too.
+                let around = std::iter::successors(node.parent(), |node| node.parent()).find(|node| !matches!(node.kind(), "nested_identifier" | "member_expression"));
+                if !around.is_some_and(|around| matches!(around.kind(), "import_specifier" | "import_clause" | "namespace_import" | "import_require_clause" | "type_query" | "nested_type_identifier")) {
+                    return LOADED;
+                }
+            }
+            "type_identifier" if how == DROPPED && decorated(node, source) => how = DECORATED,
+            _ => {}
+        }
+    }
+    how
+}
+
+/// Whether decorator metadata reads the type at `node`: of a decorated property, of a decorated method, or of the constructor of a decorated class. A decorated parameter counts for its method.
+fn decorated(node: Node, source: &str) -> bool {
+    let marked = |node: Node| node.children(&mut node.walk()).any(|child| child.kind() == "decorator");
+    let within = ["generic_type", "type_annotation", "required_parameter", "optional_parameter"];
+    let Some(place) = std::iter::successors(node.parent(), |node| node.parent()).find(|node| !within.contains(&node.kind())) else { return false };
+    let method = match place.kind() {
+        "public_field_definition" => return marked(place),
+        "formal_parameters" if place.children(&mut place.walk()).any(marked) => return true,
+        "formal_parameters" => place.parent(),
+        _ => Some(place),
+    };
+    let Some(method) = method.filter(|method| method.kind() == "method_definition") else { return false };
+    let class = method.parent().and_then(|body| body.parent());
+    method.prev_sibling().is_some_and(|before| before.kind() == "decorator")
+        || (method.child_by_field_name("name").is_some_and(|name| &source[name.byte_range()] == "constructor")
+            && class.is_some_and(|class| marked(class) || class.parent().is_some_and(|around| around.kind() == "export_statement" && marked(around))))
+}
+
+/// Whether this is a JavaScript file, which may load others with `require()`.
+pub(super) fn script(path: &Path) -> bool {
+    oxc_span::SourceType::from_path(path).is_ok_and(|kind| !kind.is_typescript())
 }

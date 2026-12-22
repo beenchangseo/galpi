@@ -94,3 +94,5 @@
 (import_from_statement module_name: (_) @import.from name: (dotted_name) @import.name)
 (import_from_statement module_name: (_) @import.from name: (aliased_import name: (dotted_name) @import.name alias: (identifier) @import.alias))
 (import_from_statement module_name: (_) @import.from (wildcard_import) @import.star)
+; What only a type checker imports is not loaded.
+(if_statement condition: [(identifier) @_checking (attribute attribute: (identifier) @_checking)] consequence: (block) @import.apart (#eq? @_checking "TYPE_CHECKING"))
