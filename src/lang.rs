@@ -600,6 +600,8 @@ pub const JAVA_LANG_SUPER: &[(&str, &[&str])] = &[
 /// Java: `java.lang` base classes that declare zero static methods in Java SE 21 (`javap`).
 /// A statically imported class extending one of these inherits no static methods from it.
 pub const JAVA_STATICS_EMPTY: &[&str] = &["Object", "Throwable", "Exception", "RuntimeException", "Error"];
+/// Python: classes of the standard library that give the classes written under them no property of their own.
+pub const PYTHON_PLAIN_BASES: &[&str] = &["object", "Generic", "Protocol", "ABC", "typing.Generic", "typing.Protocol", "abc.ABC"];
 /// Java: primitive types and their box classes (JLS 5.1.7).
 pub const JAVA_BOXES: &[(&str, &str)] = &[
     ("boolean", "java.lang.Boolean"),

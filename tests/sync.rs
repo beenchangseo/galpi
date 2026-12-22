@@ -2876,6 +2876,30 @@ fn content_py(dice: &mut Dice) -> String {
         "def chain():\n    k9.{}(); mk9().{}(); v = mk9(); v.{}(); maker().{}(); mk9().{}().{}()\n    with k9 as w: w.{}()",
         name(dice), name(dice), name(dice), name(dice), name(dice), name(dice), name(dice)
     ));
+    // Values followed as paths: functions without written return types, names taking values by position, and what a contextmanager function yields. H9 and pair9 may be another file's.
+    lines.push(format!("from {} import H as H9, pair as pair9", module(dice)));
+    let held = ["mk9()", "k9", "H9().first()", "C9()", "maker()", "self.left"];
+    lines.push(format!(
+        "class H({}):\n    def __init__(self):\n        self.left, self.right = self.both()\n        self.kept = {}\n    def both(self): return {}, {}\n    def first(self):\n        v = {}\n        return v\n    @contextmanager\n    def held(self): yield {}\n    def __getattr__(self, name) -> C9: ...\n    def __call__(self) -> {}: ...",
+        ["", "H9"][dice.roll(2)],
+        dice.pick(&held),
+        dice.pick(&held),
+        dice.pick(&held),
+        dice.pick(&held),
+        dice.pick(&held),
+        ["C9", "K9", "H9"][dice.roll(3)]
+    ));
+    lines.push(format!("def pair(): return {}, {}", dice.pick(&held[..5]), dice.pick(&held[..5])));
+    lines.push("g9 = None".to_string());
+    lines.push(format!(
+        "def taken():\n    global g9\n    g9 = mk9()\n    one, two = pair9(); one.{}(); two.{}()\n    h = H9(); h.left.{}(); h.right.{}(); h.kept.{}(); h.first().{}()\n    with h.held() as v: v.{}()\n    g9.{}()\n    h.other.{}(); h.asked(1).{}(); h().{}()",
+        name(dice), name(dice), name(dice), name(dice), name(dice), name(dice), name(dice), name(dice), name(dice), name(dice), name(dice)
+    ));
+    // A name assigned again, one bound by two with statements, and positions of a written list.
+    lines.push(format!(
+        "def split9() -> Tuple[C9, {}]: ...\ndef again(flag):\n    v = C9()\n    v.{}()\n    v = v.{}()\n    v.{}()\n    if flag:\n        v = {}\n        v.{}()\n    v.{}()\n    with C9() as u: u.{}()\n    with mk9() as u: u.{}()\n    one, two = split9(); one.{}(); two.{}()",
+        ["C9", "K9", "H9"][dice.roll(3)], name(dice), name(dice), name(dice), dice.pick(&held[..5]), name(dice), name(dice), name(dice), name(dice), name(dice), name(dice)
+    ));
     lines.join("\n") + "\n"
 }
 
@@ -6178,6 +6202,148 @@ fn python_imports_and_types_are_followed_through_to_members() {
             edge("app/util.py", 3, "pkg/core.py", "connect"),
         ]
     );
+}
+
+#[test]
+fn python_values_without_written_types_are_followed_through_what_gives_them() {
+    let bench = Bench::new("python-held");
+    bench.write("lib/__init__.py", "");
+    bench.write(
+        "lib/base.py",
+        "class registry:\n    def map(self): ...\nclass Session:\n    def query(self): ...\n    def close(self): ...\n\
+         def open_session(flag=None):\n    if flag:\n        return None\n    s = Session()\n    return s\n",
+    );
+    bench.write(
+        "lib/fixtures.py",
+        "from contextlib import contextmanager\nfrom typing import Iterator\nfrom .base import registry, open_session, Session\nclass Fixture:\n\
+         \x20   def setup(self):\n        self.mappers, self.other = self._make()\n        self.again = self.again\n\
+         \x20   def _make(self):\n        made = registry()\n        return made, 1\n\
+         \x20   def pair(self):\n        return open_session(), self.own()\n\
+         \x20   def own(self): return self.mappers\n\
+         \x20   @contextmanager\n    def opened(self):\n        with_it = open_session()\n        yield with_it\n\
+         \x20   @contextmanager\n    def written(self) -> Iterator[Session]: ...\n",
+    );
+    bench.write(
+        "app/test_it.py",
+        "from lib.fixtures import Fixture\nfrom lib.base import open_session\nsess = None\nclass TestIt(Fixture):\n    def test(self):\n        self.mappers.map()\n        a, b = self.pair()\n        a.query()\n        b.map()\n\
+         \x20       with self.opened() as c:\n            c.query()\n        with self.written() as d:\n            d.close()\n        self.again.map()\n\
+         def start():\n    global sess\n    sess = open_session()\ndef use():\n    sess.close()\n    x, y = open_session(), 1\n    x.close()\n    y.close()\n",
+    );
+    let index = bench.open();
+    let through: Vec<_> = confirmed_edges(&index).into_iter().filter(|found| found.0 == "app/test_it.py" && ["map", "query", "close"].contains(&found.3.as_str())).collect();
+    assert_eq!(
+        through,
+        [
+            // self.mappers is the first of the values _make returns, read through the ancestor that assigns it.
+            edge("app/test_it.py", 6, "lib/base.py", "map"),
+            edge("app/test_it.py", 8, "lib/base.py", "query"),
+            edge("app/test_it.py", 9, "lib/base.py", "map"),
+            // What a contextmanager function yields, read or written.
+            edge("app/test_it.py", 11, "lib/base.py", "query"),
+            edge("app/test_it.py", 13, "lib/base.py", "close"),
+            // A name first bound to None and assigned through `global`. y (line 22) holds a number and self.again (line 14) only itself.
+            edge("app/test_it.py", 19, "lib/base.py", "close"),
+            edge("app/test_it.py", 21, "lib/base.py", "close"),
+        ]
+    );
+}
+
+#[test]
+fn python_types_named_through_other_modules_aliases_and_type_variables_are_followed() {
+    let mut bench = Bench::new("python-named");
+    bench.write("pkg/__init__.py", "");
+    bench.write("pkg/util/__init__.py", "from . import registry as registry\n");
+    let registry = bench.write("pkg/util/registry.py", "from pkg import dml as _dml\ndml = _dml\n");
+    bench.write("pkg/dml.py", "class Insert:\n    def values(self): ...\nclass Update:\n    def values(self): ...\n");
+    bench.write("pkg/table.py", "from . import util\nclass Table:\n    def insert(self) -> util.registry.dml.Insert: ...\n");
+    bench.write(
+        "pkg/names.py",
+        "from typing import TypeAlias, TypeVar\nfrom .dml import Insert\nclass Base:\n    def run(self): ...\nclass Sub(Base):\n    def run(self): ...\n\
+         Ins: TypeAlias = Insert\nT = TypeVar(\"T\", bound=Base)\ndef held() -> Ins: ...\ndef plain(x: Insert) -> Insert: ...\ndef same(x: T) -> T: ...\n",
+    );
+    bench.write(
+        "app/use.py",
+        "from pkg.names import Sub, T, held, plain, same\nfrom pkg.table import Table\ndef use(t: Table, s: Sub):\n    t.insert().values()\n    held().values()\n    plain(held()).values()\n    same(s).run()\n\
+         def bound(x: T):\n    x.run()\n",
+    );
+    let mut index = bench.open();
+    let members = |index: &Index| -> Vec<_> { confirmed_edges(index).into_iter().filter(|found| ["values", "run"].contains(&found.3.as_str())).collect() };
+    let (named, alias) = (edge("app/use.py", 4, "pkg/dml.py", "values"), edge("app/use.py", 5, "pkg/dml.py", "values"));
+    // same(s) is a Sub, whose run is not the bound's: line 7 is not linked. Inside a function, x: T has the members of the bound.
+    let rest = [alias, edge("app/use.py", 6, "pkg/dml.py", "values"), edge("app/use.py", 9, "pkg/names.py", "run")];
+    assert_eq!(members(&index), [&[named][..], &rest].concat());
+    // A name on the way to the type stops leading there.
+    fs::write(&registry, "from pkg import dml as _dml\nother = _dml\n").unwrap();
+    bench.check(&mut index, &[registry], "name between a type and its module renamed");
+    assert_eq!(members(&index), rest);
+}
+
+#[test]
+fn python_attributes_a_class_lacks_and_calls_of_its_values_are_followed() {
+    let mut bench = Bench::new("python-lacking");
+    bench.write("lib/__init__.py", "");
+    let base = bench.write("lib/base.py", "class Root:\n    def shared(self): ...\n");
+    bench.write(
+        "lib/gen.py",
+        "from typing import Generic, Type, TypeVar\nfrom .base import Root\nK = TypeVar(\"K\")\n\
+         class Function:\n    def label(self): ...\nclass Known:\n    def over(self): ...\n\
+         class Generator:\n    @property\n    def known(self) -> Type[Known]: ...\n    def __getattr__(self, name: str) -> \"Generator\": ...\n    def __call__(self, *c) -> Function: ...\n\
+         func = Generator()\n\
+         class Columns(Generic[K], Root):\n    def __getattr__(self, name: str) -> Function: ...\n    def keys(self): ...\n\
+         class Wider(Columns[int]):\n    def label(self): ...\n\
+         class Outside(dict):\n    def __getattr__(self, name: str) -> Function: ...\n",
+    );
+    bench.write(
+        "app/use.py",
+        "from lib.gen import Columns, Generator, Outside, Wider, func\ndef use(c: Columns, w: Wider, o: Outside):\n    func.anything(1).label()\n    func.deep.er(1).label()\n    func.known(1).over()\n    c.id.label()\n    w.id.label()\n\
+         \x20   c.keys.label()\n    c.shared.label()\n    o.id.label()\n    make = Generator()\n    make().label()\n",
+    );
+    let mut index = bench.open();
+    let lines = |index: &Index, name: &str| -> Vec<u64> { confirmed_edges(index).into_iter().filter(|found| found.0 == "app/use.py" && found.3 == name).map(|found| found.1).collect() };
+    // Not linked: keys is the class's own (line 8), shared an ancestor's (9), and what dict has is not read (10).
+    assert_eq!(lines(&index, "label"), [3, 4, 6, 7, 12]);
+    assert_eq!(lines(&index, "over"), [5]);
+    // An ancestor in another file gains the attribute.
+    fs::write(&base, "class Root:\n    def shared(self): ...\n    def id(self): ...\n").unwrap();
+    bench.check(&mut index, &[base], "an ancestor gains the attribute");
+    assert_eq!(lines(&index, "label"), [3, 4, 12]);
+}
+
+#[test]
+fn python_names_assigned_again_and_members_of_several_ancestors_give_one_value() {
+    let bench = Bench::new("python-again");
+    bench.write(
+        "lib/kinds.py",
+        "from typing import List, Tuple\nclass A:\n    def __enter__(self): return self\n    def run(self): ...\n    def next(self) -> \"B\": ...\n\
+         class B:\n    def __enter__(self): return self\n    def run(self): ...\n\
+         def parts() -> Tuple[A, List[int], B]: ...\ndef decorate(f): return f\n\
+         class Compiled:\n    def params(self): ...\nclass Full(Compiled):\n    def params(self): ...\n\
+         class Element:\n    def compile(self) -> Compiled: ...\nclass Query(Element):\n    def compile(self) -> Full: ...\n\
+         class Rows(Query): ...\nclass Insert(Rows, Element): ...\n",
+    );
+    bench.write(
+        "app/use.py",
+        "from lib.kinds import A, B, Insert, decorate, parts\ndef twice(flag):\n    x = A()\n    x.run()\n    x = x.next()\n    x.run()\n    if flag:\n        x = A()\n        x.run()\n    x.run()\n\
+         \x20   with A() as h:\n        h.run()\n    with B() as h:\n        h.run()\n    one, some, two = parts()\n    two.run()\n\
+         def step(): ...\nstep = decorate(step)\nstep()\ndef full(i: Insert):\n    i.compile().params()\n",
+    );
+    let index = bench.open();
+    let lines = |name: &str| -> Vec<(u64, usize)> {
+        let (kinds, mut found) = (index.db(), Vec::new());
+        for (from, line, called, _, to, _, at) in confirmed(kinds).unwrap() {
+            if from == "app/use.py" && called == name {
+                found.push((line as u64, if to == "lib/kinds.py" { at.map_or(0, |(first, _)| first) } else { 0 }));
+            }
+        }
+        found.sort();
+        found
+    };
+    // run is A's at line 4 of lib/kinds.py and B's at line 8. After the if, the name means what the same block last gave it.
+    assert_eq!(lines("run"), [(4, 4), (6, 8), (9, 4), (10, 8), (12, 4), (14, 8), (16, 8)]);
+    // A function decorated under its own name is still that function.
+    assert_eq!(lines("step").iter().map(|found| found.0).collect::<Vec<_>>(), [19]);
+    // compile is Query's before Element's, so params is Full's (line 14) alone.
+    assert_eq!(lines("params"), [(21, 14)]);
 }
 
 #[test]

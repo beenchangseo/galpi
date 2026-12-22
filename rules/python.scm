@@ -54,6 +54,9 @@
   (dictionary_splat_pattern (identifier) @local.definition)
 ])
 (assignment left: (identifier) @local.definition)
+; A name assigned again means the new value for the rest of that block, and a name after `as` for that with statement.
+(expression_statement (assignment left: [(identifier) @local.definition (pattern_list (identifier) @local.definition)] right: (_))) @local.hides
+(with_statement (with_clause (with_item value: (as_pattern alias: (as_pattern_target (identifier) @local.definition))))) @local.hides.inside
 (augmented_assignment left: (identifier) @local.definition)
 (named_expression name: (identifier) @local.definition)
 (for_statement left: (identifier) @local.definition)
@@ -84,6 +87,13 @@
 ((call function: (identifier) @_sup arguments: (argument_list "(" . (identifier) @base.super "," (_) . ")")) @base.at (#eq? @_sup "super"))
 ; self.__class__(...) builds an instance of self's class.
 ((call function: (attribute object: (identifier) @base.this attribute: (identifier) @_cls)) @base.at (#eq? @base.this "self") (#eq? @_cls "__class__"))
+; typing.cast(T, x) and cast("T", x) give a T. Only typing's: a library may have its own cast(value, type).
+((call function: [(identifier) @_cast @base.from.typing (attribute object: (identifier) @base.from.typing attribute: (identifier) @_cast)] arguments: (argument_list . [
+  (identifier) @base.type
+  (attribute) @base.type
+  (subscript value: [(identifier) (attribute)] @base.type)
+  (string (string_content) @base.quoted)
+] . (_) .)) @base.at (#eq? @_cast "cast") (#match? @base.type "^([A-Za-z_][A-Za-z0-9_]*[.])*_*[A-Z][A-Za-z0-9_]*$"))
 ; When a chain starts right at a value-holding position (x = y, for x in xs, with y as x, (x).f(), await x).
 (assignment right: (identifier) @base.name)
 (with_item value: (as_pattern . (identifier) @base.name))
@@ -95,6 +105,8 @@
 (call function: [(identifier) @chain.name (attribute attribute: (identifier) @chain.name)]) @chain.call
 (await (_) @chain.of) @chain.same
 (parenthesized_expression (_) @chain.of) @chain.same
+; x = y = f() gives x the value y is given.
+(assignment right: (assignment right: (_) @chain.of) @chain.same)
 
 ; Methods. Definitions directly under a class body are members, called both on instances (self.f()) and on the class name (C.f()).
 (class_definition body: (block) @members.shared)
@@ -115,11 +127,11 @@
 ]))) (#any-of? @this.name "self" "cls" "mcs" "mcls" "metacls" "klass"))
 
 ; Written types. Shapes read as a single name: T, m.T, "T", T | None, None | T, T[...] | None, Optional[T], T[...].
-; Wrappers that keep the inner type as is, such as Optional (@_wrap), read as the inner type. Dotted names (m.T) are resolved by the engine through imports.
+; Wrappers that keep the inner type as is, such as Optional (@_wrap), read as the inner type. So does Type[T]: a member of the class T is called on it. "T[...]" in quotes is T. Dotted names (m.T) are resolved by the engine through imports.
 (typed_parameter (identifier) @typed type: (type [
   (identifier) @type
   (attribute) @type
-  (string (string_content) @type)
+  (string (string_content) @type.quoted)
   (binary_operator left: [(identifier) (attribute)] @type right: (none))
   (binary_operator left: (none) right: [(identifier) (attribute)] @type)
   (binary_operator left: (subscript value: [(identifier) (attribute)] @type) right: (none))
@@ -130,12 +142,12 @@
   (subscript value: (attribute attribute: (identifier) @_wrap) subscript: [(identifier) (attribute)] @type)
   (generic_type . (identifier) @type)
   (subscript value: (attribute) @type)
-]) (#any-of? @_wrap "Optional" "ClassVar" "Final" "Annotated" "Required" "NotRequired" "ReadOnly" "InitVar")
-  (#match? @type "^[A-Za-z_][A-Za-z0-9_]*([.][A-Za-z_][A-Za-z0-9_]*)*$") (#not-match? @type "(^|[.])(Optional|ClassVar|Final|Annotated|Required|NotRequired|ReadOnly|InitVar)$"))
+]) (#any-of? @_wrap "Optional" "ClassVar" "Final" "Annotated" "Required" "NotRequired" "ReadOnly" "InitVar" "Type" "type")
+  (#match? @type "^[A-Za-z_][A-Za-z0-9_]*([.][A-Za-z_][A-Za-z0-9_]*)*$") (#not-match? @type "(^|[.])(Optional|ClassVar|Final|Annotated|Required|NotRequired|ReadOnly|InitVar|Type|type)$"))
 (typed_default_parameter name: (identifier) @typed type: (type [
   (identifier) @type
   (attribute) @type
-  (string (string_content) @type)
+  (string (string_content) @type.quoted)
   (binary_operator left: [(identifier) (attribute)] @type right: (none))
   (binary_operator left: (none) right: [(identifier) (attribute)] @type)
   (binary_operator left: (subscript value: [(identifier) (attribute)] @type) right: (none))
@@ -146,12 +158,12 @@
   (subscript value: (attribute attribute: (identifier) @_wrap) subscript: [(identifier) (attribute)] @type)
   (generic_type . (identifier) @type)
   (subscript value: (attribute) @type)
-]) (#any-of? @_wrap "Optional" "ClassVar" "Final" "Annotated" "Required" "NotRequired" "ReadOnly" "InitVar")
-  (#match? @type "^[A-Za-z_][A-Za-z0-9_]*([.][A-Za-z_][A-Za-z0-9_]*)*$") (#not-match? @type "(^|[.])(Optional|ClassVar|Final|Annotated|Required|NotRequired|ReadOnly|InitVar)$"))
+]) (#any-of? @_wrap "Optional" "ClassVar" "Final" "Annotated" "Required" "NotRequired" "ReadOnly" "InitVar" "Type" "type")
+  (#match? @type "^[A-Za-z_][A-Za-z0-9_]*([.][A-Za-z_][A-Za-z0-9_]*)*$") (#not-match? @type "(^|[.])(Optional|ClassVar|Final|Annotated|Required|NotRequired|ReadOnly|InitVar|Type|type)$"))
 (assignment left: (identifier) @typed type: (type [
   (identifier) @type
   (attribute) @type
-  (string (string_content) @type)
+  (string (string_content) @type.quoted)
   (binary_operator left: [(identifier) (attribute)] @type right: (none))
   (binary_operator left: (none) right: [(identifier) (attribute)] @type)
   (binary_operator left: (subscript value: [(identifier) (attribute)] @type) right: (none))
@@ -162,8 +174,8 @@
   (subscript value: (attribute attribute: (identifier) @_wrap) subscript: [(identifier) (attribute)] @type)
   (generic_type . (identifier) @type)
   (subscript value: (attribute) @type)
-]) (#any-of? @_wrap "Optional" "ClassVar" "Final" "Annotated" "Required" "NotRequired" "ReadOnly" "InitVar")
-  (#match? @type "^[A-Za-z_][A-Za-z0-9_]*([.][A-Za-z_][A-Za-z0-9_]*)*$") (#not-match? @type "(^|[.])(Optional|ClassVar|Final|Annotated|Required|NotRequired|ReadOnly|InitVar)$"))
+]) (#any-of? @_wrap "Optional" "ClassVar" "Final" "Annotated" "Required" "NotRequired" "ReadOnly" "InitVar" "Type" "type")
+  (#match? @type "^[A-Za-z_][A-Za-z0-9_]*([.][A-Za-z_][A-Za-z0-9_]*)*$") (#not-match? @type "(^|[.])(Optional|ClassVar|Final|Annotated|Required|NotRequired|ReadOnly|InitVar|Type|type)$"))
 ; A name holding a value made by calling an uppercase name (x = T(), x = m.T()) is an instance of T (or follows a factory function's return type in query.rs).
 ; For a name with a written type (x: T = U()) the written type comes first.
 ((assignment left: (identifier) @typed.constructed !type right: (call function: [(identifier) @type (attribute) @type])) (#match? @type "^([A-Za-z_][A-Za-z0-9_]*[.])*_*[A-Z][A-Za-z0-9_]*$") (#not-match? @type "^(self|cls)[.]"))
@@ -177,7 +189,7 @@
 ((function_definition name: (identifier) @field.call return_type: (type [
   (identifier) @type
   (attribute) @type
-  (string (string_content) @type)
+  (string (string_content) @type.quoted)
   (generic_type . (identifier) @type)
   (subscript value: (attribute) @type)
 ])) (#any-of? @field.call "__enter__" "__aenter__")
@@ -195,13 +207,31 @@
   body: (block . (expression_statement (string))? (return_statement (identifier) @_self) .))
   (#any-of? @field.call.self "__enter__" "__aenter__") (#eq? @_self "self"))
 
+; What calling a value of the class gives, and what an attribute the class does not have gives.
+((function_definition name: (identifier) @field.called return_type: (type [
+  (identifier) @type
+  (attribute) @type
+  (string (string_content) @type.quoted)
+  (generic_type . (identifier) @type)
+  (subscript value: (attribute) @type)
+])) (#eq? @field.called "__call__") (#not-match? @type "(^|[.])(Self|Any|Optional|Union|None)$"))
+((function_definition name: (identifier) @field.other return_type: (type [
+  (identifier) @type
+  (attribute) @type
+  (string (string_content) @type.quoted)
+  (generic_type . (identifier) @type)
+  (subscript value: (attribute) @type)
+])) (#eq? @field.other "__getattr__") (#not-match? @type "(^|[.])(Self|Any|Optional|Union|None)$"))
+; A call of a name bound to a value (maker = sessionmaker(); maker()) is that value called.
+(call function: (identifier) @hop.of) @hop.called
+
 ; Attributes: those written in the class body (x: T) and those assigned to self or cls inside methods (self.x = v).
 ; The name is recorded even when the type cannot be read, so members of that name are not looked up in ancestors.
 (class_definition body: (block (expression_statement (assignment left: (identifier) @field))))
 (class_definition body: (block (expression_statement (assignment left: (identifier) @field type: (type [
   (identifier) @type
   (attribute) @type
-  (string (string_content) @type)
+  (string (string_content) @type.quoted)
   (binary_operator left: [(identifier) (attribute)] @type right: (none))
   (binary_operator left: (none) right: [(identifier) (attribute)] @type)
   (binary_operator left: (subscript value: [(identifier) (attribute)] @type) right: (none))
@@ -212,13 +242,13 @@
   (subscript value: (attribute attribute: (identifier) @_wrap) subscript: [(identifier) (attribute)] @type)
   (generic_type . (identifier) @type)
   (subscript value: (attribute) @type)
-])))) (#any-of? @_wrap "Optional" "ClassVar" "Final" "Annotated" "Required" "NotRequired" "ReadOnly" "InitVar")
-  (#match? @type "^[A-Za-z_][A-Za-z0-9_]*([.][A-Za-z_][A-Za-z0-9_]*)*$") (#not-match? @type "(^|[.])(Optional|ClassVar|Final|Annotated|Required|NotRequired|ReadOnly|InitVar)$"))
+])))) (#any-of? @_wrap "Optional" "ClassVar" "Final" "Annotated" "Required" "NotRequired" "ReadOnly" "InitVar" "Type" "type")
+  (#match? @type "^[A-Za-z_][A-Za-z0-9_]*([.][A-Za-z_][A-Za-z0-9_]*)*$") (#not-match? @type "(^|[.])(Optional|ClassVar|Final|Annotated|Required|NotRequired|ReadOnly|InitVar|Type|type)$"))
 ((assignment left: (attribute object: (identifier) @_self attribute: (identifier) @field)) (#any-of? @_self "self" "cls"))
 ((assignment left: (attribute object: (identifier) @_self attribute: (identifier) @field) type: (type [
   (identifier) @type
   (attribute) @type
-  (string (string_content) @type)
+  (string (string_content) @type.quoted)
   (binary_operator left: [(identifier) (attribute)] @type right: (none))
   (binary_operator left: (none) right: [(identifier) (attribute)] @type)
   (binary_operator left: (subscript value: [(identifier) (attribute)] @type) right: (none))
@@ -229,8 +259,8 @@
   (subscript value: (attribute attribute: (identifier) @_wrap) subscript: [(identifier) (attribute)] @type)
   (generic_type . (identifier) @type)
   (subscript value: (attribute) @type)
-])) (#any-of? @_self "self" "cls") (#any-of? @_wrap "Optional" "ClassVar" "Final" "Annotated" "Required" "NotRequired" "ReadOnly" "InitVar")
-  (#match? @type "^[A-Za-z_][A-Za-z0-9_]*([.][A-Za-z_][A-Za-z0-9_]*)*$") (#not-match? @type "(^|[.])(Optional|ClassVar|Final|Annotated|Required|NotRequired|ReadOnly|InitVar)$"))
+])) (#any-of? @_self "self" "cls") (#any-of? @_wrap "Optional" "ClassVar" "Final" "Annotated" "Required" "NotRequired" "ReadOnly" "InitVar" "Type" "type")
+  (#match? @type "^[A-Za-z_][A-Za-z0-9_]*([.][A-Za-z_][A-Za-z0-9_]*)*$") (#not-match? @type "(^|[.])(Optional|ClassVar|Final|Annotated|Required|NotRequired|ReadOnly|InitVar|Type|type)$"))
 ((assignment left: (attribute object: (identifier) @_self attribute: (identifier) @field.valued) !type right: (call function: (identifier) @type))
   (#any-of? @_self "self" "cls") (#match? @type "^_*[A-Z]"))
 ((assignment left: (attribute object: (identifier) @_self attribute: (identifier) @field.valued) !type right: (call function: (attribute) @type))
@@ -240,13 +270,17 @@
   (#match? @type "^_*[A-Z]"))
 ; Attributes holding a function's result. self.x.f() in the same class goes through the call that produced it.
 ((assignment left: (attribute object: (identifier) @_self attribute: (identifier) @valued) right: (_) @value) (#any-of? @_self "self" "cls"))
-; A method decorated with @property is an attribute of its return type.
+; A method decorated with @property is an attribute of its return type. So is one with a decorator named for being one (cached_property, memoized_property). If it returns Type[T], calling the attribute gives a T.
+((decorated_definition
+  (decorator [(identifier) @_property (attribute attribute: (identifier) @_property)])
+  definition: (function_definition name: (identifier) @field.call return_type: (type (generic_type (identifier) @_class (type_parameter . (type [(identifier) (attribute)] @type) .)))))
+  (#match? @_property "property$") (#any-of? @_class "Type" "type"))
 ((decorated_definition
   (decorator [(identifier) @_property (attribute attribute: (identifier) @_property)])
   definition: (function_definition name: (identifier) @field return_type: (type [
     (identifier) @type
     (attribute) @type
-    (string (string_content) @type)
+    (string (string_content) @type.quoted)
     (binary_operator left: [(identifier) (attribute)] @type right: (none))
     (binary_operator left: (none) right: [(identifier) (attribute)] @type)
     (binary_operator left: (subscript value: [(identifier) (attribute)] @type) right: (none))
@@ -258,8 +292,22 @@
     (generic_type . (identifier) @type)
     (subscript value: (attribute) @type)
   ])))
-  (#any-of? @_property "property" "cached_property") (#any-of? @_wrap "Optional" "ClassVar" "Final" "Annotated" "Required" "NotRequired" "ReadOnly" "InitVar")
-  (#match? @type "^[A-Za-z_][A-Za-z0-9_]*([.][A-Za-z_][A-Za-z0-9_]*)*$") (#not-match? @type "(^|[.])(Optional|ClassVar|Final|Annotated|Required|NotRequired|ReadOnly|InitVar)$"))
+  (#match? @_property "property$") (#any-of? @_wrap "Optional" "ClassVar" "Final" "Annotated" "Required" "NotRequired" "ReadOnly" "InitVar" "Type" "type")
+  (#match? @type "^[A-Za-z_][A-Za-z0-9_]*([.][A-Za-z_][A-Za-z0-9_]*)*$") (#not-match? @type "(^|[.])(Optional|ClassVar|Final|Annotated|Required|NotRequired|ReadOnly|InitVar|Type|type)$"))
+; Another name for a class (A: TypeAlias = T) is that class.
+((assignment left: (identifier) type: (type [(identifier) @_alias (attribute attribute: (identifier) @_alias)]) right: [
+  (identifier) @type
+  (attribute) @type
+  (subscript value: [(identifier) (attribute)] @type)
+  (string (string_content) @type.quoted)
+]) @extends.same (#eq? @_alias "TypeAlias"))
+; A type variable with a bound has the members of that bound, as a class has those of its ancestor.
+((assignment left: (identifier) right: (call function: [(identifier) @_tv (attribute attribute: (identifier) @_tv)] arguments: (argument_list (keyword_argument name: (identifier) @_bound value: [
+  (identifier) @type
+  (attribute) @type
+  (subscript value: [(identifier) (attribute)] @type)
+  (string (string_content) @type.quoted)
+])))) @extends.ordered (#eq? @_tv "TypeVar") (#eq? @_bound "bound"))
 ; Ancestors: written by name (Base, m.Base) or with type arguments (Base[T]). Members are looked up in the order written.
 ((class_definition superclasses: (argument_list [(identifier) @type (attribute) @type (subscript value: [(identifier) (attribute)] @type)])) @extends.ordered
   (#match? @type "^[A-Za-z_][A-Za-z0-9_]*([.][A-Za-z_][A-Za-z0-9_]*)*$"))
@@ -270,7 +318,7 @@
 (function_definition return_type: (type [
   (identifier) @type
   (attribute) @type
-  (string (string_content) @type)
+  (string (string_content) @type.quoted)
   (binary_operator left: [(identifier) (attribute)] @type right: (none))
   (binary_operator left: (none) right: [(identifier) (attribute)] @type)
   (binary_operator left: (subscript value: [(identifier) (attribute)] @type) right: (none))
@@ -281,8 +329,20 @@
   (subscript value: (attribute attribute: (identifier) @_wrap) subscript: [(identifier) (attribute)] @type)
   (generic_type . (identifier) @type)
   (subscript value: (attribute) @type)
-]) (#any-of? @_wrap "Optional" "ClassVar" "Final" "Annotated" "Required" "NotRequired" "ReadOnly" "InitVar")
-  (#match? @type "^[A-Za-z_][A-Za-z0-9_]*([.][A-Za-z_][A-Za-z0-9_]*)*$") (#not-match? @type "(^|[.])(Optional|ClassVar|Final|Annotated|Required|NotRequired|ReadOnly|InitVar)$") (#not-match? @type "(^|[.])Self$")) @returns
+]) (#any-of? @_wrap "Optional" "ClassVar" "Final" "Annotated" "Required" "NotRequired" "ReadOnly" "InitVar" "Type" "type")
+  (#match? @type "^[A-Za-z_][A-Za-z0-9_]*([.][A-Za-z_][A-Za-z0-9_]*)*$") (#not-match? @type "(^|[.])(Optional|ClassVar|Final|Annotated|Required|NotRequired|ReadOnly|InitVar|Type|type)$") (#not-match? @type "(^|[.])Self$")) @returns
+; A return type that is also the written type of a parameter (def f(x: T) -> T).
+((function_definition parameters: (parameters (_ type: (type [
+  (identifier) @_own
+  (binary_operator (identifier) @_own)
+  (generic_type (type_parameter (type (identifier) @_own)))
+  (subscript subscript: (identifier) @_own)
+]))) return_type: (type [
+  (identifier) @_given
+  (binary_operator (identifier) @_given)
+  (generic_type (type_parameter (type (identifier) @_given)))
+  (subscript subscript: (identifier) @_given)
+])) @passes (#eq? @_own @_given))
 ; Calling a class gives an instance of that class.
 (class_definition name: (identifier) @type) @returns
 ; A method declared to return Self or PEP 484 self: _T -> _T returns the receiver's concrete type (@this).
@@ -298,6 +358,58 @@
 ((return_statement (call function: (identifier) @type)) @return (#match? @type "^_*[A-Z]"))
 ((return_statement (call function: (attribute) @type)) @return (#match? @type "^[A-Za-z_][A-Za-z0-9_]*([.][A-Za-z_][A-Za-z0-9_]*)*[.]_*[A-Z][A-Za-z0-9_]*$") (#not-match? @type "^(self|cls)[.]"))
 (return_statement [(call) (await)] @returned.call) @return
+; The value of each return. Functions with several returns of one value, or returning a value that other files make, are followed through that value.
+(return_statement (_) @return.value) @return
+[(return_statement (identifier) @base.name) (yield (identifier) @base.name) (expression_list (identifier) @base.name) (tuple (identifier) @base.name)]
+(return_statement (none)) @return.none
+; The types a function is written to return in a list: a, b = f() with def f() -> Tuple[A, B].
+((function_definition return_type: (type (generic_type (identifier) @_tuple (type_parameter (type [
+  (identifier) @type
+  (attribute) @type
+  (string (string_content) @type.quoted)
+  (generic_type . (identifier) @type)
+  (subscript value: (attribute) @type)
+]) @returns.nth)))) (#any-of? @_tuple "Tuple" "tuple"))
+; A function written to return a context manager of T gives a T to with f() as x.
+((function_definition return_type: (type [
+  (generic_type (identifier) @_cm (type_parameter . (type [(identifier) (attribute)] @type) .))
+  (subscript value: (attribute attribute: (identifier) @_cm) subscript: [(identifier) (attribute)] @type)
+])) @returns.entered.__enter__ (#any-of? @_cm "AbstractContextManager" "ContextManager"))
+((function_definition return_type: (type [
+  (generic_type (identifier) @_cm (type_parameter . (type [(identifier) (attribute)] @type) .))
+  (subscript value: (attribute attribute: (identifier) @_cm) subscript: [(identifier) (attribute)] @type)
+])) @returns.entered.__aenter__ (#any-of? @_cm "AbstractAsyncContextManager" "AsyncContextManager"))
+; A function that yields gives an iterator, not what it returns. Decorated with contextmanager, with f() as x gives x the value it yields (written Iterator[T], Generator[T, ...]).
+(yield) @yields
+(yield (_) @yielded)
+((decorated_definition
+  (decorator [(identifier) @_cm (attribute attribute: (identifier) @_cm)])
+  definition: (function_definition) @returns.entered.__enter__) (#eq? @_cm "contextmanager"))
+((decorated_definition
+  (decorator [(identifier) @_cm (attribute attribute: (identifier) @_cm)])
+  definition: (function_definition) @returns.entered.__aenter__) (#eq? @_cm "asynccontextmanager"))
+((decorated_definition
+  (decorator [(identifier) @_cm (attribute attribute: (identifier) @_cm)])
+  definition: (function_definition return_type: (type (generic_type (identifier) @_it (type_parameter . (type [(identifier) (attribute)] @type))))) @returns.entered.__enter__)
+  (#eq? @_cm "contextmanager") (#any-of? @_it "Iterator" "Generator" "Iterable"))
+((decorated_definition
+  (decorator [(identifier) @_cm (attribute attribute: (identifier) @_cm)])
+  definition: (function_definition return_type: (type (generic_type (identifier) @_it (type_parameter . (type [(identifier) (attribute)] @type))))) @returns.entered.__aenter__)
+  (#eq? @_cm "asynccontextmanager") (#any-of? @_it "AsyncIterator" "AsyncGenerator" "AsyncIterable"))
+; Values that are nothing, and values written in a row: a, b = x, y and return x, y.
+(assignment right: (none) @value.none)
+(return_statement (none) @value.none)
+(expression_list (none) @value.none)
+(assignment right: [(expression_list) (tuple)] @value.list)
+(return_statement [(expression_list) (tuple)] @value.list)
+; a, b = f() takes the values f returns by position.
+(assignment left: [(pattern_list (identifier) @split @split.nth) (tuple_pattern (identifier) @split @split.nth)] right: (_) @split.from)
+((assignment left: [
+  (pattern_list (attribute object: (identifier) @_self attribute: (identifier) @split @field) @split.nth)
+  (tuple_pattern (attribute object: (identifier) @_self attribute: (identifier) @split @field) @split.nth)
+] right: (_) @split.from) (#any-of? @_self "self" "cls"))
+; global x: assignments to x in the function are to the file's top-level x.
+(global_statement (identifier) @local.outermost)
 
 ; Imports. The engine builds imported and exported names from these. Names imported at top level are also names of that module.
 (import_statement name: (dotted_name) @import.module)

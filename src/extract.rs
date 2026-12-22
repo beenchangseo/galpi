@@ -5,7 +5,7 @@
 //! - Imports and exports: for JavaScript and TypeScript, the module record `oxc_parser` gives; for Python and Go, import statements read by the rule files. For Go the package clause is read too.
 // ponytail: JavaScript and TypeScript are parsed twice per file. If the first index is slow, read definitions and calls from oxc's syntax tree too.
 use std::{
-    collections::{BTreeSet, HashMap, HashSet},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     path::Path,
 };
 
@@ -146,6 +146,9 @@ pub const MADE: u32 = u32::MAX - 3;
 /// if each of them finds that same one definition (`either` in query.rs).
 pub const EITHER: u32 = u32::MAX - 4;
 
+/// Rank of the row a class with a method answering for properties it lacks (`Role::FieldOther`) climbs last. Its type is the class's own name with "/*" after it.
+pub const UNKNOWN: u32 = u32::MAX - 5;
+
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Import {
     pub spec: String,
@@ -183,6 +186,11 @@ enum Role {
     /// Names bound by the same match are new variables that hide earlier bindings of the same name in the same scope from where they become visible (Rust's `let` shadowing).
     /// Without it, a name bound several times in one scope is one variable, bound where it is first visible (Go's `a, err :=` then `b, err :=`).
     LocalShadows,
+    /// A statement binding names again (Python's second `x = v`): from the next statement to the end of the block it is written in, the names mean this binding. Elsewhere, and in functions written inside, the earliest binding counts.
+    /// Not if the name is first bound with a written type or by a definition (`f = decorate(f)` is still f).
+    LocalHides,
+    /// The same, for names bound for the length of the marked statement itself (`with f() as x:`).
+    LocalHidesInside,
     /// The object of a call through an object (`a.b` in `a.b.f()`).
     Receiver,
     /// One step of the object chain: the node reading a property or element, the side being read, and the property name. Without a property name it is an element (`a[i]`).
@@ -195,6 +203,10 @@ enum Role {
     BaseName,
     BaseNew,
     BaseType,
+    /// `BaseType` written in quotes (`TypeQuoted`).
+    BaseQuoted,
+    /// `@base.from.<module>`: the chain start holds only where the file imports this name from that module, as another module may define a function of the same name (typing's `cast`).
+    BaseFrom(String),
     BaseAt,
     /// A name that is a field of an enclosing class when it is not bound in this file (the x of Java's x.f()). Captured together with the chain start (`BaseName`).
     BaseField,
@@ -236,6 +248,24 @@ enum Role {
     Return,
     Returned,
     ReturnedCall,
+    /// The value one return gives, and a return that gives nothing to call members on (`return None`). In a language with these rules, a function whose returns all give the same value
+    /// has that value's path (`path` in `structure`) as its return type when no type is written or read otherwise.
+    ReturnValue,
+    ReturnNone,
+    /// A place that makes the function around it give its values one by one (yield), and such a value. The function's returns are not its call's value.
+    Yields,
+    Yielded,
+    /// A function whose call gives an object that hands over the yielded value when its member is called. The rule file writes it as `returns.entered.<member>` (a Python function decorated with
+    /// contextmanager is `__enter__`). With `Type`, the written type of that value.
+    ReturnsEntered(String),
+    /// A type written at one position of the list of values a function is written to return (the B of `-> Tuple[A, B]`). The type is `Type`.
+    ReturnsNth,
+    /// A value that is nothing (None). A name first bound to it has the value bound to it next.
+    ValueNone,
+    /// Values written in a row (`a, b = x, y`, `return x, y`). A name taking one of them by position (`SplitNth`) holds that value itself.
+    ValueList,
+    /// A name that a function binds at the file's top level instead of in itself (Python's `global x`).
+    LocalOutermost,
     /// One property of an object a function returned (`HandedIn`). `Handed` if filled with just a name, `HandedOwn` if the property itself is a definition.
     Handed,
     HandedOwn,
@@ -251,7 +281,7 @@ enum Role {
     Arg,
     ArgNew,
     ArgName,
-    /// A function that returns the same type as its first argument.
+    /// A function that returns the same type as its first argument. In Python, one whose written return type is also written on a parameter.
     Passes,
     /// A function held in a variable with a written function type: that type's name (`Context`), and the parameters without written types.
     Context,
@@ -295,6 +325,8 @@ enum Role {
     Bound,
     /// Name of a written type.
     Type,
+    /// A type written in quotes: the name before its arguments (`"T[int]"` is T). Text that is not a name is no type.
+    TypeQuoted,
     /// The whole node of a type written as a container (slice, array, map, channel). Its written text stands in the type name slot.
     TypeHeld,
     /// A type written as a container, and the step that takes an element out of it (`EACH`, `SENT`). The element's type is `Type` or `TypeHeld`.
@@ -329,6 +361,10 @@ enum Role {
     ElementTyped,
     /// A property written with a function type. The type that function returns is `Type`.
     FieldCall,
+    /// The method that answers a call on a value of the class itself (Python's `__call__`). What it returns is `Type`, written as the call step from the class (`CALLED`). Not written if several of them (overloads) return different types.
+    FieldCalled,
+    /// The method that answers for every property the class does not have (Python's `__getattr__`). What it returns is `Type`. Written as the property '*', with an ancestor row `C/*` a walk climbs only when C lacks the member (`UNKNOWN`).
+    FieldOther,
     /// A `__enter__`/`__aenter__` method returning the receiver's concrete type (`@this`).
     FieldCallSelf,
     /// Name of a call that did not link inside this file and is recorded as a member of the enclosing type that names ancestors (Java f(), this.f()), or of the superclass (super.f()).
@@ -488,12 +524,21 @@ fn nth(list: Node, node: Node) -> Option<&'static str> {
 /// What a member returning its class's type parameter at position k returns (`Role::ExtendsArg`). Not a type name, so no walk step takes it as one.
 const FILLED: [&str; 8] = ["<0>", "<1>", "<2>", "<3>", "<4>", "<5>", "<6>", "<7>"];
 
+/// The dotted name a type written in quotes starts with (`Role::TypeQuoted`).
+fn quoted_name(text: &str) -> Option<&str> {
+    let name = text.split('[').next().unwrap_or(text).trim();
+    let plain = |part: &str| part.starts_with(|c: char| c.is_alphabetic() || c == '_') && part.chars().all(|c| c.is_alphanumeric() || c == '_');
+    let whole = name.len() == text.trim().len() || text.trim().ends_with(']');
+    (whole && name.split('.').all(plain)).then_some(name)
+}
+
 /// The position of a node among its siblings in a list written with commas (a tuple type or pattern): the number of `,` before it, as the step that takes it out ("0", "1", ...).
 /// Like a tuple field read as `t.1`. None past the eighth.
 fn tuple_nth(node: Node) -> Option<&'static str> {
     let commas = std::iter::successors(node.prev_sibling(), Node::prev_sibling).filter(|sibling| sibling.kind() == ",").count();
-    ["0", "1", "2", "3", "4", "5", "6", "7"].get(commas).copied()
+    POSITIONS.get(commas).copied()
 }
+const POSITIONS: [&str; 8] = ["0", "1", "2", "3", "4", "5", "6", "7"];
 
 /// Capture names the engine does not read. Rules naming a capture that is neither here nor a role are not compiled, so a misspelled role name is not silently dropped.
 /// Names used only in predicates (`#eq?` and the like) need not be listed here if they start with `_`.
@@ -537,6 +582,16 @@ impl Rules {
             .iter()
             .map(|name| match *name {
                 name if name.starts_with("valued.via.") => Role::ValuedVia(format!("{}()", &name["valued.via.".len()..])),
+                name if name.starts_with("base.from.") => Role::BaseFrom(name["base.from.".len()..].to_string()),
+                name if name.starts_with("returns.entered.") => Role::ReturnsEntered(format!("{}()", &name["returns.entered.".len()..])),
+                "returns.nth" => Role::ReturnsNth,
+                "return.value" => Role::ReturnValue,
+                "return.none" => Role::ReturnNone,
+                "yields" => Role::Yields,
+                "yielded" => Role::Yielded,
+                "value.none" => Role::ValueNone,
+                "value.list" => Role::ValueList,
+                "local.outermost" => Role::LocalOutermost,
                 "name" => Role::Name,
                 "local.scope" => Role::Scope,
                 "local.scope.own" => Role::ScopeOwn,
@@ -544,6 +599,8 @@ impl Rules {
                 "local.declaration" => Role::Declaration,
                 "local.after" => Role::LocalAfter,
                 "local.shadows" => Role::LocalShadows,
+                "local.hides" => Role::LocalHides,
+                "local.hides.inside" => Role::LocalHidesInside,
                 "local.type" => Role::LocalType,
                 "receiver" => Role::Receiver,
                 "hop" => Role::Hop,
@@ -554,6 +611,7 @@ impl Rules {
                 "base.name" => Role::BaseName,
                 "base.new" => Role::BaseNew,
                 "base.type" => Role::BaseType,
+                "base.quoted" => Role::BaseQuoted,
                 "base.at" => Role::BaseAt,
                 "base.field" => Role::BaseField,
                 "base.field.not" => Role::BaseNotField,
@@ -626,6 +684,7 @@ impl Rules {
                 "bounded" => Role::Bounded,
                 "bound" => Role::Bound,
                 "type" => Role::Type,
+                "type.quoted" => Role::TypeQuoted,
                 "typed" => Role::Typed,
                 "typed.constructed" => Role::TypedConstructed,
                 "narrowed" => Role::Narrowed,
@@ -636,6 +695,8 @@ impl Rules {
                 "element" => Role::Element,
                 "field.call" => Role::FieldCall,
                 "field.call.self" => Role::FieldCallSelf,
+                "field.called" => Role::FieldCalled,
+                "field.other" => Role::FieldOther,
                 "element.typed" => Role::ElementTyped,
                 "extends" => Role::Extends,
                 "extends.ordered" => Role::ExtendsOrdered,
@@ -1005,6 +1066,10 @@ fn structure<'a>(rules: &'a Rules, tree: &tree_sitter::Tree, source: &'a str, re
     let mut visible_from: HashMap<usize, usize> = HashMap::new();
     // Positions of bound names that hide earlier bindings of the same name in their scope (`Role::LocalShadows`).
     let mut shadowing: HashSet<usize> = HashSet::new();
+    // Types written at the positions of a function's returned list (`Role::ReturnsNth`): type node, position, type.
+    let mut nth_types: Vec<(Span, &str, &str)> = Vec::new();
+    // Position of a name bound again -> from where to where it hides earlier bindings (`Role::LocalHides`).
+    let mut hiding: HashMap<usize, (usize, usize)> = HashMap::new();
     let mut this_scopes: HashMap<Span, Option<(Span, Span)>> = HashMap::new();
     // Places where the type of this is written separately. If written as one name, that name.
     let mut this_typed: HashMap<Span, Option<&str>> = HashMap::new();
@@ -1043,6 +1108,8 @@ fn structure<'a>(rules: &'a Rules, tree: &tree_sitter::Tree, source: &'a str, re
     let mut spread_in: HashMap<Span, Vec<usize>> = HashMap::new();
     // Properties written with function types: name position -> (name node, the type that function returns)
     let mut call_fields: HashMap<usize, (Node, &str)> = HashMap::new();
+    // Methods answering for the value itself (`Role::FieldCalled`) or for properties the class lacks (`Role::FieldOther`): name node, the step they answer, written return type.
+    let mut answering: Vec<(Node, &str, &str)> = Vec::new();
     let mut element_at: HashMap<usize, &str> = HashMap::new();
     // Types written as containers: written text -> (step that takes out an element, element type). The container text written whole in the type name slot.
     // Anonymous structs written as container elements are the same. The step is the field name, one per field.
@@ -1071,6 +1138,8 @@ fn structure<'a>(rules: &'a Rules, tree: &tree_sitter::Tree, source: &'a str, re
     // The object chain. Node reading a property or element -> (side being read, property name); an element has no name. Node that starts a chain -> that start.
     let mut hops: HashMap<Span, (Span, Option<&str>)> = HashMap::new();
     let mut starts: HashMap<Span, Base> = HashMap::new();
+    // Chain starts that hold only if a name is imported from a module: node, name, module (`Role::BaseFrom`).
+    let mut starts_from: Vec<(Span, &str, &str)> = Vec::new();
     // Call node that returns an array as is -> node naming that array
     let mut keeps: HashMap<Span, Span> = HashMap::new();
     // Function nodes: written return type, whether a return type is written, the node directly above. A definition node is a function node or a node holding a function (variable, property).
@@ -1081,6 +1150,16 @@ fn structure<'a>(rules: &'a Rules, tree: &tree_sitter::Tree, source: &'a str, re
     let mut returns_imported: Vec<(Span, Node)> = Vec::new();
     // One return: its node -> (type created with new, returned name and its position, span of the returned call)
     let mut returned: HashMap<Span, (Option<&str>, Option<(&str, usize)>, Option<Span>)> = HashMap::new();
+    // The value each return gives (`Role::ReturnValue`), returns that give nothing, places of yields, yielded values.
+    let mut return_values: HashMap<Span, Span> = HashMap::new();
+    let mut return_none: HashSet<Span> = HashSet::new();
+    let (mut yields, mut yielded): (Vec<Span>, Vec<Span>) = (Vec::new(), Vec::new());
+    // Functions whose value hands over what they yield: function -> (member, the written type of what it hands over).
+    let mut entered: HashMap<Span, (&'a str, Option<&str>)> = HashMap::new();
+    // Values that are nothing, values written in a row, and (name, place) of names a function binds at the top level.
+    let mut nothing: HashSet<Span> = HashSet::new();
+    let mut value_lists: HashMap<Span, Node> = HashMap::new();
+    let mut outermost_names: Vec<(&str, Span)> = Vec::new();
     // Call node -> first argument (type created with new, name and its position). Function nodes that return the same type as their first argument.
     let mut call_arg: HashMap<Span, (Option<&str>, Option<(&str, usize)>)> = HashMap::new();
     let mut passing: HashSet<Span> = HashSet::new();
@@ -1162,10 +1241,15 @@ fn structure<'a>(rules: &'a Rules, tree: &tree_sitter::Tree, source: &'a str, re
         let mut call: Option<Node> = None;
         let mut receiver: Option<Span> = None;
         let (mut hop, mut hop_of, mut hop_key, mut base, mut base_at) = (None, None, None, None, None);
+        let mut base_from: Option<(&str, &str)> = None;
+        let mut answers: Option<(Node, &str)> = None;
+        let mut hides: Option<(usize, usize)> = None;
+        let mut returned_nth: Option<Node> = None;
         let (mut keep, mut keep_of) = (None, None);
         let mut written: Option<&str> = None;
         let (mut typed, mut constructed, mut field, mut extends, mut ordered, mut fixed) = (None, None, None, None, false, 0);
         let (mut valued, mut value, mut returns, mut ret, mut gives, mut gives_call) = (None, None, None, None, None, None);
+        let (mut return_value, mut enters): (Option<Node>, Option<(Node, &'a str)>) = (None, None);
         let (mut chain_call, mut chain_name, mut chain_same, mut chain_of, mut generic, mut generic_scope) = (None, None, None, None, None, None);
         let (mut arg, mut arg_new, mut arg_name) = (None, None, None);
         let (mut context, mut context_param, mut parameters, mut parameter) = (None, None, None, None);
@@ -1202,6 +1286,8 @@ fn structure<'a>(rules: &'a Rules, tree: &tree_sitter::Tree, source: &'a str, re
                 }
                 Role::LocalAfter => after = Some(node.end_byte()),
                 Role::LocalShadows => shadows = true,
+                Role::LocalHides => hides = node.parent().map(|block| (node.end_byte(), block.end_byte())),
+                Role::LocalHidesInside => hides = Some((0, node.end_byte())),
                 Role::Receiver => receiver = Some(span(node)),
                 Role::Hop => hop = Some(span(node)),
                 Role::HopOf => hop_of = Some(span(node)),
@@ -1211,6 +1297,8 @@ fn structure<'a>(rules: &'a Rules, tree: &tree_sitter::Tree, source: &'a str, re
                 Role::BaseName => base = Some((span(node), Base::Name(crate::rust::strip_raw(node.utf8_text(text).unwrap_or("")), node.start_byte()))),
                 Role::BaseNew => base = Some((span(node), Base::New(node.utf8_text(text).unwrap_or(""), node.start_byte()))),
                 Role::BaseType => base = Some((span(node), Base::Type(node.utf8_text(text).unwrap_or("")))),
+                Role::BaseQuoted => base = quoted_name(node.utf8_text(text).unwrap_or("")).map(|name| (span(node), Base::Type(name))),
+                Role::BaseFrom(module) => base_from = Some((node.utf8_text(text).unwrap_or(""), module.as_str())),
                 Role::BaseAt => base_at = Some(span(node)),
                 Role::BaseField => drop(fielded.insert(node.start_byte())),
                 Role::BaseNotField => drop(unfielded.insert(node.start_byte())),
@@ -1244,6 +1332,15 @@ fn structure<'a>(rules: &'a Rules, tree: &tree_sitter::Tree, source: &'a str, re
                 Role::ReturnsScope => drop(node.parent().map(|parent| function_parent.insert(span(node), span(parent)))),
                 Role::Return => ret = Some(node),
                 Role::Returned => gives = Some(node),
+                Role::ReturnValue => return_value = Some(node),
+                Role::ReturnNone => drop(return_none.insert(span(node))),
+                Role::Yields => yields.push(span(node)),
+                Role::Yielded => yielded.push(span(node)),
+                Role::ReturnsEntered(member) => enters = Some((node, member.as_str())),
+                Role::ReturnsNth => returned_nth = Some(node),
+                Role::ValueNone => drop(nothing.insert(span(node))),
+                Role::ValueList => drop(value_lists.insert(span(node), node)),
+                Role::LocalOutermost => outermost_names.push((node.utf8_text(text).unwrap_or(""), span(node))),
                 Role::ReturnedCall => gives_call = Some(node),
                 Role::Handed => handed = Some(node),
                 Role::HandedOwn => handed_own = Some(node),
@@ -1296,6 +1393,7 @@ fn structure<'a>(rules: &'a Rules, tree: &tree_sitter::Tree, source: &'a str, re
                 Role::Bounded => bounded = Some(node),
                 Role::Bound => bound = node.utf8_text(text).ok(),
                 Role::Type => written = node.utf8_text(text).ok(),
+                Role::TypeQuoted => written = node.utf8_text(text).ok().and_then(quoted_name),
                 Role::TypeHeld => {
                     written = node.utf8_text(text).ok();
                     vessels.extend(written);
@@ -1320,6 +1418,8 @@ fn structure<'a>(rules: &'a Rules, tree: &tree_sitter::Tree, source: &'a str, re
                 Role::Element => element = Some(node),
                 Role::FieldCall => field_call = Some(node),
                 Role::FieldCallSelf => field_call_self = Some(node),
+                Role::FieldCalled => answers = Some((node, CALLED)),
+                Role::FieldOther => answers = Some((node, "*")),
                 Role::ElementTyped => element_typed = Some(node),
                 Role::Extends => extends = Some(node),
                 Role::ExtendsOrdered => (extends, ordered) = (Some(node), true),
@@ -1402,6 +1502,9 @@ fn structure<'a>(rules: &'a Rules, tree: &tree_sitter::Tree, source: &'a str, re
         if shadows {
             shadowing.extend(bindings[bound_before..].iter().map(|&(_, name_at, _)| name_at));
         }
+        if let Some((from, until)) = hides {
+            hiding.extend(bindings[bound_before..].iter().map(|&(_, name_at, _)| (name_at, (from.max(name_at), until))));
+        }
         if let Some(module) = import_module {
             // The statement is the first one met going up from the module node. An import with an alias (a.b as m) is one level deeper.
             let statement = std::iter::successors(module.parent(), |node| node.parent()).find(|node| node.kind().ends_with("_statement")).unwrap_or(module);
@@ -1420,6 +1523,7 @@ fn structure<'a>(rules: &'a Rules, tree: &tree_sitter::Tree, source: &'a str, re
             call_fields_self.insert(node.start_byte());
             call_fields.insert(node.start_byte(), (node, "@this"));
         }
+        answering.extend(answers.zip(written).map(|((node, step), of)| (node, step, of)));
         if let (Some(node), Some(of)) = (field_call, written) {
             if !call_fields_self.contains(&node.start_byte()) {
                 call_fields.insert(node.start_byte(), (node, of));
@@ -1538,6 +1642,14 @@ fn structure<'a>(rules: &'a Rules, tree: &tree_sitter::Tree, source: &'a str, re
             }
             node.parent().map(|parent| function_parent.insert(span(node), span(parent)));
         }
+        nth_types.extend(returned_nth.zip(written).and_then(|(node, of)| Some((span(node), tuple_nth(node)?, of))));
+        if let Some((node, member)) = enters {
+            let known = entered.entry(span(node)).or_insert((member, None));
+            known.1 = known.1.or(written);
+        }
+        if let (Some(node), Some(value)) = (ret, return_value) {
+            return_values.insert(span(node), span(value));
+        }
         if let Some(node) = ret {
             let known = returned.entry(span(node)).or_insert((None, None, None));
             known.0 = known.0.or(written);
@@ -1549,6 +1661,7 @@ fn structure<'a>(rules: &'a Rules, tree: &tree_sitter::Tree, source: &'a str, re
         }
         if let Some((node, start)) = base {
             starts.insert(base_at.unwrap_or(node), start);
+            starts_from.extend(base_from.map(|(name, module)| (base_at.unwrap_or(node), name, module)));
         }
         if let (Some(node), Some(of)) = (keep, keep_of) {
             keeps.insert(node, of);
@@ -1609,6 +1722,11 @@ fn structure<'a>(rules: &'a Rules, tree: &tree_sitter::Tree, source: &'a str, re
         let local = binds(module, name, alias);
         brought.entry(local).or_default().entry(scopes.around(statement)).or_default().insert(if name.is_none() && alias.is_none() { (local, None) } else { (module, name) });
     }
+    for (node, name, module) in starts_from {
+        if !brought.get(name).is_some_and(|scopes| scopes.values().flatten().all(|&(from, _)| from == module)) {
+            starts.remove(&node);
+        }
+    }
     let differs = |local: &str| brought[local].values().any(|there| Some(there) != brought[local].values().next());
     // Places of names imported inside a function and recorded as the file's. Such names follow imports like names not bound in this file.
     let mut carried: HashSet<usize> = HashSet::new();
@@ -1632,11 +1750,19 @@ fn structure<'a>(rules: &'a Rules, tree: &tree_sitter::Tree, source: &'a str, re
     let mut multi_bound: HashMap<(Option<usize>, &str), Vec<usize>> = HashMap::new();
     // (scope, name) -> (where it starts being visible, position of the bound name) of bindings that hide earlier ones. At a place, the one visible latest wins.
     let mut shadowed_by: HashMap<(Option<usize>, &str), Vec<(usize, usize)>> = HashMap::new();
+    // The same for bindings that hide earlier ones only up to a place, and only in the scope they are written in: (from, until, position).
+    let mut hidden_by: HashMap<(Option<usize>, &str), Vec<(usize, usize, usize)>> = HashMap::new();
+    // Only an assignment moves out: an import or a definition in the function stays visible where it is written.
+    let outermost_names: HashSet<(Option<usize>, &str)> = outermost_names.into_iter().map(|(name, at)| (scopes.around(at), name)).collect();
     for (name, name_at, around) in bindings {
-        let scope = scopes.around(around);
+        let assigned = |at: &usize| valued_at.contains_key(at) || split_at.contains_key(at);
+        let scope = scopes.around(around).filter(|scope| outermost_names.is_empty() || !outermost_names.contains(&(Some(*scope), name)) || !assigned(&name_at));
         let from = visible_from.get(&name_at).copied().unwrap_or(0);
         if shadowing.contains(&name_at) {
             shadowed_by.entry((scope, name)).or_default().push((from, name_at));
+        }
+        if let Some(&(from, until)) = hiding.get(&name_at) {
+            hidden_by.entry((scope, name)).or_default().push((from, until, name_at));
         }
         match bound.entry((scope, name)) {
             std::collections::hash_map::Entry::Vacant(slot) => {
@@ -1652,6 +1778,8 @@ fn structure<'a>(rules: &'a Rules, tree: &tree_sitter::Tree, source: &'a str, re
         }
         scope_of.insert(name_at, scope);
     }
+    let defined: HashSet<usize> = definitions.iter().filter(|d| d.kind != "variable").map(|d| d.name_at).collect();
+    hidden_by.retain(|key, _| multi_bound.get(key).is_some_and(|places| !places.iter().any(|at| defined.contains(at))) && bound.get(key).is_none_or(|(_, first)| !typed_at.contains_key(first)));
     // Uppercase constructor assignments (`x = T()`, `x = m.T()`) go directly into `typed_at` for fast 1-hop `via` lookup
     // (factory functions like `def Table() -> schema.Table` are still followed by `THROUGH_TYPE`'s seed), except when `T` is a duplicate local class
     // (kept out of `typed_at` so `valued_at` resolves `x.m()` directly against the exact visible local class definition).
@@ -1669,6 +1797,28 @@ fn structure<'a>(rules: &'a Rules, tree: &tree_sitter::Tree, source: &'a str, re
         if !typed_at.contains_key(&at) && !dup_type_names.contains(of) {
             typed_at.insert(at, of);
         }
+    }
+
+    // Whether a value is nothing (`Role::ValueNone`), looking through nodes that equal the value inside (`x = y = None`).
+    let empty_value = |mut at: Span| loop {
+        if nothing.contains(&at) {
+            break true;
+        }
+        match same.get(&at) {
+            Some(&inner) => at = inner,
+            None => break false,
+        }
+    };
+    // A name first bound to nothing (`x = None`) and then to a value has that value.
+    for places in multi_bound.values().filter(|_| !nothing.is_empty()) {
+        let empty = |at: &usize| valued_at.get(at).is_some_and(|&(value, _)| empty_value(value)) && !typed_at.contains_key(at);
+        let Some(first) = places.first().copied().filter(empty) else { continue };
+        let Some(next) = places.iter().copied().find(|at| !empty(at)) else { continue };
+        valued_at.remove(&first);
+        typed_at.get(&next).copied().map(|of| typed_at.insert(first, of));
+        valued_at.get(&next).copied().map(|value| valued_at.insert(first, value));
+        split_at.get(&next).copied().map(|from| split_at.insert(first, from));
+        entered_at.get(&next).copied().map(|member| entered_at.insert(first, member));
     }
 
     let nest = Nest::new(definitions.iter().map(|d| d.whole).collect());
@@ -1777,7 +1927,8 @@ fn structure<'a>(rules: &'a Rules, tree: &tree_sitter::Tree, source: &'a str, re
             if inner || !scope.is_some_and(|scope| own_scopes.contains(&scopes.spans[scope])) {
                 if let Some(&(_, name_at)) = bound.get(&(scope, name)).filter(|&&(from, _)| from <= here.0) {
                     let latest = shadowed_by.get(&(scope, name)).and_then(|hiding| hiding.iter().filter(|&&(from, _)| from <= here.0).max_by_key(|&&(from, at)| (from, at)));
-                    break Some(latest.map_or(name_at, |&(_, at)| at)).filter(|at| !carried.contains(at));
+                    let again = hidden_by.get(&(scope, name)).filter(|_| inner).and_then(|hiding| hiding.iter().filter(|&&(from, until, _)| from <= here.0 && here.0 < until).max());
+                    break Some(again.map(|&(.., at)| at).or(latest.map(|&(_, at)| at)).unwrap_or(name_at)).filter(|at| !carried.contains(at));
                 }
             }
             scope = scopes.parent[scope?];
@@ -2048,6 +2199,7 @@ fn structure<'a>(rules: &'a Rules, tree: &tree_sitter::Tree, source: &'a str, re
         symbol.returns = of.filter(|_| single || py_multi || symbol.params.is_some());
     }
     // Functions returning their first argument's type. Overloads are left out, since which one is called is unknown.
+    // So is one whose return type is also written on a parameter (`Role::Passes`): the walk tells whether that name is a type variable.
     let passing_parent: HashSet<Span> = passing.iter().filter_map(|function| function_parent.get(function).copied()).collect();
     let instancing_parent: HashSet<Span> = instancing.iter().filter_map(|function| function_parent.get(function).copied()).collect();
     for ((symbol, d), &(_, overloaded, _)) in symbols.iter_mut().zip(&definitions).zip(&shape) {
@@ -2207,6 +2359,8 @@ fn structure<'a>(rules: &'a Rules, tree: &tree_sitter::Tree, source: &'a str, re
     // Properties whose type could not be read: (holder, name) -> name position. this.x.f() in the same class finds the value held in x.
     // Properties whose type was read follow the written type. If the same name appears twice, the first decides.
     let mut field_at: HashMap<(usize, &str), Option<usize>> = HashMap::new();
+    // Every place that writes a property, in source order.
+    let mut field_places: HashMap<(usize, &str), Vec<usize>> = HashMap::new();
     // Looked at in source order. If a class has two properties of the same name, the first is used. Following hash table order would change the answer at every index.
     // A property itself is written by name, array elements as the name followed by [], and the value of calling a function-typed property as the name followed by ().
     let mut found: Vec<_> = fields
@@ -2243,12 +2397,26 @@ fn structure<'a>(rules: &'a Rules, tree: &tree_sitter::Tree, source: &'a str, re
             at = parent;
         }
     };
+    let mut answers: BTreeMap<(usize, &str), BTreeSet<&str>> = BTreeMap::new();
+    for (node, step, of) in answering {
+        if let Some(&holder) = held(node) {
+            answers.entry((holder, step)).or_default().insert(of);
+        }
+    }
+    for ((holder, step), of) in answers {
+        let (name, Some(only)) = (definitions[holder].name, of.first().filter(|_| of.len() == 1)) else { continue };
+        write(name, step, only, 0);
+        if step == "*" {
+            write(name, "", &format!("{name}/*"), UNKNOWN);
+        }
+    }
     for (node, of, part) in found {
         match (held(node), node.utf8_text(text), part) {
             (Some(&holder), Ok(name), "") if guessed.contains(&node.start_byte()) && declared.contains(&(holder, name)) => {}
             (Some(&holder), Ok(name), "") => {
                 write(definitions[holder].name, name, of, 0);
                 field_at.entry((holder, name)).or_insert(of.is_empty().then_some(node.start_byte()));
+                field_places.entry((holder, name)).or_default().push(node.start_byte());
             }
             (Some(&holder), Ok(name), part) => write(definitions[holder].name, &format!("{name}{part}"), of, 0),
             (None, Ok(name), part) if !guessed.contains(&node.start_byte()) => {
@@ -2347,7 +2515,7 @@ fn structure<'a>(rules: &'a Rules, tree: &tree_sitter::Tree, source: &'a str, re
                 steps.remove(0);
                 continue;
             }
-            let (value, hop, key, element, skip) = match start {
+            let (mut value, hop, mut key, element, skip) = match start {
                 Some(Base::Name(name, at)) => {
                     let Some(name_at) = bound_at(name, (at, at + name.len())) else { break };
                     // Names with written types, elements of names written as arrays, and members called directly on such names are not followed further.
@@ -2368,6 +2536,13 @@ fn structure<'a>(rules: &'a Rules, tree: &tree_sitter::Tree, source: &'a str, re
                 }
                 _ => break,
             };
+            // One of several values written in a row is that value itself.
+            if let (Some(list), None) = (value_lists.get(&value), hop) {
+                let mut walker = list.walk();
+                let one = list.named_children(&mut walker).find(|one| key.is_some() && tuple_nth(*one) == key && !one.is_extra());
+                let Some(one) = one else { break };
+                (value, key) = (span(one), None);
+            }
             // An element taken through `EACH` (Rust's `for x in xs.iter()`) skips calls that return the container as is, like an element read with `[]`.
             let (inner_start, inner_held, mut inner) = chain(Some(value), element || key == Some(EACH) || (hop.is_none() && key.is_none() && steps.get(skip) == Some(&None)));
             inner.extend(element.then_some(None));
@@ -2960,6 +3135,9 @@ fn structure<'a>(rules: &'a Rules, tree: &tree_sitter::Tree, source: &'a str, re
             eval(node, 0, text, &argument_is, &argument_type, &argument_name, &bound_at, &declared_at, &field_of, &field_types, &this_written, &var_lookup, &is_string, types_named_ref)
         }
     };
+    // Calls by name position: (name, bare, the node naming the object). Read by `path`.
+    let paths = roles.contains(&Role::ReturnValue);
+    let written_at: HashMap<usize, (&str, bool, Option<Span>)> = references.iter().filter(|_| paths).map(|r| (r.at, (r.name, r.lexical, r.receiver))).collect();
     let mut calls = Vec::new();
     // A method call's arguments that are method calls: (the call's name position, argument position, the argument call's name position). Their types are filled below.
     let mut valued_args: Vec<(usize, usize, usize)> = Vec::new();
@@ -3524,6 +3702,192 @@ fn structure<'a>(rules: &'a Rules, tree: &tree_sitter::Tree, source: &'a str, re
             row.of = of;
         }
     }
+    if paths {
+        // The path of the value at a node: where it starts, '/', and the steps from there joined with dots. Other files follow it, each step resolved where it leads (HELD_VALUE in query.rs).
+        // It starts at `@this` (an instance of the class of the member it is written in), at a written type (`T/x.m()`), or at a top-level or imported name (`/f().x`). `m()` is calling member m.
+        // Without steps, a start that is a type is written as that type.
+        // A name this file neither binds at its top level nor imports (a builtin) leads nowhere.
+        let known = |name: &str| bound.contains_key(&(None, name)) || brought.contains_key(name) || brought.contains_key("*");
+        let path = |at: Span| -> Option<String> {
+            let (start, held, steps) = chain(Some(at), false);
+            let (mut start, mut held, mut steps) = settle(start, held, steps, None);
+            let mut parts: Vec<Vec<String>> = Vec::new();
+            for _ in 0..32 {
+                let mut part: Vec<String> = Vec::new();
+                let mut called = None;
+                if let Some(call) = held {
+                    let &(name, lexical, receiver) = written_at.get(&call)?;
+                    part.push(format!("{name}()"));
+                    called = Some((name, call, lexical, receiver));
+                }
+                for step in &steps {
+                    match step {
+                        Some(key) => part.push(key.to_string()),
+                        None => part.last_mut()?.push_str("[]"),
+                    }
+                }
+                parts.push(part);
+                match called {
+                    Some((name, call, true, _)) => {
+                        // Calling a name bound in a function is not followed.
+                        if bound_at(name, (call, call + name.len())).is_some_and(|name_at| scope_of.get(&name_at) != Some(&None)) || !known(name) {
+                            return None;
+                        }
+                        break;
+                    }
+                    Some((_, _, false, receiver)) => {
+                        let read = chain(receiver, false);
+                        (start, held, steps) = settle(read.0, read.1, read.2, None);
+                        continue;
+                    }
+                    None => break,
+                }
+            }
+            let steps = parts.into_iter().rev().flatten().collect::<Vec<_>>().join(".");
+            if held.is_some() {
+                return Some(format!("/{steps}"));
+            }
+            let of = match start? {
+                Base::This(at) => instance(at).map(|_| "@this")?,
+                Base::Name(name, at) => match bound_at(name, (at, at + name.len())) {
+                    Some(name_at) if scope_of.get(&name_at) != Some(&None) => *typed_at.get(&name_at)?,
+                    _ if !known(name) => return None,
+                    _ if steps.is_empty() => return Some(format!("/{name}")),
+                    _ => return Some(format!("/{name}.{steps}")),
+                },
+                _ => return None,
+            };
+            Some(if steps.is_empty() { of.to_string() } else { format!("{of}/{steps}") })
+        };
+        // The one path of values given in several places. Values that are nothing do not count. None if any is unread or two differ.
+        let agreed = |values: &[Span]| -> Option<String> {
+            let mut one: Option<String> = None;
+            for value in values.iter().filter(|value| !empty_value(**value)) {
+                let path = path(*value)?;
+                if one.as_ref().is_some_and(|one| *one != path) {
+                    return None;
+                }
+                one = Some(path);
+            }
+            one
+        };
+        // The values each function returns and yields.
+        let mut given: HashMap<usize, (Vec<Span>, Vec<Span>, bool)> = HashMap::new();
+        for (&at, &value) in return_values.iter().filter(|(at, _)| !return_none.contains(*at)) {
+            functions.around(at).map(|function| given.entry(function).or_default().0.push(value));
+        }
+        for &at in &yields {
+            functions.around(at).map(|function| given.entry(function).or_default().2 = true);
+        }
+        for &(start, _) in entered.keys() {
+            functions.around((start, start + 1)).map(|function| given.entry(function).or_default());
+        }
+        for &value in &yielded {
+            functions.around(value).map(|function| given.entry(function).or_default().1.push(value));
+        }
+        let mut written_lists: HashMap<usize, Vec<(&str, &str)>> = HashMap::new();
+        for (at, position, of) in nth_types {
+            if let Some(function) = functions.around(at) {
+                given.entry(function).or_default();
+                written_lists.entry(function).or_default().push((position, of));
+            }
+        }
+        // A function's own list of values: the holder of the rows taking them out one by one, named by the function and ending with '/'.
+        let own = |definition: usize| format!("{}.{}/", symbols[definition].container.as_deref().unwrap_or(""), symbols[definition].name);
+        let mut made: Vec<(usize, String)> = Vec::new();
+        for (function, (mut returned, mut yielded, generates)) in given {
+            let positions = written_lists.remove(&function);
+            let function = functions.spans[function];
+            let Some(&definition) = first_at.get(&function).or_else(|| first_at.get(function_parent.get(&function)?)) else { continue };
+            if shape[definition].1 {
+                continue;
+            }
+            returned.sort_unstable();
+            yielded.sort_unstable();
+            if let Some(&(member, of)) = entered.get(&function) {
+                if let Some(of) = of.map(str::to_string).or_else(|| agreed(&yielded)) {
+                    typed.push(Typed { holder: own(definition), name: member.to_string(), of, rank: 0 });
+                    made.push((definition, own(definition)));
+                }
+                continue;
+            }
+            if let Some(positions) = positions {
+                typed.extend(positions.into_iter().map(|(position, of)| Typed { holder: own(definition), name: position.to_string(), of: of.to_string(), rank: 0 }));
+                made.push((definition, own(definition)));
+                continue;
+            }
+            if generates || returns_written.contains(&function) || symbols[definition].returns.is_some() {
+                continue;
+            }
+            let lists: Vec<Vec<Span>> = returned
+                .iter()
+                .filter_map(|value| {
+                    let list = value_lists.get(value)?;
+                    let mut walker = list.walk();
+                    Some(list.named_children(&mut walker).filter(|one| !one.is_extra()).map(span).collect())
+                })
+                .collect();
+            if lists.is_empty() {
+                made.extend(agreed(&returned).map(|of| (definition, of)));
+            } else if lists.len() == returned.len() && lists.iter().all(|list| list.len() == lists[0].len()) {
+                for (position, name) in POSITIONS.iter().enumerate().take(lists[0].len()) {
+                    let of = agreed(&lists.iter().map(|list| list[position]).collect::<Vec<_>>());
+                    typed.extend(of.map(|of| Typed { holder: own(definition), name: name.to_string(), of, rank: 0 }));
+                }
+                made.push((definition, own(definition)));
+            }
+        }
+        for (definition, of) in made {
+            symbols[definition].returns = Some(of);
+        }
+        // The value a name holds: what is assigned to it, or the value at its position in a list of values. A value read from the name itself (`self.x = self.x.next`, the path `itself`) says nothing.
+        let held = |places: &[usize], itself: &str| -> Option<String> {
+            let mut one: Option<String> = None;
+            for at in places {
+                let (value, position) = match (valued_at.get(at), split_at.get(at)) {
+                    (Some(&(value, false)), _) if !entered_at.contains_key(at) => (value, None),
+                    (None, Some(&(None, position, From::Value(value)))) => (value, Some(position)),
+                    _ => continue,
+                };
+                let list = value_lists.get(&value).filter(|_| position.is_some());
+                let taken = list.and_then(|list| {
+                    let mut walker = list.walk();
+                    let one = list.named_children(&mut walker).find(|one| tuple_nth(*one) == position && !one.is_extra());
+                    one.map(span)
+                });
+                let (value, position) = if list.is_some() { (taken?, None) } else { (value, position) };
+                if empty_value(value) {
+                    continue;
+                }
+                let Some(of) = path(value).filter(|of| !of.strip_prefix(itself).is_some_and(|rest| rest.is_empty() || rest.starts_with(['.', '[']))) else { continue };
+                let of = match position {
+                    None => of,
+                    Some(position) if of.contains('/') => format!("{of}.{position}"),
+                    Some(position) => format!("{of}/{position}"),
+                };
+                if one.as_ref().is_some_and(|one| *one != of) {
+                    return None;
+                }
+                one = Some(of);
+            }
+            one
+        };
+        // A property written in the class body is left out: its value may be a descriptor (`x = relationship()`), and reading the property gives what that hands out.
+        for (&(holder, name), places) in &field_places {
+            let places: Vec<usize> = places.iter().copied().filter(|at| !scope_of.contains_key(at)).collect();
+            let known = |row: &Typed| row.holder == definitions[holder].name && row.name == name;
+            if typed.iter().any(|row| known(row) && !row.of.is_empty()) {
+                continue;
+            }
+            if let (Some(of), Some(row)) = (held(&places, &format!("@this/{name}")), typed.iter_mut().find(|row| known(row))) {
+                row.of = of;
+            }
+        }
+        for d in definitions.iter().filter(|d| d.kind == "variable" && bound.get(&(None, d.name)).is_some_and(|&(_, name_at)| name_at == d.name_at) && !typed_at.contains_key(&d.name_at)) {
+            let places = multi_bound.get(&(None, d.name)).cloned().unwrap_or_else(|| vec![d.name_at]);
+            typed.extend(held(&places, &format!("/{}", d.name)).map(|of| Typed { holder: String::new(), name: d.name.to_string(), of, rank: 0 }));
+        }
+    }
     // Top-level variables holding a call's value (`Role::ValuedHeld`), written only one way and without a written type.
     for d in definitions.iter().filter(|d| held_values.contains(&d.name_at) && !typed_at.contains_key(&d.name_at) && !multi_bound.contains_key(&(None, d.name))) {
         let Some(&(value, false)) = valued_at.get(&d.name_at) else { continue };
@@ -3676,7 +4040,7 @@ fn broken_outside(node: Node, allowed: &HashSet<Span>) -> bool {
 /// - A call through an imported name (`m.f()`, `a.b.f()`) is recorded as importing f under the name `m.f`. Then the import link follows through to the definition.
 ///   If m was imported with `from p import m`, it may be submodule p.m. It is recorded as f of that module. If it is not a module, it does not resolve and there is no link.
 fn python_facts(read: Structure) -> Facts {
-    let Structure { symbols, mut calls, typed, imports: read, broken, .. } = read;
+    let Structure { mut symbols, mut calls, mut typed, imports: read, broken, .. } = read;
     let mut imports: Vec<Import> = Vec::new();
     let mut exports: Vec<Export> = Vec::new();
     // Name used inside this file -> import string of the module it points to. For an imported name, the string as if that name were a submodule.
@@ -3726,6 +4090,14 @@ fn python_facts(read: Structure) -> Facts {
         dotted.extend(call.via.iter().chain(&call.arg).filter(|name| name.contains('.')).cloned());
     }
     dotted.extend(typed.iter().map(|typed| &typed.of).chain(symbols.iter().filter_map(|symbol| symbol.returns.as_ref())).filter(|name| name.contains('.')).cloned());
+    // A written type reached through more than an imported module (`util.registry.dml.Insert` with `from .. import util`) is followed name by name, as the path of a value is: the names between may be imports or variables of other files.
+    let beyond = |of: &str| {
+        let module = of.rmatch_indices('.').find_map(|(at, _)| modules.contains_key(&of[..at]).then_some(at));
+        !of.contains(['/', '[', '(']) && module.is_some_and(|at| of[at + 1..].contains('.'))
+    };
+    typed.iter_mut().map(|typed| &mut typed.of).chain(symbols.iter_mut().filter_map(|symbol| symbol.returns.as_mut())).filter(|of| beyond(of)).for_each(|of| of.insert(0, '/'));
+    // Of a value's path (`T/x.m()`) only the type it starts at is a name; an own list of values is none.
+    let dotted: BTreeSet<String> = dotted.into_iter().filter_map(|name| name.split_once('/').map_or(Some(name.clone()), |(start, rest)| Some(start.to_string()).filter(|start| !rest.is_empty() && start.contains('.')))).collect();
     for name in dotted {
         let found = name.rmatch_indices('.').map(|(at, _)| at).find_map(|at| Some((modules.get(&name[..at])?, at)));
         if let Some((module, at)) = found {
@@ -5155,6 +5527,18 @@ def top(child: Child):
     with make() as held:
         held.run()
 ";
+
+    #[test]
+    fn reads_python_quoted_types_type_variables_and_casts() {
+        const BODY: &str = "T = TypeVar(\"T\", bound=\"m.Base[int]\")\ndef f(q: \"Box[int]\", c: Type[Kind], odd: \"not a type\"):\n    q.a()\n    c.b()\n    odd.c()\n    cast(\"Box[int]\", q).d()\ndef opened() -> AbstractContextManager[Box]: ...\n";
+        let typed = read("a.py", &format!("from typing import cast\n{BODY}"));
+        let via = |facts: &Facts, name: &str| facts.calls.iter().find(|c| c.name == name).unwrap().via.clone();
+        assert_eq!(["a", "b", "c", "d"].map(|name| via(&typed, name)), [Some("Box".to_string()), Some("Kind".to_string()), None, Some("Box".to_string())]);
+        assert!(typed.typed.iter().any(|t| (t.holder.as_str(), t.of.as_str(), t.rank) == ("T", "m.Base", 1)));
+        assert!(typed.typed.iter().any(|t| (t.name.as_str(), t.of.as_str()) == ("__enter__()", "Box")));
+        // Another module's cast is not typing's: its first argument is a value.
+        assert_eq!(via(&read("a.py", &format!("from lib.sql import cast\n{BODY}")), "d"), None);
+    }
 
     #[test]
     fn reads_python_generic_unions_and_self_factories() {
