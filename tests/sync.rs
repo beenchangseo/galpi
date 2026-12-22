@@ -8437,6 +8437,23 @@ fn rust_a_use_in_a_block_counts_in_that_block() {
     assert_eq!(callers_of(&index, "make", "src/one.rs"), ["src/lib.rs:10 confirmed"]);
 }
 
+/// Two star imports of a parent go through one `use` (`ast`): the second is followed like the first. A name a `use` binds hides what a star import brings, also when it leads out of the repository.
+#[test]
+fn rust_star_imports_through_the_same_use_are_all_followed() {
+    let bench = Bench::new("rust-stars");
+    bench.write("Cargo.toml", "[package]\nname = \"p\"\nversion = \"0.1.0\"\nedition = \"2021\"\n");
+    bench.write("src/lib.rs", "mod ast;\nmod prec;\n");
+    bench.write("src/ast.rs", "pub enum Logic { And(u8) }\npub enum Arith { Add(u8) }\npub fn made() {}\npub fn kept() {}\n");
+    bench.write("src/prec.rs", "mod tests;\nuse crate::ast;\nuse ast::Logic::*;\nuse ast::Arith::*;\nuse ast::*;\nuse outside::made;\n");
+    bench.write("src/prec/tests.rs", "use super::*;\nfn run() {\n    And(1);\n    Add(2);\n    kept();\n    made();\n}\n");
+    let index = bench.open();
+    let callers = |name: &str| callers_of(&index, name, "src/ast.rs");
+    assert_eq!(callers("And"), ["src/prec/tests.rs:3 confirmed"]);
+    assert_eq!(callers("Add"), ["src/prec/tests.rs:4 confirmed"]);
+    assert_eq!(callers("kept"), ["src/prec/tests.rs:5 confirmed"]);
+    assert_eq!(callers("made"), [] as [&str; 0], "`use outside::made` hides the star import's");
+}
+
 /// A path starts at a module `use super::*` brings in, and a blanket `impl` gives its trait to whatever has the bound.
 #[test]
 fn rust_star_imported_modules_and_blanket_impls_link() {
