@@ -44,6 +44,8 @@ const NOT_CALL_BEFORE: &[&str] = &[
 /// Common wrapper/smart-pointer/collection types whose element or deref target is their first type argument.
 const UNWRAP_METHODS: &[&str] = &["unwrap", "expect", "as_ref", "as_mut", "deref", "deref_mut", "borrow", "borrow_mut", "clone", "to_owned", "into_inner", "lock", "read", "write"];
 const ITER_METHODS: &[&str] = &["iter", "iter_mut", "into_iter"];
+/// Methods of `Option`, `Result`, `bool` and iterators whose value is (or yields) what the function they are given returns.
+const RESULT_OF_CLOSURE: &[&str] = &["and_then", "filter_map", "find_map", "map_while", "then"];
 const CLOSURE_ELEM_METHODS: &[&str] = &["map", "filter", "filter_map", "flat_map", "for_each", "any", "all", "find", "find_map", "position", "inspect", "partition", "take_while", "skip_while"];
 
 /// Macros whose first argument is an expression and the rest a pattern. Only the expression is opened; the pattern is blanked out, since a pattern holds no call sites.
@@ -405,7 +407,7 @@ pub(crate) fn enrich(mut facts: Facts, tree: &Tree, source: &str) -> Facts {
         local_types: Vec::new(),
         local_elems: Vec::new(),
         has_glob: false,
-        external_holders: BTreeSet::new(),
+        external_holders: BTreeMap::new(),
         inherent_impl_types: BTreeSet::new(),
         inherent_methods: HashSet::new(),
         trait_impl_methods: Vec::new(),
@@ -413,8 +415,18 @@ pub(crate) fn enrich(mut facts: Facts, tree: &Tree, source: &str) -> Facts {
         bare_names_to_scope: BTreeSet::new(),
         block_locals: BTreeSet::new(),
         macro_parser: None,
+        closure_results: Vec::new(),
+        closures: HashMap::new(),
+        dereferenced: HashSet::new(),
+        derived: Vec::new(),
+        wrapped_impls: HashSet::new(),
+        left_out: HashSet::new(),
+        left_out_uses: Vec::new(),
+        built_globs: HashSet::new(),
     };
     ctx.walk(root);
+    ctx.record_left_out_uses();
+    let (closure_results, closures) = (std::mem::take(&mut ctx.closure_results), std::mem::take(&mut ctx.closures));
     let has_glob = ctx.has_glob;
     let external_holders = std::mem::take(&mut ctx.external_holders);
     let inherent_impl_types = std::mem::take(&mut ctx.inherent_impl_types);
@@ -422,21 +434,29 @@ pub(crate) fn enrich(mut facts: Facts, tree: &Tree, source: &str) -> Facts {
     let trait_impl_methods = std::mem::take(&mut ctx.trait_impl_methods);
     let scoped_calls = std::mem::take(&mut ctx.scoped_calls_to_resolve);
     let bare_names = std::mem::take(&mut ctx.bare_names_to_scope);
+    let (dereferenced, derived, wrapped_impls) = (std::mem::take(&mut ctx.dereferenced), std::mem::take(&mut ctx.derived), std::mem::take(&mut ctx.wrapped_impls));
+    let left_out = std::mem::take(&mut ctx.left_out);
     for local in std::mem::take(&mut ctx.block_locals) {
         exports.push(Export { name: format!("@block_use:{local}"), local: None, from: None });
     }
+
+    // A derived method is on the type itself, so a call on it does not go on to the `Deref` target.
+    facts.typed.extend(derived.into_iter().filter(|(ty, _)| dereferenced.contains(ty)).map(|(ty, method)| Typed { holder: ty, name: method.to_string(), of: String::new(), rank: 0 }));
+    yield_to_built(&mut facts, &left_out);
+    follow_closures(&mut facts.calls, closure_results, &closures);
 
     // In Rust, inherent methods always shadow trait-impl methods of the same name on `Type`.
     // Move shadowed trait-impl methods to container `"{Type} as {Trait}"` so `val.method()` links
     // uniquely to the inherent method while `<Type as Trait>::method(&val)` and `find_symbol` still find the trait impl.
     for (idx, ty, tr, fname) in trait_impl_methods {
-        if inherent_methods.contains(&(ty.clone(), fname)) {
+        if inherent_methods.contains(&(ty.clone(), fname)) || wrapped_impls.contains(&(tr.clone(), ty.clone())) {
             facts.symbols[idx].container = Some(format!("{ty} as {tr}"));
         }
     }
+    facts.typed.retain(|row| !(row.name.is_empty() && wrapped_impls.iter().any(|(tr, ty)| *ty == row.holder && *tr == row.of)));
 
     // Build lookup of names explicitly imported in this file.
-    let explicit_locals: HashSet<String> = imports.iter().filter(|i| !i.local.is_empty() && i.local != "*").map(|i| i.local.clone()).collect();
+    let mut explicit_locals: HashSet<String> = imports.iter().filter(|i| !i.local.is_empty() && i.local != "*").map(|i| i.local.clone()).collect();
 
     // Inherent `impl Type { ... }` for a type not defined locally by a syntax `struct`/`enum` and not imported
     // indicates a macro-generated local type (e.g. `impl_intern!(ImplId, ...)`). Record as a fallback export.
@@ -444,6 +464,7 @@ pub(crate) fn enrich(mut facts: Facts, tree: &Tree, source: &str) -> Facts {
         for ty in &inherent_impl_types {
             if !top_types.contains_key(ty) && !explicit_locals.contains(ty) {
                 exports.push(Export { name: format!("@impl_type:{ty}"), local: Some(ty.clone()), from: None });
+                exports.push(Export { name: ty.clone(), local: Some(ty.clone()), from: None });
             }
         }
     }
@@ -453,9 +474,12 @@ pub(crate) fn enrich(mut facts: Facts, tree: &Tree, source: &str) -> Facts {
     //    - Module/crate-qualified calls (`util::helper()`, `shape::circle_area()`, `::shape::total()`, `shape::solid::Cube::new()`)
     //    - Qualified type paths (`ignore::DirEntry`, `crate::flags::HiArgs`, `ast::Expr`) in `typed`, `call.via`, and `symbol.returns`
     //    - Unbound bare calls or receiver types when the file has a glob import (`use shape::Kind::*`, `use shape::solid::*`)
-    for holder in external_holders {
+    for (holder, path) in external_holders {
         if !top_types.contains_key(&holder) && !explicit_locals.contains(&holder) {
-            imports.push(Import { spec: String::new(), name: holder.clone(), local: holder });
+            if path.contains("::") {
+                explicit_locals.insert(holder.clone());
+            }
+            imports.push(Import { spec: String::new(), name: path, local: holder });
         }
     }
     for (local, name) in scoped_calls {
@@ -468,10 +492,8 @@ pub(crate) fn enrich(mut facts: Facts, tree: &Tree, source: &str) -> Facts {
         }
     }
     for c in &facts.calls {
-        if let Some(via) = &c.via {
-            if via.contains("::") {
-                qualified_types.insert(via.clone());
-            }
+        for of in [&c.via, &c.arg].into_iter().flatten().filter(|of| of.contains("::")) {
+            qualified_types.insert(of.clone());
         }
     }
     for s in &facts.symbols {
@@ -496,7 +518,7 @@ pub(crate) fn enrich(mut facts: Facts, tree: &Tree, source: &str) -> Facts {
                     imports.push(Import { spec: String::new(), name: recv.clone(), local: recv.clone() });
                 }
             }
-            if let Some(via) = &call.via {
+            for via in [&call.via, &call.arg].into_iter().flatten() {
                 if !via.is_empty() && !via.contains("::") && !top_types.contains_key(via) && !explicit_locals.contains(via) {
                     imports.push(Import { spec: String::new(), name: via.clone(), local: via.clone() });
                 }
@@ -536,8 +558,18 @@ pub(crate) fn enrich(mut facts: Facts, tree: &Tree, source: &str) -> Facts {
     facts
 }
 
+/// The paths of one `use` (segments, alias, star), whether it starts with `::`, whether it is `pub`, and the inline modules around it.
+type LeftOutUse = (Vec<(Vec<String>, Option<String>, bool)>, bool, bool, Vec<String>);
+
 struct ImplInfo {
     target_type: String,
+}
+
+/// What makes a value: a call of this file (an index into `Facts::calls`), or the method a path names (type, `method()`).
+#[derive(Clone)]
+enum Made {
+    Call(usize),
+    Path(String, String),
 }
 
 struct WalkCtx<'a> {
@@ -556,7 +588,8 @@ struct WalkCtx<'a> {
     /// Scoped local variable -> element type name (for `for`/`matches!`/`iter().map()`).
     local_elems: Vec<HashMap<String, String>>,
     has_glob: bool,
-    external_holders: BTreeSet<String>,
+    /// Types and traits an `impl` names that this file does not declare: the name, and the path as written (`ast::BinExpr` in `impl ast::BinExpr`).
+    external_holders: BTreeMap<String, String>,
     inherent_impl_types: BTreeSet<String>,
     inherent_methods: HashSet<(String, String)>,
     trait_impl_methods: Vec<(usize, String, String, String)>,
@@ -565,6 +598,119 @@ struct WalkCtx<'a> {
     /// Names a `use` inside a function body or block binds. Kept as `@block_use:<local>` (`RustWorkspace::clashing`).
     block_locals: BTreeSet<String>,
     macro_parser: Option<Parser>,
+    /// Calls whose value is what a closure returns: the call, what makes the closure's value, and whether the value is used as it is (else only its elements, `[]`).
+    closure_results: Vec<(usize, Made, bool)>,
+    /// Local closures (`let make = |x| x.part()`): the definition and what makes its value.
+    closures: HashMap<usize, Made>,
+    /// Types with an `impl Deref` in this file, and the methods `derive` writes on this file's types.
+    dereferenced: HashSet<String>,
+    derived: Vec<(String, &'static str)>,
+    /// (trait, type) of each `impl Trait for Option<Type>` and the like: types here are read without the wrapper, so such a method cannot be told from the one on the type itself.
+    wrapped_impls: HashSet<(String, String)>,
+    /// Definitions `#[cfg]` leaves out of a default build (`cfg_holds`).
+    left_out: HashSet<usize>,
+    /// `use`s left out of that build (paths, `::` first, `pub`, the inline modules around), and the inline modules with a star import under a `#[cfg]` that holds.
+    left_out_uses: Vec<LeftOutUse>,
+    built_globs: HashSet<String>,
+}
+
+/// Whether a `cfg` predicate holds in the one build that is read (linux, no `--cfg` flags of its own, like the build Go files are read in). None if that depends on features, tests or the machine.
+fn cfg_holds(cfg: &str) -> Option<bool> {
+    let cfg = cfg.trim();
+    if let Some((op, inner)) = cfg.strip_suffix(')').and_then(|cfg| cfg.split_once('(')) {
+        let (mut parts, mut depth, mut from) = (Vec::new(), 0, 0);
+        for (at, c) in inner.char_indices() {
+            match c {
+                '(' => depth += 1,
+                ')' => depth -= 1,
+                ',' if depth == 0 => {
+                    parts.push(&inner[from..at]);
+                    from = at + 1;
+                }
+                _ => {}
+            }
+        }
+        parts.push(&inner[from..]);
+        let held: Vec<Option<bool>> = parts.into_iter().filter(|part| !part.trim().is_empty()).map(cfg_holds).collect();
+        return match op.trim() {
+            "not" => held.first().copied().flatten().map(|holds| !holds),
+            "all" if held.contains(&Some(false)) => Some(false),
+            "all" => held.iter().all(|holds| *holds == Some(true)).then_some(true),
+            "any" if held.contains(&Some(true)) => Some(true),
+            "any" => held.iter().all(|holds| *holds == Some(false)).then_some(false),
+            _ => None,
+        };
+    }
+    if let Some((key, value)) = cfg.split_once('=') {
+        let value = value.trim().trim_matches('"');
+        return match key.trim() {
+            "target_os" => Some(value == "linux"),
+            "target_family" => Some(value == "unix"),
+            _ => None,
+        };
+    }
+    match cfg {
+        "unix" => Some(true),
+        "windows" => Some(false),
+        "test" | "debug_assertions" | "overflow_checks" => None,
+        _ => Some(false),
+    }
+}
+
+/// Where `#[cfg]` writes one definition several times, only those of the build that is read are reached by name, and calls settled on another move to it.
+fn yield_to_built(facts: &mut Facts, left_out: &HashSet<usize>) {
+    if left_out.is_empty() {
+        return;
+    }
+    let mut built: HashMap<(String, Option<String>), Vec<usize>> = HashMap::new();
+    for (idx, symbol) in facts.symbols.iter().enumerate().filter(|(idx, symbol)| symbol.binding.is_some() && !left_out.contains(idx)) {
+        built.entry((symbol.name.clone(), symbol.container.clone())).or_default().push(idx);
+    }
+    let mut moved: HashMap<usize, Option<usize>> = HashMap::new();
+    for &idx in left_out {
+        let symbol = &mut facts.symbols[idx];
+        if let Some(twins) = built.get(&(symbol.name.clone(), symbol.container.clone())) {
+            // A type written several times is already read as one type; hiding one of them would make the name look like a nested type.
+            if matches!(symbol.kind.as_str(), "function" | "method") {
+                symbol.binding = None;
+            }
+            moved.insert(idx, if let [only] = twins.as_slice() { Some(*only) } else { None });
+        }
+    }
+    for call in &mut facts.calls {
+        if let Some(to) = call.target.and_then(|target| moved.get(&target)) {
+            call.target = to.or(call.target);
+        }
+    }
+}
+
+/// Moves calls on the value of a call that hands on a closure's result to what makes that result.
+fn follow_closures(calls: &mut [Call], results: Vec<(usize, Made, bool)>, closures: &HashMap<usize, Made>) {
+    let mut made: HashMap<usize, (Made, bool)> = results.into_iter().map(|(id, made, whole)| (id, (made, whole))).collect();
+    for (id, call) in calls.iter().enumerate() {
+        if let Some(result) = call.target.and_then(|target| closures.get(&target)) {
+            made.insert(id, (result.clone(), true));
+        }
+    }
+    for id in 0..calls.len() {
+        // ponytail: a closure's result that is another closure's is followed once more by `made_by`; longer cycles cannot form because each step goes inward.
+        let Some((result, whole)) = calls[id].value.and_then(|value| made.get(&value)) else { continue };
+        let rest = match calls[id].field.as_deref() {
+            Some(field) if field == "[]" => None,
+            Some(field) if field.starts_with("[].") => Some(field[3..].to_string()),
+            field if *whole => field.map(str::to_string),
+            _ => continue,
+        };
+        match result {
+            Made::Call(call) if *call != id => (calls[id].value, calls[id].field) = (Some(*call), rest),
+            Made::Call(_) => {}
+            Made::Path(of, step) => {
+                calls[id].value = None;
+                calls[id].via = Some(of.clone());
+                calls[id].field = Some(rest.map_or_else(|| step.clone(), |rest| format!("{step}.{rest}")));
+            }
+        }
+    }
 }
 
 impl<'a> WalkCtx<'a> {
@@ -664,6 +810,35 @@ impl<'a> WalkCtx<'a> {
         }
     }
 
+    /// Like `type_name`, with the path as written (`ast::Expr`).
+    fn type_path(&self, node: Node) -> Option<String> {
+        let name = self.type_name(node)?;
+        let mut at = node;
+        loop {
+            at = match at.kind() {
+                "scoped_type_identifier" | "scoped_identifier" => {
+                    let path = self.text(at);
+                    return Some(if path.contains(['<', ' ', '\n', '#']) { name } else { path.to_string() });
+                }
+                "reference_type" | "pointer_type" => at.child_by_field_name("type")?,
+                "dynamic_type" | "abstract_type" => at.child_by_field_name("trait")?,
+                "generic_type" => {
+                    let outer = at.child_by_field_name("type")?;
+                    if self.type_name(outer).as_deref() == Some(name.as_str()) { outer } else { self.first_type_argument(at)? }
+                }
+                _ => return Some(name),
+            };
+        }
+    }
+
+    /// The first type argument written on a generic type or a turbofish, lifetimes skipped.
+    fn first_type_argument<'t>(&self, node: Node<'t>) -> Option<Node<'t>> {
+        let args = node.child_by_field_name("type_arguments")?;
+        let mut w = args.walk();
+        let first = args.named_children(&mut w).find(|c| c.kind() != "lifetime");
+        first
+    }
+
     /// Extracts the element type of a slice/Vec/Option/Result/array type node (e.g. `&[Box<dyn Shape>]` -> `"Shape"`).
     fn elem_type_name(&self, node: Node) -> Option<String> {
         match node.kind() {
@@ -694,6 +869,9 @@ impl<'a> WalkCtx<'a> {
         if kind == "macro_definition" {
             self.record_zero_arg_macro(node);
             return;
+        }
+        if matches!(kind, "function_item" | "struct_item" | "enum_item" | "type_item" | "const_item" | "static_item") && self.cfg_off(node) {
+            self.left_out.extend(self.symbols_of(node));
         }
         let pushed_scope = matches!(kind, "function_item" | "block" | "closure_expression" | "for_expression" | "if_expression" | "while_expression" | "match_arm" | "impl_item" | "mod_item");
         if pushed_scope {
@@ -737,9 +915,14 @@ impl<'a> WalkCtx<'a> {
             "function_item" => {
                 self.record_proc_macro_derive(node);
                 self.record_fn_params(node);
+                self.record_passes(node);
             }
+            "function_signature_item" => self.record_passes(node),
+            "trait_item" => self.record_trait_selves(node),
+            "struct_item" | "enum_item" => self.record_derives(node),
             "let_declaration" => {
                 self.record_let_binding(node);
+                self.record_local_closure(node);
             }
             "for_expression" => {
                 self.record_for_binding(node);
@@ -775,6 +958,43 @@ impl<'a> WalkCtx<'a> {
             self.local_types.pop();
             self.local_elems.pop();
         }
+    }
+
+    fn record_derives(&mut self, node: Node) {
+        let Some(name) = node.child_by_field_name("name").map(|n| self.clean_ident(n)) else { return };
+        for attribute in self.attributes(node).into_iter().filter(|text| text.contains("derive")) {
+            for word in attribute.split(|c: char| !(c.is_alphanumeric() || c == '_')) {
+                let methods: &[&'static str] = match word {
+                    "Clone" => &["clone", "clone_from", "to_owned"],
+                    "PartialEq" => &["eq", "ne"],
+                    "PartialOrd" => &["partial_cmp"],
+                    "Ord" => &["cmp"],
+                    "Hash" => &["hash"],
+                    "Debug" => &["fmt"],
+                    "Default" => &["default"],
+                    _ => continue,
+                };
+                self.derived.extend(methods.iter().map(|method| (name.clone(), *method)));
+            }
+        }
+    }
+
+    /// The texts of the attributes written above an item.
+    fn attributes(&self, node: Node) -> Vec<&'a str> {
+        let mut found = Vec::new();
+        let mut above = node.prev_sibling();
+        while let Some(sibling) = above.filter(|s| matches!(s.kind(), "attribute_item" | "line_comment" | "block_comment")) {
+            if sibling.kind() == "attribute_item" {
+                found.push(self.text(sibling));
+            }
+            above = sibling.prev_sibling();
+        }
+        found
+    }
+
+    /// Whether a `#[cfg(..)]` above the item leaves it out of a default build.
+    fn cfg_off(&self, node: Node) -> bool {
+        self.attributes(node).iter().any(|text| text.strip_prefix("#[cfg(").and_then(|text| text.trim_end().strip_suffix(")]")).is_some_and(|cfg| cfg_holds(cfg) == Some(false)))
     }
 
     fn record_proc_macro_derive(&mut self, node: Node) {
@@ -992,6 +1212,16 @@ impl<'a> WalkCtx<'a> {
         }
     }
 
+    /// A type an item-level macro makes: a fallback for path resolution (`@impl_type:`), and the row that leads from a resolved path to its members.
+    fn macro_made_type(&mut self, name: String) {
+        if self.mod_stack.is_empty() && self.top_defs.contains_key(&name) {
+            return;
+        }
+        let exp = if self.mod_stack.is_empty() { name.clone() } else { format!("{}::{name}", self.mod_stack.join("::")) };
+        self.exports.push(Export { name: format!("@impl_type:{exp}"), local: Some(exp.clone()), from: None });
+        self.exports.push(Export { name: exp, local: Some(name), from: None });
+    }
+
     fn scan_macro_paren_types(&mut self, tt: Node) {
         let mut w = tt.walk();
         let children: Vec<Node> = tt.children(&mut w).filter(|c| !matches!(c.kind(), "line_comment" | "block_comment")).collect();
@@ -1003,8 +1233,7 @@ impl<'a> WalkCtx<'a> {
                 }
                 let name = self.clean_ident(c);
                 if name.starts_with(|ch: char| ch.is_ascii_uppercase()) && !is_rust_primitive(&name) {
-                    let exp = if self.mod_stack.is_empty() { name } else { format!("{}::{name}", self.mod_stack.join("::")) };
-                    self.exports.push(Export { name: format!("@impl_type:{exp}"), local: Some(exp), from: None });
+                    self.macro_made_type(name);
                 }
             }
         }
@@ -1101,8 +1330,7 @@ impl<'a> WalkCtx<'a> {
                     && !matches!(prev, Some("::" | "." | ":" | "impl" | "for" | "where" | "as"))
                     && next.is_some_and(|t| t == "<" || t.starts_with('{'))
                 {
-                    let exp = if self.mod_stack.is_empty() { name } else { format!("{}::{name}", self.mod_stack.join("::")) };
-                    self.exports.push(Export { name: format!("@impl_type:{exp}"), local: Some(exp), from: None });
+                    self.macro_made_type(name);
                 }
             }
         }
@@ -1226,7 +1454,11 @@ impl<'a> WalkCtx<'a> {
             }
         }
         let full = format!("{prefix}::{name}");
-        self.exports.push(Export { name: full.clone(), local: Some(full), from: None });
+        self.exports.push(Export { name: full.clone(), local: Some(full.clone()), from: None });
+        // Members and written types of a type are held by its bare name, so a second row leads there.
+        if matches!(item.kind(), "struct_item" | "enum_item" | "trait_item" | "type_item" | "union_item") {
+            self.exports.push(Export { name: full, local: Some(name), from: None });
+        }
     }
 
     fn handle_use(&mut self, node: Node) {
@@ -1235,7 +1467,36 @@ impl<'a> WalkCtx<'a> {
         let leading_colons = self.text(arg).trim_start().starts_with("::");
         let mut leaves = Vec::new();
         flatten_use_bytes(arg, self.text, Vec::new(), &mut leaves);
+        if self.cfg_off(node) {
+            self.left_out_uses.push((leaves, leading_colons, is_pub, self.mod_stack.clone()));
+            return;
+        }
+        if self.attributes(node).iter().any(|text| text.starts_with("#[cfg(")) && leaves.iter().any(|(_, _, glob)| *glob) {
+            self.built_globs.insert(self.mod_stack.join("::"));
+        }
         self.record_use_leaves(leaves, leading_colons, is_pub);
+    }
+
+    /// `use`s that `#[cfg]` leaves out of the build: they bind only the names no other `use` in the same module binds, and star imports only beside no other star under a `#[cfg]`.
+    fn record_left_out_uses(&mut self) {
+        for (leaves, leading_colons, is_pub, stack) in std::mem::take(&mut self.left_out_uses) {
+            let scope = stack.join("::");
+            let stack = std::mem::replace(&mut self.mod_stack, stack);
+            for (segments, alias, glob) in leaves {
+                let local = alias.as_ref().or(segments.last()).cloned().unwrap_or_default();
+                let scoped = if scope.is_empty() { local.clone() } else { format!("{scope}::{local}") };
+                let private = format!("@use:{scoped}");
+                let bound = if glob { self.built_globs.contains(&scope) } else { self.exports.iter().any(|e| e.name == private || e.name == scoped && e.from.is_some()) };
+                if !bound {
+                    self.record_use_leaves(vec![(segments, alias, glob)], leading_colons, is_pub);
+                } else if let Some(last) = segments.last() {
+                    // The file still names the module, but binds nothing.
+                    let spec = format!("{}{}{}", if leading_colons { "::" } else { "" }, segments.join("::"), if glob { "::*" } else { "" });
+                    self.imports.push(Import { spec, name: if glob { "*".to_string() } else { last.clone() }, local: String::new() });
+                }
+            }
+            self.mod_stack = stack;
+        }
     }
 
     fn record_use_leaves(&mut self, leaves: Vec<(Vec<String>, Option<String>, bool)>, leading_colons: bool, is_pub: bool) {
@@ -1319,9 +1580,15 @@ impl<'a> WalkCtx<'a> {
     fn handle_impl(&mut self, node: Node) {
         let target_type = node.child_by_field_name("type").and_then(|t| self.type_name(t));
         let trait_name = node.child_by_field_name("trait").and_then(|t| self.type_name(t));
+        if let (Some(tr), Some(outer)) = (&trait_name, node.child_by_field_name("type").filter(|t| t.kind() == "generic_type")) {
+            if let Some(inner) = self.unwrapped(outer).filter(|inner| inner.id() != outer.id()).and_then(|t| self.type_name(t)) {
+                self.wrapped_impls.insert((tr.clone(), inner));
+            }
+        }
         if let Some(ref ty) = target_type {
             if !self.top_types.contains_key(ty) {
-                self.external_holders.insert(ty.clone());
+                let path = node.child_by_field_name("type").and_then(|t| self.type_path(t)).unwrap_or_else(|| ty.clone());
+                self.external_holders.entry(ty.clone()).or_insert(path);
             }
             if trait_name.is_none() && self.mod_stack.is_empty() {
                 self.inherent_impl_types.insert(ty.clone());
@@ -1330,7 +1597,15 @@ impl<'a> WalkCtx<'a> {
                 // `impl Trait for Type` makes `Trait` an ancestor of `Type` so default trait methods resolve on `Type`.
                 self.facts.typed.push(Typed { holder: ty.clone(), name: String::new(), of: tr.clone(), rank: 0 });
                 if !self.top_types.contains_key(tr) {
-                    self.external_holders.insert(tr.clone());
+                    let path = node.child_by_field_name("trait").and_then(|t| self.type_path(t)).unwrap_or_else(|| tr.clone());
+                    self.external_holders.entry(tr.clone()).or_insert(path);
+                }
+            }
+            // `impl Deref for Type { type Target = Other; }`: members `Type` lacks are looked up in `Other`, as method lookup does.
+            if trait_name.as_deref() == Some("Deref") {
+                if let Some(target) = self.assoc_type(node, "Target").and_then(|t| self.type_path(t)).filter(|t| !self.impl_params(node).contains(t)) {
+                    self.facts.typed.push(Typed { holder: ty.clone(), name: String::new(), of: target, rank: 0 });
+                    self.dereferenced.insert(ty.clone());
                 }
             }
             // Adjust binding on impl methods: without `self_parameter` -> Static, with `self_parameter` -> Shared.
@@ -1368,6 +1643,14 @@ impl<'a> WalkCtx<'a> {
                     }
                 }
             }
+            if self.cfg_off(node) {
+                if let Some(body) = node.child_by_field_name("body") {
+                    let mut w = body.walk();
+                    for item in body.named_children(&mut w) {
+                        self.left_out.extend(self.symbols_of(item));
+                    }
+                }
+            }
             self.impl_stack.push(ImplInfo { target_type: ty.clone() });
         }
         if let Some(body) = node.child_by_field_name("body") {
@@ -1379,6 +1662,153 @@ impl<'a> WalkCtx<'a> {
         if target_type.is_some() {
             self.impl_stack.pop();
         }
+    }
+
+    /// The type an `impl` block writes for its associated type `name`.
+    fn assoc_type<'t>(&self, node: Node<'t>, name: &str) -> Option<Node<'t>> {
+        let body = node.child_by_field_name("body")?;
+        let mut w = body.walk();
+        let item = body.named_children(&mut w).find(|item| item.kind() == "type_item" && item.child_by_field_name("name").is_some_and(|n| self.text(n) == name));
+        item?.child_by_field_name("type")
+    }
+
+    /// The type parameters an item declares (`T`, `U` in `fn f<'a, T, U: Shape>`), in order. Lifetimes and constants are left out.
+    fn impl_params(&self, node: Node) -> Vec<String> {
+        let Some(params) = node.child_by_field_name("type_parameters") else { return Vec::new() };
+        let mut w = params.walk();
+        params.named_children(&mut w).filter(|p| p.kind() == "type_parameter").filter_map(|p| p.child_by_field_name("name")).map(|n| self.clean_ident(n)).collect()
+    }
+
+    /// A trait's `-> Self` (also in `Option`, `Result` or a pointer) is the type the method is called on, not the trait.
+    fn record_trait_selves(&mut self, node: Node) {
+        let Some(body) = node.child_by_field_name("body") else { return };
+        let mut w = body.walk();
+        for item in body.named_children(&mut w).filter(|item| matches!(item.kind(), "function_item" | "function_signature_item")) {
+            if item.child_by_field_name("return_type").and_then(|t| self.unwrapped(t)).is_some_and(|t| self.text(t) == "Self") {
+                for idx in self.symbols_of(item) {
+                    self.facts.symbols[idx].returns = Some("@this".to_string());
+                }
+            }
+        }
+    }
+
+    /// The definitions read from an item.
+    fn symbols_of(&self, item: Node) -> Vec<usize> {
+        let Some(name) = item.child_by_field_name("name").map(|n| self.clean_ident(n)) else { return Vec::new() };
+        self.sym_by_span_name.get(&(item.start_position().row + 1, item.end_position().row + 1, name)).cloned().unwrap_or_default()
+    }
+
+    /// A type with references, `Option`, `Result` and owning pointers taken off, the way types are read here.
+    fn unwrapped<'t>(&self, mut node: Node<'t>) -> Option<Node<'t>> {
+        loop {
+            node = match node.kind() {
+                "reference_type" => node.child_by_field_name("type")?,
+                "generic_type" => {
+                    let outer = node.child_by_field_name("type").map(|t| self.text(t)).unwrap_or("");
+                    if !matches!(outer.rsplit("::").next(), Some("Option" | "Result" | "Box" | "Arc" | "Rc")) {
+                        return Some(node);
+                    }
+                    self.first_type_argument(node)?
+                }
+                _ => return Some(node),
+            };
+        }
+    }
+
+    /// `fn find<N: Node>(&self) -> Option<N>` returns the type the call writes first (`x.find::<Name>()`), kept in `Call::arg`.
+    fn record_passes(&mut self, node: Node) {
+        let Some(first) = self.impl_params(node).into_iter().next() else { return };
+        let Some(returned) = node.child_by_field_name("return_type").and_then(|t| self.unwrapped(t)) else { return };
+        if returned.kind() != "type_identifier" || self.text(returned) != first {
+            return;
+        }
+        for idx in self.symbols_of(node) {
+            self.facts.symbols[idx].passes = true;
+        }
+    }
+
+    /// The call that makes the value of an expression, through `?`, `.await`, parentheses, `Some(..)`, blocks and methods that hand on their object.
+    fn made_by(&self, node: Node) -> Option<Made> {
+        match node.kind() {
+            "try_expression" | "await_expression" | "parenthesized_expression" => self.made_by(node.named_child(0)?),
+            "reference_expression" => self.made_by(node.child_by_field_name("value")?),
+            "block" => {
+                let mut w = node.walk();
+                let last = node.named_children(&mut w).filter(|c| !matches!(c.kind(), "line_comment" | "block_comment")).last()?;
+                self.made_by(last)
+            }
+            "call_expression" => {
+                let mut func = node.child_by_field_name("function")?;
+                if func.kind() == "generic_function" {
+                    func = func.child_by_field_name("function")?;
+                }
+                let name = match func.kind() {
+                    "identifier" if matches!(self.text(func), "Some" | "Ok") => {
+                        return self.made_by(node.child_by_field_name("arguments")?.named_child(0)?);
+                    }
+                    "identifier" => func,
+                    "scoped_identifier" => func.child_by_field_name("name")?,
+                    "field_expression" => {
+                        let name = func.child_by_field_name("field")?;
+                        let method = self.text(name);
+                        if UNWRAP_METHODS.contains(&method) && !matches!(method, "lock" | "read" | "write") {
+                            return self.made_by(func.child_by_field_name("value")?);
+                        }
+                        if RESULT_OF_CLOSURE.contains(&method) || method == "map" {
+                            return self.closure_result(node);
+                        }
+                        name
+                    }
+                    _ => return None,
+                };
+                let key = (name.start_position().row + 1, self.clean_ident(name), func.kind() == "identifier");
+                match self.call_by_key.get(&key)?.as_slice() {
+                    [only] => Some(Made::Call(*only)),
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    }
+
+    /// What the function given to `x.and_then(..)` returns: a closure's last expression, or the method a path names (`Name::cast`).
+    fn closure_result(&self, node: Node) -> Option<Made> {
+        let given = node.child_by_field_name("arguments")?.named_child(0)?;
+        match given.kind() {
+            "closure_expression" => self.made_by(given.child_by_field_name("body")?),
+            "scoped_identifier" => {
+                let path = given.child_by_field_name("path")?;
+                let mut of = self.text(path).to_string();
+                if of == "Self" {
+                    of = self.impl_stack.last()?.target_type.clone();
+                }
+                let tail = of.rsplit("::").next().unwrap_or("");
+                if !tail.starts_with(|c: char| c.is_ascii_uppercase()) || of.contains(['<', ' ', '\n']) {
+                    return None;
+                }
+                Some(Made::Path(of, format!("{}()", self.clean_ident(given.child_by_field_name("name")?))))
+            }
+            _ => None,
+        }
+    }
+
+    /// `x.and_then(|y| y.part())`: a value of this call is what the closure returns, so calls on it follow the call that ends the closure.
+    /// `map` counts only where the code around it shows an `Option`, a `Result` or an iterator: a type of the repository may have a `map` of its own that returns the outer type.
+    fn record_closure_result(&mut self, node: Node, method: &str, line: usize) {
+        if !(RESULT_OF_CLOSURE.contains(&method) || method == "map") {
+            return;
+        }
+        let Some(&[id]) = self.call_by_key.get(&(line, method.to_string(), false)).map(Vec::as_slice) else { return };
+        let Some(made) = self.closure_result(node) else { return };
+        let unwrapped = method != "map"
+            || node.parent().is_some_and(|parent| match parent.kind() {
+                "try_expression" => true,
+                "field_expression" => parent.child_by_field_name("field").is_some_and(|f| matches!(self.text(f), "unwrap" | "expect" | "unwrap_or_default")),
+                "let_condition" => true,
+                "let_declaration" => parent.child_by_field_name("pattern").is_some_and(|p| p.kind() == "tuple_struct_pattern"),
+                _ => false,
+            });
+        self.closure_results.push((id, made, unwrapped));
     }
 
     fn record_fn_params(&mut self, node: Node) {
@@ -1444,6 +1874,15 @@ impl<'a> WalkCtx<'a> {
                 node.named_children(&mut w).next().and_then(|c| self.pattern_ident(c))
             }
             _ => None,
+        }
+    }
+
+    fn record_local_closure(&mut self, node: Node) {
+        let Some(closure) = node.child_by_field_name("value").filter(|v| v.kind() == "closure_expression") else { return };
+        let Some(name) = node.child_by_field_name("pattern").and_then(|p| self.pattern_ident(p)) else { return };
+        let Some(made) = closure.child_by_field_name("body").and_then(|b| self.made_by(b)) else { return };
+        if let Some(&[idx]) = self.sym_by_span_name.get(&(node.start_position().row + 1, node.end_position().row + 1, name)).map(Vec::as_slice) {
+            self.closures.insert(idx, made);
         }
     }
 
@@ -1543,8 +1982,16 @@ impl<'a> WalkCtx<'a> {
             func = inner;
         }
         if func.kind() == "generic_function" {
+            let written = self.first_type_argument(func).filter(|t| self.text(*t) != "_").and_then(|t| self.type_path(t));
             let Some(inner) = func.child_by_field_name("function") else { return };
             func = inner;
+            let name = func.child_by_field_name("name").or_else(|| func.child_by_field_name("field")).unwrap_or(func);
+            let key = (name.start_position().row + 1, self.clean_ident(name), func.kind() == "identifier");
+            if let (Some(written), Some(ids)) = (written, self.call_by_key.get(&key)) {
+                for &id in ids {
+                    self.facts.calls[id].arg = Some(written.clone());
+                }
+            }
         }
 
         match func.kind() {
@@ -1568,6 +2015,7 @@ impl<'a> WalkCtx<'a> {
                 // Propagate element types into iterator-combinator closures: `items.iter().map(|s| s.area())`!
                 let method = func.child_by_field_name("field").map(|f| self.clean_ident(f)).unwrap_or_default();
                 let line = func.child_by_field_name("field").map(|f| f.start_position().row + 1).unwrap_or(0);
+                self.record_closure_result(node, &method, line);
                 // If receiver is an `unwrap`/`expect`/`as_ref` chain, wire `via` from inferred type!
                 if let Some(recv) = func.child_by_field_name("value") {
                     if let Some(inferred) = self.infer_expr_type(recv) {
@@ -2405,6 +2853,12 @@ impl RustWorkspace {
             }
         }
 
+        // A macro-made type is a fallback: its own row does not make it a direct item.
+        for entry in ws.exports.values_mut() {
+            let FileExports { direct, impl_types, .. } = entry;
+            direct.retain(|name, _| !impl_types.contains(name));
+        }
+
         // 2b. Expand local & cross-file zero-arg macro invocations (`#[macro_use] mod crate_root; crate_root!();`).
         let caller_paths: Vec<(String, Vec<String>)> = ws
             .exports
@@ -2549,7 +3003,13 @@ impl RustWorkspace {
         let mut clash = HashSet::new();
         for (spec, _, local) in uses.iter().filter(|(_, name, local)| name != "*" && block.contains(local)) {
             let earlier = *first.entry(local).or_insert(spec);
-            if earlier != spec && self.resolve_full(from, earlier) != self.resolve_full(from, spec) {
+            let differs = if earlier != spec {
+                self.resolve_full(from, earlier) != self.resolve_full(from, spec)
+            } else {
+                // The file's own top-level type of that name is what the name means outside the block.
+                self.exports.get(from).is_some_and(|e| e.direct.contains_key(local)) && self.resolve_full(from, spec).is_some_and(|(file, _)| self.path_to_id.get(from) != Some(&file))
+            };
+            if differs {
                 clash.insert(local.clone());
             }
         }
@@ -2807,10 +3267,10 @@ impl RustWorkspace {
             }
             return None;
         }
-        // 2. Multi-segment type holder (`shape::solid::Cube`).
-        if local.contains("::") {
+        // 2. Multi-segment type holder (`shape::solid::Cube`), also under the bare name an `impl shape::solid::Cube` gives its members (`name` is the path then).
+        if local.contains("::") || name.contains("::") {
             let mut visited = HashSet::new();
-            if let Some((file_id, Some(exp))) = self.resolve_inner(from, local, from_uses, &mut visited) {
+            if let Some((file_id, Some(exp))) = self.resolve_inner(from, if local.contains("::") { local } else { name }, from_uses, &mut visited) {
                 if exp != "*" {
                     return Some((file_id, exp));
                 }
@@ -2820,8 +3280,8 @@ impl RustWorkspace {
         // 3. Bare name from glob imports (`use shape::Kind::*` -> `Round`, `use shape::solid::*` -> `Cube`,
         //    `mod tests { use super::*; }` -> parent/same-file items, child `use super::*;` -> parent private `use`s).
         let mut found: Vec<(i64, String)> = Vec::new();
-        for (g_spec, g_name, _) in from_uses {
-            if g_name == "*" {
+        for (g_spec, g_name, local) in from_uses {
+            if g_name == "*" && !local.is_empty() {
                 let prefix = g_spec.strip_suffix("::*").unwrap_or(g_spec);
                 let candidate = format!("{prefix}::{name}");
                 let origin = self.exports.get(from).and_then(|e| e.inline_uses.get(g_spec)).map(String::as_str);
