@@ -56,6 +56,7 @@ CREATE TABLE file (id INTEGER PRIMARY KEY AUTOINCREMENT, path TEXT NOT NULL UNIQ
 -- returns is the name of the type a function or method returns. As written; at query time it is followed through this file's imports to the defining file.
 --   '<k>' is a member returning its class's type parameter at position k, which the walk fills from the classes it climbed (FILLED in query.rs).
 -- passes is 1 for a function that returns the same type as its first argument (add<T>(o: T): T). The type of the argument value is that call's arg.
+-- It is 2 for a function that returns its own first type parameter: a call that writes a type argument (arg '<X>') returns that one, and only one that writes none returns `returns`. 3 is a later type parameter, whose argument is not read.
 -- arity is the argument count a method takes, in languages that tell overloads apart by count (Java). With varargs it is the parameter count negated (accepts one fewer and up).
 --   NULL when the parameter list could not be read (accepts any count), and for other languages and definitions.
 -- params holds the parameter types written on a method, for languages that tell overloads apart by parameter types (Java). Joined with commas as written, without whitespace; varargs get a trailing ....

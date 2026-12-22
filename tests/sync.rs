@@ -5950,6 +5950,35 @@ fn a_class_merged_with_an_interface_of_its_name_is_followed() {
     assert_eq!(callers_of(&index, "get", "lib/router.ts"), ["app/a.ts:3 unconfirmed", "app/a.ts:4 unconfirmed"]);
 }
 
+/// A function returning its own type parameter returns the type argument the call writes. Without one it returns the parameter's default type or bound, unless a parameter's type names it (then an argument sets it).
+#[test]
+fn a_function_returning_its_own_type_parameter_returns_what_the_call_or_the_default_says() {
+    let mut bench = Bench::new("spare");
+    let lib = |spare: &str| {
+        format!(
+            "export interface App {{ listen(): void }}\nexport interface Special extends App {{ special(): void }}\nexport interface Other {{ other(): void }}\n\
+             export class Module {{\n app<T extends App = {spare}>(name?: string): T {{ return null as any; }}\n async bound<T extends App>(): Promise<T> {{ return null as any; }}\n\
+             \x20of<T extends App = App>(from: {{ value: T }}): T {{ return from.value; }}\n second<A, T extends App = App>(): T {{ return null as any; }}\n point<T>(name: string): Point<T> {{ return null as any; }}\n}}\n\
+             export class Point<T> {{ handle(of: T) {{}} }}\nexport const point = new Module().point<string>('a');\n"
+        )
+    };
+    bench.write("lib/app.ts", &lib("App"));
+    bench.write(
+        "app/a.ts",
+        "import { Module, Special, point } from '../lib/app';\nexport async function a(module: Module, from: any) {\n module.app().listen();\n (await module.bound()).listen();\n module.app<Special>().special();\n\
+         \x20module.of(from).listen();\n module.second<string, Special>().listen();\n module.app<{ listen(): void }>().listen();\n point.handle('a');\n}\n",
+    );
+    let mut index = bench.open();
+    let rest = ["app/a.ts:6 unconfirmed", "app/a.ts:7 unconfirmed", "app/a.ts:8 unconfirmed"];
+    assert_eq!(callers_of(&index, "listen", "lib/app.ts"), [&["app/a.ts:3 confirmed", "app/a.ts:4 confirmed"][..], &rest].concat());
+    assert_eq!(callers_of(&index, "special", "lib/app.ts"), ["app/a.ts:5 confirmed"]);
+    // A type argument written to a function that returns a type of its own changes nothing.
+    assert_eq!(callers_of(&index, "handle", "lib/app.ts"), ["app/a.ts:9 confirmed"]);
+    let edited = bench.write("lib/app.ts", &lib("Other"));
+    bench.check(&mut index, &[edited], "the default type changed");
+    assert_eq!(callers_of(&index, "listen", "lib/app.ts"), [&["app/a.ts:4 confirmed", "app/a.ts:3 unconfirmed"][..], &rest].concat());
+}
+
 /// When the receiver is a value a function returned, the member is looked up in the return type of the definition the producing call linked to, and confirmed.
 #[test]
 fn python_imports_and_types_are_followed_through_to_members() {

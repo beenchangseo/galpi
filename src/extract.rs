@@ -42,8 +42,9 @@ pub struct Symbol {
     /// Name of the type a function or method returns. A return type written as one name, or, if none is written, the type read from the single return in the body.
     /// The name is as written. At query time it is followed through this file's imports to the defining file.
     pub returns: Option<String>,
-    /// Returns the same type as its first argument (`add<T>(o: T): T`). The type of the argument value is that call's `Call::arg`.
-    pub passes: bool,
+    /// 1: returns the same type as its first argument (`add<T>(o: T): T`). The type of the argument value is that call's `Call::arg`.
+    /// 2: returns its own first type parameter, so a call that writes a type argument (`make<X>()`) returns that; a call that writes none returns `returns`, if known. 3: the same for a later type parameter, whose argument is not read.
+    pub passes: u8,
     /// Argument count a method takes, in languages that tell overloads apart by count (Java). With varargs it is the parameter count negated (accepts one fewer and up).
     /// None for a method whose parameter list could not be read, and for other definitions.
     pub arity: Option<i64>,
@@ -96,6 +97,7 @@ pub struct Call {
     /// The member is looked up in the return type (`Symbol::returns`) of the definition that call links to.
     pub value: Option<usize>,
     /// Type name of the first argument, when it is `new T()` or a name with a written type. As written; at query time it is followed through this file's imports.
+    /// A call that writes type arguments has the first of them instead, as `<T>`, or `<>` when it is not one name.
     pub arg: Option<String>,
     /// Argument count written in a method call, in languages that tell overloads apart by count (Java). None when the argument list could not be read, and for other calls.
     pub arity: Option<usize>,
@@ -260,6 +262,11 @@ enum Role {
     /// A function type alias and one of its parameters. The parameter's type is `Type`.
     Parameters,
     Parameter,
+    /// The name of a type parameter whose default type or bound (`Type`) is the type of a value returned as that parameter when nothing else sets it (`make<T extends B = D>(): T`).
+    Spare,
+    /// The first type argument written in a call (`make<X>()`), and its name when it is one name.
+    ArgWritten,
+    ArgType,
     /// The name of a type declared at the file's top level that is not a value (`Binding::Type`).
     TopType,
     /// The name of a type parameter and the node that declares it.
@@ -584,6 +591,9 @@ impl Rules {
                 "split.from" => Role::SplitFrom,
                 "split.nth" => Role::SplitNth,
                 "parameter" => Role::Parameter,
+                "spare" => Role::Spare,
+                "arg.written" => Role::ArgWritten,
+                "arg.type" => Role::ArgType,
                 "top.type" => Role::TopType,
                 "generic" => Role::Generic,
                 "generic.scope" => Role::GenericScope,
@@ -1079,6 +1089,9 @@ fn structure<'a>(rules: &'a Rules, tree: &tree_sitter::Tree, source: &'a str, re
     let mut either_lists: Vec<Node> = Vec::new();
     let mut either_named: HashMap<Span, &str> = HashMap::new();
     let mut either_none: HashSet<Span> = HashSet::new();
+    // Type parameters' default types or bounds (`Role::Spare`), by the position of the parameter's name. First type arguments calls write (`Role::ArgWritten`): call node -> its name, "" when it is not one name.
+    let mut spares: HashMap<usize, &str> = HashMap::new();
+    let mut args_written: HashMap<Span, &str> = HashMap::new();
     let mut top_types: HashSet<usize> = HashSet::new();
     // Names that are properties of an object held in a variable (`Role::MemberNamed`), or spread in it (`Role::MemberFrom`, true). Where each object starts -> where the values spread in it start.
     let mut member_names: Vec<(Node, bool)> = Vec::new();
@@ -1137,6 +1150,7 @@ fn structure<'a>(rules: &'a Rules, tree: &tree_sitter::Tree, source: &'a str, re
         let (mut bounded, mut bound): (Option<Node>, Option<&str>) = (None, None);
         let (mut extends_arg, mut extends_list, mut generic_at) = (None, None, None);
         let (mut either, mut either_type) = (None, None);
+        let (mut spare, mut arg_written, mut arg_type) = (None, false, None);
         let (bound_before, mut after, mut shadows) = (bindings.len(), None, false);
         let (mut argument_typed, mut argument_written, mut declared, mut declared_type, mut bound_of, mut first_bound) = (None, None, None, None, None, None);
         for capture in found.captures() {
@@ -1225,6 +1239,9 @@ fn structure<'a>(rules: &'a Rules, tree: &tree_sitter::Tree, source: &'a str, re
                 Role::Either => either = Some(node),
                 Role::EitherType => either_type = node.utf8_text(text).ok(),
                 Role::EitherNone => drop(either_none.insert(span(node))),
+                Role::Spare => spare = Some(node.start_byte()),
+                Role::ArgWritten => arg_written = true,
+                Role::ArgType => arg_type = node.utf8_text(text).ok(),
                 Role::TopType => drop(top_types.insert(node.start_byte())),
                 Role::MemberNamed => member_names.push((node, false)),
                 Role::MemberFrom => member_names.push((node, true)),
@@ -1435,7 +1452,13 @@ fn structure<'a>(rules: &'a Rules, tree: &tree_sitter::Tree, source: &'a str, re
         if let (Some(alias), Some(node), Some(of)) = (parameters, parameter, written) {
             alias_params.push((span(alias), position(node), of));
         }
-        if let Some(node) = arg {
+        if let (Some(at), Some(of)) = (spare, written) {
+            spares.insert(at, of);
+        }
+        if let Some(node) = arg.filter(|_| arg_written || arg_type.is_some()) {
+            let known = args_written.entry(span(node)).or_default();
+            *known = arg_type.unwrap_or(*known);
+        } else if let Some(node) = arg {
             let known = call_arg.entry(span(node)).or_insert((None, None));
             known.0 = known.0.or(arg_new);
             known.1 = known.1.or(arg_name.and_then(|name| Some((name.utf8_text(text).ok()?, name.start_byte()))));
@@ -1668,7 +1691,7 @@ fn structure<'a>(rules: &'a Rules, tree: &tree_sitter::Tree, source: &'a str, re
             line: d.lines.0,
             end_line: d.lines.1,
             returns: None,
-            passes: false,
+            passes: 0,
             arity,
             accepts: None,
             // Join each parameter's type pieces in written order (array dimensions written after the name make two pieces). Unknown when the list has a syntax error.
@@ -1903,6 +1926,19 @@ fn structure<'a>(rules: &'a Rules, tree: &tree_sitter::Tree, source: &'a str, re
             }
         }
     }
+    // A function returning its own type parameter (`Symbol::passes` 2, 3) returns the parameter's default type or bound when the caller writes no type argument and no parameter's type names it, so that no argument sets it.
+    let mut chosen: HashMap<Span, u8> = HashMap::new();
+    for (function, of) in gives.iter_mut().filter(|_| roles.contains(&Role::Spare)) {
+        let Some(position) = generics.get(*of).filter(|scopes| scopes.contains(function)).and_then(|_| position_in(*function, of)) else { continue };
+        chosen.insert(*function, if position == 0 { 2 } else { 3 });
+        let spare = generic_order[function].iter().find(|(_, name)| name == of).and_then(|(at, _)| spares.get(at));
+        let list = tree.root_node().descendant_for_byte_range(function.0, function.1).and_then(|node| node.child_by_field_name("parameters")).and_then(|list| list.utf8_text(text).ok());
+        if let (Some(&spare), Some(list)) = (spare, list) {
+            if !list.split(|c: char| !(c.is_alphanumeric() || c == '_' || c == '$')).any(|word| word == *of) {
+                *of = spare;
+            }
+        }
+    }
     gives.retain(|function, of| !generics.get(of).is_some_and(|scopes| scopes.iter().any(|&(start, end)| start <= function.0 && function.1 <= end)));
     // In languages that mark names binding types, return types are filtered by the same rule. T in func f[T any]() T is a different type at each call.
     if !type_names.is_empty() || !vessels.is_empty() {
@@ -1959,7 +1995,23 @@ fn structure<'a>(rules: &'a Rules, tree: &tree_sitter::Tree, source: &'a str, re
     // Functions returning their first argument's type. Overloads are left out, since which one is called is unknown.
     let passing_parent: HashSet<Span> = passing.iter().filter_map(|function| function_parent.get(function).copied()).collect();
     for ((symbol, d), &(_, overloaded, _)) in symbols.iter_mut().zip(&definitions).zip(&shape) {
-        symbol.passes = !overloaded && (passing.contains(&d.whole) || passing_parent.contains(&d.whole));
+        symbol.passes = u8::from(!overloaded && (passing.contains(&d.whole) || passing_parent.contains(&d.whole)));
+    }
+    // Of overloads, every one must return a type parameter of its own.
+    if !chosen.is_empty() {
+        let chosen_parent: HashMap<Span, u8> = chosen.iter().filter_map(|(function, &how)| Some((*function_parent.get(function)?, how))).collect();
+        let how: Vec<u8> = definitions.iter().map(|d| chosen.get(&d.whole).or_else(|| chosen_parent.get(&d.whole)).copied().unwrap_or(0)).collect();
+        let mut agreed: HashMap<(Option<&str>, &str), (u8, u8)> = HashMap::new();
+        for (index, d) in definitions.iter().enumerate() {
+            let known = agreed.entry((owner(d.whole).map(|holder| definitions[holder].name), d.name)).or_insert((how[index], how[index]));
+            *known = (known.0.min(how[index]), known.1.max(how[index]));
+        }
+        for (index, d) in definitions.iter().enumerate().filter(|&(index, _)| how[index] != 0) {
+            let (least, most) = agreed[&(owner(d.whole).map(|holder| definitions[holder].name), d.name)];
+            if least != 0 && symbols[index].passes == 0 {
+                symbols[index].passes = most;
+            }
+        }
     }
 
     // Written types are recorded under the holder's name. A property's holder is the holder of the first member node met going up from the property node.
@@ -2279,6 +2331,7 @@ fn structure<'a>(rules: &'a Rules, tree: &tree_sitter::Tree, source: &'a str, re
             Some((*call_name.get(call)?, of?))
         })
         .collect();
+    let args_at: HashMap<usize, &str> = args_written.iter().filter_map(|(call, &of)| Some((*call_name.get(call)?, of))).collect();
     // Calls linked through enclosing types (`Seek`) and through type names (`static_of`). (body, name) → methods written directly in that body; a definition with a parameter list is a method.
     let seeking = references.iter().any(|r| r.seek.is_some());
     let mut methods: HashMap<(Span, &str), Vec<usize>> = HashMap::new();
@@ -3108,7 +3161,7 @@ fn structure<'a>(rules: &'a Rules, tree: &tree_sitter::Tree, source: &'a str, re
             via: via.map(str::to_string),
             field,
             value: None,
-            arg: arg_at.get(&reference.at).map(|of| of.to_string()),
+            arg: args_at.get(&reference.at).map(|of| format!("<{of}>")).or_else(|| arg_at.get(&reference.at).map(|of| of.to_string())),
             arity: given,
             args,
             free,
@@ -3240,7 +3293,7 @@ fn structure<'a>(rules: &'a Rules, tree: &tree_sitter::Tree, source: &'a str, re
                 for &call in call_ids {
                     // A class's type parameter (`FILLED`) means the same only in a member of that class.
                     let same_class = |target: usize| symbols[target].container == symbols[*definition].container && symbols[*definition].binding == Some(Binding::Member);
-                    let returned = |target: usize| symbols[target].returns.as_deref().filter(|of| !filled || !of.starts_with('<') || same_class(target));
+                    let returned = |target: usize| value_type(&symbols, &calls[call], target).filter(|of| !filled || !of.starts_with('<') || same_class(target));
                     let Some(of) = made_by.get(&call).copied().and_then(returned) else {
                         ok = false;
                         break;
@@ -3289,7 +3342,7 @@ fn structure<'a>(rules: &'a Rules, tree: &tree_sitter::Tree, source: &'a str, re
             // A value from calling what a property of the same class holds (self.x = self.maker()) has the type of the value of calling that property.
             let call = source(value).and_then(|name| call_index.get(&name)).map(|&call| &calls[call]);
             let called = call.filter(|call| call.via.as_deref() == Some(definitions[holder].name) && call.field.is_none()).map(|call| format!("{}()", call.name));
-            call.and_then(|call| call.target).and_then(|target| symbols[target].returns.clone()).or_else(|| {
+            call.and_then(|call| value_type(&symbols, call, call.target?)).map(str::to_string).or_else(|| {
                 let called = called?;
                 typed.iter().find(|row| row.holder == definitions[holder].name && row.name == called).map(|row| row.of.clone())
             })
@@ -3305,7 +3358,7 @@ fn structure<'a>(rules: &'a Rules, tree: &tree_sitter::Tree, source: &'a str, re
         let Some(call) = source(value).and_then(|name| call_index.get(&name)).map(|&call| &calls[call]) else { continue };
         let path = |start: &str| format!("{start}.{}{}()", call.field.as_deref().map_or(String::new(), |field| format!("{field}.")), call.name);
         let of = match (call.target, call.value, call.via.as_deref(), call.receiver.as_deref()) {
-            (Some(target), ..) => symbols[target].returns.clone().filter(|of| !of.starts_with(['<', '@'])),
+            (Some(target), ..) => value_type(&symbols, call, target).filter(|of| !of.starts_with(['<', '@'])).map(str::to_string),
             (None, None, Some(""), None) => call.field.as_ref().map(|field| format!(".{field}.{}()", call.name)),
             (None, None, Some(via), None) => Some(path(via)),
             (None, None, None, Some(receiver)) if !call.lexical && call.field.is_none() => Some(format!(".{receiver}.{}()", call.name)),
@@ -3346,6 +3399,15 @@ fn structure<'a>(rules: &'a Rules, tree: &tree_sitter::Tree, source: &'a str, re
         export_aliases: export_aliases.into_iter().map(|(a, f, m)| (a.to_string(), f.to_string(), m.to_string())).collect(),
         ns_exports,
         broken: tree.root_node().has_error(),
+    }
+}
+
+/// The type of the value `call` returned when it calls definition `target` of the same file: the type argument it writes if that is what the definition returns, or the definition's return type.
+fn value_type<'a>(symbols: &'a [Symbol], call: &'a Call, target: usize) -> Option<&'a str> {
+    let symbol = &symbols[target];
+    match call.arg.as_deref().and_then(|arg| arg.strip_prefix('<')).filter(|_| symbol.passes >= 2) {
+        Some(written) => Some(written.trim_end_matches('>')).filter(|of| symbol.passes == 2 && !of.is_empty()),
+        None => symbol.returns.as_deref(),
     }
 }
 

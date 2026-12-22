@@ -213,7 +213,7 @@ const THROUGH_TYPE: &str = "WITH RECURSIVE {bridge}, {need}
           CROSS JOIN symbol s ON s.id = m.symbol
           LEFT JOIN import i ON i.file = s.file AND i.local = s.returns
           LEFT JOIN export e ON e.file = i.def_file AND e.name = i.def_name AND e.from_name IS NULL AND e.local IS NOT NULL
-         WHERE s.returns IS NOT NULL AND (s.returns <> '@this' OR s.container IS NOT NULL) AND c.target IS NULL{multi_ret_ok}{passing_seed}{made_seed}
+         WHERE s.returns IS NOT NULL AND (s.returns <> '@this' OR s.container IS NOT NULL) AND c.target IS NULL{multi_ret_ok}{given_ok}{passing_seed}{made_seed}
         UNION
         SELECT w.call, w.member, e.file, '', CASE instr(w.field, '.') WHEN 0 THEN e.local ELSE e.local || substr(w.field, instr(w.field, '.')) END, NULL, NULL, w.far, w.trail, 1
           FROM walk w
@@ -244,7 +244,7 @@ const THROUGH_TYPE: &str = "WITH RECURSIVE {bridge}, {need}
           CROSS JOIN call c ON c.value = w.call
           LEFT JOIN import i ON i.file = s.file AND i.local = s.returns
           LEFT JOIN export e ON e.file = i.def_file AND e.name = i.def_name AND e.from_name IS NULL AND e.local IS NOT NULL{filled_join}
-         WHERE w.field IS NULL AND w.apart AND (w.far & 16) = 0 AND s.returns IS NOT NULL AND c.target IS NULL{filled_ok}{multi_ret_ok}{onward}{cross_walk}
+         WHERE w.field IS NULL AND w.apart AND (w.far & 16) = 0 AND s.returns IS NOT NULL AND c.target IS NULL{filled_ok}{given_ok}{multi_ret_ok}{onward}{cross_walk}
         UNION
         SELECT c.id, c.name, CASE WHEN t.type = '@this' THEN COALESCE(w.ofile, w.file) ELSE COALESCE(e.file, t.file) END, CASE WHEN t.type = '@this' THEN COALESCE(w.oname, w.name) ELSE COALESCE(e.local, t.type) END, c.field, NULL, NULL, w.far, w.trail, CASE WHEN t.type = '@this' THEN 1 ELSE {apart_of_type} END
           FROM walk w
@@ -357,6 +357,7 @@ const FILLED: &str = "\n          LEFT JOIN symbol fg ON fg.id = CASE WHEN s.ret
 /// A top-level variable holding the value of a call (`export const serializer = manager.serializer()`) has a row whose type is that call's path (`Role::ValuedHeld` in extract.rs):
 /// `T.p.m()` goes on at type T, resolved in the variable's file, with the property path `p.m()`; `.x.p.m()` goes on at the top-level name path `x.p.m()` of that file.
 /// A path segment ending in `()` calls that method of the step's type (METHOD_STEP): the walk goes on at the type it returns. The step's type holding that method stops the climb.
+/// A member returning its own type parameter (`passes` 2 and up) is not followed here: a path does not hold the type arguments and argument count its call writes.
 /// Omitted on chunks without TypeScript or JavaScript files.
 const HELD_PATH: &str = "\n        UNION
         SELECT w.call, w.member, CASE WHEN substr(t.type, 1, 1) = '.' THEN t.file ELSE COALESCE(e.file, t.file) END,
@@ -372,31 +373,34 @@ const HELD_PATH: &str = "\n        UNION
         SELECT w.call, w.member, CASE WHEN s.returns = '@this' THEN COALESCE(w.ofile, w.file) ELSE COALESCE(e.file, s.file) END, CASE WHEN s.returns = '@this' THEN COALESCE(w.oname, w.name) ELSE COALESCE(e.local, s.returns) END,
                CASE instr(w.field, '.') WHEN 0 THEN NULL ELSE substr(w.field, instr(w.field, '.') + 1) END, NULL, NULL, w.far & 5, w.trail, CASE WHEN s.returns = '@this' THEN 1 ELSE {apart_of_returns} END
           FROM walk w
-          CROSS JOIN symbol s ON s.file = w.file AND s.container = w.name AND s.name = substr({first}, 1, length({first}) - 2) AND s.binding IN ('member', 'shared') AND s.returns IS NOT NULL
+          CROSS JOIN symbol s ON s.file = w.file AND s.container = w.name AND s.name = substr({first}, 1, length({first}) - 2) AND s.binding IN ('member', 'shared') AND s.returns IS NOT NULL AND s.passes < 2
           LEFT JOIN import i ON i.file = s.file AND i.local = s.returns
           LEFT JOIN export e ON e.file = i.def_file AND e.name = i.def_name AND e.from_name IS NULL AND e.local IS NOT NULL
          WHERE w.name <> '' AND {first} LIKE '%()' AND w.apart";
 
-/// TypeScript first-argument-type pass-through (`passes = 1`) seed and walk branches (omitted on non-TS chunks).
+/// TypeScript first-argument-type pass-through (`passes = 1`) seed and walk branches (omitted on non-TS chunks). The type argument a call writes (arg '<X>') comes first, and is the type a function
+/// returning its own type parameter gives (`passes = 2`). For such a function the return type is the type of calls that write none (GIVEN_OK).
 const PASSING_SEED: &str = "\n        UNION
-        SELECT c.id, c.name, COALESCE(e.file, k.file), COALESCE(e.local, k.arg), c.field, NULL, NULL, 0, '', {apart_of_arg}
+        SELECT c.id, c.name, COALESCE(e.file, k.file), COALESCE(e.local, trim(k.arg, '<>')), c.field, NULL, NULL, 0, '', {apart_of_arg}
           FROM made m
           CROSS JOIN call c ON c.id = m.call
           CROSS JOIN symbol s ON s.id = m.symbol
           CROSS JOIN call k ON k.id = c.value
-          LEFT JOIN import i ON i.file = k.file AND i.local = k.arg
+          LEFT JOIN import i ON i.file = k.file AND i.local = trim(k.arg, '<>')
           LEFT JOIN export e ON e.file = i.def_file AND e.name = i.def_name AND e.from_name IS NULL AND e.local IS NOT NULL
-         WHERE s.passes = 1 AND k.arg IS NOT NULL AND c.target IS NULL";
+         WHERE (s.passes = 1 OR s.passes = 2 AND k.arg LIKE '<%') AND k.arg <> '<>' AND c.target IS NULL";
 
 const PASSING_WALK: &str = "\n        UNION
-        SELECT c.id, c.name, COALESCE(e.file, k.file), COALESCE(e.local, k.arg), c.field, NULL, NULL, w.far & 5, {took}s.id || ';' END, {apart_of_arg}
+        SELECT c.id, c.name, COALESCE(e.file, k.file), COALESCE(e.local, trim(k.arg, '<>')), c.field, NULL, NULL, w.far & 5, {took}s.id || ';' END, {apart_of_arg}
           FROM walk w
           CROSS JOIN symbol s ON s.file = w.file AND s.name = w.member AND s.container = w.name AND s.binding IN ('member', 'shared')
           CROSS JOIN call k ON k.id = w.call
           CROSS JOIN call c ON c.value = w.call
-          LEFT JOIN import i ON i.file = k.file AND i.local = k.arg
+          LEFT JOIN import i ON i.file = k.file AND i.local = trim(k.arg, '<>')
           LEFT JOIN export e ON e.file = i.def_file AND e.name = i.def_name AND e.from_name IS NULL AND e.local IS NOT NULL
-         WHERE w.field IS NULL AND w.apart AND s.passes = 1 AND k.arg IS NOT NULL AND c.target IS NULL{onward}";
+         WHERE w.field IS NULL AND w.apart AND (s.passes = 1 OR s.passes = 2 AND k.arg LIKE '<%') AND k.arg <> '<>' AND c.target IS NULL{onward}";
+
+const GIVEN_OK: &str = " AND (s.passes < 2 OR NOT EXISTS (SELECT 1 FROM call g WHERE g.id = c.value AND g.arg LIKE '<%'))";
 
 /// Go calls through a top-level name of another file that holds a call's value (`var x = p.F()`, a row of rank `MADE` in `extract.rs`). Not a step: such a name is reached only from the call's own object.
 /// The object is the receiver (`x.m()`), the first segment of the path after an empty via (`x.f.m()`), or another package's name moved to via (`p.X.m()`, `package_facts`). Its import row points to the defining file.
@@ -623,8 +627,8 @@ fn through_type(db: &Connection, scope: Scope) -> rusqlite::Result<Vec<Typed>> {
     // On single-symbol queries (`Scope::Named`), skip whole-table scans when `!packaged`.
     let named_scope = matches!(scope, Scope::Named(_));
     let (passing, java): (bool, bool) = match (packaged, named_scope) {
-        (true, _) => db.prepare_cached("SELECT COALESCE(max(passes = 1), 0), COALESCE(max(params IS NOT NULL), 0) FROM symbol")?.query_row([], |row| Ok((row.get(0)?, row.get(1)?)))?,
-        (false, false) => (db.prepare_cached("SELECT EXISTS (SELECT 1 FROM symbol WHERE passes = 1)")?.query_row([], |row| row.get(0))?, false),
+        (true, _) => db.prepare_cached("SELECT COALESCE(max(passes > 0), 0), COALESCE(max(params IS NOT NULL), 0) FROM symbol")?.query_row([], |row| Ok((row.get(0)?, row.get(1)?)))?,
+        (false, false) => (db.prepare_cached("SELECT EXISTS (SELECT 1 FROM symbol WHERE passes > 0)")?.query_row([], |row| row.get(0))?, false),
         (false, true) => (true, false),
     };
     // A chunk of files none of which is Java judges as an index without Java. Its calls cannot reach a Java file, so the Java-only parts of the walk below find nothing for them
@@ -752,6 +756,7 @@ fn through_type(db: &Connection, scope: Scope) -> rusqlite::Result<Vec<Typed>> {
     };
     let py_dotted_star = if has_dotted_star { PY_DOTTED_STAR } else { "" };
     let (passing_seed, passing_walk) = if passing { (PASSING_SEED, PASSING_WALK) } else { ("", "") };
+    let given_ok = if passing { GIVEN_OK } else { "" };
     let static_class = if ts_files { STATIC_CLASS.replace("{oxc_like_sf}", &lang::sql_like("sf.path", lang::Resolver::Oxc)) } else { String::new() };
     let named_select = if ts_files { NAMED_SELECT } else { "" };
     let (cross_walk, cross_select) = if cross_file { (CROSS_WALK, CROSS_SELECT) } else { ("", "") };
@@ -807,6 +812,7 @@ fn through_type(db: &Connection, scope: Scope) -> rusqlite::Result<Vec<Typed>> {
         .replace("{filled_file}", filled_file)
         .replace("{filled_name}", filled_name)
         .replace("{filled_apart}", &filled_apart)
+        .replace("{given_ok}", given_ok)
         .replace("{passing_seed}", passing_seed)
         .replace("{made_seed}", &made_seed)
         .replace("{passing_walk}", passing_walk)
@@ -844,7 +850,7 @@ fn through_type(db: &Connection, scope: Scope) -> rusqlite::Result<Vec<Typed>> {
         .replace("{apart_of_returns}", &apart_of("COALESCE(e.file, s.file)", "COALESCE(e.local, s.returns)"))
         .replace("{apart_of_self_class}", &apart_of("s.file", "s.name"))
         .replace("{apart_of_static}", &apart_of("s.file", "s.name"))
-        .replace("{apart_of_arg}", &apart_of("COALESCE(e.file, k.file)", "COALESCE(e.local, k.arg)"))
+        .replace("{apart_of_arg}", &apart_of("COALESCE(e.file, k.file)", "COALESCE(e.local, trim(k.arg, '<>'))"))
         .replace("{apart_of_class}", &apart_of("w.file", FIRST))
         .replace("{apart_of_type}", &apart_of("COALESCE(e.file, t.file)", "COALESCE(e.local, t.type)"))
         .replace("{apart_of_rb_type}", &apart_of("COALESCE(e.file, rb.file)", "COALESCE(e.local, rb.type)"));
