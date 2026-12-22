@@ -181,31 +181,31 @@
   (method_signature return_type: (type_annotation (this_type) @type))
   (abstract_method_signature return_type: (type_annotation (this_type) @type))
 ] @returns
-; Functions returning the type of their first argument (add<T>(o: T): T). The returned type is set by the first argument at the call site ("first-argument type" in javascript.scm).
+; Functions returning the type of their first argument (add<T>(o: T): T), or an instance of the class it is (get<T>(key: T): InstanceType<T>). The returned type is set by the first argument at the call site ("first-argument type" in javascript.scm).
 ([
   (function_declaration type_parameters: (type_parameters (type_parameter name: (type_identifier) @passes.of))
     parameters: (formal_parameters . (required_parameter type: (type_annotation (type_identifier) @passes.first)))
-    return_type: (type_annotation (type_identifier) @passes.gives))
+    return_type: (type_annotation [(type_identifier) @passes.gives (generic_type name: (type_identifier) @passes.instance type_arguments: (type_arguments . (type_identifier) @passes.gives .))]))
   (function_expression type_parameters: (type_parameters (type_parameter name: (type_identifier) @passes.of))
     parameters: (formal_parameters . (required_parameter type: (type_annotation (type_identifier) @passes.first)))
-    return_type: (type_annotation (type_identifier) @passes.gives))
+    return_type: (type_annotation [(type_identifier) @passes.gives (generic_type name: (type_identifier) @passes.instance type_arguments: (type_arguments . (type_identifier) @passes.gives .))]))
   (arrow_function type_parameters: (type_parameters (type_parameter name: (type_identifier) @passes.of))
     parameters: (formal_parameters . (required_parameter type: (type_annotation (type_identifier) @passes.first)))
-    return_type: (type_annotation (type_identifier) @passes.gives))
+    return_type: (type_annotation [(type_identifier) @passes.gives (generic_type name: (type_identifier) @passes.instance type_arguments: (type_arguments . (type_identifier) @passes.gives .))]))
   (method_definition type_parameters: (type_parameters (type_parameter name: (type_identifier) @passes.of))
     parameters: (formal_parameters . (required_parameter type: (type_annotation (type_identifier) @passes.first)))
-    return_type: (type_annotation (type_identifier) @passes.gives))
+    return_type: (type_annotation [(type_identifier) @passes.gives (generic_type name: (type_identifier) @passes.instance type_arguments: (type_arguments . (type_identifier) @passes.gives .))]))
   (function_signature type_parameters: (type_parameters (type_parameter name: (type_identifier) @passes.of))
     parameters: (formal_parameters . (required_parameter type: (type_annotation (type_identifier) @passes.first)))
-    return_type: (type_annotation (type_identifier) @passes.gives))
+    return_type: (type_annotation [(type_identifier) @passes.gives (generic_type name: (type_identifier) @passes.instance type_arguments: (type_arguments . (type_identifier) @passes.gives .))]))
   (method_signature type_parameters: (type_parameters (type_parameter name: (type_identifier) @passes.of))
     parameters: (formal_parameters . (required_parameter type: (type_annotation (type_identifier) @passes.first)))
-    return_type: (type_annotation (type_identifier) @passes.gives))
+    return_type: (type_annotation [(type_identifier) @passes.gives (generic_type name: (type_identifier) @passes.instance type_arguments: (type_arguments . (type_identifier) @passes.gives .))]))
   (abstract_method_signature type_parameters: (type_parameters (type_parameter name: (type_identifier) @passes.of))
     parameters: (formal_parameters . (required_parameter type: (type_annotation (type_identifier) @passes.first)))
-    return_type: (type_annotation (type_identifier) @passes.gives))
+    return_type: (type_annotation [(type_identifier) @passes.gives (generic_type name: (type_identifier) @passes.instance type_arguments: (type_arguments . (type_identifier) @passes.gives .))]))
 ] @passes
-  (#eq? @passes.of @passes.first) (#eq? @passes.first @passes.gives))
+  (#eq? @passes.of @passes.first) (#eq? @passes.first @passes.gives) (#eq? @passes.instance "InstanceType"))
 ; The parser reads await f<T>(x) and !f<T>(x) as (await f)<T>(x). With type arguments attached, it is a call of f.
 (call_expression
   function: [(await_expression (identifier) @name) (unary_expression argument: (identifier) @name)] @reference.call
@@ -311,6 +311,17 @@
 ] @extends
 ; Type arguments a class passes to the class it extends (class C<T> extends B<X, T>). A member of B returning B's type parameter returns, called through C, what C passes there.
 (class_heritage (extends_clause type_arguments: (type_arguments [(type_identifier) @extends.arg (generic_type name: (type_identifier) @extends.arg)]) @extends.args))
+; class C extends B<typeof X>: the argument is the class X itself.
+(class_heritage (extends_clause type_arguments: (type_arguments (type_query (identifier) @extends.arg @extends.arg.class)) @extends.args))
+; A field holding an instance of the class its own class is given (held: InstanceType<S> in class B<S>), and the type of the first argument that class is made with (constructor(made: S)).
+(public_field_definition
+  name: [(property_identifier) (private_property_identifier)] @field.instance
+  type: (type_annotation (generic_type name: (type_identifier) @_instance type_arguments: (type_arguments . (type_identifier) @field.instance.of .)))
+  (#eq? @_instance "InstanceType"))
+(_ type_parameters: (type_parameters) body: (class_body (method_definition
+  name: (property_identifier) @_made
+  parameters: (formal_parameters . (required_parameter type: (type_annotation (type_identifier) @made.first)))) @made.with)
+  (#eq? @_made "constructor"))
 (interface_declaration
   (extends_type_clause type: [(type_identifier) @type (generic_type name: (type_identifier) @type) (union_type [(type_identifier) @type (generic_type name: (type_identifier) @type)] (literal_type [(null) (undefined)])) (union_type (union_type [(type_identifier) @type (generic_type name: (type_identifier) @type)] (literal_type [(null) (undefined)])) (literal_type [(null) (undefined)]))])) @extends
 

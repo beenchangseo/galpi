@@ -2757,6 +2757,11 @@ fn content(dice: &mut Dice) -> String {
     if dice.roll(4) > 0 {
         lines.push("export function same<T>(o: T): T { return o; }".to_string());
     }
+    // Instances of a class passed as an argument (InstanceType): returned, held in a field a subclass fills, and in an object a function returned. Written without a roll, so the seeds keep the files they had.
+    lines.push(format!("import {{ inst as in9, Held as H9, give as gv9 }} from '{}';", if lines.len() % 2 == 0 { "./m1" } else { "@lib/m2" }));
+    lines.push("export function inst<T>(key: T): InstanceType<T> { return null as any; }\nexport class Held<S> { held: InstanceType<S>; constructor(made: S) {} }\nexport class Of extends H9<typeof C9> {}".to_string());
+    lines.push("export const give = <S>(made: S) => { const h = new Held(made); return { held: h.held, own: in9(C9) }; };".to_string());
+    lines.push("export function given() { in9(C9).alpha(); new Of().held.beta(); gv9(C9).held.gamma(); give(C9).own.alpha(); in9(k9).beta(); }".to_string());
     let base = dice.pick(&kinds);
     lines.push(format!(
         "export class K extends {base} {{ x: C9; y: () => C9; go(a: C9) {{ this.x.{}(); a.{}(); super.{}(); this.{}(); new C9().{}(); this.y().{}(); C9.{}(); same9(a).{}(); }} }}",
@@ -6036,6 +6041,80 @@ fn private_names_are_followed_like_other_members() {
     assert_eq!(callers_of(&index, "build", "lib/user.ts"), ["app/a.ts:7 confirmed", "app/a.ts:8 confirmed", "app/a.ts:9 confirmed"]);
     let edited = bench.write("lib/user.ts", &lib("other"));
     bench.check(&mut index, &[edited], "the member is gone");
+}
+
+/// A function returning `InstanceType<T>` of its first argument, given a class name, returns an instance of that class. Only that written form with only a class name: not another type parameter defaulting to it, not a wrapper
+/// around it, not a later parameter, and not a name that may hold any class.
+#[test]
+fn a_function_returning_an_instance_of_the_class_it_is_given_is_followed_to_that_class() {
+    let mut bench = Bench::new("instance");
+    let repo = "export class Repo { find() {} }\nexport class Other { find() {} }\n";
+    bench.write("lib/repo.ts", repo);
+    bench.write("lib/held.ts", "import { Repo, Other } from './repo';\nexport const Picked = Math.random() ? Repo : Other;\n");
+    let context = |gives: &str| {
+        format!(
+            "export class Context {{\n get<T extends Ctor>(key: T): {gives} {{ return null as any; }}\n mock<T extends Ctor, R = Mocked<InstanceType<T>>>(key: T): R {{ return null as any; }}\n\
+             \x20wrapped<T extends Ctor>(key: T): Mocked<InstanceType<T>> {{ return null as any; }}\n later<T extends Ctor>(name: string, key: T): InstanceType<T> {{ return null as any; }}\n plain(key: any) {{ return null as any; }}\n}}\n\
+             export const build = <T extends Ctor>(key: T): InstanceType<T> => new key() as InstanceType<T>;\n"
+        )
+    };
+    bench.write("lib/context.ts", &context("InstanceType<T>"));
+    bench.write(
+        "app/a.ts",
+        "import { Context, build } from '../lib/context';\nimport { Repo } from '../lib/repo';\nimport { Picked } from '../lib/held';\nclass Own { find() {} }\nexport function a(ctx: Context, given: any) {\n\
+         \x20ctx.get(Repo).find();\n const repo = ctx.get(Repo);\n repo.find();\n build(Repo).find();\n ctx.get(Own).find();\n\
+         \x20ctx.mock(Repo).find();\n ctx.wrapped(Repo).find();\n ctx.later('a', Repo).find();\n ctx.plain(Repo).find();\n ctx.get(given).find();\n ctx.get(Picked).find();\n const which = given ? Repo : Own;\n ctx.get(which).find();\n ctx.get(repo).find();\n}\n",
+    );
+    let mut index = bench.open();
+    let left = [11, 12, 13, 14, 15, 16, 18, 19];
+    let rest = |lines: &[u32]| lines.iter().map(|line| format!("app/a.ts:{line} unconfirmed")).collect::<Vec<_>>();
+    let confirmed = |lines: &[u32]| lines.iter().map(|line| format!("app/a.ts:{line} confirmed")).collect::<Vec<_>>();
+    let found = |index: &Index, path: &str| callers_of(index, "find", path).into_iter().filter(|line| line.ends_with(" confirmed")).collect::<Vec<_>>();
+    assert_eq!(found(&index, "lib/repo.ts"), confirmed(&[6, 8, 9]));
+    assert_eq!(found(&index, "app/a.ts"), confirmed(&[10]));
+    let all = callers_of(&index, "find", "lib/repo.ts");
+    assert!(rest(&left).iter().all(|line| all.contains(line)), "{all:?}");
+    let edited = bench.write("lib/repo.ts", "class Base { find() {} }\nexport const Repo = Base;\nexport class Other { find() {} }\n");
+    bench.check(&mut index, &[edited], "the name passed is a variable now");
+    assert_eq!(found(&index, "lib/repo.ts"), confirmed(&[]));
+    let edited = [bench.write("lib/repo.ts", repo), bench.write("lib/context.ts", &context("Partial<InstanceType<T>>"))];
+    bench.check(&mut index, &edited, "the method returns a wrapper now");
+    assert_eq!(found(&index, "lib/repo.ts"), confirmed(&[9]));
+}
+
+/// A field written `InstanceType<S>`, S being its class's own type parameter, is an instance of the class the code passes for S: `extends Context<typeof Repo>`, or the first argument of a function that makes the class with it.
+#[test]
+fn a_field_holding_an_instance_of_the_class_given_to_its_class_is_followed() {
+    let mut bench = Bench::new("given");
+    bench.write("lib/repo.ts", "export class Repo { find() {} }\n");
+    bench.write("lib/other.ts", "export class Other { find() {} }\n");
+    let context = |made: &str| {
+        format!(
+            "export const make = <S extends Ctor>(Service: S, other: any) => {{\n const ctx = new Context({made}, 1);\n return {{ sut: ctx.sut, ctx }};\n}};\n\
+             export class Context<S extends Ctor = Ctor> {{\n sut: InstanceType<S>;\n held: Mocked<InstanceType<S>>;\n constructor(Service: S, size: number) {{}}\n user() {{}}\n}}\n"
+        )
+    };
+    bench.write("lib/context.ts", &context("Service"));
+    let app = |of: &str| {
+        format!(
+            "import {{ Context, make }} from '../lib/context';\nimport {{ Repo }} from '../lib/repo';\nimport {{ Other }} from '../lib/other';\nclass RepoContext extends Context<typeof {of}> {{}}\nconst setup = () => make({of}, {{}});\n\
+             const own = () => {{ const ctx = new RepoContext(Repo, 1); return {{ sut: ctx.sut }}; }};\nexport function a(ctx: Context<any>, which: any) {{\n new RepoContext(Repo, 1).sut.find();\n const {{ sut, ctx: made }} = setup();\n sut.find();\n\
+             \x20made.user();\n own().sut.find();\n ctx.sut.find();\n new RepoContext(Repo, 1).held.find();\n make(which, 1).sut.find();\n}}\n"
+        )
+    };
+    bench.write("app/a.ts", &app("Repo"));
+    let mut index = bench.open();
+    let found = |index: &Index, path: &str| callers_of(index, "find", path).into_iter().filter(|line| line.ends_with(" confirmed")).collect::<Vec<_>>();
+    assert_eq!(callers_of(&index, "user", "lib/context.ts"), ["app/a.ts:11 confirmed"]);
+    let lines = ["app/a.ts:8 confirmed", "app/a.ts:10 confirmed", "app/a.ts:12 confirmed"];
+    assert_eq!(found(&index, "lib/repo.ts"), lines);
+    let edited = bench.write("lib/context.ts", &context("other"));
+    bench.check(&mut index, &[edited], "the class is made with another argument");
+    assert_eq!(found(&index, "lib/repo.ts"), ["app/a.ts:8 confirmed", "app/a.ts:12 confirmed"]);
+    let edited = [bench.write("lib/context.ts", &context("Service")), bench.write("app/a.ts", &app("Other"))];
+    bench.check(&mut index, &edited, "another class is given");
+    assert_eq!(found(&index, "lib/repo.ts"), [""; 0]);
+    assert_eq!(found(&index, "lib/other.ts"), lines);
 }
 
 /// When the receiver is a value a function returned, the member is looked up in the return type of the definition the producing call linked to, and confirmed.

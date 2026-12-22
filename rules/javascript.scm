@@ -108,17 +108,17 @@
 (arrow_function body: [(call_expression) (await_expression)] @returned.call @return)
 ; If a property of an object a function returns is a definition (return { f, k() {} }), that definition is a member of the returned value. For functions with a written return type, that type comes first.
 ; Calls through that value in the same file (const { f } = make(); f(), make().k()) link straight to that definition.
-; A property with a separate value (k: v) is a definition only if the value is a function. If even one return holds a value that is not a definition, that property is not linked.
+; A property with a separate value (k: v) is a definition if the value is a function. Any other value is followed as that value (make().k is v), unless another return holds something else in that property.
 ; If a spread (...rest) follows the property, it may overwrite the same name, so that property is not linked.
 (return_statement (object [
   (shorthand_property_identifier) @handed
-  (pair key: (property_identifier) @handed.own)
+  (pair key: (property_identifier) @handed.own value: (_) @handed.value)
   (method_definition name: (property_identifier) @handed.own)
   (spread_element) @handed.spread
 ]) @handed.in)
 (arrow_function body: (parenthesized_expression (object [
   (shorthand_property_identifier) @handed
-  (pair key: (property_identifier) @handed.own)
+  (pair key: (property_identifier) @handed.own value: (_) @handed.value)
   (method_definition name: (property_identifier) @handed.own)
   (spread_element) @handed.spread
 ]) @handed.in))

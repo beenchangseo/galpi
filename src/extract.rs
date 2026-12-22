@@ -44,6 +44,8 @@ pub struct Symbol {
     pub returns: Option<String>,
     /// 1: returns the same type as its first argument (`add<T>(o: T): T`). The type of the argument value is that call's `Call::arg`.
     /// 2: returns its own first type parameter, so a call that writes a type argument (`make<X>()`) returns that; a call that writes none returns `returns`, if known. 3: the same for a later type parameter, whose argument is not read.
+    /// 5: returns an instance of the class its first argument names (`get<T>(key: T): InstanceType<T>`). 6: what it makes (a function's returned object, a class's instance) has properties holding an instance of a class
+    /// it was given: rows of type '^' (the class the call's first argument names) or '^<k>' (the class's type parameter at position k).
     /// 4: as 2, only for calls giving as many arguments as `arity` accepts at least, since its overloads needing more return something else.
     pub passes: u8,
     /// Argument count a method takes, in languages that tell overloads apart by count (Java). With varargs it is the parameter count negated (accepts one fewer and up).
@@ -99,6 +101,7 @@ pub struct Call {
     pub value: Option<usize>,
     /// Type name of the first argument, when it is `new T()` or a name with a written type. As written; at query time it is followed through this file's imports.
     /// A call that writes type arguments has the first of them instead, as `<T>`, or `<>` when it is not one name.
+    /// A call whose value is called on and whose first argument is an imported name or a class of this file has that name as `^C`: the class itself, if the name is one.
     pub arg: Option<String>,
     /// Argument count written in a method call, in languages that tell overloads apart by count (Java). None when the argument list could not be read, and for other calls.
     pub arity: Option<usize>,
@@ -265,6 +268,18 @@ enum Role {
     Parameter,
     /// The name of a type parameter whose default type or bound (`Type`) is the type of a value returned as that parameter when nothing else sets it (`make<T extends B = D>(): T`).
     Spare,
+    /// In a `Passes` match: the function returns an instance of the class its first argument is, not that argument's type.
+    PassesInstance,
+    /// The value of a property written in a returned object (`{ k: v }`, with `HandedOwn`).
+    HandedValue,
+    /// Marks an `ExtendsArg` that names a class itself (`typeof C`), not its instance type.
+    ExtendsArgClass,
+    /// A field holding an instance of the class that its own class's type parameter (`FieldInstanceOf`) stands for.
+    FieldInstance,
+    FieldInstanceOf,
+    /// A generic class's constructor and the written type of its first parameter.
+    MadeWith,
+    MadeFirst,
     /// The parameter list of a signature without a body, one overload of its name. `AritySkip` marks the parameters a call may leave out.
     Signature,
     /// The first type argument written in a call (`make<X>()`), and its name when it is one name.
@@ -595,6 +610,13 @@ impl Rules {
                 "split.nth" => Role::SplitNth,
                 "parameter" => Role::Parameter,
                 "spare" => Role::Spare,
+                "passes.instance" => Role::PassesInstance,
+                "handed.value" => Role::HandedValue,
+                "extends.arg.class" => Role::ExtendsArgClass,
+                "field.instance" => Role::FieldInstance,
+                "field.instance.of" => Role::FieldInstanceOf,
+                "made.with" => Role::MadeWith,
+                "made.first" => Role::MadeFirst,
                 "signature" => Role::Signature,
                 "arg.written" => Role::ArgWritten,
                 "arg.type" => Role::ArgType,
@@ -1015,8 +1037,8 @@ fn structure<'a>(rules: &'a Rules, tree: &tree_sitter::Tree, source: &'a str, re
     let mut guessed: HashSet<usize> = HashSet::new();
     // Properties written as arrays: name position -> (name node, element type). Names written as arrays: name position -> element type.
     let mut element_fields: HashMap<usize, (Node, &str)> = HashMap::new();
-    // Properties of objects functions returned: (object span, property name, that name's span, whether the property itself is a definition)
-    let mut handed_over: Vec<(Span, &str, Span, bool)> = Vec::new();
+    // Properties of objects functions returned: (object span, property name, that name's span, whether the property itself is a definition, its own value)
+    let mut handed_over: Vec<(Span, &str, Span, bool, Option<Span>)> = Vec::new();
     // Object a function returned -> positions of values spread inside it
     let mut spread_in: HashMap<Span, Vec<usize>> = HashMap::new();
     // Properties written with function types: name position -> (name node, the type that function returns)
@@ -1088,7 +1110,7 @@ fn structure<'a>(rules: &'a Rules, tree: &tree_sitter::Tree, source: &'a str, re
     // Type parameters per declaring node, with where each is written: their order is their position.
     let mut generic_order: HashMap<Span, Vec<(usize, &str)>> = HashMap::new();
     // Type arguments written in extends clauses: (the argument list, the argument's name).
-    let mut extends_args: Vec<(Node, Node)> = Vec::new();
+    let mut extends_args: Vec<(Node, Node, bool)> = Vec::new();
     // Alternatives of type aliases (`Role::ExtendsEither`): the lists, the alternatives that are type names (with the name), and those adding no type.
     let mut either_lists: Vec<Node> = Vec::new();
     let mut either_named: HashMap<Span, &str> = HashMap::new();
@@ -1097,6 +1119,10 @@ fn structure<'a>(rules: &'a Rules, tree: &tree_sitter::Tree, source: &'a str, re
     let mut spares: HashMap<usize, &str> = HashMap::new();
     let mut args_written: HashMap<Span, &str> = HashMap::new();
     let mut top_types: HashSet<usize> = HashSet::new();
+    // Functions returning an instance of the class their first argument is (`Role::PassesInstance`), fields of the class's own given class (`Role::FieldInstance`), and generic classes -> the type of their constructor's first parameter.
+    let mut instancing: HashSet<Span> = HashSet::new();
+    let mut instance_fields: Vec<(Node, &str)> = Vec::new();
+    let mut made_firsts: HashMap<Span, &str> = HashMap::new();
     // Signatures (`Role::Signature`): the node -> its parameter list and how many parameters that holds.
     let mut overloads: HashMap<Span, (Span, usize)> = HashMap::new();
     // Names that are properties of an object held in a variable (`Role::MemberNamed`), or spread in it (`Role::MemberFrom`, true). Where each object starts -> where the values spread in it start.
@@ -1157,6 +1183,8 @@ fn structure<'a>(rules: &'a Rules, tree: &tree_sitter::Tree, source: &'a str, re
         let (mut extends_arg, mut extends_list, mut generic_at) = (None, None, None);
         let (mut either, mut either_type) = (None, None);
         let (mut spare, mut arg_written, mut arg_type) = (None, false, None);
+        let (mut passes_node, mut instance, mut handed_value, mut arg_class) = (None, false, None, false);
+        let (mut field_instance, mut instance_of, mut made_with, mut made_first) = (None, None, None, None);
         let (bound_before, mut after, mut shadows) = (bindings.len(), None, false);
         let (mut argument_typed, mut argument_written, mut declared, mut declared_type, mut bound_of, mut first_bound) = (None, None, None, None, None, None);
         for capture in found.captures() {
@@ -1228,7 +1256,14 @@ fn structure<'a>(rules: &'a Rules, tree: &tree_sitter::Tree, source: &'a str, re
                 Role::Arg => arg = Some(node),
                 Role::ArgNew => arg_new = node.utf8_text(text).ok(),
                 Role::ArgName => arg_name = Some(node),
-                Role::Passes => drop(passing.insert(span(node))),
+                Role::Passes => passes_node = Some(span(node)),
+                Role::PassesInstance => instance = true,
+                Role::HandedValue => handed_value = Some(span(node)),
+                Role::ExtendsArgClass => arg_class = true,
+                Role::FieldInstance => field_instance = Some(node),
+                Role::FieldInstanceOf => instance_of = node.utf8_text(text).ok(),
+                Role::MadeWith => made_with = Some(node),
+                Role::MadeFirst => made_first = node.utf8_text(text).ok(),
                 Role::Context => context = node.utf8_text(text).ok(),
                 Role::ContextParam => context_param = Some(node),
                 Role::Parameters => parameters = Some(node),
@@ -1375,7 +1410,7 @@ fn structure<'a>(rules: &'a Rules, tree: &tree_sitter::Tree, source: &'a str, re
         }
         if let (Some(inside), Some(node)) = (handed_in, handed.or(handed_own)) {
             if let Ok(key) = node.utf8_text(text) {
-                handed_over.push((span(inside), key, span(node), handed_own.is_some()));
+                handed_over.push((span(inside), key, span(node), handed_own.is_some(), handed_value));
             }
         }
         if let (Some(inside), Some(node)) = (handed_in, handed_spread) {
@@ -1463,6 +1498,15 @@ fn structure<'a>(rules: &'a Rules, tree: &tree_sitter::Tree, source: &'a str, re
         if let (Some(alias), Some(node), Some(of)) = (parameters, parameter, written) {
             alias_params.push((span(alias), position(node), of));
         }
+        if let Some(function) = passes_node {
+            if instance { &mut instancing } else { &mut passing }.insert(function);
+        }
+        if let (Some(field), Some(of)) = (field_instance, instance_of) {
+            instance_fields.push((field, of));
+        }
+        if let (Some(class), Some(of)) = (made_with.and_then(|node| node.parent()?.parent()), made_first) {
+            made_firsts.insert(span(class), of);
+        }
         if let (Some(at), Some(of)) = (spare, written) {
             spares.insert(at, of);
         }
@@ -1479,7 +1523,7 @@ fn structure<'a>(rules: &'a Rules, tree: &tree_sitter::Tree, source: &'a str, re
             generic_order.entry(span(scope)).or_default().extend(generic_at.map(|at| (at, name)));
         }
         if let (Some(arg), Some(list)) = (extends_arg, extends_list) {
-            extends_args.push((list, arg));
+            extends_args.push((list, arg, arg_class));
         }
         if let (Some(node), Some(name)) = (either, either_type) {
             either_named.insert(span(node), name);
@@ -2005,8 +2049,13 @@ fn structure<'a>(rules: &'a Rules, tree: &tree_sitter::Tree, source: &'a str, re
     }
     // Functions returning their first argument's type. Overloads are left out, since which one is called is unknown.
     let passing_parent: HashSet<Span> = passing.iter().filter_map(|function| function_parent.get(function).copied()).collect();
+    let instancing_parent: HashSet<Span> = instancing.iter().filter_map(|function| function_parent.get(function).copied()).collect();
     for ((symbol, d), &(_, overloaded, _)) in symbols.iter_mut().zip(&definitions).zip(&shape) {
         symbol.passes = u8::from(!overloaded && (passing.contains(&d.whole) || passing_parent.contains(&d.whole)));
+        if !overloaded && (instancing.contains(&d.whole) || instancing_parent.contains(&d.whole)) {
+            // What it returns is not the type written, but an instance of the class the first argument names.
+            (symbol.passes, symbol.returns) = (5, None);
+        }
     }
     // Of overloads, every one must return a type parameter of its own.
     if !chosen.is_empty() {
@@ -2051,14 +2100,19 @@ fn structure<'a>(rules: &'a Rules, tree: &tree_sitter::Tree, source: &'a str, re
     // Properties of objects functions returned: (function definition, property name) -> (where the name held in that property is bound, position of that name in the object).
     // If each return holds something different, none is picked. Functions with written return types are left out; members of their returned values are members of that type.
     let mut hands: HashMap<(usize, &str), Option<(usize, usize)>> = HashMap::new();
-    for &(inside, key, at, own) in &handed_over {
+    // Properties whose own value is not a definition: position of the property's name -> the value.
+    let mut hand_values: HashMap<usize, Span> = HashMap::new();
+    for &(inside, key, at, own, value) in &handed_over {
         let function = functions.around(inside).map(|index| functions.spans[index]).filter(|function| !returns_written.contains(function));
         let made = function.and_then(|function| first_at.get(&function).or_else(|| first_at.get(function_parent.get(&function)?)));
         let Some(&made) = made else { continue };
-        // A property with its own value is read only when that value is a function, making the property itself a definition. A property holding something unknown is recorded so that nothing is picked.
+        // A property with its own value is a definition when that value is a function, and otherwise followed as that value. A property holding something unknown is recorded so that nothing is picked.
         // A value spread after it may overwrite this property.
         let covered = spread_in.get(&inside).is_some_and(|spreads| spreads.iter().any(|&spread| spread > at.0));
-        match if own { Some(at.0).filter(|at| symbol_at.contains_key(at)) } else { bound_at(key, at) }.filter(|_| !covered) {
+        if let Some(value) = value.filter(|_| !symbol_at.contains_key(&at.0)) {
+            hand_values.insert(at.0, value);
+        }
+        match if own { Some(at.0).filter(|at| symbol_at.contains_key(at) || hand_values.contains_key(at)) } else { bound_at(key, at) }.filter(|_| !covered) {
             Some(name_at) => drop(hands.entry((made, key)).and_modify(|known| *known = known.filter(|&(known, _)| known == name_at)).or_insert(Some((name_at, at.0)))),
             None => drop(hands.insert((made, key), None)),
         }
@@ -2086,14 +2140,14 @@ fn structure<'a>(rules: &'a Rules, tree: &tree_sitter::Tree, source: &'a str, re
         }
     }
     // Type arguments a class passes to the class it extends (`Role::ExtendsArg`): (class, '<k>', the argument's type, or '<j>' for the class's own parameter j).
-    for &(list, arg) in &extends_args {
+    for &(list, arg, class_itself) in &extends_args {
         let Some(class) = std::iter::successors(list.parent(), |node| node.parent()).find_map(|node| first_at.get(&span(node)).copied()) else { continue };
         let mut cursor = list.walk();
         let inside = |child: &Node| child.start_byte() <= arg.start_byte() && arg.end_byte() <= child.end_byte();
         let (Some(position), Ok(name)) = (list.named_children(&mut cursor).filter(|child| !child.is_extra()).position(|child| inside(&child)), arg.utf8_text(text)) else { continue };
         let whole = definitions[class].whole;
-        let own = generics.get(name).filter(|scopes| scopes.contains(&whole)).and_then(|_| position_in(whole, name));
-        write(definitions[class].name, &format!("<{position}>"), &own.map_or_else(|| name.to_string(), |own| format!("<{own}>")), 0);
+        let own = generics.get(name).filter(|scopes| scopes.contains(&whole) && !class_itself).and_then(|_| position_in(whole, name));
+        write(definitions[class].name, &format!("<{position}>"), &own.map_or_else(|| if class_itself { format!("^{name}") } else { name.to_string() }, |own| format!("<{own}>")), 0);
     }
     // The alternatives a type alias is (`Role::ExtendsEither`), one row each. A list with an alternative not read gives none.
     for &list in &either_lists {
@@ -2278,8 +2332,17 @@ fn structure<'a>(rules: &'a Rules, tree: &tree_sitter::Tree, source: &'a str, re
             // If it is a property of an object a function in the same file returned, read it as the name held in that object. a in const { a } = make() is the a make put in with return { a }.
             if let (None, Some(call), Some(&Some(property))) = (start, held, steps.first()) {
                 let made = lexical_at.get(&call).and_then(|name| bound_at(name, (call, call + name.len())));
-                // A property that is itself a definition (k() {}, k: () => {}) is not a name there. Only properties filled with just a name are read through.
-                let Some(&Some((_, word))) = made.and_then(|name_at| hands.get(&(*symbol_at.get(&name_at)?, property))).filter(|found| found.is_some_and(|(name_at, word)| name_at != word)) else { break };
+                // A property that is itself a definition (k() {}, k: () => {}) is not a name there. Only properties filled with a name or another value are read through.
+                let Some(&Some((name_at, word))) = made.and_then(|name_at| hands.get(&(*symbol_at.get(&name_at)?, property))) else { break };
+                if let Some(&value) = hand_values.get(&name_at) {
+                    let (inner_start, inner_held, mut inner) = chain(Some(value), steps.get(1) == Some(&None));
+                    inner.extend_from_slice(&steps[1..]);
+                    (start, held, steps) = (inner_start, inner_held, inner);
+                    continue;
+                }
+                if name_at == word {
+                    break;
+                }
                 (start, held) = (Some(Base::Name(property, word)), None);
                 steps.remove(0);
                 continue;
@@ -2323,20 +2386,52 @@ fn structure<'a>(rules: &'a Rules, tree: &tree_sitter::Tree, source: &'a str, re
         *same_name.entry(d.name).or_default() += 1;
     }
     let mut named: HashSet<usize> = HashSet::new();
+    let mut giving: Vec<usize> = Vec::new();
+    // Fields holding an instance of a class given to their class (`Role::FieldInstance`): (class, field) -> the class's type parameter.
+    let mut given_fields: HashMap<(usize, &str), &str> = HashMap::new();
+    for &(field, of) in &instance_fields {
+        let (Some(&holder), Ok(name)) = (held(field), field.utf8_text(text)) else { continue };
+        let whole = definitions[holder].whole;
+        if let Some(position) = generics.get(of).filter(|scopes| scopes.contains(&whole)).and_then(|_| position_in(whole, of)) {
+            typed.push(Typed { holder: definitions[holder].name.to_string(), name: name.to_string(), of: format!("^<{position}>"), rank: 0 });
+            given_fields.insert((holder, name), of);
+        }
+    }
+    // `^` when `field` of what `new C(first, ..)` (`creation`) makes inside function `made` is an instance of the class the first argument of a call of `made` names: the field is C's given class, which C's constructor takes first
+    // (`constructor(made: S)`), and `first` is the function's own first parameter, typed by its own type parameter. shortcut: C is a class of this file, when factories away from their class matter write it as a path.
+    let given = |made: usize, creation: Span, field: &str| -> Option<&str> {
+        let creation = tree.root_node().descendant_for_byte_range(creation.0, creation.1)?;
+        let class = creation.child_by_field_name("constructor")?;
+        let &holder = symbol_at.get(&bound_at(class.utf8_text(text).ok()?, span(class))?)?;
+        given_fields.get(&(holder, field)).filter(|&of| made_firsts.get(&definitions[holder].whole) == Some(of))?;
+        let first = creation.child_by_field_name("arguments")?.named_child(0)?;
+        let function = std::iter::successors(creation.parent(), |node| node.parent()).find(|node| node.child_by_field_name("parameters").is_some())?;
+        let parameter = function.child_by_field_name("parameters")?.named_child(0)?;
+        let of = parameter.child_by_field_name("type")?.named_child(0)?.utf8_text(text).ok()?;
+        let whole = span(function);
+        let own = first_at.get(&whole).or_else(|| first_at.get(function_parent.get(&whole)?)) == Some(&made) && generics.get(of).is_some_and(|scopes| scopes.contains(&whole));
+        (own && bound_at(first.utf8_text(text).ok()?, span(first)) == Some(parameter.start_byte())).then_some("^")
+    };
     for (&(made, key), found) in &hands {
         let (d, Some((name_at, word))) = (&definitions[made], *found) else { continue };
         if held_by(d.whole, d.above).is_some() || same_name.get(d.name) != Some(&1) || symbols[made].returns.is_some() {
             continue;
         }
         // A property that is itself a definition is not a name to follow types through. It is a member of the returned object, unless the function is held in a variable with a written type, which comes first.
-        if name_at == word {
+        let value = hand_values.get(&name_at);
+        if name_at == word && value.is_none() {
             if let Some(&own) = symbol_at.get(&name_at).filter(|&&own| symbols[own].container.as_deref() == Some(d.name) && !typed_at.contains_key(&d.name_at)) {
                 symbols[own].binding = Some(Binding::Member);
                 named.insert(made);
             }
             continue;
         }
-        let of = match settle(Some(Base::Name(key, word)), None, Vec::new(), None) {
+        let (start, held, steps) = value.map_or((Some(Base::Name(key, word)), None, Vec::new()), |&value| chain(Some(value), false));
+        let of = match settle(start, held, steps, None) {
+            // A property of a name holding what the function made (`const c = new C(first); return { k: c.field }`).
+            (Some(Base::Name(name, at)), None, steps) if steps.len() == 1 => {
+                bound_at(name, (at, at + name.len())).and_then(|name_at| valued_at.get(&name_at)).filter(|(_, element)| !element).zip(steps[0]).and_then(|(&(value, _), field)| given(made, value, field))
+            }
             (Some(Base::New(name, at)), None, steps) if steps.is_empty() => Some(name).filter(|_| bound_at(name, (at, at + name.len())).is_none_or(|name_at| symbol_at.contains_key(&name_at))),
             (Some(Base::Name(name, at)), None, steps) if steps.is_empty() => bound_at(name, (at, at + name.len())).and_then(|name_at| typed_at.get(&name_at).copied()),
             (Some(Base::Type(name)), None, steps) if steps.is_empty() => Some(name),
@@ -2345,10 +2440,14 @@ fn structure<'a>(rules: &'a Rules, tree: &tree_sitter::Tree, source: &'a str, re
         if let Some(of) = of {
             typed.push(Typed { holder: d.name.to_string(), name: key.to_string(), of: of.to_string(), rank: 0 });
             named.insert(made);
+            giving.extend((of == "^").then_some(made));
         }
     }
     for made in named {
         symbols[made].returns = Some(definitions[made].name.to_string());
+    }
+    for holder in given_fields.into_keys().map(|(holder, _)| holder).chain(giving) {
+        symbols[holder].passes = 6;
     }
     typed.sort();
     typed.dedup();
@@ -3393,6 +3492,13 @@ fn structure<'a>(rules: &'a Rules, tree: &tree_sitter::Tree, source: &'a str, re
             let mut walker = list.walk();
             calls[index].arity = Some(list.named_children(&mut walker).filter(|node| !node.is_extra()).count());
         }
+        for (call, &(_, name)) in &call_arg {
+            let Some(&index) = call_name.get(call).and_then(|name| call_index.get(name)).filter(|index| producing.contains(index) && calls[**index].arg.is_none()) else { continue };
+            let Some((name, at)) = name else { continue };
+            // An imported name, which the query checks to be a class, or a class at the top level of this file.
+            let class = bound_at(name, (at, at + name.len())).is_none_or(|name_at| scope_of.get(&name_at) == Some(&None) && symbol_at.get(&name_at).is_some_and(|&named| definitions[named].kind == "class"));
+            calls[index].arg = Some(format!("^{name}")).filter(|_| class);
+        }
     }
     // If the first value held in a property whose type could not be read is a name with a written type (self.repo = repo) or a value a function in the same file returned (self.x = self.make()),
     // the property has that type. Used when another file calls through that property.
@@ -3471,11 +3577,11 @@ fn structure<'a>(rules: &'a Rules, tree: &tree_sitter::Tree, source: &'a str, re
 /// The type of the value `call` returned when it calls definition `target` of the same file: the type argument it writes if that is what the definition returns, or the definition's return type.
 fn value_type<'a>(symbols: &'a [Symbol], call: &'a Call, target: usize) -> Option<&'a str> {
     let symbol = &symbols[target];
-    // Which overload the call means is left to the query.
-    if symbol.passes == 4 {
+    // Which overload the call means, and whether its first argument is a class, are left to the query.
+    if matches!(symbol.passes, 4 | 5) {
         return None;
     }
-    match call.arg.as_deref().and_then(|arg| arg.strip_prefix('<')).filter(|_| symbol.passes >= 2) {
+    match call.arg.as_deref().and_then(|arg| arg.strip_prefix('<')).filter(|_| matches!(symbol.passes, 2 | 3)) {
         Some(written) => Some(written.trim_end_matches('>')).filter(|of| symbol.passes == 2 && !of.is_empty()),
         None => symbol.returns.as_deref(),
     }

@@ -57,6 +57,7 @@ CREATE TABLE file (id INTEGER PRIMARY KEY AUTOINCREMENT, path TEXT NOT NULL UNIQ
 --   '<k>' is a member returning its class's type parameter at position k, which the walk fills from the classes it climbed (FILLED in query.rs).
 -- passes is 1 for a function that returns the same type as its first argument (add<T>(o: T): T). The type of the argument value is that call's arg.
 -- It is 2 for a function that returns its own first type parameter: a call that writes a type argument (arg '<X>') returns that one, and only one that writes none returns `returns`. 3 is a later type parameter, whose argument is not read.
+-- 5 is for a function that returns an instance of the class its first argument names (get<T>(key: T): InstanceType<T>), and 6 for a function or class with properties of type '^' or '^<k>' (typed).
 -- 4 is as 2, only for calls that give the fewest arguments arity accepts: the overloads needing more return something else.
 -- arity is the argument count a method takes, in languages that tell overloads apart by count (Java). With varargs it is the parameter count negated (accepts one fewer and up).
 --   NULL when the parameter list could not be read (accepts any count), and for other languages and definitions.
@@ -75,7 +76,7 @@ CREATE INDEX symbol_by_name ON symbol (name);
 -- via is the name when the object is an instance of the type written with that name, and field is the property name when the object is a property of that instance (x in this.x.f()).
 -- Members are looked up in that type and its ancestors at query time (typed).
 -- value is the call when the object is the value that call in the same file returned (f() in f().g()). The member is looked up in the returns of the definition that call links to.
--- arg is the type name of the first argument (T in new T(), a name with a written type). As written; at query time it is followed through this file's imports.
+-- arg is the type name of the first argument (T in new T(), a name with a written type), '<X>' for the first type argument a call writes, or '^X' for a first argument that is an imported name or a class X of the file. As written; at query time it is followed through this file's imports.
 -- arity is the argument count written in a Java method call, or in a TypeScript or JavaScript call whose value is called on. NULL when the argument list could not be read, and for other calls.
 -- Java bare method calls, this.f() and this(...) get a same-file target when exactly one method of that name in the enclosing type fits the argument count.
 -- free is 1 for a Java bare method call when no enclosing or outer type declares that name and none can hold members the engine does not read; otherwise NULL.
@@ -93,6 +94,8 @@ CREATE INDEX call_by_value ON call (value) WHERE value IS NOT NULL;
 -- If name is '', it is an ancestor holder names with extends.
 -- A name '<k>' is the type argument at position k that class holder passes to the class it extends. Its type '<j>' is holder's own type parameter at position j.
 -- A name starting with ':' is a static property of class holder (TypeScript, JavaScript): C.p.f() reads it, instances do not.
+-- A type '^' is an instance of the class the first argument names in the call that returned holder's value, and '^<k>' one of the class passed for holder's own type parameter at position k.
+--   A row '<k>' of type '^X' passes the class X itself (typeof X).
 -- Names are as written. At query time they are followed through this file's imports to the defining file.
 -- rank is the order in which an ancestor (name '') is named. Written from 1 only in languages that look up members in order (Python); otherwise 0.
 CREATE TABLE typed (file INTEGER NOT NULL, holder TEXT NOT NULL, name TEXT NOT NULL, type TEXT NOT NULL, rank INTEGER NOT NULL);
@@ -2262,7 +2265,7 @@ impl Work<'_> {
                 let accepts = facts.symbols.iter().filter_map(|symbol| symbol.accepts.as_deref()).flat_map(|list| list.split(|c: char| !(c.is_alphanumeric() || c == '_' || c == '$')));
                 // A path a top-level variable's value was made by (`T.m()`, `.x.m()`) starts at a type or name resolved the same way.
                 let paths = facts.typed.iter().filter_map(|typed| led(&typed.of).or_else(|| typed.of.strip_suffix("()")?.split('.').next()).map(str::to_string));
-                let names: HashSet<String> = facts.typed.iter().map(|typed| typed.of.clone()).chain(paths).chain(returns).chain(accepts.filter(|name| !name.is_empty()).map(str::to_string)).collect();
+                let names: HashSet<String> = facts.typed.iter().map(|typed| typed.of.trim_start_matches('^').to_string()).chain(paths).chain(returns).chain(accepts.filter(|name| !name.is_empty()).map(str::to_string)).collect();
                 let links = self.links(id, &names)?;
                 Some((names, links))
             }
