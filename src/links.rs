@@ -7,7 +7,7 @@ use serde_json::json;
 
 use crate::{
     extract::fits,
-    index::{judge_some, waiting},
+    index::{SPREADING, judge_some, waiting},
     lang::{self, Resolver},
     list::{Item, List},
     query::{
@@ -102,7 +102,7 @@ pub(crate) fn reached_by(db: &Connection, file: i64, resolver: Option<Resolver>,
     // Calls sorted out ahead. If this file waits to be sorted again, sort it here: the answer is the same.
     let mut members = db.prepare_cached("SELECT id FROM symbol WHERE file = ?1 AND name = ?2 AND COALESCE(container, '') = ?3")?;
     let mut settled: Vec<(i64, i64, String, String)> = Vec::new();
-    if db.prepare_cached("SELECT EXISTS (SELECT 1 FROM stale WHERE file = ?1 OR seed = 1)")?.query_row([file], |row| row.get(0))? {
+    if db.prepare_cached(&format!("SELECT EXISTS (SELECT 1 FROM stale WHERE file = ?1) OR {SPREADING}"))?.query_row([file], |row| row.get(0))? {
         let calls: HashSet<i64> = calls.iter().copied().collect();
         for (name, _, call, to) in judge_some(db, std::iter::once(&file))? {
             settled.extend(to.filter(|_| calls.contains(&call)).map(|(def, _, holder)| (call, def, name, holder)));
@@ -193,11 +193,14 @@ impl<'a> Callers<'a> {
         Ok(sites)
     }
 
-    /// Sorts out the files met for the first time: those that wait and call a name of the asked definitions.
+    /// Sorts out the files met for the first time: those that wait and call a name of the asked definitions, then those with calls by a name that may stand for any other (`call_by_other_name`).
     fn sort_out(&mut self, asked: &str) -> rusqlite::Result<()> {
         let mut calling = self.db.prepare_cached(
-            "SELECT DISTINCT w.value FROM json_each(?2) w CROSS JOIN (SELECT DISTINCT s.name FROM json_each(?1) q CROSS JOIN symbol s WHERE s.id = q.value) n
-                CROSS JOIN call c ON c.file = w.value AND c.name = n.name",
+            "SELECT file FROM (
+                 SELECT w.value AS file, 0 AS later FROM json_each(?2) w CROSS JOIN (SELECT DISTINCT s.name FROM json_each(?1) q CROSS JOIN symbol s WHERE s.id = q.value) n
+                     CROSS JOIN call c ON c.file = w.value AND c.name = n.name
+                 UNION ALL SELECT w.value, 1 FROM json_each(?2) w CROSS JOIN call c INDEXED BY call_by_other_name ON c.file = w.value WHERE c.lexical = 1 AND c.receiver IS NOT NULL)
+              GROUP BY file ORDER BY MIN(later), file",
         )?;
         let met: Vec<i64> = calling.query_map([asked, &json!(self.unmet).to_string()], |row| row.get(0))?.collect::<Result<_, _>>()?;
         let sorted = self.waiting.len() - self.unmet.len() - self.unsorted.len();

@@ -1895,10 +1895,22 @@ fn settle_some(tx: &Connection, calls: usize, share: usize) -> rusqlite::Result<
     Ok(done)
 }
 
-/// Files whose sorted calls may be from before the last edits, those that widening would still add included.
+/// Whether files may have to be sorted again that are not in `stale` yet: widening or following a name would still add them.
+pub(crate) const SPREADING: &str = "(EXISTS (SELECT 1 FROM stale WHERE seed = 1) OR EXISTS (SELECT 1 FROM moved WHERE done = 0) OR EXISTS (SELECT 1 FROM renamed))";
+
+/// Files whose sorted calls may be from before the last edits, those that widening and following names would still add included.
+/// Where names are still followed (`moved`, `renamed`), every file that leads to them through imports is taken: more than will be sorted again, but none is left out.
 pub(crate) fn waiting(db: &Connection) -> rusqlite::Result<BTreeSet<i64>> {
     let widen = widen_sql();
-    db.prepare_cached(&format!("WITH RECURSIVE hit(file) AS (SELECT file FROM stale WHERE seed = 1 {widen}) SELECT file FROM stale UNION SELECT file FROM hit"))?.query_map([], |row| row.get(0))?.collect()
+    db.prepare_cached(&format!(
+        "WITH RECURSIVE hit(file) AS (
+             SELECT file FROM stale WHERE seed = 1 UNION SELECT file FROM moved WHERE done = 0 UNION SELECT file FROM renamed
+             {widen}
+             UNION SELECT i.file FROM hit CROSS JOIN import i ON i.target = hit.file AND i.name = '*')
+         SELECT file FROM stale UNION SELECT file FROM hit"
+    ))?
+    .query_map([], |row| row.get(0))?
+    .collect()
 }
 
 /// The recursive part of widening (`settle_some`): from the files in `hit`, the files whose walk goes through them.

@@ -142,15 +142,16 @@ fn answers(index: &Index) -> Vec<String> {
 }
 
 /// Checks that answers reading what was judged at index time equal answers judged on the spot during the query. Called on a fully judged index.
-/// While files to judge again remain, queries do not use what was judged ahead. Recording a missing file id makes that so.
+/// While files to judge again remain, queries do not use what was judged ahead. Marking files makes that so: callers are then judged on the spot, and answers that follow calls judge the marked files.
 fn both_ways(index: &Index, what: &str) -> Vec<String> {
     // While files to judge remain, calls are judged on the spot instead of reading what was judged ahead. That makes the comparison below compare like with like.
     let left: i64 = index.db().query_row("SELECT COUNT(*) FROM stale", [], |row| row.get(0)).unwrap();
     assert_eq!(left, 0, "{what}: files to judge remain after judging everything");
     let kept = answers(index);
-    index.db().execute("INSERT INTO stale (file, seed) VALUES (0, 0)", []).unwrap();
+    // Following calls judges 64 files on the spot at most (`ON_THE_SPOT`) and says so when more wait. 0 is no file: it marks where there is none.
+    index.db().execute("INSERT INTO stale (file, seed) SELECT 0, 0 UNION ALL SELECT * FROM (SELECT id, 0 FROM file ORDER BY id LIMIT 64)", []).unwrap();
     let judged = answers(index);
-    index.db().execute("DELETE FROM stale WHERE file = 0", []).unwrap();
+    index.db().execute("DELETE FROM stale", []).unwrap();
     for (kept, judged) in kept.iter().zip(&judged) {
         assert_eq!(kept, judged, "{what}: answers judged ahead (left) differ from answers judged on the spot");
     }
@@ -10805,6 +10806,34 @@ fn rust_a_type_an_impl_gives_a_trait_is_no_type_of_the_file() {
     fs::write(&lib, text.replace("type Error = Error;", "type Error = fault::Other;")).unwrap();
     bench.check(&mut index, &[lib], "the impl gives another type");
     assert_eq!(found(&index), [(8, 2), (9, 4)]);
+}
+
+/// What an edit reaches through many files is found after the edit is applied. Until then, answers that follow calls do not give what was kept for those files.
+#[test]
+fn answers_that_follow_calls_wait_for_what_an_edit_reaches_through_many_files() {
+    let mut bench = Bench::new("far");
+    let lib = bench.write("lib.ts", "export class One { run() {} }\nexport class Two { run() {} }\nexport type T0 = One;\n");
+    for at in 1..=40 {
+        let from = if at == 1 { "lib".to_string() } else { format!("t{}", at - 1) };
+        bench.write(&format!("t{at}.ts"), &format!("import type {{ T{} }} from './{from}';\nexport type T{at} = T{};\n", at - 1, at - 1));
+    }
+    bench.write("use.ts", "import type { T40 } from './t40';\nexport function go(it: T40) { it.run(); }\n");
+    let mut index = bench.open();
+    settle(&mut index);
+    let asked = |index: &Index, name: &str, show: Show| {
+        let request = Request { name: Some(name.to_string()), limit: 100, show, ..Default::default() };
+        render(&find(index.db(), index.root(), &request, &Pending::default(), || {}).unwrap())
+    };
+    assert!(asked(&index, "One.run", Show::Impact).contains("use.ts") && asked(&index, "go", Show::Calls).contains("One.run"));
+
+    let text = fs::read_to_string(&lib).unwrap().replace("T0 = One", "T0 = Two");
+    fs::write(&lib, text).unwrap();
+    index.sync(Scan::Paths(&[lib.clone()])).unwrap();
+    let left: i64 = index.db().query_row("SELECT COUNT(*) FROM moved WHERE done = 0", [], |row| row.get(0)).unwrap();
+    assert!(left > 0, "the chain is too short: the edit was followed to its end at once");
+    let before = [asked(&index, "One.run", Show::Impact), asked(&index, "Two.run", Show::Impact), asked(&index, "go", Show::Calls)];
+    assert!(!before[0].contains("use.ts") && before[1].contains("use.ts") && before[2].contains("Two.run"), "{before:?}");
+    bench.check(&mut index, &[lib], "a type many files lead to changed");
 }
 
 /// Which holder of a file a settled call reaches is kept with the call. When a member moves to another class of that file, calls in other files follow it.
