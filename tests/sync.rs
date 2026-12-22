@@ -1385,6 +1385,26 @@ fn java_a_constructor_call_of_an_inherited_member_type_is_judged_again_when_the_
     }
 }
 
+/// Two member types of one name in a file: `java_types.rs` tells by lines whose a member is. The rows of a method moved from one to the other stay the same.
+#[test]
+fn java_calls_on_one_of_two_member_types_of_one_name_are_judged_again_when_a_method_moves_between_them() {
+    const TWO: &str = "package p;\n\npublic class T {\n    public static class A {\n        public static class In {\n            public void m() {}\n        }\n    }\n    public static class B {\n        public static class In {\n        }\n    }\n}\n";
+    let mut bench = Bench::new("java-twin-members");
+    let two = bench.write("lib/src/p/T.java", TWO);
+    bench.write("app/src/q/Use.java", "package q;\n\nimport p.T;\n\nclass Use {\n    void go(T.A.In a, T.B.In b) {\n        a.m();\n        b.m();\n    }\n}\n");
+    let mut index = bench.open();
+    let from = |line| vec![edge("app/src/q/Use.java", line, "lib/src/p/T.java", "m")];
+    assert_eq!(confirmed_edges(&index), from(7));
+    let method = "            public void m() {}\n";
+    let moved = TWO.replace(method, "").replacen("        }\n    }\n}", &format!("{method}        }}\n    }}\n}}"), 1);
+    fs::write(&two, moved).unwrap();
+    bench.check(&mut index, &[two.clone()], "move the method to the other type");
+    assert_eq!(confirmed_edges(&index), from(8));
+    fs::write(&two, TWO).unwrap();
+    bench.check(&mut index, &[two], "move it back");
+    assert_eq!(confirmed_edges(&index), from(7));
+}
+
 /// A Java class may name its superclass package-qualified (`extends p.A`) with no import row, so widening from A.java never reaches B.java.
 /// The walk reaches I.m through the import of I; `inherited` reads A too. A method m added to A.java, which changes no type name, takes the call from I.m
 /// (`java_types.rs` links it when the walk cannot climb to it), and removing it gives the call back to I.m.

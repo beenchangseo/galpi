@@ -26,7 +26,7 @@ type Args = Rc<[Ty]>;
 
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
 enum Id {
-    /// A type of the repository: (file, name).
+    /// A type of the repository: (file, `Declared::key`).
     Repo(i64, Rc<str>),
     /// A type of `LIBRARY`, by position.
     Library(usize),
@@ -168,6 +168,22 @@ fn opened(expr: &str) -> (char, &str) {
     (letter, expr.get(2..expr.len().saturating_sub(1)).unwrap_or(""))
 }
 
+/// A type a file declares, or a method that declares local types: they are found from inside it as member types are from inside a class.
+struct Declared {
+    id: i64,
+    /// Empty for a method.
+    name: Rc<str>,
+    /// Its name, or name@id for a method and for one of several types of that name.
+    key: Rc<str>,
+    /// The key of the innermost one around it.
+    around: Option<Rc<str>>,
+    /// Declared in a method or a block, so no other place names it.
+    local: bool,
+    lines: (i64, i64),
+    /// No other type of its name shares a line with it, so lines tell whose a member is.
+    apart: bool,
+}
+
 /// Where written names are resolved.
 #[derive(Clone)]
 enum Scope {
@@ -285,7 +301,7 @@ pub(crate) struct Rules<'a> {
     packages: HashMap<i64, Option<String>>,
     /// Package name → its files.
     files: Option<HashMap<String, Vec<i64>>>,
-    arounds: HashMap<(i64, Rc<str>), Option<Rc<str>>>,
+    types: HashMap<i64, Rc<[Declared]>>,
     named: HashMap<String, bool>,
     declared: HashMap<String, bool>,
     depth: usize,
@@ -294,6 +310,16 @@ pub(crate) struct Rules<'a> {
 }
 
 type Read<T> = rusqlite::Result<T>;
+
+fn holds(outer: (i64, i64), inner: (i64, i64)) -> bool {
+    outer.0 <= inner.0 && inner.1 <= outer.1
+}
+
+/// The innermost of `types` around something at `lines` whose holder is named `container`. No type has that name when it is in an anonymous class: then it is the innermost of all.
+fn innermost<'t>(types: &'t [Declared], container: &str, lines: (i64, i64)) -> Option<&'t Declared> {
+    let around = || types.iter().rev().filter(|of| holds(of.lines, lines));
+    around().find(|of| *of.name == *container).or_else(|| around().next())
+}
 
 fn all(each: impl IntoIterator<Item = Option<bool>>) -> Option<bool> {
     let mut known = Some(true);
@@ -391,7 +417,7 @@ impl<'a> Rules<'a> {
             values: HashMap::new(),
             packages: HashMap::new(),
             files: None,
-            arounds: HashMap::new(),
+            types: HashMap::new(),
             named: HashMap::new(),
             declared: HashMap::new(),
             depth: 0,
@@ -403,10 +429,8 @@ impl<'a> Rules<'a> {
     pub(crate) fn link(&mut self, call: i64) -> Read<Option<i64>> {
         let row = self.row(call)?;
         if let Some((row, of)) = row.as_ref().and_then(|row| Some((row, made(row)?))) {
-            let Ty::Class(Id::Repo(file, name), _) = self.created(row, of)? else { return Ok(None) };
-            let mut types = self.db.prepare_cached(&format!("SELECT id FROM symbol WHERE file = ?1 AND name = ?2 AND kind IN {KINDS}"))?;
-            let types: Vec<i64> = types.query_map(params![file, &*name], |row| row.get(0))?.collect::<Result<_, _>>()?;
-            return Ok(if let [only] = types[..] { Some(only) } else { None });
+            let Ty::Class(Id::Repo(file, key), _) = self.created(row, of)? else { return Ok(None) };
+            return Ok(self.types(file)?.iter().find(|of| of.key == key).map(|of| of.id));
         }
         Ok(self.choose(call)?.and_then(|choice| choice.link))
     }
@@ -495,7 +519,7 @@ impl<'a> Rules<'a> {
                         "void" => Ty::Primitive("void"),
                         "null" => Ty::Null,
                         "*" | "" => Ty::Unknown,
-                        _ => match self.resolve(scope, name)? {
+                        _ => match self.meant(scope, name, own)? {
                             None => Ty::Unknown,
                             Some(id) if own => {
                                 let vars = self.info(&id)?.map(|info| info.vars.clone()).unwrap_or_default();
@@ -512,6 +536,16 @@ impl<'a> Rules<'a> {
             of = if of == Ty::Unknown { of } else { Ty::Array(Rc::new(of)) };
         }
         Ok(of)
+    }
+
+    /// The type a written name means, `own` when it names a class around (`C<@>`).
+    fn meant(&mut self, scope: &Scope, name: &str, own: bool) -> Read<Option<Id>> {
+        if let (true, Scope::File(file, within)) = (own, scope) {
+            if let Some(found) = self.enclosing(*file, within, name)? {
+                return Ok(Some(found));
+            }
+        }
+        self.resolve(scope, name)
     }
 
     /// The type a written name means. None when it may be a type of the repository that is not known.
@@ -562,7 +596,8 @@ impl<'a> Rules<'a> {
             let files = if among.is_empty() { Vec::new() } else { declaring(db, among, parts[end])? };
             let among = !among.is_empty();
             if let [only] = files[..] {
-                return Ok(Some((Id::Repo(only, parts[end].into()), end + 1)));
+                let top = self.types(only)?.iter().find(|of| of.around.is_none() && *of.name == *parts[end]).map(|of| of.key.clone());
+                return Ok(top.map(|key| (Id::Repo(only, key), end + 1)));
             }
             if let Some(&at) = library().by_name.get(parts[..=end].join(".").as_str()).filter(|_| files.is_empty()) {
                 return Ok(Some((Id::Library(at), end + 1)));
@@ -610,12 +645,10 @@ impl<'a> Rules<'a> {
 
     fn own_nested(&mut self, of: &Id, inner: &str) -> Read<Option<Id>> {
         Ok(match of {
-            Id::Repo(file, name) => {
-                let count: i64 = self
-                    .db
-                    .prepare_cached(&format!("SELECT count(*) FROM symbol WHERE file = ?1 AND name = ?3 AND container = ?2 AND kind IN {KINDS}"))?
-                    .query_row(params![file, &**name, inner], |row| row.get(0))?;
-                (count == 1).then(|| Id::Repo(*file, inner.into()))
+            Id::Repo(file, key) => {
+                let types = self.types(*file)?;
+                let mut found = types.iter().filter(|of| !of.local && *of.name == *inner && of.around.as_ref() == Some(key));
+                found.next().filter(|_| found.next().is_none()).map(|of| Id::Repo(*file, of.key.clone()))
             }
             Id::Library(at) => library().by_name.get(format!("{}.{inner}", library().types[*at].name).as_str()).map(|&at| Id::Library(at)),
             Id::Outside(_) => None,
@@ -623,11 +656,25 @@ impl<'a> Rules<'a> {
     }
 
     fn simple(&mut self, file: i64, within: &Option<Rc<str>>, name: &str) -> Read<Option<Id>> {
-        let declared: i64 = self.db.prepare_cached(&format!("SELECT count(*) FROM symbol WHERE file = ?1 AND name = ?2 AND kind IN {KINDS}"))?.query_row(params![file, name], |row| row.get(0))?;
-        match declared {
-            0 => {}
-            1 => return Ok(Some(Id::Repo(file, name.into()))),
-            _ => return Ok(None),
+        let types = self.types(file)?;
+        if types.iter().any(|of| *of.name == *name) {
+            // Local to a method around, a member of a class around, its own or inherited, from the innermost out, else the top-level one (JLS 6.4.1).
+            let mut around = within.clone();
+            while let Some(at) = around {
+                let mut own = types.iter().filter(|of| *of.name == *name && of.around.as_ref() == Some(&at));
+                match (own.next(), own.next()) {
+                    (Some(of), None) => return Ok(Some(Id::Repo(file, of.key.clone()))),
+                    (Some(_), Some(_)) => return Ok(None),
+                    _ => {}
+                }
+                if let Some(found) = self.nested(&Id::Repo(file, at.clone()), name)? {
+                    return Ok(Some(found));
+                }
+                around = self.around(file, &at)?;
+            }
+            if let Some(of) = types.iter().find(|of| *of.name == *name && of.around.is_none()) {
+                return Ok(Some(Id::Repo(file, of.key.clone())));
+            }
         }
         // Rows are written for capitalized names only, so a refresh would not follow this one.
         if name.starts_with(|c: char| c.is_ascii_lowercase()) {
@@ -654,7 +701,15 @@ impl<'a> Rules<'a> {
             .query_map(params![file, name], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
             .collect::<Result<_, _>>()?;
         match rows.first() {
-            Some((_, Some(at), Some(local))) => return Ok(Some(Id::Repo(*at, local.as_str().into()))),
+            Some((spec, Some(at), Some(local))) => {
+                let types = self.types(*at)?;
+                let mut named = types.iter().filter(|of| *of.name == *local.as_str());
+                return match (named.next(), named.next()) {
+                    (Some(of), None) => Ok(Some(Id::Repo(*at, of.key.clone()))),
+                    _ if spec.is_empty() => Ok(types.iter().find(|of| *of.name == *local.as_str() && of.around.is_none()).map(|of| Id::Repo(*at, of.key.clone()))),
+                    _ => self.imported(spec, true),
+                };
+            }
             Some((spec, ..)) if !spec.is_empty() => return self.imported(spec, false),
             Some((_, Some(_), None)) => return Ok(None),
             _ => {}
@@ -709,16 +764,55 @@ impl<'a> Rules<'a> {
         Ok(found)
     }
 
-    /// The class around class `name` of a file. None for a top-level one, and when a method holds it.
-    fn around(&mut self, file: i64, name: &str) -> Read<Option<Rc<str>>> {
-        let key = (file, Rc::from(name));
-        if let Some(known) = self.arounds.get(&key) {
+    /// The class around class `key` of a file.
+    fn around(&mut self, file: i64, key: &str) -> Read<Option<Rc<str>>> {
+        Ok(self.types(file)?.iter().find(|of| *of.key == *key).and_then(|of| of.around.clone()))
+    }
+
+    /// The types a file declares and the methods that declare local ones, outer ones first.
+    fn types(&mut self, file: i64) -> Read<Rc<[Declared]>> {
+        if let Some(known) = self.types.get(&file) {
             return Ok(known.clone());
         }
-        let found: Option<String> = self.db.prepare_cached(&format!("SELECT container FROM symbol WHERE file = ?1 AND name = ?2 AND kind IN {KINDS}"))?.query_row(params![file, name], |row| row.get(0)).optional()?.flatten();
-        let found: Option<Rc<str>> = found.filter(|found| found != name).map(Rc::from);
-        self.arounds.insert(key, found.clone());
+        type Line = (i64, String, Option<String>, bool, (i64, i64));
+        let read = |kinds: &str| -> Read<Vec<Line>> {
+            self.db
+                .prepare_cached(&format!("SELECT id, name, container, container IS NOT NULL AND binding IS NULL, line, end_line FROM symbol WHERE file = ?1 AND kind IN {kinds}"))?
+                .query_map([file], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, (row.get(4)?, row.get(5)?))))?
+                .collect()
+        };
+        let mut rows = read(KINDS)?;
+        if rows.iter().any(|row| row.3) {
+            let methods = read("('method', 'constructor')")?;
+            let around = |of: &Line| methods.iter().filter(|method| of.2.as_ref() == Some(&method.1) && holds(method.4, of.4)).max_by_key(|method| (method.4 .0, -method.4 .1));
+            let found: HashSet<i64> = rows.iter().filter(|row| row.3).filter_map(|row| Some(around(row)?.0)).collect();
+            rows.extend(methods.into_iter().filter(|method| found.contains(&method.0)).map(|method| (method.0, String::new(), method.2, false, method.4)));
+        }
+        rows.sort_by_key(|row| (row.4 .0, -row.4 .1, row.0));
+        let mut out: Vec<Declared> = Vec::new();
+        for (id, name, container, local, lines) in &rows {
+            let twins = || rows.iter().filter(|other| other.1 == *name && other.0 != *id);
+            let key = if name.is_empty() || twins().next().is_some() { format!("{name}@{id}") } else { name.clone() };
+            let around = container.as_deref().and_then(|container| innermost(&out, container, *lines)).map(|up| up.key.clone());
+            let apart = twins().all(|other| other.4 .1 < lines.0 || lines.1 < other.4 .0);
+            out.push(Declared { id: *id, name: name.as_str().into(), key: key.into(), around, local: *local, lines: *lines, apart });
+        }
+        let found: Rc<[Declared]> = out.into();
+        self.types.insert(file, found.clone());
         Ok(found)
+    }
+
+    /// The innermost of the classes around class `within`, itself first, named `name`.
+    fn enclosing(&mut self, file: i64, within: &Option<Rc<str>>, name: &str) -> Read<Option<Id>> {
+        let types = self.types(file)?;
+        let mut at = within.clone();
+        while let Some(of) = at.and_then(|key| types.iter().find(|of| of.key == key)) {
+            if *of.name == *name {
+                return Ok(Some(Id::Repo(file, of.key.clone())));
+            }
+            at = of.around.clone();
+        }
+        Ok(None)
     }
 
     fn vars(&mut self, scope: &Scope, text: &str, infer: bool) -> Read<Vec<(Rc<str>, Ty)>> {
@@ -772,13 +866,11 @@ impl<'a> Rules<'a> {
                 Ok(Some(Info { kind: of.kind.to_string(), vars, superclass, interfaces: above, fields, scope: Scope::Library }))
             }
             Id::Repo(file, name) => {
-                let rows: Vec<(String, Option<String>, Option<String>)> = self
-                    .db
-                    .prepare_cached(&format!("SELECT kind, container, written FROM symbol WHERE file = ?1 AND name = ?2 AND kind IN {KINDS}"))?
-                    .query_map(params![file, &**name], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
-                    .collect::<Result<_, _>>()?;
-                let [(kind, container, Some(written))] = &rows[..] else { return Ok(None) };
-                let outer = Scope::File(*file, container.as_deref().map(Rc::from));
+                let types = self.types(*file)?;
+                let Some(of) = types.iter().find(|of| of.key == *name && of.apart && !of.name.is_empty()) else { return Ok(None) };
+                let (kind, written): (String, Option<String>) = self.db.prepare_cached("SELECT kind, written FROM symbol WHERE id = ?1")?.query_row([of.id], |row| Ok((row.get(0)?, row.get(1)?)))?;
+                let Some(written) = written else { return Ok(None) };
+                let outer = Scope::File(*file, of.around.clone());
                 let mut parts = written.split('|');
                 let head = parts.next().unwrap_or("");
                 let mut depth = 0;
@@ -1034,10 +1126,14 @@ impl<'a> Rules<'a> {
             }
             Id::Repo(file, class) => {
                 let constructor = name == "new";
+                let types = self.types(*file)?;
+                let Some(of) = types.iter().find(|of| of.key == *class) else { return Ok(Rc::new(out)) };
                 let rows: Vec<(i64, Option<String>, Option<String>, Option<String>)> = self
                     .db
-                    .prepare_cached("SELECT id, binding, access, written FROM symbol WHERE file = ?1 AND name = ?3 AND container = ?2 AND kind = ?4 AND binding IS NOT NULL")?
-                    .query_map(params![file, &**class, if constructor { &**class } else { name }, if constructor { "constructor" } else { "method" }], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)))?
+                    .prepare_cached("SELECT id, binding, access, written FROM symbol WHERE file = ?1 AND name = ?3 AND container = ?2 AND kind = ?4 AND binding IS NOT NULL AND (?5 OR line BETWEEN ?6 AND ?7)")?
+                    .query_map(params![file, &*of.name, if constructor { &*of.name } else { name }, if constructor { "constructor" } else { "method" }, of.key == of.name, of.lines.0, of.lines.1], |row| {
+                        Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+                    })?
                     .collect::<Result<_, _>>()?;
                 let scope = Scope::File(*file, Some(class.clone()));
                 for (id, binding, access, written) in rows {
@@ -1231,10 +1327,12 @@ impl<'a> Rules<'a> {
                     }
                 }
                 Id::Repo(file, class) => {
+                    let types = self.types(*file)?;
+                    let Some(of) = types.iter().find(|of| of.key == *class) else { continue };
                     let found: Vec<String> = self
                         .db
-                        .prepare_cached("SELECT DISTINCT name FROM symbol WHERE file = ?1 AND container = ?2 AND kind = 'method' AND (written IS NULL OR written LIKE '!%')")?
-                        .query_map(params![file, &**class], |row| row.get(0))?
+                        .prepare_cached("SELECT DISTINCT name FROM symbol WHERE file = ?1 AND container = ?2 AND kind = 'method' AND (written IS NULL OR written LIKE '!%') AND (?3 OR line BETWEEN ?4 AND ?5)")?
+                        .query_map(params![file, &*of.name, of.key == of.name, of.lines.0, of.lines.1], |row| row.get(0))?
                         .collect::<Result<_, _>>()?;
                     names.extend(found.into_iter().filter(|name| !names.contains(name)).collect::<Vec<_>>());
                 }
@@ -1277,16 +1375,26 @@ impl<'a> Rules<'a> {
         if let Some(known) = self.rows.get(&call) {
             return Ok(known.clone());
         }
-        let found = self
+        type Asked = (i64, String, Option<i64>, Option<String>, Option<(i64, Option<String>, (i64, i64))>);
+        let found: Option<Asked> = self
             .db
-            .prepare_cached("SELECT c.file, c.name, c.target, c.expr, s.kind, s.name, s.container FROM call c LEFT JOIN symbol s ON s.id = c.caller WHERE c.id = ?1")?
+            .prepare_cached("SELECT c.file, c.name, c.target, c.expr, s.id, s.container, s.line, s.end_line FROM call c LEFT JOIN symbol s ON s.id = c.caller WHERE c.id = ?1")?
             .query_row([call], |row| {
-                let (kind, name, container): (Option<String>, Option<String>, Option<String>) = (row.get(4)?, row.get(5)?, row.get(6)?);
-                let within = if matches!(kind.as_deref(), Some("method" | "constructor")) { container } else { name };
-                Ok(Row { file: row.get(0)?, name: row.get(1)?, target: row.get(2)?, expr: row.get::<_, Option<String>>(3)?.map(Rc::from), within: within.map(Rc::from) })
+                let caller = match row.get(4)? {
+                    Some(id) => Some((id, row.get(5)?, (row.get(6)?, row.get(7)?))),
+                    None => None,
+                };
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, caller))
             })
-            .optional()?
-            .map(Rc::new);
+            .optional()?;
+        let found = match found {
+            Some((file, name, target, expr, caller)) => {
+                let types = self.types(file)?;
+                let within = caller.and_then(|(id, container, lines)| types.iter().find(|of| of.id == id).or_else(|| innermost(&types, container.as_deref()?, lines))).map(|of| of.key.clone());
+                Some(Rc::new(Row { file, name, target, expr: expr.map(Rc::from), within }))
+            }
+            None => None,
+        };
         self.rows.insert(call, found.clone());
         Ok(found)
     }
@@ -1465,7 +1573,7 @@ impl<'a> Rules<'a> {
         let settled = local || name.starts_with(|c: char| c.is_ascii_uppercase()) && name.contains(|c: char| c.is_ascii_lowercase());
         for level in &parts[1..] {
             let of = match level.get(..2) {
-                Some("C:") => self.parse(&Scope::File(row.file, None), &format!("{}<@>", &level[2..]), false)?,
+                Some("C:") => self.parse(&Scope::File(row.file, row.within.clone()), &format!("{}<@>", &level[2..]), false)?,
                 Some("A:") => self.parse(&scope, &level[2..], false)?,
                 _ => return self.eval(row, level, true),
             };
@@ -1868,7 +1976,7 @@ impl<'a> Rules<'a> {
         let mut alone = false;
         for level in levels.split(';').filter(|level| !level.is_empty()) {
             let of = match level.get(..2) {
-                Some("C:") => self.parse(&Scope::File(row.file, None), &format!("{}<@>", &level[2..]), false)?,
+                Some("C:") => self.parse(&Scope::File(row.file, row.within.clone()), &format!("{}<@>", &level[2..]), false)?,
                 Some("A:") => self.parse(&Scope::File(row.file, row.within.clone()), &level[2..], false)?,
                 Some("R:") => {
                     let returns = self.parse(&Scope::File(row.file, row.within.clone()), &level[2..], false)?;
@@ -2304,30 +2412,36 @@ class Rest { static R rest(@Deprecated Object x, final R @p.Mark ... all) { retu
 
     /// `imports`: more imports of the calling file, on one line.
     fn check_with(imports: &str, what: &str, cases: &[(&str, &str, &str)]) {
+        let body: String = cases.iter().map(|(statement, ..)| format!("        {{ {statement} }}\n")).collect();
+        let head = "package p;\nimport java.util.*;IMPORTS\nclass Use {\n    void use(R r, S s, Q q, List<R> rs, List<? extends R> up, List<? super R> down, List raw, Box<R> box, Both<R, Q> both, Map<R, List<Q>> map, R[] array, int i, Integer boxed, boolean yes, Object o) {\n".replace("IMPORTS", imports);
+        let links = links(what, &format!("{head}{body}    }}\n}}\n"));
+        let types: Vec<&str> = TYPES.lines().map(str::trim).collect();
+        for (at, (statement, name, want)) in cases.iter().enumerate() {
+            let line = head.lines().count() + 1 + at;
+            let got: Vec<&str> = links.iter().filter(|link| link.1 == line && link.2 == *name).map(|link| link.6.map_or(link.5.as_str(), |(from, _)| types[from - 1])).collect();
+            match want.is_empty() {
+                true => assert!(got.is_empty(), "{what}: {statement}: {name} must not link, got {got:?}"),
+                false => assert!(got.len() == 1 && got[0].starts_with(want), "{what}: {statement}: {name} must link to {want}, got {got:?}"),
+            }
+        }
+    }
+
+    /// The links of p/Use.java with this text.
+    fn links(what: &str, text: &str) -> Vec<crate::query::Confirmed> {
         let dir = std::env::temp_dir().join(format!("galpi-java-types-{}-{what}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("p")).unwrap();
         std::fs::write(dir.join("p/Types.java"), TYPES).unwrap();
         // In its own header, Outer's member Built is not in scope yet: the name is the package's interface.
         std::fs::write(dir.join("p/Outer.java"), "package p; abstract class Outer implements Built { Outer built() { return this; } static class Built {} }").unwrap();
-        let body: String = cases.iter().map(|(statement, ..)| format!("        {{ {statement} }}\n")).collect();
-        let head = "package p;\nimport java.util.*;IMPORTS\nclass Use {\n    void use(R r, S s, Q q, List<R> rs, List<? extends R> up, List<? super R> down, List raw, Box<R> box, Both<R, Q> both, Map<R, List<Q>> map, R[] array, int i, Integer boxed, boolean yes, Object o) {\n".replace("IMPORTS", imports);
-        std::fs::write(dir.join("p/Use.java"), format!("{head}{body}    }}\n}}\n")).unwrap();
+        std::fs::write(dir.join("p/Use.java"), text).unwrap();
         let mut index = Index::open(&dir, &dir.join("index.sqlite")).unwrap();
         index.sync(Scan::Everything).unwrap();
         while !index.settle(usize::MAX, SHARE).unwrap() {}
-        let links = confirmed(index.db()).unwrap();
-        let types: Vec<&str> = TYPES.lines().map(str::trim).collect();
-        for (at, (statement, name, want)) in cases.iter().enumerate() {
-            let line = head.lines().count() + 1 + at;
-            let got: Vec<&str> = links.iter().filter(|link| link.0 == "p/Use.java" && link.1 == line && link.2 == *name).map(|link| link.6.map_or(link.5.as_str(), |(from, _)| types[from - 1])).collect();
-            match want.is_empty() {
-                true => assert!(got.is_empty(), "{what}: {statement}: {name} must not link, got {got:?}"),
-                false => assert!(got.len() == 1 && got[0].starts_with(want), "{what}: {statement}: {name} must link to {want}, got {got:?}"),
-            }
-        }
+        let links = confirmed(index.db()).unwrap().into_iter().filter(|link| link.0 == "p/Use.java").collect();
         drop(index);
         let _ = std::fs::remove_dir_all(&dir);
+        links
     }
 
     #[test]
@@ -2537,6 +2651,65 @@ class Rest { static R rest(@Deprecated Object x, final R @p.Mark ... all) { retu
                 ("new Kid.Gone();", "Gone", ""),
             ],
         );
+    }
+
+    /// A line's `//= name want`: the line its call of that name must link to starts with `want`; without `want` it must not link.
+    #[test]
+    fn types_of_one_name_in_a_file_are_told_apart_by_what_is_around_them() {
+        let text = "package p;
+class Use {
+    static class A {
+        static class In { R to() { return null; } In self() { return null; } }
+        In in;
+    }
+    static class B {
+        static class In { Q to() { return null; } }
+        In in;
+        void own() { mine(new In()); } //= mine void mine(In in)
+        void mine(In in) {}
+        void mine(A.In in) {}
+    }
+    static class C extends A {
+        void inherited() { new In().to().r(); } //= r class R
+    }
+    void members(A a, B b, B.In c) {
+        a.in.self().to(); //= to static class In { R
+        b.in.to(); //= to static class In { Q
+        c.to().q(); //= q class Q
+        new A.In().to().r(); //= r class R
+        new In().to(); //= to
+    }
+    void left() {
+        class Local { R to() { return null; } }
+        new Runnable() {
+            public void run() {
+                new Local().to(); //= to class Local { R
+            }
+        };
+    }
+    void right() {
+        class Local { Q to() { return null; } }
+        new Local().to(); //= to class Local { Q
+    }
+    void both() {
+        { class Local { R to() { return null; } } }
+        { class Local { Q to() { return null; } } }
+        new Local().to(); //= to
+    }
+}
+";
+        let links = links("twins", text);
+        let lines: Vec<&str> = text.lines().map(str::trim).collect();
+        let types: Vec<&str> = TYPES.lines().collect();
+        for (at, line) in lines.iter().enumerate() {
+            let Some((_, case)) = line.split_once("//= ") else { continue };
+            let (name, want) = case.split_once(' ').unwrap_or((case, ""));
+            let got: Vec<&str> = links.iter().filter(|link| link.1 == at + 1 && link.2 == name).filter_map(|link| Some(if link.4 == "p/Use.java" { lines[link.6?.0 - 1] } else { types[link.6?.0 - 1] })).collect();
+            match want.is_empty() {
+                true => assert!(got.is_empty(), "{line}: got {got:?}"),
+                false => assert!(got.len() == 1 && got[0].starts_with(want), "{line}: got {got:?}"),
+            }
+        }
     }
 
     #[test]

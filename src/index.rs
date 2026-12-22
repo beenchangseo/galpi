@@ -17,7 +17,7 @@ use ignore::{IncrementalIgnore, WalkBuilder};
 use rusqlite::{Connection, ErrorCode, OpenFlags, OptionalExtension, Transaction, TransactionBehavior, config::DbConfig, params};
 
 use crate::{
-    extract::{Binding, Extractor, Facts, Import, MADE, NAMED},
+    extract::{Binding, Extractor, Facts, Import, MADE, NAMED, Symbol},
     lang::{self, Lang},
     query::judge,
     rust_read::IMPL,
@@ -1818,6 +1818,11 @@ fn narrow_moved(tx: &Connection, file: i64, before: &Read, exports_changed: bool
     if before[1] != after[1] || fixed_syms(before) != fixed_syms(&after) {
         return Ok(None);
     }
+    // These rows do not tell which of several types of one name a member moved between.
+    let types: Vec<&str> = after[0].iter().filter(fixed_sym).map(|row| text(&row[0])).collect();
+    if is_java && types.windows(2).any(|two| two[0] == two[1]) {
+        return Ok(None);
+    }
     let params = |read: &Read| read[0].iter().any(|row| row[7] != Value::Null);
     if params(before) != params(&after) && !tx.prepare_cached("SELECT EXISTS (SELECT 1 FROM symbol WHERE params IS NOT NULL AND file <> ?1)")?.query_row([file], |row| row.get::<_, bool>(0))? {
         return Ok(None);
@@ -2025,6 +2030,15 @@ fn led(of: &str) -> Option<&str> {
 ///
 /// Line numbers, calls, inner definitions and top-level definitions that are not exported are not included. Walks do not read them from other files. If walks read more, add it here too. If something is left out, an edit is taken as body-only and passed over, and unedited files' sorted rows go stale.
 fn shape(facts: &Facts) -> i64 {
+    // Where a file declares several types of one name, `java_types.rs` tells by lines whose a member is: the types around each.
+    let types: Vec<&Symbol> = facts.symbols.iter().filter(|symbol| symbol.written.is_some() && matches!(symbol.kind.as_str(), "class" | "interface" | "enum" | "record" | "annotation")).collect();
+    let mut names = HashSet::new();
+    let paths: Vec<(&Symbol, String)> = if types.iter().all(|of| names.insert(&of.name)) {
+        Vec::new()
+    } else {
+        let around = |inner: &Symbol| types.iter().filter(|of| of.line <= inner.line && inner.end_line <= of.end_line).map(|of| of.name.as_str()).collect::<Vec<_>>().join(".");
+        facts.symbols.iter().filter(|symbol| symbol.binding.is_some()).map(|symbol| (symbol, around(symbol))).collect()
+    };
     let exported: HashSet<&str> = facts.exports.iter().filter_map(|export| export.local.as_deref()).chain(facts.typed.iter().filter_map(|typed| led(&typed.of))).collect();
     let mut seen: Vec<(u8, Option<&str>, &str, Option<&str>, Option<&str>, u32)> = Vec::new();
     for export in &facts.exports {
@@ -2059,6 +2073,10 @@ fn shape(facts: &Facts) -> i64 {
         if let Some(written) = &symbol.written {
             seen.push((10, symbol.container.as_deref(), &symbol.name, Some(written), None, 0));
         }
+    }
+    for (symbol, path) in &paths {
+        seen.push((11, Some(path), &symbol.name, symbol.written.as_deref(), symbol.access, symbol.binding.map_or(0, |of| of as u32)));
+        seen.push((12, Some(path), &symbol.name, Some(symbol.kind.as_str()), None, 0));
     }
     // What `rust_types.rs` reads of a Rust type or function.
     for symbol in &facts.symbols {
