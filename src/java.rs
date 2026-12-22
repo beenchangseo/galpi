@@ -8,8 +8,8 @@
 //! - A method: `!<R:Bound>Return(Param;Param...)`. `!` marks a method without a body. A constructor returns nothing.
 //!
 //! `Call::expr` is what the call is made on, then `|` and one piece per argument (after a `<A,B>` piece when type arguments are written). What it is made on is an expression, `b(LEVELS)` for a bare call,
-//! or `k(Type)` for a constructor. LEVELS are the classes around the place, innermost first, that may have the name: `C:Name`, `A:Type` for an anonymous class of Type, `R:Type` when an anonymous class
-//! declares a method of that name returning Type. An expression is one of:
+//! or `k(Type)` for a constructor. LEVELS are the classes around the place, innermost first, that may have the name: `C:Name`, or `A:Type` for an anonymous class of Type.
+//! `#L.M:Type` is the anonymous class of Type itself: it declares methods of the called name on lines L and M. An expression is one of:
 //! - `t(Type)` a value, `s(Type)` a type name, `c(N)` the value of the file's Nth call, `f(E;name)` a field, `a(E)` an array's element, `e(E)` what a for loop takes from E, `x(E)` E's superclass (super), `x(E;I)` E's interface I (I.super), `i(E;Type)` an instance of the member type of E's type (outer.new Inner())
 //! - `n(name;LEVELS;E)` a name no scope around declares, looked up in LEVELS first and then E if there is one
 //! - `l(KIND;COUNT;i|x;E...)` a lambda: v returns nothing, r returns a value, b fits both; its parameter count; parameters without types (i) or with; the values it returns
@@ -33,8 +33,8 @@ struct Level {
     /// Whether it names an ancestor, which may have members this file does not show.
     open: bool,
     fields: HashMap<String, String>,
-    /// Method name → the return type when the class declares one method of that name.
-    methods: HashMap<String, Option<String>>,
+    /// Method name → the lines its declarations start on, as in `#L.M:Type`.
+    methods: HashMap<String, String>,
     /// How many local names were in scope where the class starts.
     locals: usize,
 }
@@ -263,7 +263,7 @@ impl<'t> Reader<'_, 't> {
             .into_iter()
             .map(|(name, _, of)| match name.strip_prefix('*') {
                 Some(component) => {
-                    methods.entry(component.to_string()).or_insert(None);
+                    methods.entry(component.to_string()).or_default();
                     (component.to_string(), of)
                 }
                 None => (name, of),
@@ -314,17 +314,16 @@ impl<'t> Reader<'_, 't> {
         }
     }
 
-    fn methods(&mut self, body: Option<Node<'t>>) -> HashMap<String, Option<String>> {
-        let mut out: HashMap<String, Option<String>> = HashMap::new();
+    fn methods(&self, body: Option<Node<'t>>) -> HashMap<String, String> {
+        let mut out: HashMap<String, String> = HashMap::new();
         for member in Self::members(body) {
             if !matches!(member.kind(), "method_declaration" | "annotation_type_element_declaration") {
                 continue;
             }
-            let (Some(name), Some(of)) = (member.child_by_field_name("name"), member.child_by_field_name("type")) else { continue };
-            let name = self.text(name).to_string();
-            let generic = member.child_by_field_name("type_parameters").is_some();
-            let of = if generic || out.contains_key(&name) { None } else { Some(self.declared(of, member, true)) };
-            out.insert(name, of);
+            let Some(name) = member.child_by_field_name("name") else { continue };
+            let lines = out.entry(self.text(name).to_string()).or_default();
+            let mark = if lines.is_empty() { "" } else { "." };
+            lines.push_str(&format!("{mark}{}", member.start_position().row + 1));
         }
         out
     }
@@ -763,15 +762,16 @@ impl<'t> Reader<'_, 't> {
                 },
                 None => NONE.to_string(),
             },
-            // An anonymous class's own method is not found through its type.
-            Some(object) if object.kind() == "this" && self.levels.last().is_some_and(|level| level.anonymous && level.methods.contains_key(called)) => NONE.to_string(),
-            Some(object) => self.expr(object, None),
+            Some(object) => match self.levels.last().filter(|level| level.anonymous && object.kind() == "this").and_then(|level| Some((level.methods.get(called)?, &level.of))) {
+                Some((lines, of)) => format!("t(#{lines}:{of})"),
+                None => self.expr(object, None),
+            },
             None => {
                 let mut levels: Vec<String> = Vec::new();
                 for level in self.levels.iter().rev() {
                     let has = level.methods.get(called);
                     match (level.anonymous, has) {
-                        (true, Some(of)) => levels.push(format!("R:{}", of.as_deref().unwrap_or("*"))),
+                        (true, Some(lines)) => levels.push(format!("A:#{lines}:{}", level.of)),
                         (true, None) => levels.push(format!("A:{}", level.of)),
                         (false, Some(_)) => levels.push(format!("C:{}", level.of)),
                         (false, None) if level.open => levels.push(format!("C:{}", level.of)),
@@ -817,8 +817,8 @@ impl<'t> Reader<'_, 't> {
             let methods = self.methods(Some(body));
             self.anonymous(written.clone(), body);
             let called = node.parent().filter(|parent| parent.kind() == "method_invocation").and_then(|parent| parent.child_by_field_name("name")).map(|name| self.text(name));
-            if called.is_some_and(|called| methods.contains_key(called)) {
-                return NONE.to_string();
+            if let Some(lines) = called.and_then(|called| methods.get(called)) {
+                return format!("t(#{lines}:{written})");
             }
         }
         value

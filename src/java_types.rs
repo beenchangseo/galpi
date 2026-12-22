@@ -26,7 +26,7 @@ type Args = Rc<[Ty]>;
 
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
 enum Id {
-    /// A type of the repository: (file, `Declared::key`).
+    /// A type of the repository: (file, `Declared::key`), or (file, `#L.M:Type`) for an anonymous class.
     Repo(i64, Rc<str>),
     /// A type of `LIBRARY`, by position.
     Library(usize),
@@ -311,6 +311,12 @@ pub(crate) struct Rules<'a> {
 
 type Read<T> = rusqlite::Result<T>;
 
+/// The lines and the type of `#L.M:Type` (java.rs).
+fn declared_on(name: &str) -> Option<(Vec<i64>, &str)> {
+    let (lines, of) = name.strip_prefix('#')?.split_once(':')?;
+    Some((lines.split('.').map(str::parse).collect::<Result<_, _>>().ok()?, of))
+}
+
 fn holds(outer: (i64, i64), inner: (i64, i64)) -> bool {
     outer.0 <= inner.0 && inner.1 <= outer.1
 }
@@ -454,6 +460,9 @@ impl<'a> Rules<'a> {
 
     /// Reads a written type. `infer`: `^T` is a parameter of the method being called.
     fn parse(&mut self, scope: &Scope, text: &str, infer: bool) -> Read<Ty> {
+        if let (true, Scope::File(file, _)) = (text.starts_with('#'), scope) {
+            return Ok(Ty::Class(Id::Repo(*file, text.into()), Rc::new([])));
+        }
         let mut at = 0;
         self.parse_at(scope, text, &mut at, infer)
     }
@@ -865,6 +874,18 @@ impl<'a> Rules<'a> {
                 let fields = of.members.iter().filter_map(|line| line.strip_prefix('.')?.split_once(' ')).map(|(name, of)| (name.to_string(), (of.to_string(), false))).collect();
                 Ok(Some(Info { kind: of.kind.to_string(), vars, superclass, interfaces: above, fields, scope: Scope::Library }))
             }
+            Id::Repo(file, name) if name.starts_with('#') => {
+                let Some((lines, of)) = declared_on(name) else { return Ok(None) };
+                let within = self.types(*file)?.iter().rev().find(|of| holds(of.lines, (lines[0], lines[0]))).map(|of| of.key.clone());
+                let scope = Scope::File(*file, within);
+                let up = self.parse(&scope, of, false)?;
+                let implements = match &up {
+                    Ty::Class(up, _) => self.info(up)?.is_some_and(|up| matches!(up.kind.as_str(), "interface" | "annotation")),
+                    _ => false,
+                };
+                let (superclass, interfaces) = if implements { (object(), vec![up]) } else { (up, Vec::new()) };
+                Ok(Some(Info { kind: "class".to_string(), vars: Vec::new(), superclass: Some(superclass), interfaces, fields: HashMap::new(), scope }))
+            }
             Id::Repo(file, name) => {
                 let types = self.types(*file)?;
                 let Some(of) = types.iter().find(|of| of.key == *name && of.apart && !of.name.is_empty()) else { return Ok(None) };
@@ -1125,18 +1146,32 @@ impl<'a> Rules<'a> {
                 }
             }
             Id::Repo(file, class) => {
-                let constructor = name == "new";
-                let types = self.types(*file)?;
-                let Some(of) = types.iter().find(|of| of.key == *class) else { return Ok(Rc::new(out)) };
-                let rows: Vec<(i64, Option<String>, Option<String>, Option<String>)> = self
-                    .db
-                    .prepare_cached("SELECT id, binding, access, written FROM symbol WHERE file = ?1 AND name = ?3 AND container = ?2 AND kind = ?4 AND binding IS NOT NULL AND (?5 OR line BETWEEN ?6 AND ?7)")?
-                    .query_map(params![file, &*of.name, if constructor { &*of.name } else { name }, if constructor { "constructor" } else { "method" }, of.key == of.name, of.lines.0, of.lines.1], |row| {
-                        Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
-                    })?
-                    .collect::<Result<_, _>>()?;
-                let scope = Scope::File(*file, Some(class.clone()));
-                for (id, binding, access, written) in rows {
+                type Row = (i64, Option<String>, Option<String>, Option<String>, i64);
+                let read = |row: &rusqlite::Row| -> Read<Row> { Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)) };
+                let (rows, scope): (Vec<Row>, Scope) = if let Some((lines, _)) = declared_on(class) {
+                    let mut rows: Vec<Row> = self
+                        .db
+                        .prepare_cached("SELECT id, binding, access, written, line FROM symbol WHERE file = ?1 AND name = ?2 AND kind = 'method' AND binding IS NULL")?
+                        .query_map(params![file, name], read)?
+                        .filter(|row| row.as_ref().is_ok_and(|row| lines.contains(&row.4)))
+                        .collect::<Result<_, _>>()?;
+                    // Another anonymous class declares one on the same line: whose is whose is not known.
+                    if rows.len() > lines.len() {
+                        rows.iter_mut().for_each(|row| row.3 = None);
+                    }
+                    (rows, self.info(id)?.map_or(Scope::File(*file, None), |info| info.scope.clone()))
+                } else {
+                    let constructor = name == "new";
+                    let types = self.types(*file)?;
+                    let Some(of) = types.iter().find(|of| of.key == *class) else { return Ok(Rc::new(out)) };
+                    let rows = self
+                        .db
+                        .prepare_cached("SELECT id, binding, access, written, line FROM symbol WHERE file = ?1 AND name = ?3 AND container = ?2 AND kind = ?4 AND binding IS NOT NULL AND (?5 OR line BETWEEN ?6 AND ?7)")?
+                        .query_map(params![file, &*of.name, if constructor { &*of.name } else { name }, if constructor { "constructor" } else { "method" }, of.key == of.name, of.lines.0, of.lines.1], read)?
+                        .collect::<Result<_, _>>()?;
+                    (rows, Scope::File(*file, Some(class.clone())))
+                };
+                for (id, binding, access, written, _) in rows {
                     let mut method = match &written {
                         Some(written) => self.method(&scope, written)?,
                         None => Method { id: None, vars: Vec::new(), params: Vec::new(), rest: false, returns: Ty::Unknown, fixed: false, bare: false, access: ' ', read: false },
@@ -1978,12 +2013,6 @@ impl<'a> Rules<'a> {
             let of = match level.get(..2) {
                 Some("C:") => self.parse(&Scope::File(row.file, row.within.clone()), &format!("{}<@>", &level[2..]), false)?,
                 Some("A:") => self.parse(&Scope::File(row.file, row.within.clone()), &level[2..], false)?,
-                Some("R:") => {
-                    let returns = self.parse(&Scope::File(row.file, row.within.clone()), &level[2..], false)?;
-                    let method = Method { id: None, vars: Vec::new(), params: vec![Ty::Unknown; arguments.len()], rest: false, returns: returns.clone(), fixed: false, bare: false, access: ' ', read: true };
-                    let candidate = Candidate { params: method.params.clone(), method: Rc::new(method), owner: Id::Outside("".into()), returns, vars: Vec::new(), in_chain: true, doubled: false };
-                    return Ok(Some(Choice { candidate, link: None }));
-                }
                 _ => return Ok(None),
             };
             let at = self.instance(&of);
@@ -2653,7 +2682,6 @@ class Rest { static R rest(@Deprecated Object x, final R @p.Mark ... all) { retu
         );
     }
 
-    /// A line's `//= name want`: the line its call of that name must link to starts with `want`; without `want` it must not link.
     #[test]
     fn types_of_one_name_in_a_file_are_told_apart_by_what_is_around_them() {
         let text = "package p;
@@ -2698,16 +2726,71 @@ class Use {
     }
 }
 ";
-        let links = links("twins", text);
+        check_marked("twins", text);
+    }
+
+    #[test]
+    fn a_method_an_anonymous_class_declares_is_linked_under_the_rules_of_a_named_class() {
+        let text = "package p;
+enum Mode {
+    ON {
+        void start() { set(null); } //= set void set(R r) {}
+        void set(R r) {}
+        void set(int of) {}
+    };
+    void start() {}
+}
+class Use {
+    Runnable field = new Runnable() {
+        public void run() { step(); this.step(); } //= step private void step() {}
+        private void step() {}
+    };
+    void near(R r) {}
+    void go(R r, Q q) {
+        new Near() {
+            void lone() {}
+            void pair(R r) {}
+            void in() {
+                lone(); //= lone void lone() {}
+                pair(r); //= pair void pair(R r) {}
+                pair(1); //= pair class Near {
+                near(r); //= near void near(R r) {}
+            }
+        }.in(); //= in void in() {
+        new org.ext.Task() {
+            void one(R r) {}
+            void two(R r) {}
+            void two() {}
+            void in() {
+                one(r); //= one void one(R r) {}
+                two(r); //= two
+            }
+        };
+        new Box<R>(r) {
+            R get() { return null; }
+            void in() {
+                get().r(); //= r class R
+                new Box<Q>(q) { Q get() { return null; } void in() { get().q(); } }; //= q class Q
+            }
+        };
+    }
+}
+";
+        check_marked("anonymous", text);
+    }
+
+    /// A line's `//= name want`: the line its calls of that name must link to starts with `want`; without `want` they must not link.
+    fn check_marked(what: &str, text: &str) {
+        let links = links(what, text);
         let lines: Vec<&str> = text.lines().map(str::trim).collect();
         let types: Vec<&str> = TYPES.lines().collect();
         for (at, line) in lines.iter().enumerate() {
-            let Some((_, case)) = line.split_once("//= ") else { continue };
+            let Some((code, case)) = line.split_once("//= ") else { continue };
             let (name, want) = case.split_once(' ').unwrap_or((case, ""));
             let got: Vec<&str> = links.iter().filter(|link| link.1 == at + 1 && link.2 == name).filter_map(|link| Some(if link.4 == "p/Use.java" { lines[link.6?.0 - 1] } else { types[link.6?.0 - 1] })).collect();
             match want.is_empty() {
                 true => assert!(got.is_empty(), "{line}: got {got:?}"),
-                false => assert!(got.len() == 1 && got[0].starts_with(want), "{line}: got {got:?}"),
+                false => assert!(got.len() == code.matches(&format!("{name}(")).count() && got.iter().all(|got| got.starts_with(want)), "{line}: got {got:?}"),
             }
         }
     }
