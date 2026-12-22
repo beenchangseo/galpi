@@ -1746,6 +1746,14 @@ impl<'a> Rules<'a> {
                 let of = self.value(inner, row)?;
                 self.part(&of, "Output", Some("Future"))?
             }
+            'o' => {
+                let mut of = self.value(inner, row)?;
+                // `Box<dyn Fn(A) -> B>` is called like what it holds.
+                while let Ty::Named(Id::Library("Box" | "Rc" | "Arc"), args) = &of {
+                    of = args.first().cloned().unwrap_or(Ty::Unknown);
+                }
+                if let Ty::Fn(_, gives) = of { (*gives).clone() } else { Ty::Unknown }
+            }
             'b' => {
                 for part in parts {
                     let of = self.value(part, row)?;

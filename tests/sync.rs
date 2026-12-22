@@ -8352,3 +8352,46 @@ fn rust_macros_written_out_keep_their_own_names() {
     bench.check(&mut index, &[lib], "the file has the macro itself");
     assert!(found(&index).contains(&link(29, "grown", 28)));
 }
+
+#[test]
+fn rust_functions_held_by_locals_and_fields() {
+    let mut bench = Bench::new("rust-held-functions");
+    bench.write("Cargo.toml", "[package]\nname = \"p\"\nversion = \"0.1.0\"\nedition = \"2021\"\n");
+    let shapes = bench.write(
+        "src/shapes.rs",
+        "pub struct Circle;\n\
+         impl Circle { pub fn area(&self) {} }\n\
+         pub struct Square;\n\
+         impl Square { pub fn area(&self) {} }\n\
+         pub fn each(of: &Square, take: &mut dyn FnMut(&Circle)) {}\n\
+         pub fn maker(count: u8) -> impl Fn(u8) -> Circle { move |_| Circle }\n",
+    );
+    bench.write(
+        "src/lib.rs",
+        "mod shapes;\n\
+         use shapes::{Circle, Square, each, maker};\n\
+         fn build(count: u8) -> Square { Square }\n\
+         struct Shop { make: Box<dyn Fn(u8) -> Circle> }\n\
+         impl Shop { fn sell(&self) { (self.make)(1).area(); } }\n\
+         fn behind_a_reference(square: Square) { each(&square, &mut |one| one.area()); }\n\
+         fn given<F: Fn(u8) -> Circle>(make: F) { make(1).area(); }\n\
+         fn returned() { let make = maker(2); make(1).area(); }\n\
+         fn at_once() { maker(3)(1).area(); }\n\
+         fn own_name(build: &dyn Fn(u8) -> Circle) { build(1).area(); }\n\
+         fn unknown() { let build = elsewhere::maker(); build(1).area(); }\n\
+         fn no_function(build: Square) { build(1).area(); }\n",
+    );
+    let mut index = bench.open();
+    settle(&mut index);
+    // (line of the call, line of the definition)
+    let found = |index: &Index| -> Vec<(i64, usize)> {
+        let mut found: Vec<(i64, usize)> = confirmed(index.db()).unwrap().into_iter().filter(|(_, _, name, ..)| name == "area").map(|(_, line, _, _, _, _, at)| (line as i64, at.unwrap().0)).collect();
+        found.sort();
+        found
+    };
+    assert_eq!(found(&index), [(5, 2), (6, 2), (7, 2), (8, 2), (9, 2), (10, 2)]);
+    let text = fs::read_to_string(&shapes).unwrap();
+    fs::write(&shapes, text.replace("impl Fn(u8) -> Circle { move |_| Circle }", "impl Fn(u8) -> Square { move |_| Square }")).unwrap();
+    bench.check(&mut index, &[shapes], "what the returned function gives");
+    assert_eq!(found(&index), [(5, 2), (6, 2), (7, 2), (8, 4), (9, 4), (10, 2)]);
+}

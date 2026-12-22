@@ -11,7 +11,7 @@
 //! `Call::expr` is what the call is made on, a `<A,B>` piece when type arguments are written, and one piece per argument, joined with `|`. What it is made on is an expression, or `P(path)` for `path(..)`. An expression is one of:
 //! - `t(Type)` a value of a type, `s()` self, `g(path)` a constant, `c(N)` the value of the file's Nth call, `k(path;E...)` a value made by `Some(E)` and the like, `T(E;E)` a tuple, `A(E)` an array
 //! - `f(E;name)` a field, `v(E;path;name)` a field of a variant or struct a pattern names, `i(E)` an element by index, `e(E)` what a for loop takes from E
-//! - `d(E)` `*E` (`*self` of a `&self` is `s()`), `q(E)` `E?`, `w(E)` `E.await`, `b(E;E)` branches of one type, `l(COUNT;E)` a closure and its value, `p(N;I;J)` parameter J of the closure that is argument I of call N, and nothing for what is not read
+//! - `d(E)` `*E` (`*self` of a `&self` is `s()`), `q(E)` `E?`, `w(E)` `E.await`, `o(E)` what calling E gives, `b(E;E)` branches of one type, `l(COUNT;E)` a closure and its value, `p(N;I;J)` parameter J of the closure that is argument I of call N, and nothing for what is not read
 use std::collections::{BTreeSet, HashMap};
 use std::rc::Rc;
 use std::sync::LazyLock;
@@ -604,14 +604,7 @@ impl<'t> Reader<'_, 't> {
         }
         let (on, name) = match func.kind() {
             "field_expression" => (func.child_by_field_id(FIELDS.value).map_or(NONE.to_string(), |value| self.value(value)), func.child_by_field_id(FIELDS.field)),
-            "identifier" if self.locals.iter().any(|(of, _)| *of == self.text(func)) => {
-                // `let f = |x| ..; f(1)` gives what the closure does.
-                let of = self.value(func);
-                let gives = of.strip_prefix("l(").and_then(|of| of.strip_suffix(')')).and_then(|of| of.split_once(';')).map_or(NONE, |(_, of)| of).to_string();
-                arguments.into_iter().for_each(|argument| drop(self.value(argument)));
-                return gives;
-            }
-            "identifier" => (format!("P({})", self.text(func)), Some(func)),
+            "identifier" if !self.locals.iter().any(|(of, _)| *of == self.text(func)) => (format!("P({})", self.text(func)), Some(func)),
             "scoped_identifier" => {
                 let path = self.part(Some(func));
                 if let Some((of, _)) = path.rsplit_once("::") {
@@ -619,11 +612,17 @@ impl<'t> Reader<'_, 't> {
                 }
                 (format!("P({path})"), func.child_by_field_id(FIELDS.name))
             }
-            _ => (self.value(func), None),
+            // A local or a field that holds a function. A closure written in the file gives what its body does.
+            _ => match self.value(func) {
+                of if of == NONE => (of, None),
+                of => (of.strip_prefix("l(").and_then(|of| of.strip_suffix(')')?.split_once(';')).map_or_else(|| format!("o({of})"), |(_, gives)| gives.to_string()), None),
+            },
         };
         let id = name.and_then(|name| self.call_at.get(&name.start_byte()).copied());
         let mut pieces = Vec::new();
         for (at, argument) in arguments.into_iter().enumerate() {
+            // `&|x| ..` is given where `&dyn Fn(X)` is asked for.
+            let argument = if argument.kind() == "reference_expression" { argument.child_by_field_id(FIELDS.value).unwrap_or(argument) } else { argument };
             pieces.push(match argument.kind() {
                 "closure_expression" => self.closure(argument, id.map(|id| (id, at))),
                 _ => self.value(argument),
@@ -636,6 +635,7 @@ impl<'t> Reader<'_, 't> {
             }
             return match on.strip_prefix("P(").and_then(|path| path.strip_suffix(')')) {
                 Some(path) => format!("k({path};{})", pieces.join(";")),
+                None if name.is_none() => on,
                 None => NONE.to_string(),
             };
         };
