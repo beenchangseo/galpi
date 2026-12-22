@@ -1319,18 +1319,16 @@ impl<'a> Rules<'a> {
         if let Some(known) = self.scopes.get(&key) {
             return Ok(known.clone());
         }
-        let written: Option<String> = match row.caller {
-            // A closure given a name (`let f = |x| ..`) is a caller too: the function around it has the types.
-            Some(caller) => self
-                .db
-                .prepare_cached(
-                    "SELECT s.written FROM symbol k CROSS JOIN symbol s ON s.file = k.file AND s.line <= k.line AND s.end_line >= k.end_line AND substr(s.written, 1, 1) IN ('f', 'i', 't')
-                      WHERE k.id = ?1 ORDER BY s.id = k.id DESC, s.line DESC LIMIT 1",
-                )?
-                .query_row([caller], |row| row.get(0))
-                .optional()?,
-            None => None,
-        };
+        const OWN: &str = "SELECT written FROM symbol WHERE id = ?1 AND substr(written, 1, 1) IN ('f', 'i', 't')";
+        // A closure given a name (`let f = |x| ..`) is a caller too: the function around it has the types.
+        const AROUND: &str = "SELECT s.written FROM symbol k CROSS JOIN symbol s ON s.file = k.file AND s.line <= k.line AND s.end_line >= k.end_line AND substr(s.written, 1, 1) IN ('f', 'i', 't')
+                               WHERE k.id = ?1 ORDER BY s.line DESC LIMIT 1";
+        let mut written: Option<String> = None;
+        for find in [OWN, AROUND] {
+            if let (Some(caller), None) = (row.caller, &written) {
+                written = self.db.prepare_cached(find)?.query_row([caller], |row| row.get(0)).optional()?;
+            }
+        }
         let mut scope = Scope { file: row.file, vars: Vec::new(), this: None };
         let parts = written.as_deref().map(|written| split(written, '|')).filter(|parts| parts.len() == 9);
         if let Some(parts) = parts {
