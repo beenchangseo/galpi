@@ -310,7 +310,7 @@ pub(crate) fn drop_macro_names(calls: &mut Vec<Call>, called: &mut Vec<usize>, n
 /// Enriches generic tree-sitter `Facts` with Rust-specific AST structure (`use`, `pub use`, `mod`, `#[path]`,
 /// `impl`/`trait`, `Self`, `<T as Tr>::f`, raw identifiers, macro-argument calls, and empty-spec scope rows).
 /// `called` is where the name of each call starts.
-pub(crate) fn enrich(mut facts: Facts, called: &[usize], tree: &Tree, source: &str) -> Facts {
+pub(crate) fn enrich(mut facts: Facts, called: &[usize], tree: &Tree, source: &str, original: &str) -> Facts {
     let text = source.as_bytes();
     let root = tree.root_node();
 
@@ -447,6 +447,7 @@ pub(crate) fn enrich(mut facts: Facts, called: &[usize], tree: &Tree, source: &s
     ctx.record_generic_fields(root);
     ctx.walk(root, root.kind());
     ctx.record_left_out_uses();
+    let call_at = std::mem::take(&mut ctx.call_at);
     let (closure_results, closures) = (std::mem::take(&mut ctx.closure_results), std::mem::take(&mut ctx.closures));
     let has_glob = ctx.has_glob;
     let external_holders = std::mem::take(&mut ctx.external_holders);
@@ -578,6 +579,15 @@ pub(crate) fn enrich(mut facts: Facts, called: &[usize], tree: &Tree, source: &s
         }
     }
 
+    // What `rust_types.rs` reads. The names it writes get a row where the ones above left them out.
+    let (impls, wanted) = crate::rust_read::read(root, source, original, &sym_by_span_name, &call_at, &mut facts.symbols, &mut facts.calls, &block_uses);
+    facts.typed.extend(impls);
+    // A star import inside a function would give a prelude name its meaning in the whole file.
+    const PRELUDE: &[&str] = &["Option", "Result", "String", "Vec", "Box", "Iterator", "IntoIterator", "Fn", "FnMut", "FnOnce", "Clone", "Default", "Into", "From", "Send", "Sync", "Sized", "Copy", "AsRef", "ToString"];
+    for of in wanted.into_iter().filter(|of| !of.starts_with("std::") && !top_types.contains_key(of) && !explicit_locals.contains(of) && (has_glob && !PRELUDE.contains(&of.as_str()) || of.contains("::"))) {
+        imports.push(Import { spec: String::new(), name: of.rsplit("::").next().unwrap_or(&of).to_string(), local: of });
+    }
+
     // Keep explicit imports before empty-spec scope rows (so `put_imports` sees explicit/glob rows first, matching Go/Java).
     imports.sort_by(|a, b| a.spec.is_empty().cmp(&b.spec.is_empty()).then_with(|| a.cmp(b)));
     imports.dedup();
@@ -700,12 +710,12 @@ struct WalkCtx<'a> {
 }
 
 /// A `use` inside a block: the name it binds, the path, and the lines of the block.
-struct BlockUse {
-    local: String,
-    spec: String,
-    lines: (usize, usize),
+pub(crate) struct BlockUse {
+    pub(crate) local: String,
+    pub(crate) spec: String,
+    pub(crate) lines: (usize, usize),
     /// The path starts where the file is read from, and no function around the block writes the name in its signature with its outer meaning.
-    clear: bool,
+    pub(crate) clear: bool,
     /// The name of its export row.
     row: String,
 }
@@ -3072,6 +3082,7 @@ impl<'a> WalkCtx<'a> {
                                 args: None,
                                 free: false,
                                 outer: None,
+                                expr: None,
                             });
                         } else if prev_text == Some("::") {
                             // Path call `A::B::name(...)` inside macro args
@@ -3129,6 +3140,7 @@ impl<'a> WalkCtx<'a> {
                                 args: None,
                                 free: false,
                                 outer: None,
+                                expr: None,
                             });
                         } else {
                             // Bare call `name(...)` inside macro args (`Meters(m)`, `to_cm(...)`, `render(...)`, `b(...)`, `lost(1)`)
@@ -3157,6 +3169,7 @@ impl<'a> WalkCtx<'a> {
                                 args: None,
                                 free: false,
                                 outer: None,
+                                expr: None,
                             });
                         }
                     }

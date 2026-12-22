@@ -7355,7 +7355,7 @@ fn rust_cargo_modules_reexports_cross_file_impls_and_macros_refresh() {
     );
     let app_main = bench.write(
         "crates/app/src/main.rs",
-        "use shape::{Circle, helper};\nfn run(opt: Option<Circle>, items: &[Circle]) -> f64 {\n    let c = opt.unwrap();\n    let a = c.area();\n    let r = c.radius();\n    let l = c.label();\n    let m: Vec<f64> = items.iter().map(|x| x.radius()).collect();\n    let _ = vec![Circle::unit()];\n    a + r + l + helper() + m.len() as f64\n}\n",
+        "use shape::{Circle, Shape, helper};\nfn run(opt: Option<Circle>, items: &[Circle]) -> f64 {\n    let c = opt.unwrap();\n    let a = c.area();\n    let r = c.radius();\n    let l = c.label();\n    let m: Vec<f64> = items.iter().map(|x| x.radius()).collect();\n    let _ = vec![Circle::unit()];\n    a + r + l + helper() + m.len() as f64\n}\n",
     );
 
     let mut index = bench.open();
@@ -7431,7 +7431,7 @@ fn rust_files_in_the_repository_do_not_change_typescript_answers() {
     let index = bench.open();
     assert_eq!(callers_of(&index, "BaseEdit.compose", "web/edit.ts"), ["web/edit.ts:3 confirmed"]);
     assert_eq!(callers_of(&index, "Viewer.repaint", "web/edit.ts"), ["web/edit.ts:5 unconfirmed"]);
-    assert_eq!(callers_of(&index, "Canvas.repaint", "src/lib.rs"), ["src/lib.rs:3 unconfirmed"]);
+    assert_eq!(callers_of(&index, "Canvas.repaint", "src/lib.rs"), ["src/lib.rs:3 confirmed"]);
     let request = Request { name: Some("Viewer.repaint".into()), file: Some("web/edit.ts".into()), limit: 100, cursor: None, source: false, snippets: false };
     let answer = find(index.db(), index.root(), &request, &Pending::default(), || {}).unwrap();
     assert_eq!(answer["unconfirmed_candidates"]["count"], 1, "{answer}");
@@ -7730,9 +7730,9 @@ fn rust_cfg_picks_the_items_of_the_default_build() {
     assert_eq!(callers_of(&index, "take", "src/sync/fake.rs"), [""; 0]);
 }
 
-/// A trait also implemented for `Option<Type>` gives no link: types are read without the wrapper, so the two cannot be told apart.
+/// A trait implemented for a type and for `Option` of it: the receiver's type says which one is called.
 #[test]
-fn rust_trait_methods_also_on_the_option_do_not_link() {
+fn rust_trait_methods_also_on_the_option_link_by_the_wrapper() {
     let bench = Bench::new("rust-wrapped-impl");
     bench.write("Cargo.toml", "[package]\nname = \"p\"\nversion = \"0.1.0\"\nedition = \"2021\"\n");
     bench.write(
@@ -7763,7 +7763,7 @@ fn rust_trait_methods_also_on_the_option_do_not_link() {
          }\n",
     );
     let index = bench.open();
-    assert_eq!(callers_of(&index, "named", "src/ext.rs"), ["src/lib.rs:6 unconfirmed"]);
+    assert_eq!(callers_of(&index, "named", "src/ext.rs"), ["src/lib.rs:6 confirmed"]);
 }
 
 /// A closure parameter has the type the called function writes in `impl FnOnce(&mut Circle)`, `F: Fn(&Self)` or a boxed closure.
@@ -7955,7 +7955,155 @@ fn rust_elements_super_paths_and_aliases_link() {
     assert_eq!(callers_of(&index, "helper", "src/lib.rs"), ["src/lib.rs:11 confirmed"]);
 }
 
-/// A generic alias leads to its target, except for methods an `Option` of it has too, and ones the alias and its target both write.
+/// Types keep their type arguments: through fields, returned values, closures, associated types, trait defaults and what a type dereferences to.
+#[test]
+fn rust_type_arguments_are_followed() {
+    let bench = Bench::new("rust-type-arguments");
+    bench.write("Cargo.toml", "[package]\nname = \"p\"\nversion = \"0.1.0\"\nedition = \"2021\"\n");
+    bench.write(
+        "src/shape.rs",
+        "use std::collections::HashMap;\n\
+         use std::ops::Deref;\n\
+         pub struct Circle;\n\
+         impl Circle {\n\
+         \x20   pub fn radius(&self) -> u8 { 1 }\n\
+         }\n\
+         pub struct Square;\n\
+         impl Square {\n\
+         \x20   pub fn radius(&self) -> u8 { 2 }\n\
+         }\n\
+         pub struct Holder<T> { pub items: Vec<T>, pub named: HashMap<String, T> }\n\
+         impl<T> Holder<T> {\n\
+         \x20   pub fn first(&self) -> Option<&T> { self.items.first() }\n\
+         \x20   pub fn each(&self, mut f: impl FnMut(&T)) { self.items.iter().for_each(|one| f(one)) }\n\
+         }\n\
+         pub struct Guard<T>(T);\n\
+         impl<T> Deref for Guard<T> {\n\
+         \x20   type Target = T;\n\
+         \x20   fn deref(&self) -> &T { &self.0 }\n\
+         }\n\
+         pub trait Source {\n\
+         \x20   type Item;\n\
+         \x20   fn pull(&self) -> Self::Item;\n\
+         \x20   fn again(&self) -> Self::Item { self.pull() }\n\
+         }\n\
+         impl Source for Square {\n\
+         \x20   type Item = Circle;\n\
+         \x20   fn pull(&self) -> Circle { Circle }\n\
+         }\n",
+    );
+    bench.write(
+        "src/lib.rs",
+        "pub mod shape;\n\
+         use shape::{Circle, Guard, Holder, Source, Square};\n\
+         pub fn run(circles: Holder<Circle>, squares: &Holder<Square>, guard: Guard<Circle>) {\n\
+         \x20   circles.first().unwrap().radius();\n\
+         \x20   squares.each(|one| { one.radius(); });\n\
+         \x20   for (_, one) in &circles.named { one.radius(); }\n\
+         \x20   squares.items.iter().map(|one| one.again()).for_each(|one| { one.radius(); });\n\
+         \x20   guard.radius();\n\
+         \x20   let pick = |at: usize| &squares.items[at];\n\
+         \x20   pick(0).radius();\n\
+         }\n\
+         pub fn open<T>(one: T, other: &impl Source) {\n\
+         \x20   other.pull().radius();\n\
+         }\n",
+    );
+    let index = bench.open();
+    assert_eq!(callers_of(&index, "Circle.radius", "src/shape.rs"), ["src/lib.rs:4 confirmed", "src/lib.rs:6 confirmed", "src/lib.rs:7 confirmed", "src/lib.rs:8 confirmed", "src/lib.rs:13 unconfirmed"]);
+    assert_eq!(callers_of(&index, "Square.radius", "src/shape.rs"), ["src/lib.rs:5 confirmed", "src/lib.rs:10 confirmed", "src/lib.rs:13 unconfirmed"]);
+}
+
+/// A call depends on files its own file never names: the type a returned value holds, that type's fields, alias, `impl`s and traits. An edit of any of them judges the call again.
+#[test]
+fn rust_types_read_through_other_files_refresh() {
+    let mut bench = Bench::new("rust-far-types");
+    bench.write("Cargo.toml", "[package]\nname = \"p\"\nversion = \"0.1.0\"\nedition = \"2021\"\n");
+    bench.write("src/lib.rs", "pub mod call;\npub mod make;\npub mod held;\npub mod part;\npub mod other;\npub mod ext;\n");
+    bench.write(
+        "src/call.rs",
+        "use crate::ext::Named;\nuse crate::make::make;\npub fn run() {\n    make().inner.radius();\n    make().get().radius();\n    make().get().label();\n    make().each(|one| one.radius());\n}\n",
+    );
+    bench.write("src/make.rs", "use crate::held::Held;\nuse crate::part::Shape;\npub fn make() -> Held<Shape> { todo!() }\n");
+    let held = bench.write(
+        "src/held.rs",
+        "pub struct Held<T> { pub inner: T }\nimpl<T> Held<T> {\n    pub fn get(&self) -> &T { &self.inner }\n    pub fn each(&self, f: impl Fn(&T)) {}\n}\n",
+    );
+    let part = bench.write("src/part.rs", "use crate::other::Circle;\npub type Shape = Circle;\npub struct Square;\nimpl Square { pub fn radius(&self) {} }\n");
+    let other = bench.write("src/other.rs", "pub struct Circle;\nimpl Circle { pub fn radius(&self) {} }\n");
+    let ext = bench.write("src/ext.rs", "use crate::other::Circle;\npub trait Named { fn label(&self) {} }\nimpl Named for Circle {}\n");
+    let mut index = bench.open();
+    settle(&mut index);
+    let radius = |index: &Index, file: &str| callers_of(index, "radius", file);
+    let every = ["src/call.rs:4 confirmed", "src/call.rs:5 confirmed", "src/call.rs:7 confirmed"];
+    assert_eq!(radius(&index, "src/other.rs"), every);
+    assert_eq!(callers_of(&index, "label", "src/ext.rs"), ["src/call.rs:6 confirmed"]);
+    for (path, from, to) in [
+        (&part, "pub type Shape = Circle;", "pub type Shape = Square;"),
+        (&part, "pub type Shape = Square;", "pub type Shape = Circle;"),
+        (&held, "pub inner: T", "pub inner: u8"),
+        (&held, "pub inner: u8", "pub inner: T"),
+        (&held, "-> &T", "-> u8"),
+        (&held, "-> u8", "-> &T"),
+        (&held, "impl Fn(&T)", "impl Fn(u8)"),
+        (&held, "impl Fn(u8)", "impl Fn(&T)"),
+        (&other, "pub fn radius(&self)", "pub fn area(&self)"),
+        (&other, "pub fn area(&self)", "pub fn radius(&self)"),
+        (&ext, "impl Named for Circle {}", ""),
+        (&ext, "fn label(&self) {} }\n", "fn label(&self) {} }\nimpl<T> Named for T where T: Clone {}\n"),
+        (&ext, "impl<T> Named for T where T: Clone {}", "impl Named for Circle {}"),
+    ] {
+        let text = fs::read_to_string(path).unwrap();
+        assert!(text.contains(from), "{from}");
+        fs::write(path, text.replacen(from, to, 1)).unwrap();
+        bench.check(&mut index, &[path.clone()], &format!("{from} -> {to}"));
+    }
+    assert_eq!(radius(&index, "src/other.rs"), every);
+    assert_eq!(callers_of(&index, "label", "src/ext.rs"), ["src/call.rs:6 confirmed"]);
+}
+
+/// What is given up: a trait not in scope, one of several `impl From`, and `and_then` of a type that has its own.
+#[test]
+fn rust_types_that_do_not_decide_give_no_link() {
+    let bench = Bench::new("rust-undecided-types");
+    bench.write("Cargo.toml", "[package]\nname = \"p\"\nversion = \"0.1.0\"\nedition = \"2021\"\n");
+    bench.write(
+        "src/shape.rs",
+        "pub struct Circle;\n\
+         impl Circle {\n\
+         \x20   pub fn radius(&self) -> u8 { 1 }\n\
+         \x20   pub fn cast(from: u8) -> Option<Circle> { None }\n\
+         \x20   pub fn and_then(self, f: fn(u8) -> Option<Circle>) -> u8 { 1 }\n\
+         }\n\
+         impl From<u8> for Circle {\n\
+         \x20   fn from(of: u8) -> Self { Circle }\n\
+         }\n\
+         impl From<u16> for Circle {\n\
+         \x20   fn from(of: u16) -> Self { Circle }\n\
+         }\n\
+         pub trait Named {\n\
+         \x20   fn label(&self) {}\n\
+         }\n\
+         impl Named for Circle {}\n",
+    );
+    bench.write(
+        "src/lib.rs",
+        "pub mod shape;\n\
+         use shape::Circle;\n\
+         pub fn run(circle: Circle, far: other::Thing) {\n\
+         \x20   circle.label();\n\
+         \x20   Circle::from(1).radius();\n\
+         \x20   far.next().and_then(Circle::cast).unwrap().radius();\n\
+         \x20   circle.and_then(Circle::cast).unwrap().radius();\n\
+         }\n",
+    );
+    let index = bench.open();
+    assert_eq!(callers_of(&index, "label", "src/shape.rs"), ["src/lib.rs:4 unconfirmed"]);
+    assert_eq!(callers_of(&index, "from", "src/shape.rs"), ["src/lib.rs:5 unconfirmed"]);
+    assert_eq!(callers_of(&index, "radius", "src/shape.rs"), ["src/lib.rs:5 confirmed", "src/lib.rs:6 confirmed", "src/lib.rs:7 unconfirmed"]);
+}
+
+/// A generic alias leads to its target, and an `impl` for an alias counts for the type arguments it writes.
 #[test]
 fn rust_generic_aliases_lead_to_their_target() {
     let bench = Bench::new("rust-generic-alias");
@@ -7986,8 +8134,8 @@ fn rust_generic_aliases_lead_to_their_target() {
     );
     let index = bench.open();
     assert_eq!(callers_of(&index, "swap", "src/shape.rs"), ["src/lib.rs:4 confirmed"]);
-    assert_eq!(callers_of(&index, "map", "src/shape.rs"), ["src/lib.rs:5 unconfirmed"]);
-    assert_eq!(callers_of(&index, "node", "src/shape.rs"), ["src/lib.rs:6 unconfirmed"]);
+    assert_eq!(callers_of(&index, "map", "src/shape.rs"), ["src/lib.rs:5 confirmed"]);
+    assert_eq!(callers_of(&index, "node", "src/shape.rs"), ["src/lib.rs:6 confirmed"]);
 }
 
 /// A type's own `map` that returns a `Result` of the type gives that type, not what its closure returns.
@@ -8156,7 +8304,8 @@ fn rust_star_imported_modules_and_blanket_impls_link() {
         "src/grammar.rs",
         "mod args;\n\
          mod paths;\n\
-         use crate::node::Item;\n",
+         use crate::edit::NodeExt;\n\
+         use crate::node::{Item, Node};\n",
     );
     bench.write(
         "src/grammar/paths.rs",
@@ -8177,7 +8326,7 @@ fn rust_star_imported_modules_and_blanket_impls_link() {
     assert_eq!(callers_of(&index, "parse", "src/grammar/paths.rs"), ["src/grammar/args.rs:3 confirmed"]);
     assert_eq!(callers_of(&index, "indent", "src/edit.rs"), ["src/grammar/args.rs:4 confirmed"]);
     assert_eq!(callers_of(&index, "text", "src/node.rs"), ["src/grammar/args.rs:5 confirmed"]);
-    assert_eq!(callers_of(&index, "take", "src/edit.rs"), ["src/grammar/args.rs:6 unconfirmed"]);
+    assert_eq!(callers_of(&index, "take", "src/edit.rs"), ["src/grammar/args.rs:6 confirmed"]);
 }
 
 /// A returned tuple naming a type parameter still gives its other elements; the parameter's own element links nowhere.
@@ -8199,7 +8348,7 @@ fn rust_a_returned_tuple_with_a_type_parameter_gives_its_other_elements() {
     );
     let index = bench.open();
     assert_eq!(callers_of(&index, "replace", "src/editor.rs"), ["src/lib.rs:5 confirmed", "src/lib.rs:8 confirmed"]);
-    assert_eq!(callers_of(&index, "text", "src/editor.rs"), ["src/lib.rs:6 unconfirmed"]);
+    assert_eq!(callers_of(&index, "text", "src/editor.rs"), ["src/lib.rs:6 confirmed"]);
 }
 
 /// A `let` whose value is a `match`, an `if` or a block has the type of a branch that is read.
