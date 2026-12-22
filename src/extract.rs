@@ -3868,6 +3868,18 @@ mod tests {
     }
 
     #[test]
+    fn names_destructured_from_a_type_written_in_place_have_that_property_type() {
+        let facts = read(
+            "a.ts",
+            "const f = ({ doc, n }: { doc: Doc; n: number }) => { doc.save(); };\n\
+             function g({ doc: d }: { doc: Doc | null }, { x }: { y: Doc }, { z }: { z: { inner: Doc } }) { d.save(); x.save(); z.save(); }\n",
+        );
+        let found: Vec<_> = facts.calls.iter().map(|call| (call.line, call.name.as_str(), call.via.as_deref())).collect();
+        // A name matches the property of the same key; one with no such property (x) or with a type not written as a name (z) is not read.
+        assert_eq!(found, vec![(1, "save", Some("Doc")), (2, "save", Some("Doc")), (2, "save", None), (2, "save", None)]);
+    }
+
+    #[test]
     fn class_type_parameters_returned_by_members_are_positions_that_extends_arguments_fill() {
         let facts = read(
             "a.ts",
