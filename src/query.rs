@@ -18,7 +18,7 @@ use serde_json::{Value, json};
 use crate::{
     extract::{EITHER, MADE, NESTED, SAME, SUPERCLASS, fits},
     index::{View, fingerprint, view},
-    java_types, lang, rust_types,
+    java_types, lang, links, rust_types,
 };
 
 /// Default number of answer lines given at once.
@@ -34,25 +34,27 @@ const SNIPPET: usize = 160;
 const SOURCE_LINE: usize = 400;
 /// Number of refreshing files named in a text answer.
 const REFRESHING: usize = 3;
+/// A section with no more lines than this leaves out the line of what the definition calls.
+const ROOM_FOR_CALLS: usize = 8;
 /// If the same name is in up to this many files, answer per file instead of asking to choose.
 pub const SEVERAL: usize = 4;
 
 /// Links bare calls of a name another file imported to that name's definition. Only where the name is not bound again inside that file.
 /// CROSS JOIN means look up in the order written. Starting from one export row is fast; starting from calls scans every call.
-const IMPORTED: &str = "export e
+pub(crate) const IMPORTED: &str = "export e
     CROSS JOIN import i ON i.def_file = e.file AND i.def_name = e.name
     CROSS JOIN call c ON c.file = i.file AND c.name = i.local";
 /// A call of a destructured name (`const { f } = x; f()`) has an object even though it is a bare call. The name is bound again in this file, so it is not an imported name.
 /// A Java super(...) keeps its superclass's name in `via` and matches only the row importing that superclass as `super` (`supers` in extract.rs).
 /// A super(...) without that name (its class names no superclass, so it builds Object) matches none.
-const IMPORTED_ONLY: &str = "e.from_name IS NULL AND c.lexical = 1 AND c.target IS NULL AND c.receiver IS NULL AND (c.via IS NULL AND i.local <> 'super' OR i.local = 'super' AND c.via = i.name) AND c.value IS NULL";
+pub(crate) const IMPORTED_ONLY: &str = "e.from_name IS NULL AND c.lexical = 1 AND c.target IS NULL AND c.receiver IS NULL AND (c.via IS NULL AND i.local <> 'super' OR i.local = 'super' AND c.via = i.name) AND c.value IS NULL";
 /// Links calls through a whole-module import name (`ns.f()`) to the definition of f. At index time the file is recorded as importing f under the name `ns.f`.
-const THROUGH_MODULE: &str = "export e
+pub(crate) const THROUGH_MODULE: &str = "export e
     CROSS JOIN import i ON i.def_file = e.file AND i.def_name = e.name
     CROSS JOIN call c ON c.file = i.file AND c.name = i.name AND i.local = c.receiver || '.' || c.name";
-const THROUGH_MODULE_ONLY: &str = "e.from_name IS NULL AND c.target IS NULL";
+pub(crate) const THROUGH_MODULE_ONLY: &str = "e.from_name IS NULL AND c.target IS NULL";
 /// Links calls through an imported class or object (`C.m()`) to that member. s is the member, e is the row that exports its holder.
-const THROUGH_HOLDER: &str = "symbol s
+pub(crate) const THROUGH_HOLDER: &str = "symbol s
     CROSS JOIN export e ON e.file = s.file AND e.local = s.container
     CROSS JOIN import i ON i.def_file = e.file AND i.def_name = e.name
     CROSS JOIN call c ON c.file = i.file AND c.name = s.name AND c.receiver = i.local";
@@ -68,7 +70,7 @@ const THROUGH_HOLDER_ONLY: &str = "s.binding IN ('static', 'shared') AND e.from_
                 AND EXISTS (SELECT 1 FROM symbol t WHERE t.file = s.file AND t.name = s.container AND t.kind = 'enum')))";
 /// Same as `THROUGH_HOLDER_ONLY` plus a uniqueness guard for Rust files: if two or more static/shared impls
 /// in the same `(file, container, name)` exist (e.g. generic impls or `#[cfg]` blocks), leave the call unconfirmed.
-fn through_holder_only() -> String {
+pub(crate) fn through_holder_only() -> String {
     let rust_like = lang::sql_like("rf.path", lang::Resolver::Rust);
     format!(
         "{THROUGH_HOLDER_ONLY} AND NOT (EXISTS (SELECT 1 FROM file rf WHERE rf.id = s.file AND {rust_like}) AND EXISTS (SELECT 1 FROM symbol o WHERE o.file = s.file AND o.container = s.container AND o.name = s.name AND o.id <> s.id AND o.binding IN ('static', 'shared')))"
@@ -80,13 +82,13 @@ fn through_holder_only() -> String {
 ///   so only calls whose name has no single-type import and no same-package or package-star hit link (`java_scope` in index.rs).
 ///   Two stars giving the same name is code javac rejects.
 /// A holder that is not top-level (Outer.Mid.Inner) does not link. Member types inherited from ancestors are not read.
-const MEMBER_TYPE: &str = "symbol s
+pub(crate) const MEMBER_TYPE: &str = "symbol s
     CROSS JOIN export e ON e.file = s.file AND e.local = s.container AND e.from_name IS NULL AND instr(e.name, '.') = 0
     CROSS JOIN export g ON g.file = s.file AND g.name = ''
     CROSS JOIN import i ON i.target = s.file AND (i.name = s.name AND i.spec = g.local || '.' || e.name || '.' || s.name
         OR i.name = '*' AND (i.spec = g.local || '.' || e.name || '.*' OR i.spec = 'static ' || g.local || '.' || e.name || '.*' AND s.binding = 'static'))
     CROSS JOIN call c ON c.file = i.file AND c.name = s.name";
-const MEMBER_TYPE_ONLY: &str = "s.kind NOT IN ('method', 'constructor') AND s.binding IS NOT NULL AND c.lexical = 1 AND c.target IS NULL AND c.receiver IS NULL AND c.via IS NULL AND c.value IS NULL
+pub(crate) const MEMBER_TYPE_ONLY: &str = "s.kind NOT IN ('method', 'constructor') AND s.binding IS NOT NULL AND c.lexical = 1 AND c.target IS NULL AND c.receiver IS NULL AND c.via IS NULL AND c.value IS NULL
     AND (i.name <> '*' OR NOT EXISTS (SELECT 1 FROM import u WHERE u.file = c.file AND u.local = c.name AND (u.spec <> '' OR u.def_file IS NOT NULL)))";
 /// Links a bare call to a statically imported method (`m()` after `import static a.b.C.m;` or `import static a.b.C.*;`).
 /// i is the import row. In its target file, s is the static method whose holder is the second-to-last part of the spec (C).
@@ -120,7 +122,7 @@ macro_rules! static_imported_unique {
     };
 }
 const STATIC_IMPORTED_UNIQUE: &str = static_imported_unique!();
-const STATIC_IMPORTED_ONLY: &str = concat!(
+pub(crate) const STATIC_IMPORTED_ONLY: &str = concat!(
     "i.spec LIKE 'static %' AND c.free = 1 AND c.target IS NULL AND s.kind = 'method' AND s.binding IN ('static', 'shared') AND (s.arity IS NULL OR c.arity IS NULL OR s.arity >= 0 AND s.arity = c.arity OR s.arity < 0 AND c.arity >= -s.arity - 1)
     AND ",
     static_imported_unique!()
@@ -1690,15 +1692,24 @@ fn linear(db: &Connection, class: &(i64, String), above: &mut Vec<(i64, String)>
 /// The condition for calls made through an object whose object could not be settled (`a.name()`). Calls settled by following written types are not excluded here.
 const LOOSE: &str = "c.lexical = 0 AND c.target IS NULL";
 
-/// Sorts out the calls in the files listed in the temporary table chunk. Rows returned are (called name, calling file, call, file of the confirmed definition); unconfirmed ones have no definition file.
+/// One sorted-out call: called name, calling file, call, and for a confirmed one the definition's file, how many earlier rows count the same line for that file, and the definition's holder ('' for none).
+pub(crate) type Judged = (String, i64, i64, Option<(i64, usize, String)>);
+
+/// Sorts out the calls in the files listed in the temporary table chunk. Unconfirmed ones have no definition.
 /// Same conditions as when `find` sorts them on the spot, and calls of the same name on the same line in the same enclosing definition keep only one.
-pub(crate) fn judge(db: &Connection) -> rusqlite::Result<Vec<(String, i64, i64, Option<i64>)>> {
-    // The earliest call per (called name, calling file, definition file, line, holder and name of the enclosing definition).
-    let mut first: BTreeMap<(String, i64, Option<i64>, usize, Option<String>, Option<String>), i64> = BTreeMap::new();
+pub(crate) fn judge(db: &Connection) -> rusqlite::Result<Vec<Judged>> {
+    // The earliest call per (called name, calling file, definition file, line, holder and name of the enclosing definition), then per holder of the definition.
+    type Place = (String, i64, Option<i64>, usize, Option<String>, Option<String>);
+    let mut first: BTreeMap<(Place, String), i64> = BTreeMap::new();
     let mut settled: HashSet<i64> = HashSet::new();
-    for (call, _, container, within, (_, line, name, ..), file, def) in through_type(db, Scope::Chunk)? {
+    let mut holders: HashMap<i64, String> = HashMap::new();
+    let mut holder = db.prepare_cached("SELECT COALESCE(container, '') FROM symbol WHERE id = ?1")?;
+    for (call, symbol, container, within, (_, line, name, ..), file, def) in through_type(db, Scope::Chunk)? {
         settled.insert(call);
-        first.entry((name, file, Some(def), line, container, within)).and_modify(|kept| *kept = call.min(*kept)).or_insert(call);
+        if !holders.contains_key(&symbol) {
+            holders.insert(symbol, holder.query_row([symbol], |row| row.get(0))?);
+        }
+        first.entry(((name, file, Some(def), line, container, within), holders[&symbol].clone())).and_modify(|kept| *kept = call.min(*kept)).or_insert(call);
     }
     let settled_sql = receiver_settled();
     let mut loose = db.prepare_cached(&format!(
@@ -1708,10 +1719,18 @@ pub(crate) fn judge(db: &Connection) -> rusqlite::Result<Vec<(String, i64, i64, 
     while let Some(row) = rows.next()? {
         let call: i64 = row.get(0)?;
         if !settled.contains(&call) {
-            first.entry((row.get(1)?, row.get(2)?, None, row.get(3)?, row.get(4)?, row.get(5)?)).and_modify(|kept| *kept = call.min(*kept)).or_insert(call);
+            let place = (row.get(1)?, row.get(2)?, None, row.get(3)?, row.get(4)?, row.get(5)?);
+            first.entry((place, String::new())).and_modify(|kept| *kept = call.min(*kept)).or_insert(call);
         }
     }
-    Ok(first.into_iter().map(|((name, file, def, ..), call)| (name, file, call, def)).collect())
+    let mut last: Option<(Place, usize)> = None;
+    let mut judged = Vec::with_capacity(first.len());
+    for ((place, holder), call) in first {
+        let again = last.filter(|(last, _)| *last == place).map_or(0, |(_, again)| again + 1);
+        judged.push((place.0.clone(), place.1, call, place.2.map(|def| (def, again, holder))));
+        last = Some((place, again));
+    }
+    Ok(judged)
 }
 
 /// One call site: calling file, line, and (holder, name) of the enclosing definition.
@@ -1817,6 +1836,22 @@ impl Listing {
     }
 }
 
+/// What to tell about a definition.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Default, Debug)]
+pub enum Show {
+    /// Its source and its callers.
+    #[default]
+    Callers,
+    /// Where everything it calls is.
+    Calls,
+}
+
+impl Show {
+    /// The values the tool takes, in the order it lists them.
+    pub const ALL: [(&'static str, Show); 2] = [("callers", Show::Callers), ("calls", Show::Calls)];
+}
+
+#[derive(Default)]
 pub struct Request {
     /// The name to find. May be written as `Owner.name`. If absent, gives the definition list of `file`.
     pub name: Option<String>,
@@ -1828,6 +1863,7 @@ pub struct Request {
     pub source: bool,
     /// Give the source of each call site's line.
     pub snippets: bool,
+    pub show: Show,
 }
 
 /// Changes not yet in the graph.
@@ -1883,7 +1919,7 @@ fn ask_git(root: &Path) -> String {
 }
 
 /// Content of a file unchanged since indexing. None if it changed or cannot be read as text.
-fn unchanged(root: &Path, path: &str, hash: i64) -> Option<String> {
+pub(crate) fn unchanged(root: &Path, path: &str, hash: i64) -> Option<String> {
     let bytes = fs::read(root.join(path)).ok()?;
     let mut hasher = DefaultHasher::new();
     bytes.hash(&mut hasher);
@@ -1891,7 +1927,7 @@ fn unchanged(root: &Path, path: &str, hash: i64) -> Option<String> {
 }
 
 /// Source of a calling line. Leading and trailing spaces are trimmed, and a long line is marked as cut.
-fn clip(line: &str) -> String {
+pub(crate) fn clip(line: &str) -> String {
     let line = line.trim();
     match line.char_indices().nth(SNIPPET) {
         Some((cut, _)) => format!("{}…", &line[..cut]),
@@ -1919,9 +1955,9 @@ fn build_profile(path: &str) -> Option<&'static str> {
     lang::of(path)?.build.as_ref().map(|build| build.label)
 }
 
-fn query_key(name: Option<&str>, file: Option<&str>) -> u64 {
+fn query_key(request: &Request, file: Option<&str>) -> u64 {
     let mut key = DefaultHasher::new();
-    (name, file).hash(&mut key);
+    (&request.name, file, request.show).hash(&mut key);
     key.finish()
 }
 
@@ -1983,12 +2019,12 @@ pub fn find(db: &Connection, root: &Path, request: &Request, pending: &Pending, 
                 answer["message"] = json!("The graph changed since the first page. Discard that page and query again without a cursor.");
                 return Ok(answer);
             }
-            Some((at, shown, key, _)) if key == query_key(request.name.as_deref(), request.file.as_deref()) => {
+            Some((at, shown, key, _)) if key == query_key(request, request.file.as_deref()) => {
                 (offset, (source, snippets)) = (at, shown);
             }
             Some(_) => {
                 answer["error"] = json!("bad_cursor");
-                answer["message"] = json!("This cursor belongs to a different query. Use the same name and file as the page that issued it.");
+                answer["message"] = json!("This cursor belongs to a different query. Use the same name, file and show as the page that issued it.");
                 return Ok(answer);
             }
             None => {
@@ -2004,7 +2040,7 @@ pub fn find(db: &Connection, root: &Path, request: &Request, pending: &Pending, 
     // Given up to position `shown` of the list. If anything is left, say it was omitted and give a cursor.
     let rest = |answer: &mut Value, shown: usize, total: usize, file: Option<&str>| {
         if shown < total {
-            let key = query_key(request.name.as_deref(), file);
+            let key = query_key(request, file);
             answer["omitted"] = json!(total - shown);
             answer["cursor"] = json!(format!("{shown}:{}:{key:016x}.{now}", u8::from(source) + 2 * u8::from(snippets)));
         }
@@ -2116,7 +2152,7 @@ pub fn find(db: &Connection, root: &Path, request: &Request, pending: &Pending, 
             let remaining = files.len() - at;
             let window = Window { source, snippets, offset: 0, limit: left / remaining, lines: room / remaining, skip_unconfirmed: true };
             let mut part = json!({});
-            let end = one_file(&tx, root, name, &named, &own, window, &mut part)?;
+            let end = section(&tx, root, request.show, name, &named, &own, window, &mut part)?;
             left -= end.at;
             room -= end.lines;
             // A section's cursor is the position in the answer asked with that file chosen. Sent along with `file`, it continues from there.
@@ -2128,26 +2164,46 @@ pub fn find(db: &Connection, root: &Path, request: &Request, pending: &Pending, 
         return Ok(answer);
     }
     let window = Window { source, snippets, offset, limit, lines: reply_room(&answer, limit, 0), skip_unconfirmed: false };
-    let end = one_file(&tx, root, name, &named, &found, window, &mut answer)?;
+    let end = section(&tx, root, request.show, name, &named, &found, window, &mut answer)?;
     rest(&mut answer, end.at, end.total, request.file.as_deref());
     Ok(answer)
 }
 
 /// One definition of a name: definition, file, path, kind, holder, binding, first line, last line, file hash.
-type Found = (i64, i64, String, String, Option<String>, Option<String>, usize, usize, i64);
+pub(crate) type Found = (i64, i64, String, String, Option<String>, Option<String>, usize, usize, i64);
 
 fn describe((_, _, path, kind, container, _, line, end_line, _): &Found) -> Value {
     json!({ "file": path, "line": line, "end_line": end_line, "kind": kind, "in": container })
 }
 
+/// Answers what is asked about the definitions of one file (`found`). `named` is every definition of that name.
+fn section(tx: &Connection, root: &Path, show: Show, name: &str, named: &[Found], found: &[&Found], mut window: Window, answer: &mut Value) -> rusqlite::Result<PageEnd> {
+    let list = match show {
+        Show::Callers => return one_file(tx, root, name, named, found, window, answer),
+        Show::Calls => links::listing(tx, found)?,
+    };
+    // The definitions head the list: each, or how many when they would crowd it out.
+    let heads = if found.len() <= SEVERAL { found } else { &[] };
+    answer["symbol"] = json!({
+        "name": name, "file": found[0].2, "definition_count": found.len(),
+        "definitions": heads.iter().map(|row| describe(row)).collect::<Vec<_>>(),
+    });
+    answer["total"] = json!({ "source_lines": found.iter().map(|row| row.7 - row.6 + 1).sum::<usize>() });
+    let heads = heads.len().max(1);
+    window.lines = window.lines.saturating_sub(heads);
+    let mut end = list.write(tx, root, &window, answer)?;
+    end.lines += heads;
+    Ok(end)
+}
+
 /// What one file's answer carries: up to `limit` items from `offset` in the list joining definitions, source and calls.
-struct Window {
+pub(crate) struct Window {
     source: bool,
-    snippets: bool,
-    offset: usize,
-    limit: usize,
+    pub snippets: bool,
+    pub offset: usize,
+    pub limit: usize,
     /// This section's line count including headers, file paths, candidates and cursor.
-    lines: usize,
+    pub lines: usize,
     /// Stops before unconfirmed calls. Unconfirmed calls belong to the name, not the definition, so carrying them in a per-file answer would repeat them in every section.
     skip_unconfirmed: bool,
 }
@@ -2180,11 +2236,11 @@ impl Page {
     }
 }
 
-struct PageEnd {
-    at: usize,
-    total: usize,
+pub(crate) struct PageEnd {
+    pub at: usize,
+    pub total: usize,
     /// Upper bound of lines this section used. Used to give the remaining limit to the next section.
-    lines: usize,
+    pub lines: usize,
 }
 
 /// Writes the answer for the definitions in one file (`found`) into `answer`: definitions, source, call sites, counts. `named` is every definition of that name.
@@ -2277,17 +2333,19 @@ fn one_file(tx: &Connection, root: &Path, name: &str, named: &[Found], found: &[
     // Calls that could not be settled anywhere (`a.name()`) are unconfirmed. Without a type, which definition is unknown.
     // If what was sorted at index time is the current graph's, read it; if files remain to sort again, sort here. The answer is the same.
     // Sorted unconfirmed calls are only counted, and only the files on this page are read. A common name has unconfirmed calls in thousands of files.
-    // Sorted confirmed calls record only the file of the definition. If a holder picked only some of that file's definitions, they cannot be split by that, so sort here.
+    // Sorted confirmed calls record the file and the holder of the definition. If an owner picked definitions of several holders but not all, a line that calls two of them cannot be told from two, so sort here.
     let whole = named.iter().filter(|row| row.1 == file_id).count() == found.len();
-    let kept: Option<usize> = match whole && tx.prepare_cached("SELECT NOT EXISTS (SELECT 1 FROM stale)")?.query_row([], |row| row.get(0))? {
+    let holders: BTreeSet<&str> = found.iter().map(|row| row.4.as_deref().unwrap_or_default()).collect();
+    let picked = if whole { None } else { holders.first().copied() };
+    let kept: Option<usize> = match (whole || holders.len() == 1) && tx.prepare_cached("SELECT NOT EXISTS (SELECT 1 FROM stale)")?.query_row([], |row| row.get(0))? {
         true => Some(tx.prepare_cached(&format!("SELECT COALESCE(SUM(n), 0) FROM loose_file WHERE name = ?1 AND {same_path}"))?.query_row([name], |row| row.get(0))?),
         false => None,
     };
     if kept.is_some() {
         let mut tied = tx.prepare_cached(
-            "SELECT f.path, g.file, g.n FROM (SELECT file, COUNT(*) AS n FROM tied WHERE def = ?2 AND name = ?1 GROUP BY file) g CROSS JOIN file f ON f.id = g.file",
+            "SELECT f.path, g.file, g.n FROM (SELECT file, COUNT(*) AS n FROM tied WHERE def = ?2 AND name = ?1 AND CASE WHEN ?3 IS NULL THEN again = 0 ELSE holder = ?3 END GROUP BY file) g CROSS JOIN file f ON f.id = g.file",
         )?;
-        let mut rows = tied.query(params![name, file_id])?;
+        let mut rows = tied.query(params![name, file_id, picked])?;
         while let Some(row) = rows.next()? {
             confirmed.keep(row.get(0)?, row.get(1)?, row.get(2)?);
         }
@@ -2310,12 +2368,12 @@ fn one_file(tx: &Connection, root: &Path, name: &str, named: &[Found], found: &[
     }
     // Sorted rows are read only when they must be given. Confirmed rows are read first when they share a file with ones found here, to remove overlaps.
     const KEPT: &str = "CROSS JOIN call c ON c.id = h.call LEFT JOIN symbol k ON k.id = c.caller WHERE h.name = ?1 AND h.file = ?2";
-    let mut kept_tied = tx.prepare_cached(&format!("SELECT c.line, k.container, k.name FROM tied h {KEPT} AND h.def = ?3"))?;
+    let mut kept_tied = tx.prepare_cached(&format!("SELECT c.line, k.container, k.name FROM tied h {KEPT} AND h.def = ?3 AND (?4 IS NULL OR h.holder = ?4)"))?;
     let mut kept_loose = tx.prepare_cached(&format!("SELECT c.line, k.container, k.name FROM loose h {KEPT}"))?;
     let spot = |row: &rusqlite::Row| -> rusqlite::Result<Spot> { Ok((row.get(0)?, row.get(1)?, row.get(2)?)) };
     let mut read = |file: i64, tied: bool| -> rusqlite::Result<BTreeSet<Spot>> {
         if tied {
-            kept_tied.query_map(params![name, file, file_id], spot)?.collect()
+            kept_tied.query_map(params![name, file, file_id, picked], spot)?.collect()
         } else {
             kept_loose.query_map(params![name, file], spot)?.collect()
         }
@@ -2335,8 +2393,10 @@ fn one_file(tx: &Connection, root: &Path, name: &str, named: &[Found], found: &[
     let total = definitions + lead + callers_confirmed + callers_unconfirmed;
     let last = if skip_unconfirmed { total - callers_unconfirmed } else { total };
     let start = offset.min(last);
+    // What the definition calls follows its source, on the first page.
+    let calls = if source && offset == 0 && line_limit > ROOM_FOR_CALLS { links::summary(tx, found)? } else { None };
     // One line each for the definition's location (or the definition list summary), the call count and the cursor.
-    let mut pagination = Page { skip: start, limit, lines: line_limit - 3, shown: 0, full: false };
+    let mut pagination = Page { skip: start, limit, lines: line_limit - 3 - usize::from(calls.is_some()), shown: 0, full: false };
     let priority = usize::from(callers_confirmed > 0);
     // Splitting lines across four sections can leave a single line. That line carries both the call location and the path.
     let inline_first = skip_unconfirmed && pagination.lines == 1 && priority > 0;
@@ -2480,6 +2540,7 @@ fn one_file(tx: &Connection, root: &Path, name: &str, named: &[Found], found: &[
     if !changed.is_empty() {
         answer["changed"] = json!(changed);
     }
+    answer["calls"] = json!(calls);
     answer["total"] = json!({ "source_lines": source_lines, "confirmed_callers": callers_confirmed, "unconfirmed_callers": callers_unconfirmed });
     if callers_unconfirmed > 0 {
         // Candidate definitions an unconfirmed link may point to. Every definition of the same name.
@@ -2593,7 +2654,15 @@ pub fn render(answer: &Value) -> String {
                     None => line!("{from}-{} unavailable: the file changed after it was indexed", chunk["to_line"]),
                 }
             }
-            line!("callers: {} confirmed, {} unconfirmed", answer["total"]["confirmed_callers"], answer["total"]["unconfirmed_callers"]);
+            if let Some(calls) = answer["calls"].as_str() {
+                line!("calls: {calls}");
+            }
+            for text in list(&answer["lines"]).iter().map(text) {
+                line!("{text}");
+            }
+            if answer["callers"].is_array() {
+                line!("callers: {} confirmed, {} unconfirmed", answer["total"]["confirmed_callers"], answer["total"]["unconfirmed_callers"]);
+            }
             let changed = list(&answer["changed"]);
             // The calling file's name is written once while that file's call sites continue. Unconfirmed sites are grouped apart from confirmed ones.
             let mut run: Option<(&str, &str)> = None;
@@ -2851,6 +2920,7 @@ mod tests {
                     cursor: cursor.clone(),
                     source: true,
                     snippets: false,
+                    ..Default::default()
                 };
                 let ans = find(&conn, &base, &req, &Pending::default(), || {}).unwrap();
                 total = ans["total"]["confirmed_callers"].as_u64().unwrap_or_else(|| panic!("unexpected answer: {ans}")) as usize;

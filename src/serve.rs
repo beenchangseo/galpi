@@ -28,7 +28,7 @@ use serde_json::{Value, json};
 use crate::{
     index::{Error, Index, SETTLE, SHARE, Scan, ignore_matcher, reader},
     lang,
-    query::{self, DEFAULT_LIMIT, MIN_REPLY_LINES, Pending, Request, SEVERAL},
+    query::{self, DEFAULT_LIMIT, MIN_REPLY_LINES, Pending, Request, SEVERAL, Show},
 };
 
 /// When change notifications stay quiet this long, apply what has been collected.
@@ -83,6 +83,7 @@ pub fn tool_schema(fixed: Option<usize>) -> Value {
         "properties": {
             "name": { "type": "string", "description": "Name of a function, method, class, interface, type or enum. May be qualified: `Class.method`." },
             "file": { "type": "string", "description": file },
+            "show": { "type": "string", "enum": Show::ALL.map(|(name, _)| name), "description": "What to tell about `name`. `callers` (default): source and callers. `calls`: where everything it calls is defined, with signatures." },
             "limit": { "type": "integer", "minimum": 1, "description": limit },
             "cursor": { "type": "string", "description": "Continue the previous answer using the same name and file. A cursor printed after `file <path>` goes back with that `file`." },
             "source": { "type": "boolean", "description": "False skips the definition's source; use false for caller sweeps or long definitions. Default true." },
@@ -113,7 +114,11 @@ pub fn request(arguments: &JsonObject, fixed: Option<usize>) -> Result<Request, 
     if name.is_none() && file.is_none() {
         return Err("`name` or `file` is required".to_string());
     }
-    Ok(Request { name, file, limit, cursor: text("cursor")?, source: flag("source")?, snippets: flag("snippets")? })
+    let show = match text("show")? {
+        None => Show::default(),
+        Some(asked) => Show::ALL.iter().find(|(name, _)| *name == asked).map(|(_, show)| *show).ok_or_else(|| format!("`show` must be one of {}", Show::ALL.map(|(name, _)| name).join(", ")))?,
+    };
+    Ok(Request { name, file, limit, cursor: text("cursor")?, source: flag("source")?, snippets: flag("snippets")?, show })
 }
 
 struct Bound {

@@ -124,7 +124,7 @@ fn answers(index: &Index) -> Vec<String> {
     for (file, name) in definitions {
         let mut cursor = None;
         loop {
-            let request = Request { name: Some(name.clone()), file: Some(file.clone()), limit: 3, cursor, source: true, snippets: true };
+            let request = Request { name: Some(name.clone()), file: Some(file.clone()), limit: 3, cursor, source: true, snippets: true, ..Default::default() };
             let answer = find(db, index.root(), &request, &Pending::default(), || {}).unwrap();
             pages.push(answer.to_string());
             cursor = answer.get("cursor").map(|cursor| cursor.as_str().unwrap().to_string());
@@ -5018,7 +5018,7 @@ fn indexing_and_querying_on_one_connection_can_use_an_in_memory_db() {
 }
 
 fn ask(name: &str) -> Request {
-    Request { name: Some(name.to_string()), file: None, limit: 100, cursor: None, source: true, snippets: true }
+    Request { name: Some(name.to_string()), file: None, limit: 100, cursor: None, source: true, snippets: true, ..Default::default() }
 }
 
 /// Whether the query refused with "not ready yet" without reading the graph.
@@ -5464,6 +5464,7 @@ fn an_update_finished_after_the_snapshot_check_is_not_visible_to_that_read() {
         cursor: cursor.map(|cursor| cursor.as_str().unwrap().to_string()),
         source: true,
         snippets: false,
+        ..Default::default()
     };
     let callers = |answer: &serde_json::Value| answer["callers"].as_array().unwrap().clone();
     let idle = Pending::default();
@@ -5526,7 +5527,7 @@ fn a_name_in_a_few_files_is_answered_per_file_and_in_many_files_asks_to_pick() {
     }
     let index = bench.open();
     let query = |name: &str, file: Option<&str>, cursor: Option<&str>| {
-        let request = Request { name: Some(name.to_string()), file: file.map(str::to_string), limit: 100, cursor: cursor.map(str::to_string), source: true, snippets: true };
+        let request = Request { name: Some(name.to_string()), file: file.map(str::to_string), limit: 100, cursor: cursor.map(str::to_string), source: true, snippets: true, ..Default::default() };
         find(index.db(), index.root(), &request, &Pending::default(), || {}).unwrap()
     };
     let ask = |file: Option<&str>| query("run", file, None);
@@ -5621,7 +5622,7 @@ fn lines_of_files_changed_after_indexing_are_not_listed_in_call_sites() {
     // Edit only the file on disk without applying it to the index. A call shifted down one line.
     fs::write(&edited, "// moved\nimport { target } from './lib';\nexport function edited() { return target(); }\n").unwrap();
     let ask = |snippets: bool| {
-        let request = Request { name: Some("target".to_string()), file: None, limit: 100, cursor: None, source: false, snippets };
+        let request = Request { name: Some("target".to_string()), file: None, limit: 100, cursor: None, source: false, snippets, ..Default::default() };
         find(index.db(), index.root(), &request, &Pending::default(), || {}).unwrap()
     };
     let texts = |answer: &serde_json::Value| -> Vec<(String, Option<String>)> {
@@ -5654,7 +5655,7 @@ fn long_source_lines_are_cut_by_character_count_and_the_cut_count_is_written() {
     bench.write("b.ts", "export function wide() {}\n");
     let index = bench.open();
     let query = |file: Option<&str>, limit: usize, cursor: Option<&str>| {
-        let request = Request { name: Some("wide".to_string()), file: file.map(str::to_string), limit, cursor: cursor.map(str::to_string), source: true, snippets: true };
+        let request = Request { name: Some("wide".to_string()), file: file.map(str::to_string), limit, cursor: cursor.map(str::to_string), source: true, snippets: true, ..Default::default() };
         render(&find(index.db(), index.root(), &request, &Pending::default(), || {}).unwrap())
     };
     // Lines 2 to 5 of a.ts carried in the answer.
@@ -5682,7 +5683,7 @@ fn asking_with_an_owner_answers_only_that_owners_definition_among_same_named_one
     bench.write("app.ts", "import { A, B } from './lib';\nexport function go(a: A, b: B, loose: any) {\n  a.run();\n  b.run();\n  loose.run();\n}\n");
     let index = bench.open();
     let ask = |name: &str| {
-        let request = Request { name: Some(name.to_string()), file: None, limit: 100, cursor: None, source: true, snippets: false };
+        let request = Request { name: Some(name.to_string()), file: None, limit: 100, cursor: None, source: true, snippets: false, ..Default::default() };
         find(index.db(), index.root(), &request, &Pending::default(), || {}).unwrap()
     };
     let places = |answer: &serde_json::Value| -> Vec<String> {
@@ -5721,7 +5722,7 @@ fn confirmed_edges(index: &Index) -> Vec<Edge> {
         .unwrap();
     let mut asked: Vec<Edge> = Vec::new();
     for (file, name) in definitions {
-        let mut request = Request { name: Some(name.clone()), file: Some(file.clone()), limit: 1000, cursor: None, source: true, snippets: false };
+        let mut request = Request { name: Some(name.clone()), file: Some(file.clone()), limit: 1000, cursor: None, source: true, snippets: false, ..Default::default() };
         loop {
             let answer = find(db, index.root(), &request, &Pending::default(), || {}).unwrap();
             for caller in answer["callers"].as_array().unwrap().iter().filter(|caller| caller["certainty"] == "confirmed") {
@@ -5747,7 +5748,7 @@ fn edge(file: &str, line: u64, to: &str, name: &str) -> Edge {
 
 /// Sites calling one definition: "file:line confirmed"
 fn callers_of(index: &Index, name: &str, file: &str) -> Vec<String> {
-    let request = Request { name: Some(name.to_string()), file: Some(file.to_string()), limit: 100, cursor: None, source: true, snippets: false };
+    let request = Request { name: Some(name.to_string()), file: Some(file.to_string()), limit: 100, cursor: None, source: true, snippets: false, ..Default::default() };
     let answer = find(index.db(), index.root(), &request, &Pending::default(), || {}).unwrap();
     let callers = answer["callers"].as_array().unwrap().iter();
     callers.map(|caller| format!("{}:{} {}", caller["file"].as_str().unwrap(), caller["line"], caller["certainty"].as_str().unwrap())).collect()
@@ -6991,7 +6992,7 @@ fn downloaded_repository_judged_answers_equal_answers_judged_on_the_spot() {
     // Ask the first page, the middle and the end. Only the position in the marker the server gave for that query is changed.
     let pages = |name: &str, file: &str| -> Vec<String> {
         let ask = |limit: usize, cursor: Option<String>| {
-            let request = Request { name: Some(name.to_string()), file: Some(file.to_string()), limit, cursor, source: true, snippets: true };
+            let request = Request { name: Some(name.to_string()), file: Some(file.to_string()), limit, cursor, source: true, snippets: true, ..Default::default() };
             find(db, index.root(), &request, &Pending::default(), || {}).unwrap()
         };
         let first = ask(50, None);
@@ -7179,7 +7180,7 @@ fn ts_destructured_exports_nested_destructuring_and_export_forms_link_and_refres
         let ans = galpi::query::find(
             index.db(),
             &repo,
-            &galpi::query::Request { name: Some(name.into()), file: Some(file.into()), limit: 60, cursor: None, source: false, snippets: false },
+            &galpi::query::Request { name: Some(name.into()), file: Some(file.into()), limit: 60, cursor: None, source: false, snippets: false, ..Default::default() },
             &galpi::query::Pending::default(),
             || {},
         )
@@ -7251,7 +7252,7 @@ fn java_overloads_crtp_static_imports_and_cross_file_args_link_and_refresh() {
         let ans = galpi::query::find(
             index.db(),
             &repo,
-            &galpi::query::Request { name: Some(name.into()), file: Some(file.into()), limit: 60, cursor: None, source: false, snippets: false },
+            &galpi::query::Request { name: Some(name.into()), file: Some(file.into()), limit: 60, cursor: None, source: false, snippets: false, ..Default::default() },
             &galpi::query::Pending::default(),
             || {},
         )
@@ -7599,7 +7600,7 @@ fn rust_files_in_the_repository_do_not_change_typescript_answers() {
     assert_eq!(callers_of(&index, "BaseEdit.compose", "web/edit.ts"), ["web/edit.ts:3 confirmed"]);
     assert_eq!(callers_of(&index, "Viewer.repaint", "web/edit.ts"), ["web/edit.ts:5 unconfirmed"]);
     assert_eq!(callers_of(&index, "Canvas.repaint", "src/lib.rs"), ["src/lib.rs:3 confirmed"]);
-    let request = Request { name: Some("Viewer.repaint".into()), file: Some("web/edit.ts".into()), limit: 100, cursor: None, source: false, snippets: false };
+    let request = Request { name: Some("Viewer.repaint".into()), file: Some("web/edit.ts".into()), limit: 100, cursor: None, source: false, snippets: false, ..Default::default() };
     let answer = find(index.db(), index.root(), &request, &Pending::default(), || {}).unwrap();
     assert_eq!(answer["unconfirmed_candidates"]["count"], 1, "{answer}");
 }
@@ -8646,4 +8647,25 @@ fn functions_a_namespace_exports_link_through_its_name() {
     let changed = bench.write("lib/event.ts", &event("first"));
     bench.check(&mut index, &[changed], "a namespace's function renamed");
     assert_eq!(callers_of(&index, "close", "lib/event.ts"), ["app/a.ts:2 unconfirmed"]);
+}
+
+/// Which holder of a file a settled call reaches is kept with the call. When a member moves to another class of that file, calls in other files follow it.
+#[test]
+fn calls_follow_a_member_that_moves_to_another_class_of_its_file() {
+    let mut bench = Bench::new("holder");
+    bench.write("app/use.ts", "import { Low, High } from '../lib/both';\nexport function go(low: Low, high: High) {\n  low.run();\n  high.run(); low.run();\n}\n");
+    let both = |low: &str, high: &str| format!("export class High {{ {high} }}\nexport class Low extends High {{ {low} }}\n");
+    bench.write("lib/both.ts", &both("run() {}", "run() {}"));
+    let mut index = bench.open();
+    let confirmed = |index: &Index, name: &str| {
+        let request = Request { name: Some(name.to_string()), limit: 100, ..Default::default() };
+        let answer = find(index.db(), index.root(), &request, &Pending::default(), || {}).unwrap();
+        let sites = answer["callers"].as_array().unwrap_or_else(|| panic!("{answer}")).iter().filter(|site| site["certainty"] == "confirmed").map(|site| site["line"].as_u64().unwrap()).collect::<Vec<_>>();
+        (sites, answer["total"]["confirmed_callers"].as_u64().unwrap())
+    };
+    assert_eq!([confirmed(&index, "Low.run"), confirmed(&index, "High.run"), confirmed(&index, "run")], [(vec![3, 4], 2), (vec![4], 1), (vec![3, 4], 2)]);
+
+    let changed = bench.write("lib/both.ts", &both("", "run() {}"));
+    bench.check(&mut index, &[changed], "a member left to the ancestor");
+    assert_eq!([confirmed(&index, "High.run"), confirmed(&index, "run")], [(vec![3, 4], 2), (vec![3, 4], 2)]);
 }

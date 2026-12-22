@@ -471,7 +471,7 @@ name_files AS (
     SELECT name, COUNT(DISTINCT file) AS file_count FROM symbol GROUP BY name
 ),
 tied_cnt AS (
-    SELECT def AS file, name, COUNT(*) AS n FROM tied GROUP BY def, name
+    SELECT def AS file, name, COUNT(*) AS n FROM tied WHERE again = 0 GROUP BY def, name
 ),
 same_cnt AS (
     SELECT s.file, s.name, COUNT(*) AS n

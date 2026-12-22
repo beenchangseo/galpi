@@ -1033,7 +1033,7 @@ fn the_first_page_of_four_sections_carries_resolved_calls_per_section() {
             }
         }
         let index = Connection::open(default_db(&root).unwrap()).unwrap();
-        let request = Request { name: Some("hop".into()), file: None, limit: 20, cursor: None, source: true, snippets: true };
+        let request = Request { name: Some("hop".into()), file: None, limit: 20, cursor: None, source: true, snippets: true, ..Default::default() };
         let pending = Pending { all: true, ..Pending::default() };
         let answer = render(&find(&index, &root, &request, &pending, || {}).unwrap());
         assert!(refreshing(&answer) && answer.lines().count() <= 20, "{answer}");
@@ -1193,5 +1193,71 @@ fn unindexed_language_file_and_empty_worktree_state_why_nothing_was_found() {
     // Unknown symbol in a supported language keeps the clean concise reply.
     let missing_ts = client.find_settled(json!({ "name": "missingSymbol" }));
     assert_eq!(body(&missing_ts), ["no definition named \"missingSymbol\""]);
+    let _ = fs::remove_dir_all(dir);
+}
+
+/// The answer's lines after the first one that starts with `from`, that one included.
+fn after<'a>(answer: &'a str, from: &str) -> Vec<&'a str> {
+    answer.lines().skip_while(|line| !line.starts_with(from)).collect()
+}
+
+/// An agent that read a definition goes on to what it calls. The answer says where that is, what is not certain, and leaves out what no indexed file defines.
+#[test]
+fn what_a_definition_calls_follows_its_source_and_can_be_listed_in_full() {
+    let dir = scratch("callees");
+    committed(
+        &dir,
+        &[
+            ("src/store.ts", "export class Store {\n  save(a: string) { return a; }\n  @log\n  load = (\n    key: string,\n  ) => key;\n}\nexport class Cache {\n  save(a: string) { return a; }\n}\n"),
+            (
+                "src/main.ts",
+                "import { readFileSync } from 'fs';\nimport { Store, Cache } from './store';\nfunction local() { return 1; }\n\
+                 export function run(store: Store, cache: Cache, other: any) {\n  store.save('a'); cache.save('a');\n  store.load('b');\n  local();\n  other.save('c');\n  other.save('d');\n  readFileSync('d');\n  other.nowhere();\n}\n\
+                 export function quiet() { return 1; }\n",
+            ),
+        ],
+    );
+    let mut client = Client::handshake(&dir, &[]);
+    let whole = client.find_settled(json!({ "name": "run" }));
+    // Two holders of one file have a member save, and one line calls both.
+    assert_eq!(after(&whole, "12| ")[1..], ["calls: src/store.ts Store.save:2, Cache.save:9, Store.load:3; here local:3; 1 unconfirmed", "callers: 0 confirmed, 0 unconfirmed"], "{whole}");
+    let (_, saved) = client.find(json!({ "name": "save", "file": "src/store.ts", "source": false }));
+    assert_eq!((totals(&saved), lines_of(&saved)), ((1, 2), ["src/main.ts:5", "src/main.ts:8", "src/main.ts:9"].map(String::from).to_vec()), "a line that calls both is one call site of the name: {saved}");
+    let (_, saved) = client.find(json!({ "name": "Cache.save", "source": false }));
+    assert_eq!((totals(&saved), &lines_of(&saved)[..1]), ((1, 2), &["src/main.ts:5".to_string()][..]), "{saved}");
+    // Nothing is said of a definition that calls nothing, or when only callers are asked.
+    for arguments in [json!({ "name": "quiet" }), json!({ "name": "run", "source": false })] {
+        let (_, answer) = client.find(arguments);
+        assert!(!answer.contains("calls: "), "{answer}");
+    }
+
+    let (_, listed) = client.find(json!({ "name": "run", "show": "calls" }));
+    let want = [
+        "src/main.ts:4-12 function run",
+        "calls: 4 confirmed, 1 unconfirmed",
+        "src/store.ts",
+        "  2-2 Store.save | save(a: string) { return a; }",
+        "  9-9 Cache.save | save(a: string) { return a; }",
+        // The line with the name, not the decorator above it.
+        "  3-6 Store.load | load = (",
+        "src/main.ts",
+        "  3-3 local | function local() { return 1; }",
+        "unconfirmed: which of the definitions of that name is called is not known",
+        "  save at 8, 9 (2 definitions)",
+    ];
+    assert_eq!(body(&listed), want);
+    // Pages joined give the same items, and a page's cursor belongs to the question it was given for.
+    let items = |answer: &str| after(answer, "calls: ").iter().filter(|line| line.starts_with("  ")).map(|line| line.to_string()).collect::<Vec<_>>();
+    let (mut joined, mut cursor) = (Vec::new(), None);
+    loop {
+        let (failed, page) = client.find(json!({ "name": "run", "show": "calls", "limit": 2, "cursor": cursor }));
+        assert!(!failed, "{page}");
+        joined.extend(items(&page));
+        let Some((_, next)) = more(&page) else { break };
+        let (_, other) = client.find(json!({ "name": "run", "cursor": next }));
+        assert_eq!(error(&other), Some("bad_cursor"), "{other}");
+        cursor = Some(next.to_string());
+    }
+    assert_eq!(joined, items(&listed));
     let _ = fs::remove_dir_all(dir);
 }
