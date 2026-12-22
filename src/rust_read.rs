@@ -210,7 +210,7 @@ impl<'t> Reader<'_, 't> {
         }
         let head = path.split("::").next().unwrap_or("");
         let line = node.start_position().row + 1;
-        match self.block_uses.iter().rev().find(|one| one.clear && one.local == head && (one.lines.0..=one.lines.1).contains(&line)) {
+        match self.block_uses.iter().find(|one| one.clear && one.local == head && (one.lines.0..=one.lines.1).contains(&line)) {
             Some(one) => format!("{}{}", one.spec, &path[head.len()..]),
             None => path,
         }

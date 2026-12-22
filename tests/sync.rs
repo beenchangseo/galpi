@@ -8204,3 +8204,39 @@ fn rust_variants_built_through_names_of_their_enum() {
     bench.check(&mut index, &[lib], "an enum of the file has the name too");
     assert_eq!(held(&index), [(8, 7), (12, 11), (13, 11), (16, 15)]);
 }
+
+/// A name that a `use` in an inline module binds, where the rest of the file means something else by it: the innermost `use` around counts.
+#[test]
+fn rust_names_an_inline_module_uses_for_itself() {
+    let mut bench = Bench::new("rust-inline-module-uses");
+    bench.write("Cargo.toml", "[package]\nname = \"p\"\nversion = \"0.1.0\"\nedition = \"2021\"\n");
+    for name in ["near", "far"] {
+        bench.write(&format!("src/{name}.rs"), "pub struct Circle;\nimpl Circle { pub fn make() -> Circle { Circle } pub fn area(&self) {} }\n");
+    }
+    let lib = bench.write(
+        "src/lib.rs",
+        "mod far;\n\
+         mod near;\n\
+         use near::Circle;\n\
+         fn outside() { Circle::make().area(); }\n\
+         mod inner {\n\
+         \x20   use crate::far::Circle;\n\
+         \x20   fn inside(given: Circle) { given.area(); }\n\
+         \x20   fn made() { Circle::make().area(); }\n\
+         \x20   fn deeper() { use crate::near::Circle; Circle::make().area(); }\n\
+         }\n\
+         mod other {\n\
+         \x20   use elsewhere::Circle;\n\
+         \x20   fn unknown(given: Circle) { given.area(); }\n\
+         }\n",
+    );
+    let mut index = bench.open();
+    settle(&mut index);
+    let linked = |index: &Index, file: &str| -> Vec<String> { callers_of(index, "area", file).into_iter().filter_map(|caller| Some(caller.strip_suffix(" confirmed")?.to_string())).collect() };
+    assert_eq!(linked(&index, "src/near.rs"), ["src/lib.rs:4", "src/lib.rs:9"]);
+    assert_eq!(linked(&index, "src/far.rs"), ["src/lib.rs:7", "src/lib.rs:8"]);
+    let text = fs::read_to_string(&lib).unwrap();
+    fs::write(&lib, text.replace("use elsewhere::Circle", "use crate::near::Circle")).unwrap();
+    bench.check(&mut index, &[lib], "the last module uses a type of the crate");
+    assert_eq!(linked(&index, "src/near.rs"), ["src/lib.rs:4", "src/lib.rs:9", "src/lib.rs:13"]);
+}

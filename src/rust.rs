@@ -438,6 +438,7 @@ pub(crate) fn enrich(mut facts: Facts, called: &[usize], tree: &Tree, source: &s
         open_variants: HashMap::new(),
         macro_targets: HashSet::new(),
         block: Default::default(),
+        block_is_module: false,
         block_uses: Vec::new(),
         on_self: HashSet::new(),
         left_out: HashSet::new(),
@@ -460,8 +461,8 @@ pub(crate) fn enrich(mut facts: Facts, called: &[usize], tree: &Tree, source: &s
     let left_out = std::mem::take(&mut ctx.left_out);
     let (macro_targets, block_uses, on_self) = (std::mem::take(&mut ctx.macro_targets), std::mem::take(&mut ctx.block_uses), std::mem::take(&mut ctx.on_self));
     let mut scoped_calls = scoped_calls;
-    let mut block_locals = std::mem::take(&mut ctx.block_locals);
-    follow_block_uses(&mut facts.calls, &block_uses, &on_self, &top_defs, &mut imports, &mut exports, &mut block_locals, &mut scoped_calls);
+    let (mut block_locals, mut block_uses) = (std::mem::take(&mut ctx.block_locals), block_uses);
+    follow_block_uses(&mut facts.calls, &mut block_uses, &on_self, &top_defs, &mut imports, &mut exports, &mut block_locals, &mut scoped_calls);
     for local in block_locals {
         exports.push(Export { name: format!("@block_use:{local}"), local: None, from: None });
     }
@@ -703,13 +704,15 @@ struct WalkCtx<'a> {
     macro_targets: HashSet<String>,
     /// The lines of the block around the `use` being read, and the signatures of the functions around it.
     block: ((usize, usize), String),
+    /// That block is the body of an inline module.
+    block_is_module: bool,
     /// `use`s inside a block.
     block_uses: Vec<BlockUse>,
     /// Calls on `self` or a part of it.
     on_self: HashSet<usize>,
 }
 
-/// A `use` inside a block: the name it binds, the path, and the lines of the block.
+/// A `use` inside a block or an inline module: the name it binds, the path, and the lines of the block.
 pub(crate) struct BlockUse {
     pub(crate) local: String,
     pub(crate) spec: String,
@@ -718,6 +721,8 @@ pub(crate) struct BlockUse {
     pub(crate) clear: bool,
     /// The name of its export row.
     row: String,
+    /// An inline module's own `use`, which other modules can reach. It counts here only where the name means something else in the rest of the file.
+    module: bool,
 }
 
 /// A name that a `use` in a block binds and that means something else in the rest of the file gets its path written out in the calls of the block, and is bound nowhere else.
@@ -725,7 +730,7 @@ pub(crate) struct BlockUse {
 #[allow(clippy::too_many_arguments)]
 fn follow_block_uses(
     calls: &mut [Call],
-    uses: &[BlockUse],
+    uses: &mut Vec<BlockUse>,
     on_self: &HashSet<usize>,
     top_defs: &HashMap<String, usize>,
     imports: &mut [Import],
@@ -733,17 +738,20 @@ fn follow_block_uses(
     block_locals: &mut BTreeSet<String>,
     scoped: &mut BTreeSet<(String, String)>,
 ) {
-    let clashing: HashSet<&str> = uses.iter().filter(|one| top_defs.contains_key(&one.local) || imports.iter().any(|import| import.local == one.local && import.spec != one.spec)).map(|one| one.local.as_str()).collect();
-    for local in clashing {
-        let here: Vec<&BlockUse> = uses.iter().filter(|one| one.local == local).collect();
+    let clashing: HashSet<String> = uses.iter().filter(|one| top_defs.contains_key(&one.local) || imports.iter().any(|import| import.local == one.local && import.spec != one.spec)).map(|one| one.local.clone()).collect();
+    uses.retain(|one| !one.module || clashing.contains(&one.local));
+    // The innermost block counts first.
+    uses.sort_by_key(|one| one.lines.1 - one.lines.0);
+    for local in &clashing {
+        let here: Vec<&BlockUse> = uses.iter().filter(|one| one.local == *local).collect();
         // A bare call has no place for a path.
-        if here.iter().any(|one| !one.clear) || calls.iter().any(|call| call.lexical && call.name == local) {
+        if here.iter().any(|one| !one.clear) || calls.iter().any(|call| call.lexical && call.name == *local) {
             continue;
         }
         for one in here {
             for (_, call) in calls.iter_mut().enumerate().filter(|(id, call)| (one.lines.0..=one.lines.1).contains(&call.line) && !on_self.contains(id)) {
                 for name in [&mut call.receiver, &mut call.via, &mut call.arg].into_iter().flatten() {
-                    if let Some(rest) = name.strip_prefix(local).filter(|rest| rest.is_empty() || rest.starts_with("::")) {
+                    if let Some(rest) = name.strip_prefix(local.as_str()).filter(|rest| rest.is_empty() || rest.starts_with("::")) {
                         *name = format!("{}{rest}", one.spec);
                     }
                 }
@@ -753,8 +761,11 @@ fn follow_block_uses(
                 }
             }
             // The file still names the item, but binds nothing.
-            if let Some(import) = imports.iter_mut().find(|import| import.local == local && import.spec == one.spec) {
+            if let Some(import) = imports.iter_mut().find(|import| import.local == *local && import.spec == one.spec) {
                 import.local = String::new();
+            }
+            if one.module {
+                continue;
             }
             if let Some(at) = exports.iter().position(|row| row.name == one.row && row.local.as_ref() == Some(&one.spec)) {
                 exports.remove(at);
@@ -1090,7 +1101,8 @@ impl<'a> WalkCtx<'a> {
                 return;
             }
             "use_declaration" => {
-                self.block = node.parent().filter(|up| up.kind() == "block").map_or_else(Default::default, |block| {
+                self.block_is_module = node.parent().is_some_and(|up| up.kind() == "declaration_list");
+                self.block = node.parent().filter(|up| up.kind() == "block" || up.kind() == "declaration_list" && !self.mod_stack.is_empty()).map_or_else(Default::default, |block| {
                     let around = std::iter::successors(block.parent(), |up| up.parent()).filter(|up| up.kind() == "function_item").map(|up| self.text(up).split('{').next().unwrap_or("")).collect::<Vec<_>>();
                     ((block.start_position().row + 1, block.end_position().row + 1), around.join(" "))
                 });
@@ -1764,7 +1776,7 @@ impl<'a> WalkCtx<'a> {
                     let (lines, around) = &self.block;
                     let row = format!("@use:{}", mod_prefix.as_ref().map_or_else(|| local.clone(), |p| format!("{p}::{local}")));
                     let clear = (mod_prefix.is_none() || !matches!(segments[0].as_str(), "self" | "super")) && !is_pub && lines.1 > 0 && !around.split(|c: char| !c.is_alphanumeric() && c != '_').any(|word| word == local);
-                    self.block_uses.push(BlockUse { local: local.clone(), spec: spec.clone(), lines: *lines, clear, row });
+                    self.block_uses.push(BlockUse { local: local.clone(), spec: spec.clone(), lines: *lines, clear, row, module: self.block_is_module });
                 }
                 self.imports.push(Import { spec: spec.clone(), name: item.clone(), local: local.clone() });
                 if !local.is_empty() {
