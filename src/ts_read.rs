@@ -2090,7 +2090,9 @@ impl<'t> Reader<'_, 't> {
                 "index_signature" => {
                     let mut ty = String::new();
                     self.write_first(one.child_by_field_name("type"), &mut ty);
-                    members.push(Member { fixed, optional, name: "[]".to_string(), what: What::Typed(ty), definition: None });
+                    let numbers = one.child_by_field_name("index_type").is_some_and(|key| self.text(key) == "number");
+                    let name = if numbers { "[#]" } else { "[]" };
+                    members.push(Member { fixed, optional, name: name.to_string(), what: What::Typed(ty), definition: None });
                 }
                 "decorator" => self.visit(one),
                 _ => {}
