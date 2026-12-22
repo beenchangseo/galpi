@@ -7529,6 +7529,54 @@ fn rust_type_arguments_are_followed() {
     assert_eq!(callers_of(&index, "Square.radius", "src/shape.rs"), ["src/lib.rs:5 confirmed", "src/lib.rs:10 confirmed", "src/lib.rs:13 unconfirmed"]);
 }
 
+/// A call depends on files its own file never names: the type a returned value holds, that type's fields, alias, `impl`s and traits. An edit of any of them judges the call again.
+#[test]
+fn rust_types_read_through_other_files_refresh() {
+    let mut bench = Bench::new("rust-far-types");
+    bench.write("Cargo.toml", "[package]\nname = \"p\"\nversion = \"0.1.0\"\nedition = \"2021\"\n");
+    bench.write("src/lib.rs", "pub mod call;\npub mod make;\npub mod held;\npub mod part;\npub mod other;\npub mod ext;\n");
+    bench.write(
+        "src/call.rs",
+        "use crate::ext::Named;\nuse crate::make::make;\npub fn run() {\n    make().inner.radius();\n    make().get().radius();\n    make().get().label();\n    make().each(|one| one.radius());\n}\n",
+    );
+    bench.write("src/make.rs", "use crate::held::Held;\nuse crate::part::Shape;\npub fn make() -> Held<Shape> { todo!() }\n");
+    let held = bench.write(
+        "src/held.rs",
+        "pub struct Held<T> { pub inner: T }\nimpl<T> Held<T> {\n    pub fn get(&self) -> &T { &self.inner }\n    pub fn each(&self, f: impl Fn(&T)) {}\n}\n",
+    );
+    let part = bench.write("src/part.rs", "use crate::other::Circle;\npub type Shape = Circle;\npub struct Square;\nimpl Square { pub fn radius(&self) {} }\n");
+    let other = bench.write("src/other.rs", "pub struct Circle;\nimpl Circle { pub fn radius(&self) {} }\n");
+    let ext = bench.write("src/ext.rs", "use crate::other::Circle;\npub trait Named { fn label(&self) {} }\nimpl Named for Circle {}\n");
+    let mut index = bench.open();
+    settle(&mut index);
+    let radius = |index: &Index, file: &str| callers_of(index, "radius", file);
+    let every = ["src/call.rs:4 confirmed", "src/call.rs:5 confirmed", "src/call.rs:7 confirmed"];
+    assert_eq!(radius(&index, "src/other.rs"), every);
+    assert_eq!(callers_of(&index, "label", "src/ext.rs"), ["src/call.rs:6 confirmed"]);
+    for (path, from, to) in [
+        (&part, "pub type Shape = Circle;", "pub type Shape = Square;"),
+        (&part, "pub type Shape = Square;", "pub type Shape = Circle;"),
+        (&held, "pub inner: T", "pub inner: u8"),
+        (&held, "pub inner: u8", "pub inner: T"),
+        (&held, "-> &T", "-> u8"),
+        (&held, "-> u8", "-> &T"),
+        (&held, "impl Fn(&T)", "impl Fn(u8)"),
+        (&held, "impl Fn(u8)", "impl Fn(&T)"),
+        (&other, "pub fn radius(&self)", "pub fn area(&self)"),
+        (&other, "pub fn area(&self)", "pub fn radius(&self)"),
+        (&ext, "impl Named for Circle {}", ""),
+        (&ext, "fn label(&self) {} }\n", "fn label(&self) {} }\nimpl<T> Named for T where T: Clone {}\n"),
+        (&ext, "impl<T> Named for T where T: Clone {}", "impl Named for Circle {}"),
+    ] {
+        let text = fs::read_to_string(path).unwrap();
+        assert!(text.contains(from), "{from}");
+        fs::write(path, text.replacen(from, to, 1)).unwrap();
+        bench.check(&mut index, &[path.clone()], &format!("{from} -> {to}"));
+    }
+    assert_eq!(radius(&index, "src/other.rs"), every);
+    assert_eq!(callers_of(&index, "label", "src/ext.rs"), ["src/call.rs:6 confirmed"]);
+}
+
 /// What is given up: a trait not in scope, one of several `impl From`, and `and_then` of a type that has its own.
 #[test]
 fn rust_types_that_do_not_decide_give_no_link() {
