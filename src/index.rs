@@ -52,10 +52,13 @@ CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL) WITHOUT ROWID;
 -- shape is the fingerprint of the rows read from this file when sorting other files' calls (`shape`). If an edit leaves it unchanged, only that file's calls are sorted again.
 CREATE TABLE file (id INTEGER PRIMARY KEY AUTOINCREMENT, path TEXT NOT NULL UNIQUE, hash INTEGER NOT NULL, unreadable INTEGER NOT NULL, shape INTEGER NOT NULL);
 -- Definitions. binding is where the name is bound: module (file top level), local (inside a function or block),
--- member (a member called on instances of container), static (a member called directly on the container name), shared (both; Python methods). NULL for definitions not reachable by name.
+-- member (a member called on instances of container), static (a member called directly on the container name), shared (both; Python methods), type (a TypeScript interface at the file's top level, which is not a value). NULL for definitions not reachable by name.
 -- returns is the name of the type a function or method returns. As written; at query time it is followed through this file's imports to the defining file.
 --   '<k>' is a member returning its class's type parameter at position k, which the walk fills from the classes it climbed (FILLED in query.rs).
 -- passes is 1 for a function that returns the same type as its first argument (add<T>(o: T): T). The type of the argument value is that call's arg.
+-- It is 2 for a function that returns its own first type parameter: a call that writes a type argument (arg '<X>') returns that one, and only one that writes none returns `returns`. 3 is a later type parameter, whose argument is not read.
+-- 5 is for a function that returns an instance of the class its first argument names (get<T>(key: T): InstanceType<T>), and 6 for a function or class with properties of type '^' or '^<k>' (typed).
+-- 4 is as 2, only for calls that give the fewest arguments arity accepts: the overloads needing more return something else.
 -- arity is the argument count a method takes, in languages that tell overloads apart by count (Java). With varargs it is the parameter count negated (accepts one fewer and up).
 --   NULL when the parameter list could not be read (accepts any count), and for other languages and definitions.
 -- params holds the parameter types written on a method, for languages that tell overloads apart by parameter types (Java). Joined with commas as written, without whitespace; varargs get a trailing ....
@@ -73,8 +76,8 @@ CREATE INDEX symbol_by_name ON symbol (name);
 -- via is the name when the object is an instance of the type written with that name, and field is the property name when the object is a property of that instance (x in this.x.f()).
 -- Members are looked up in that type and its ancestors at query time (typed).
 -- value is the call when the object is the value that call in the same file returned (f() in f().g()). The member is looked up in the returns of the definition that call links to.
--- arg is the type name of the first argument (T in new T(), a name with a written type). As written; at query time it is followed through this file's imports.
--- arity is the argument count written in a Java method call. NULL when the argument list could not be read, and for other calls.
+-- arg is the type name of the first argument (T in new T(), a name with a written type), '<X>' for the first type argument a call writes, or '^X' for a first argument that is an imported name or a class X of the file. As written; at query time it is followed through this file's imports.
+-- arity is the argument count written in a Java method call, or in a TypeScript or JavaScript call whose value is called on. NULL when the argument list could not be read, and for other calls.
 -- Java bare method calls, this.f() and this(...) get a same-file target when exactly one method of that name in the enclosing type fits the argument count.
 -- free is 1 for a Java bare method call when no enclosing or outer type declares that name and none can hold members the engine does not read; otherwise NULL.
 --   Only these calls link to statically imported methods (STATIC_IMPORTED in query.rs).
@@ -91,6 +94,8 @@ CREATE INDEX call_by_reference ON call (file) WHERE instr(expr, 'm(') > 0;
 -- If name is '', it is an ancestor holder names with extends.
 -- A name '<k>' is the type argument at position k that class holder passes to the class it extends. Its type '<j>' is holder's own type parameter at position j.
 -- A name starting with ':' is a static property of class holder (TypeScript, JavaScript): C.p.f() reads it, instances do not.
+-- A type '^' is an instance of the class the first argument names in the call that returned holder's value, and '^<k>' one of the class passed for holder's own type parameter at position k.
+--   A row '<k>' of type '^X' passes the class X itself (typeof X).
 -- Names are as written. At query time they are followed through this file's imports to the defining file.
 -- A row of holder '.' says only that a Java file writes a type with its package (`NAMED` in extract.rs).
 -- rank is the order in which an ancestor (name '') is named. Written from 1 only in languages that look up members in order (Python); otherwise 0.
@@ -1845,6 +1850,7 @@ fn narrow_moved(tx: &Connection, file: i64, before: &Read, exports_changed: bool
         .map(|row| text(&row[0]))
         .chain(before[1].iter().flat_map(|row| [text(&row[0]), text(&row[1])]))
         .chain(before[1].iter().filter(made).map(|row| text(&row[2])))
+        .chain(before[1].iter().filter_map(|row| led(text(&row[2]))))
         .filter(|name| !name.is_empty())
         .collect();
 
@@ -1908,11 +1914,20 @@ fn narrow_moved(tx: &Connection, file: i64, before: &Read, exports_changed: bool
         }
     }
 
-    // A member is also read by a path step (`m()` in `T.m()`, the row of a top-level variable made by a call; METHOD_STEP in query.rs), where no call is named m: widen fully.
-    if !members.is_empty() {
-        let mut paths = tx.prepare_cached("SELECT type FROM typed WHERE holder = '' AND type LIKE '%()'")?;
+    // A member or function is also read by a path step (`m()` in `T.m()`, the row of a top-level variable made by a call, METHOD_STEP; `m()` in the path of a value, HELD_VALUE in query.rs), where no call is
+    // named m: widen fully. A name with two leading underscores (Python's `__enter__`) is read where only the language names it.
+    if !members.is_empty() || !changed_funcs.is_empty() {
+        if members.iter().any(|name| name.starts_with("__")) {
+            return Ok(None);
+        }
+        // A class answering for properties it lacks (its row '*', UNKNOWN in extract.rs) is read by what it and its ancestors do not have, where no call is named that.
+        let had = |read: &Read| read[0].iter().map(|row| (text(&row[2]).to_string(), text(&row[0]).to_string())).collect::<BTreeSet<_>>();
+        if had(before) != had(&after) && tx.prepare_cached("SELECT EXISTS (SELECT 1 FROM typed WHERE name = '*')")?.query_row([], |row| row.get::<_, bool>(0))? {
+            return Ok(None);
+        }
+        let mut paths = tx.prepare_cached("SELECT type FROM typed WHERE holder = '' AND type LIKE '%()' OR instr(type, '/') > 0 UNION SELECT returns FROM symbol WHERE instr(returns, '/') > 0")?;
         let stepped = paths.query_map([], |row| row.get::<_, String>(0))?.collect::<Result<Vec<_>, _>>()?;
-        if stepped.iter().any(|path| path.split('.').filter_map(|step| step.strip_suffix("()")).any(|step| members.contains(step))) {
+        if stepped.iter().flat_map(|path| path.split(['.', '/'])).filter_map(|step| step.trim_end_matches("[]").strip_suffix("()")).any(|step| members.contains(step) || changed_funcs.contains(step)) {
             return Ok(None);
         }
     }
@@ -1924,7 +1939,10 @@ fn narrow_moved(tx: &Connection, file: i64, before: &Read, exports_changed: bool
 const JUDGE_CACHE: &str = "PRAGMA cache_size = -16384;";
 
 fn judge_some<'a>(db: &Connection, files: impl Iterator<Item = &'a i64>) -> rusqlite::Result<Vec<(String, i64, i64, Option<i64>)>> {
-    db.execute_batch("CREATE TEMP TABLE IF NOT EXISTS chunk (file INTEGER PRIMARY KEY); DELETE FROM chunk;")?;
+    db.execute_batch(
+        "CREATE TEMP TABLE IF NOT EXISTS chunk (file INTEGER PRIMARY KEY); DELETE FROM chunk;
+         CREATE TEMP TABLE IF NOT EXISTS started (call INTEGER, member TEXT, file INTEGER, name TEXT, field TEXT, ofile INTEGER, oname TEXT, far INTEGER, trail TEXT, apart INTEGER);",
+    )?;
     {
         let mut put = db.prepare_cached("INSERT INTO chunk (file) VALUES (?1)")?;
         for file in files {
@@ -1972,6 +1990,11 @@ fn hosts(tx: &Connection, file: i64) -> rusqlite::Result<Vec<i64>> {
     .collect()
 }
 
+/// The top-level name of the file that a written path leads on at (`.x.p.m()`, `.asset`; HELD_PATH and STATIC_CLASS in query.rs). Walks from other files reach it whether or not it is exported.
+fn led(of: &str) -> Option<&str> {
+    of.strip_prefix('.')?.split('.').next().map(|name| name.trim_end_matches("()"))
+}
+
 /// Fingerprint of the rows read from this file when sorting other files' calls. Holds only what walks that follow types (THROUGH_TYPE, RECEIVER_SETTLED in `query.rs`) read from other files.
 /// - Exported names. Read when turning an imported name into a name inside this file.
 /// - Holder, name and return type of members (member, static), and whether they return their first argument's type.
@@ -1983,7 +2006,7 @@ fn hosts(tx: &Connection, file: i64) -> rusqlite::Result<Vec<i64>> {
 ///
 /// Line numbers, calls, inner definitions and top-level definitions that are not exported are not included. Walks do not read them from other files. If walks read more, add it here too. If something is left out, an edit is taken as body-only and passed over, and unedited files' sorted rows go stale.
 fn shape(facts: &Facts) -> i64 {
-    let exported: HashSet<&str> = facts.exports.iter().filter_map(|export| export.local.as_deref()).collect();
+    let exported: HashSet<&str> = facts.exports.iter().filter_map(|export| export.local.as_deref()).chain(facts.typed.iter().filter_map(|typed| led(&typed.of))).collect();
     let mut seen: Vec<(u8, Option<&str>, &str, Option<&str>, Option<&str>, u32)> = Vec::new();
     for export in &facts.exports {
         let (spec, there) = export.from.as_ref().map_or((None, None), |(spec, there)| (Some(spec.as_str()), Some(there.as_str())));
@@ -1995,7 +2018,7 @@ fn shape(facts: &Facts) -> i64 {
     let packaged = facts.exports.iter().any(|export| export.name.is_empty());
     for symbol in facts.symbols.iter().filter(|symbol| matches!(symbol.kind.as_str(), "class" | "interface" | "record" | "annotation") || packaged && symbol.kind == "enum") {
         let known = classes.entry(&symbol.name).or_default();
-        *known = (known.0 + 1, known.1 || symbol.binding != Some(Binding::Module));
+        *known = (known.0 + 1, known.1 || !matches!(symbol.binding, Some(Binding::Module | Binding::Type)));
     }
     seen.extend(classes.into_iter().filter(|&(_, (count, inner))| count > 1 && inner).map(|(name, _)| (6, None, name, None, None, 0)));
     for symbol in &facts.symbols {
@@ -2015,13 +2038,18 @@ fn shape(facts: &Facts) -> i64 {
     // What `java_types.rs` reads of a Java type, method or constructor (type parameters, ancestors and fields with type arguments).
     for symbol in &facts.symbols {
         if let Some(written) = &symbol.written {
-            seen.push((9, symbol.container.as_deref(), &symbol.name, Some(written), None, 0));
+            seen.push((10, symbol.container.as_deref(), &symbol.name, Some(written), None, 0));
         }
     }
     // class, enum and annotation in a file with a package row are Java's. Their presence tells them from interfaces.
     // A top-level class elsewhere: walks go from a call on its name to its static side (STATIC_CLASS in query.rs).
     for symbol in facts.symbols.iter().filter(|symbol| symbol.kind == "record" || (packaged && matches!(symbol.kind.as_str(), "enum" | "class" | "annotation")) || (symbol.kind == "class" && symbol.binding == Some(Binding::Module))) {
         seen.push((8, symbol.container.as_deref(), &symbol.name, Some(symbol.kind.as_str()), None, 0));
+    }
+    // Names written paths lead on at: whether each is a definition here, and of which kind (NAMED_SELECT in query.rs).
+    let led_to: HashSet<&str> = facts.typed.iter().filter_map(|typed| led(&typed.of)).collect();
+    for symbol in facts.symbols.iter().filter(|symbol| symbol.binding == Some(Binding::Module) && led_to.contains(symbol.name.as_str())) {
+        seen.push((9, None, &symbol.name, Some(symbol.kind.as_str()), None, 0));
     }
     for typed in facts.typed.iter().filter(|typed| typed.holder != NAMED) {
         // Ancestors also record their written order. A changed order changes which class's member is picked.
@@ -2302,8 +2330,8 @@ impl Work<'_> {
                 // Java: every type a declaration writes is read through this file's imports (`java_types.rs`).
                 let written = facts.symbols.iter().filter_map(|symbol| symbol.written.as_deref()).flat_map(|list| list.split(|c: char| !(c.is_alphanumeric() || c == '_' || c == '$')));
                 // A path a top-level variable's value was made by (`T.m()`, `.x.m()`) starts at a type or name resolved the same way.
-                let paths = facts.typed.iter().filter_map(|typed| typed.of.strip_suffix("()")?.trim_start_matches('.').split('.').next().map(str::to_string));
-                let mut names: HashSet<String> = facts.typed.iter().map(|typed| typed.of.clone()).chain(paths).chain(returns).chain(written.filter(|name| !name.is_empty()).map(str::to_string)).collect();
+                let paths = facts.typed.iter().filter_map(|typed| led(&typed.of).or_else(|| typed.of.strip_suffix("()")?.split('.').next()).map(str::to_string));
+                let mut names: HashSet<String> = facts.typed.iter().map(|typed| typed.of.trim_start_matches('^').to_string()).chain(paths).chain(returns).chain(written.filter(|name| !name.is_empty()).map(str::to_string)).collect();
                 // Java: a star import, which has no local name, decides what a name no row links means (`java_types.rs`).
                 if facts.symbols.iter().any(|symbol| symbol.written.is_some()) {
                     names.insert(String::new());
@@ -2330,6 +2358,7 @@ impl Work<'_> {
                 Binding::Member => "member",
                 Binding::Static => "static",
                 Binding::Shared => "shared",
+                Binding::Type => "type",
             });
             insert.execute(params![id, symbol.name, symbol.kind, symbol.container, binding, symbol.line, symbol.end_line, symbol.returns, symbol.passes, symbol.arity, symbol.params, symbol.access, symbol.written])?;
             ids.push(tx.last_insert_rowid());

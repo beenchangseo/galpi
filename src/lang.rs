@@ -409,6 +409,8 @@ impl Lang {
     }
 }
 
+/// Python: classes of the standard library that give the classes written under them no property of their own.
+pub const PYTHON_PLAIN_BASES: &[&str] = &["object", "Generic", "Protocol", "ABC", "typing.Generic", "typing.Protocol", "abc.ABC"];
 /// Java: primitive types and their box classes (JLS 5.1.7).
 pub const JAVA_BOXES: &[(&str, &str)] = &[
     ("boolean", "java.lang.Boolean"),

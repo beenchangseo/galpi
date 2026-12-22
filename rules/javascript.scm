@@ -62,14 +62,14 @@
 
 ; Calls through an operand. The operand (a in a.f()) is read by the "operand chain" below.
 (call_expression
-  function: (member_expression object: (_) @receiver property: (property_identifier) @name)
+  function: (member_expression object: (_) @receiver property: (_) @name)
   arguments: (_) @reference.call)
 (new_expression
   constructor: (member_expression object: (identifier) @receiver) @name) @reference.class
 ; Operand chain. The operand of a.b.c.f() is the value reached from a through properties b and c in turn; a[i] is an element of a.
 ; A chain starts with this, super, a single name, new T(), or a function's result ("value-producing calls" below). Any other expression cannot be known without types.
 ; Property types, element types and ancestors are followed by their written names ("written types" in typescript.scm).
-(member_expression object: (_) @hop.of property: (property_identifier) @hop.key) @hop
+(member_expression object: (_) @hop.of property: (_) @hop.key) @hop
 (subscript_expression object: (_) @hop.of) @hop
 (_ object: (this) @base.this)
 (_ object: (super) @base.super)
@@ -108,17 +108,17 @@
 (arrow_function body: [(call_expression) (await_expression)] @returned.call @return)
 ; If a property of an object a function returns is a definition (return { f, k() {} }), that definition is a member of the returned value. For functions with a written return type, that type comes first.
 ; Calls through that value in the same file (const { f } = make(); f(), make().k()) link straight to that definition.
-; A property with a separate value (k: v) is a definition only if the value is a function. If even one return holds a value that is not a definition, that property is not linked.
+; A property with a separate value (k: v) is a definition if the value is a function. Any other value is followed as that value (make().k is v), unless another return holds something else in that property.
 ; If a spread (...rest) follows the property, it may overwrite the same name, so that property is not linked.
 (return_statement (object [
   (shorthand_property_identifier) @handed
-  (pair key: (property_identifier) @handed.own)
+  (pair key: (property_identifier) @handed.own value: (_) @handed.value)
   (method_definition name: (property_identifier) @handed.own)
   (spread_element) @handed.spread
 ]) @handed.in)
 (arrow_function body: (parenthesized_expression (object [
   (shorthand_property_identifier) @handed
-  (pair key: (property_identifier) @handed.own)
+  (pair key: (property_identifier) @handed.own value: (_) @handed.value)
   (method_definition name: (property_identifier) @handed.own)
   (spread_element) @handed.spread
 ]) @handed.in))
@@ -137,7 +137,7 @@
 
 ; Value-producing calls: the call node and the call's name. await and parentheses equal the value inside.
 ; An awaited value is the T of Promise<T>. Written return types read Promise<T> as T, so it is the same type.
-(call_expression function: [(identifier) @chain.name (member_expression property: (property_identifier) @chain.name)]) @chain.call
+(call_expression function: [(identifier) @chain.name (member_expression property: (_) @chain.name)]) @chain.call
 (await_expression (_) @chain.of) @chain.same
 (parenthesized_expression (_) @chain.of) @chain.same
 ; A conditional with null or undefined in one branch equals the other branch, as T | null reads as T.
@@ -165,6 +165,10 @@
 ; Definitions directly under this node are members. The owner is the definition that has this node as its body or value (classes, variables holding objects).
 ; Variables holding objects are written per language (javascript-only.scm, typescript.scm).
 (class_body) @members
+; A property written as a name alone in such an object (const factory = { asset }) is what that name is: factory.asset() calls asset. A value spread in the object gives it that value's members.
+(variable_declarator value: (object (shorthand_property_identifier) @member.named))
+(variable_declarator value: (object (spread_element (identifier) @member.from)))
+(variable_declarator value: (object (spread_element) @member.over))
 ; Members marked static are called directly on the class name, not on instances. this inside them is the class.
 [(method_definition "static") (class_static_block)] @static
 ; Static members are inherited: a subclass's name reaches its ancestors' static members, and so does this inside a static member.

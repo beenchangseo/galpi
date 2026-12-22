@@ -2880,6 +2880,11 @@ fn content(dice: &mut Dice) -> String {
     if dice.roll(4) > 0 {
         lines.push("export function same<T>(o: T): T { return o; }".to_string());
     }
+    // Instances of a class passed as an argument (InstanceType): returned, held in a field a subclass fills, and in an object a function returned. Written without a roll, so the seeds keep the files they had.
+    lines.push(format!("import {{ inst as in9, Held as H9, give as gv9 }} from '{}';", if lines.len() % 2 == 0 { "./m1" } else { "@lib/m2" }));
+    lines.push("export function inst<T>(key: T): InstanceType<T> { return null as any; }\nexport class Held<S> { held: InstanceType<S>; constructor(made: S) {} }\nexport class Of extends H9<typeof C9> {}".to_string());
+    lines.push("export const give = <S>(made: S) => { const h = new Held(made); return { held: h.held, own: in9(C9) }; };".to_string());
+    lines.push("export function given() { in9(C9).alpha(); new Of().held.beta(); gv9(C9).held.gamma(); give(C9).own.alpha(); in9(k9).beta(); }".to_string());
     let base = dice.pick(&kinds);
     lines.push(format!(
         "export class K extends {base} {{ x: C9; y: () => C9; go(a: C9) {{ this.x.{}(); a.{}(); super.{}(); this.{}(); new C9().{}(); this.y().{}(); C9.{}(); same9(a).{}(); }} }}",
@@ -2993,6 +2998,30 @@ fn content_py(dice: &mut Dice) -> String {
     lines.push(format!(
         "def chain():\n    k9.{}(); mk9().{}(); v = mk9(); v.{}(); maker().{}(); mk9().{}().{}()\n    with k9 as w: w.{}()",
         name(dice), name(dice), name(dice), name(dice), name(dice), name(dice), name(dice)
+    ));
+    // Values followed as paths: functions without written return types, names taking values by position, and what a contextmanager function yields. H9 and pair9 may be another file's.
+    lines.push(format!("from {} import H as H9, pair as pair9", module(dice)));
+    let held = ["mk9()", "k9", "H9().first()", "C9()", "maker()", "self.left"];
+    lines.push(format!(
+        "class H({}):\n    def __init__(self):\n        self.left, self.right = self.both()\n        self.kept = {}\n    def both(self): return {}, {}\n    def first(self):\n        v = {}\n        return v\n    @contextmanager\n    def held(self): yield {}\n    def __getattr__(self, name) -> C9: ...\n    def __call__(self) -> {}: ...",
+        ["", "H9"][dice.roll(2)],
+        dice.pick(&held),
+        dice.pick(&held),
+        dice.pick(&held),
+        dice.pick(&held),
+        dice.pick(&held),
+        ["C9", "K9", "H9"][dice.roll(3)]
+    ));
+    lines.push(format!("def pair(): return {}, {}", dice.pick(&held[..5]), dice.pick(&held[..5])));
+    lines.push("g9 = None".to_string());
+    lines.push(format!(
+        "def taken():\n    global g9\n    g9 = mk9()\n    one, two = pair9(); one.{}(); two.{}()\n    h = H9(); h.left.{}(); h.right.{}(); h.kept.{}(); h.first().{}()\n    with h.held() as v: v.{}()\n    g9.{}()\n    h.other.{}(); h.asked(1).{}(); h().{}()",
+        name(dice), name(dice), name(dice), name(dice), name(dice), name(dice), name(dice), name(dice), name(dice), name(dice), name(dice)
+    ));
+    // A name assigned again, one bound by two with statements, and positions of a written list.
+    lines.push(format!(
+        "def split9() -> Tuple[C9, {}]: ...\ndef again(flag):\n    v = C9()\n    v.{}()\n    v = v.{}()\n    v.{}()\n    if flag:\n        v = {}\n        v.{}()\n    v.{}()\n    with C9() as u: u.{}()\n    with mk9() as u: u.{}()\n    one, two = split9(); one.{}(); two.{}()",
+        ["C9", "K9", "H9"][dice.roll(3)], name(dice), name(dice), name(dice), dice.pick(&held[..5]), name(dice), name(dice), name(dice), name(dice), name(dice), name(dice)
     ));
     lines.join("\n") + "\n"
 }
@@ -6048,6 +6077,232 @@ fn an_imported_variable_made_by_a_call_is_followed_through_that_call() {
     assert_eq!(callers_of(&index, "save", "lib/model.ts"), ["app/use.ts:2 unconfirmed"]);
 }
 
+/// A property written as a name alone in an exported object (`const factory = { ...common, asset }`) is called as what that name is, through the object and through an object spreading it.
+#[test]
+fn a_property_written_as_a_name_in_an_exported_object_links_to_what_the_name_is() {
+    let mut bench = Bench::new("named-members");
+    bench.write("lib/tag.ts", "export const tag = () => 1;\n");
+    let common = |tail: &str| format!("import {{ tag }} from './tag';\nconst asset = () => 1;\nfunction user() {{}}\nclass Rng {{ next() {{}} }}\nconst rng = new Rng();\nexport const factory = {{ asset, user, tag, rng{tail} }};\n");
+    bench.write("lib/common.ts", &common(""));
+    bench.write("lib/unit.ts", "import { factory as common } from './common';\nconst user = () => 2;\nexport const factory = { ...common, user };\n");
+    bench.write("app/a.ts", "import { factory } from '../lib/common';\nexport function a() {\n factory.asset();\n factory.user();\n factory.tag();\n factory.rng.next();\n}\n");
+    bench.write("app/b.ts", "import { factory } from '../lib/unit';\nexport function b() {\n factory.asset();\n factory.user();\n}\n");
+    let mut index = bench.open();
+    let at = |index: &Index, name: &str, file: &str| callers_of(index, name, file);
+    assert_eq!(at(&index, "asset", "lib/common.ts"), ["app/a.ts:3 confirmed", "app/b.ts:3 confirmed"]);
+    assert_eq!(at(&index, "user", "lib/common.ts"), ["app/a.ts:4 confirmed"], "unit.ts writes its own user after the spread");
+    assert_eq!(at(&index, "user", "lib/unit.ts"), ["app/b.ts:4 confirmed"]);
+    assert_eq!(at(&index, "tag", "lib/tag.ts"), ["app/a.ts:5 confirmed"]);
+    assert_eq!(at(&index, "next", "lib/common.ts"), ["app/a.ts:6 confirmed"]);
+    // A value spread after a property may overwrite it.
+    let edited = bench.write("lib/common.ts", &common(", ...other()"));
+    bench.check(&mut index, &[edited], "a spread now follows the properties");
+    assert_eq!(at(&index, "asset", "lib/common.ts"), ["app/a.ts:3 unconfirmed", "app/b.ts:3 unconfirmed"]);
+    // The name leaves the file while the object still writes it.
+    let edited = bench.write("lib/common.ts", &common("").replace("const asset = () => 1;\n", ""));
+    bench.check(&mut index, &[edited], "the definition of the name is gone");
+    assert_eq!(at(&index, "user", "lib/common.ts"), ["app/a.ts:4 confirmed"]);
+}
+
+/// A function that only returns the value of a call its own file cannot settle gives that call's value, and one returning a call on an instance of a class of the file gives that method's type.
+#[test]
+fn a_function_returning_an_imported_functions_value_is_followed_to_it() {
+    let mut bench = Bench::new("relayed");
+    let made = |of: &str| {
+        format!(
+            "export class Context {{ user() {{}} }}\nexport class Other {{}}\nexport const make = () => {{ const ctx = new {of}(); return {{ ctx }}; }};\n\
+             export class Builder {{ static of() {{ return new Builder().add(); }} static two() {{ return new Builder().add().add(); }} add() {{ return this; }} done() {{}} }}\n"
+        )
+    };
+    bench.write("lib/made.ts", &made("Context"));
+    bench.write(
+        "app/a.ts",
+        "import { make, Builder } from '../lib/made';\nconst setup = () => { return make(); };\nconst again = () => setup();\nexport function a() {\n const { ctx } = setup();\n ctx.user();\n again().ctx.user();\n Builder.of().done();\n Builder.two().done();\n}\n",
+    );
+    let mut index = bench.open();
+    assert_eq!(callers_of(&index, "user", "lib/made.ts"), ["app/a.ts:6 confirmed", "app/a.ts:7 confirmed"]);
+    assert_eq!(callers_of(&index, "done", "lib/made.ts"), ["app/a.ts:8 confirmed", "app/a.ts:9 confirmed"]);
+    let edited = bench.write("lib/made.ts", &made("Other"));
+    bench.check(&mut index, &[edited], "the returned object holds another class");
+    assert_eq!(callers_of(&index, "user", "lib/made.ts"), ["app/a.ts:6 unconfirmed", "app/a.ts:7 unconfirmed"]);
+}
+
+/// An interface at a file's top level and a class of its name there are one type, so the class's members are followed. An interface of that name inside a function is another type.
+#[test]
+fn a_class_merged_with_an_interface_of_its_name_is_followed() {
+    let mut bench = Bench::new("merged");
+    let router = "export class Router { use() { return this; } get() {} }\n";
+    bench.write("lib/router.ts", &format!("export interface Router {{ (req: string): void }}\n{router}"));
+    bench.write("app/a.ts", "import { Router } from '../lib/router';\nexport function a(router: Router) {\n router.get();\n new Router().use().get();\n}\n");
+    let mut index = bench.open();
+    assert_eq!(callers_of(&index, "get", "lib/router.ts"), ["app/a.ts:3 confirmed", "app/a.ts:4 confirmed"]);
+    let edited = bench.write("lib/router.ts", &format!("export function f() {{ interface Router {{ a: string }} return {{}} as Router; }}\n{router}"));
+    bench.check(&mut index, &[edited], "the interface moved into a function");
+    assert_eq!(callers_of(&index, "get", "lib/router.ts"), ["app/a.ts:3 unconfirmed", "app/a.ts:4 unconfirmed"]);
+}
+
+/// A function returning its own type parameter returns the type argument the call writes. Without one it returns the parameter's default type or bound, unless a parameter's type names it (then an argument sets it).
+#[test]
+fn a_function_returning_its_own_type_parameter_returns_what_the_call_or_the_default_says() {
+    let mut bench = Bench::new("spare");
+    let lib = |spare: &str| {
+        format!(
+            "export interface App {{ listen(): void }}\nexport interface Special extends App {{ special(): void }}\nexport interface Other {{ other(): void }}\n\
+             export class Module {{\n app<T extends App = {spare}>(name?: string): T {{ return null as any; }}\n async bound<T extends App>(): Promise<T> {{ return null as any; }}\n\
+             \x20of<T extends App = App>(from: {{ value: T }}): T {{ return from.value; }}\n second<A, T extends App = App>(): T {{ return null as any; }}\n point<T>(name: string): Point<T> {{ return null as any; }}\n}}\n\
+             export class Point<T> {{ handle(of: T) {{}} }}\nexport const point = new Module().point<string>('a');\n"
+        )
+    };
+    bench.write("lib/app.ts", &lib("App"));
+    bench.write(
+        "app/a.ts",
+        "import { Module, Special, point } from '../lib/app';\nexport async function a(module: Module, from: any) {\n module.app().listen();\n (await module.bound()).listen();\n module.app<Special>().special();\n\
+         \x20module.of(from).listen();\n module.second<string, Special>().listen();\n module.app<{ listen(): void }>().listen();\n point.handle('a');\n}\n",
+    );
+    let mut index = bench.open();
+    let rest = ["app/a.ts:6 unconfirmed", "app/a.ts:7 unconfirmed", "app/a.ts:8 unconfirmed"];
+    assert_eq!(callers_of(&index, "listen", "lib/app.ts"), [&["app/a.ts:3 confirmed", "app/a.ts:4 confirmed"][..], &rest].concat());
+    assert_eq!(callers_of(&index, "special", "lib/app.ts"), ["app/a.ts:5 confirmed"]);
+    // A type argument written to a function that returns a type of its own changes nothing.
+    assert_eq!(callers_of(&index, "handle", "lib/app.ts"), ["app/a.ts:9 confirmed"]);
+    let edited = bench.write("lib/app.ts", &lib("Other"));
+    bench.check(&mut index, &[edited], "the default type changed");
+    assert_eq!(callers_of(&index, "listen", "lib/app.ts"), [&["app/a.ts:4 confirmed", "app/a.ts:3 unconfirmed"][..], &rest].concat());
+}
+
+/// Overloads returning different types are told apart by the fewest arguments they need: a call giving no more than that means one of those needing no more, and is followed when they agree.
+#[test]
+fn a_call_with_the_fewest_arguments_picks_the_overloads_that_need_no_more() {
+    let mut bench = Bench::new("fewest");
+    let lib = |second: &str| {
+        format!(
+            "export interface App {{ listen(): void }}\nexport interface Special extends App {{ special(): void }}\ntype From<A> = A extends {{ app: infer X }} ? X : App;\n\
+             export class Factory {{\n create<A extends object, T extends App = From<A>>(module: string, {second}: A): Promise<T>;\n create<T extends App = App>(module: string, options?: object): Promise<T>;\n\
+             \x20async create(module: string, options?: object): Promise<any> {{}}\n}}\nexport const factory = new Factory();\n"
+        )
+    };
+    bench.write("lib/factory.ts", &lib("adapter"));
+    bench.write(
+        "app/a.ts",
+        "import { factory, Special } from '../lib/factory';\nexport async function a(rest: [string, object]) {\n const one = await factory.create('m');\n one.listen();\n const two = await factory.create('m', {});\n two.listen();\n\
+         \x20const written = await factory.create<Special>('m');\n written.special();\n const spread = await factory.create(...rest);\n spread.listen();\n}\n",
+    );
+    let mut index = bench.open();
+    assert_eq!(callers_of(&index, "listen", "lib/factory.ts"), ["app/a.ts:4 confirmed", "app/a.ts:6 unconfirmed", "app/a.ts:10 unconfirmed"]);
+    assert_eq!(callers_of(&index, "special", "lib/factory.ts"), ["app/a.ts:8 confirmed"]);
+    let edited = bench.write("lib/factory.ts", &lib("adapter?"));
+    bench.check(&mut index, &[edited], "the first overload needs one argument too");
+    assert_eq!(callers_of(&index, "listen", "lib/factory.ts"), ["app/a.ts:4 unconfirmed", "app/a.ts:6 unconfirmed", "app/a.ts:10 unconfirmed"]);
+}
+
+/// A method written in an object a function returns is a member of that function's value, called from another file too. One that a spread after it may overwrite is not.
+#[test]
+fn a_method_written_in_a_returned_object_is_followed_from_another_file() {
+    let mut bench = Bench::new("returned_own");
+    let lib = |rest: &str| format!("export function makeBuffer(rest: object) {{\n return {{ push(item: string) {{}}, read: () => 1{rest} }};\n}}\n\
+             export const typed: Outside = () => {{\n return {{ close() {{}} }};\n}};\n");
+    bench.write("lib/buffer.ts", &lib(""));
+    bench.write("app/a.ts", "import { makeBuffer, typed } from '../lib/buffer';\nexport function a() {\n const buffer = makeBuffer({});\n buffer.push('a');\n buffer.read();\n typed().close();\n}\n");
+    let mut index = bench.open();
+    assert_eq!(callers_of(&index, "push", "lib/buffer.ts"), ["app/a.ts:4 confirmed"]);
+    assert_eq!(callers_of(&index, "read", "lib/buffer.ts"), ["app/a.ts:5 confirmed"]);
+    // The type written on the variable holding the function comes first.
+    assert_eq!(callers_of(&index, "close", "lib/buffer.ts"), ["app/a.ts:6 unconfirmed"]);
+    let edited = bench.write("lib/buffer.ts", &lib(", ...rest"));
+    bench.check(&mut index, &[edited], "a spread follows the methods");
+    assert_eq!(callers_of(&index, "push", "lib/buffer.ts"), ["app/a.ts:4 unconfirmed"]);
+}
+
+/// Fields and methods with private names (`#user`) are read like the others.
+#[test]
+fn private_names_are_followed_like_other_members() {
+    let mut bench = Bench::new("private_names");
+    let lib = |method: &str| format!("export class User {{ {method}() {{}} }}\n");
+    bench.write("lib/user.ts", &lib("build"));
+    bench.write(
+        "app/a.ts",
+        "import { User } from '../lib/user';\nexport class Key {\n #user!: User;\n #users: User[] = [];\n #made = new User();\n a() {\n  this.#user.build();\n  this.#users[0].build();\n  this.#made.build();\n }\n}\n",
+    );
+    let mut index = bench.open();
+    assert_eq!(callers_of(&index, "build", "lib/user.ts"), ["app/a.ts:7 confirmed", "app/a.ts:8 confirmed", "app/a.ts:9 confirmed"]);
+    let edited = bench.write("lib/user.ts", &lib("other"));
+    bench.check(&mut index, &[edited], "the member is gone");
+}
+
+/// A function returning `InstanceType<T>` of its first argument, given a class name, returns an instance of that class. Only that written form with only a class name: not another type parameter defaulting to it, not a wrapper
+/// around it, not a later parameter, and not a name that may hold any class.
+#[test]
+fn a_function_returning_an_instance_of_the_class_it_is_given_is_followed_to_that_class() {
+    let mut bench = Bench::new("instance");
+    let repo = "export class Repo { find() {} }\nexport class Other { find() {} }\n";
+    bench.write("lib/repo.ts", repo);
+    bench.write("lib/held.ts", "import { Repo, Other } from './repo';\nexport const Picked = Math.random() ? Repo : Other;\n");
+    let context = |gives: &str| {
+        format!(
+            "export class Context {{\n get<T extends Ctor>(key: T): {gives} {{ return null as any; }}\n mock<T extends Ctor, R = Mocked<InstanceType<T>>>(key: T): R {{ return null as any; }}\n\
+             \x20wrapped<T extends Ctor>(key: T): Mocked<InstanceType<T>> {{ return null as any; }}\n later<T extends Ctor>(name: string, key: T): InstanceType<T> {{ return null as any; }}\n plain(key: any) {{ return null as any; }}\n}}\n\
+             export const build = <T extends Ctor>(key: T): InstanceType<T> => new key() as InstanceType<T>;\n"
+        )
+    };
+    bench.write("lib/context.ts", &context("InstanceType<T>"));
+    bench.write(
+        "app/a.ts",
+        "import { Context, build } from '../lib/context';\nimport { Repo } from '../lib/repo';\nimport { Picked } from '../lib/held';\nclass Own { find() {} }\nexport function a(ctx: Context, given: any) {\n\
+         \x20ctx.get(Repo).find();\n const repo = ctx.get(Repo);\n repo.find();\n build(Repo).find();\n ctx.get(Own).find();\n\
+         \x20ctx.mock(Repo).find();\n ctx.wrapped(Repo).find();\n ctx.later('a', Repo).find();\n ctx.plain(Repo).find();\n ctx.get(given).find();\n ctx.get(Picked).find();\n const which = given ? Repo : Own;\n ctx.get(which).find();\n ctx.get(repo).find();\n}\n",
+    );
+    let mut index = bench.open();
+    let left = [11, 12, 13, 14, 15, 16, 18, 19];
+    let rest = |lines: &[u32]| lines.iter().map(|line| format!("app/a.ts:{line} unconfirmed")).collect::<Vec<_>>();
+    let confirmed = |lines: &[u32]| lines.iter().map(|line| format!("app/a.ts:{line} confirmed")).collect::<Vec<_>>();
+    let found = |index: &Index, path: &str| callers_of(index, "find", path).into_iter().filter(|line| line.ends_with(" confirmed")).collect::<Vec<_>>();
+    assert_eq!(found(&index, "lib/repo.ts"), confirmed(&[6, 8, 9]));
+    assert_eq!(found(&index, "app/a.ts"), confirmed(&[10]));
+    let all = callers_of(&index, "find", "lib/repo.ts");
+    assert!(rest(&left).iter().all(|line| all.contains(line)), "{all:?}");
+    let edited = bench.write("lib/repo.ts", "class Base { find() {} }\nexport const Repo = Base;\nexport class Other { find() {} }\n");
+    bench.check(&mut index, &[edited], "the name passed is a variable now");
+    assert_eq!(found(&index, "lib/repo.ts"), confirmed(&[]));
+    let edited = [bench.write("lib/repo.ts", repo), bench.write("lib/context.ts", &context("Partial<InstanceType<T>>"))];
+    bench.check(&mut index, &edited, "the method returns a wrapper now");
+    assert_eq!(found(&index, "lib/repo.ts"), confirmed(&[9]));
+}
+
+/// A field written `InstanceType<S>`, S being its class's own type parameter, is an instance of the class the code passes for S: `extends Context<typeof Repo>`, or the first argument of a function that makes the class with it.
+#[test]
+fn a_field_holding_an_instance_of_the_class_given_to_its_class_is_followed() {
+    let mut bench = Bench::new("given");
+    bench.write("lib/repo.ts", "export class Repo { find() {} }\n");
+    bench.write("lib/other.ts", "export class Other { find() {} }\n");
+    let context = |made: &str| {
+        format!(
+            "export const make = <S extends Ctor>(Service: S, other: any) => {{\n const ctx = new Context({made}, 1);\n return {{ sut: ctx.sut, ctx }};\n}};\n\
+             export class Context<S extends Ctor = Ctor> {{\n sut: InstanceType<S>;\n held: Mocked<InstanceType<S>>;\n constructor(Service: S, size: number) {{}}\n user() {{}}\n}}\n"
+        )
+    };
+    bench.write("lib/context.ts", &context("Service"));
+    let app = |of: &str| {
+        format!(
+            "import {{ Context, make }} from '../lib/context';\nimport {{ Repo }} from '../lib/repo';\nimport {{ Other }} from '../lib/other';\nclass RepoContext extends Context<typeof {of}> {{}}\nconst setup = () => make({of}, {{}});\n\
+             const own = () => {{ const ctx = new RepoContext(Repo, 1); return {{ sut: ctx.sut }}; }};\nexport function a(ctx: Context<any>, which: any) {{\n new RepoContext(Repo, 1).sut.find();\n const {{ sut, ctx: made }} = setup();\n sut.find();\n\
+             \x20made.user();\n own().sut.find();\n ctx.sut.find();\n new RepoContext(Repo, 1).held.find();\n make(which, 1).sut.find();\n}}\n"
+        )
+    };
+    bench.write("app/a.ts", &app("Repo"));
+    let mut index = bench.open();
+    let found = |index: &Index, path: &str| callers_of(index, "find", path).into_iter().filter(|line| line.ends_with(" confirmed")).collect::<Vec<_>>();
+    assert_eq!(callers_of(&index, "user", "lib/context.ts"), ["app/a.ts:11 confirmed"]);
+    let lines = ["app/a.ts:8 confirmed", "app/a.ts:10 confirmed", "app/a.ts:12 confirmed"];
+    assert_eq!(found(&index, "lib/repo.ts"), lines);
+    let edited = bench.write("lib/context.ts", &context("other"));
+    bench.check(&mut index, &[edited], "the class is made with another argument");
+    assert_eq!(found(&index, "lib/repo.ts"), ["app/a.ts:8 confirmed", "app/a.ts:12 confirmed"]);
+    let edited = [bench.write("lib/context.ts", &context("Service")), bench.write("app/a.ts", &app("Other"))];
+    bench.check(&mut index, &edited, "another class is given");
+    assert_eq!(found(&index, "lib/repo.ts"), [""; 0]);
+    assert_eq!(found(&index, "lib/other.ts"), lines);
+}
+
 /// When the receiver is a value a function returned, the member is looked up in the return type of the definition the producing call linked to, and confirmed.
 #[test]
 fn python_imports_and_types_are_followed_through_to_members() {
@@ -6109,6 +6364,148 @@ fn python_imports_and_types_are_followed_through_to_members() {
             edge("app/util.py", 3, "pkg/core.py", "connect"),
         ]
     );
+}
+
+#[test]
+fn python_values_without_written_types_are_followed_through_what_gives_them() {
+    let bench = Bench::new("python-held");
+    bench.write("lib/__init__.py", "");
+    bench.write(
+        "lib/base.py",
+        "class registry:\n    def map(self): ...\nclass Session:\n    def query(self): ...\n    def close(self): ...\n\
+         def open_session(flag=None):\n    if flag:\n        return None\n    s = Session()\n    return s\n",
+    );
+    bench.write(
+        "lib/fixtures.py",
+        "from contextlib import contextmanager\nfrom typing import Iterator\nfrom .base import registry, open_session, Session\nclass Fixture:\n\
+         \x20   def setup(self):\n        self.mappers, self.other = self._make()\n        self.again = self.again\n\
+         \x20   def _make(self):\n        made = registry()\n        return made, 1\n\
+         \x20   def pair(self):\n        return open_session(), self.own()\n\
+         \x20   def own(self): return self.mappers\n\
+         \x20   @contextmanager\n    def opened(self):\n        with_it = open_session()\n        yield with_it\n\
+         \x20   @contextmanager\n    def written(self) -> Iterator[Session]: ...\n",
+    );
+    bench.write(
+        "app/test_it.py",
+        "from lib.fixtures import Fixture\nfrom lib.base import open_session\nsess = None\nclass TestIt(Fixture):\n    def test(self):\n        self.mappers.map()\n        a, b = self.pair()\n        a.query()\n        b.map()\n\
+         \x20       with self.opened() as c:\n            c.query()\n        with self.written() as d:\n            d.close()\n        self.again.map()\n\
+         def start():\n    global sess\n    sess = open_session()\ndef use():\n    sess.close()\n    x, y = open_session(), 1\n    x.close()\n    y.close()\n",
+    );
+    let index = bench.open();
+    let through: Vec<_> = confirmed_edges(&index).into_iter().filter(|found| found.0 == "app/test_it.py" && ["map", "query", "close"].contains(&found.3.as_str())).collect();
+    assert_eq!(
+        through,
+        [
+            // self.mappers is the first of the values _make returns, read through the ancestor that assigns it.
+            edge("app/test_it.py", 6, "lib/base.py", "map"),
+            edge("app/test_it.py", 8, "lib/base.py", "query"),
+            edge("app/test_it.py", 9, "lib/base.py", "map"),
+            // What a contextmanager function yields, read or written.
+            edge("app/test_it.py", 11, "lib/base.py", "query"),
+            edge("app/test_it.py", 13, "lib/base.py", "close"),
+            // A name first bound to None and assigned through `global`. y (line 22) holds a number and self.again (line 14) only itself.
+            edge("app/test_it.py", 19, "lib/base.py", "close"),
+            edge("app/test_it.py", 21, "lib/base.py", "close"),
+        ]
+    );
+}
+
+#[test]
+fn python_types_named_through_other_modules_aliases_and_type_variables_are_followed() {
+    let mut bench = Bench::new("python-named");
+    bench.write("pkg/__init__.py", "");
+    bench.write("pkg/util/__init__.py", "from . import registry as registry\n");
+    let registry = bench.write("pkg/util/registry.py", "from pkg import dml as _dml\ndml = _dml\n");
+    bench.write("pkg/dml.py", "class Insert:\n    def values(self): ...\nclass Update:\n    def values(self): ...\n");
+    bench.write("pkg/table.py", "from . import util\nclass Table:\n    def insert(self) -> util.registry.dml.Insert: ...\n");
+    bench.write(
+        "pkg/names.py",
+        "from typing import TypeAlias, TypeVar\nfrom .dml import Insert\nclass Base:\n    def run(self): ...\nclass Sub(Base):\n    def run(self): ...\n\
+         Ins: TypeAlias = Insert\nT = TypeVar(\"T\", bound=Base)\ndef held() -> Ins: ...\ndef plain(x: Insert) -> Insert: ...\ndef same(x: T) -> T: ...\n",
+    );
+    bench.write(
+        "app/use.py",
+        "from pkg.names import Sub, T, held, plain, same\nfrom pkg.table import Table\ndef use(t: Table, s: Sub):\n    t.insert().values()\n    held().values()\n    plain(held()).values()\n    same(s).run()\n\
+         def bound(x: T):\n    x.run()\n",
+    );
+    let mut index = bench.open();
+    let members = |index: &Index| -> Vec<_> { confirmed_edges(index).into_iter().filter(|found| ["values", "run"].contains(&found.3.as_str())).collect() };
+    let (named, alias) = (edge("app/use.py", 4, "pkg/dml.py", "values"), edge("app/use.py", 5, "pkg/dml.py", "values"));
+    // same(s) is a Sub, whose run is not the bound's: line 7 is not linked. Inside a function, x: T has the members of the bound.
+    let rest = [alias, edge("app/use.py", 6, "pkg/dml.py", "values"), edge("app/use.py", 9, "pkg/names.py", "run")];
+    assert_eq!(members(&index), [&[named][..], &rest].concat());
+    // A name on the way to the type stops leading there.
+    fs::write(&registry, "from pkg import dml as _dml\nother = _dml\n").unwrap();
+    bench.check(&mut index, &[registry], "name between a type and its module renamed");
+    assert_eq!(members(&index), rest);
+}
+
+#[test]
+fn python_attributes_a_class_lacks_and_calls_of_its_values_are_followed() {
+    let mut bench = Bench::new("python-lacking");
+    bench.write("lib/__init__.py", "");
+    let base = bench.write("lib/base.py", "class Root:\n    def shared(self): ...\n");
+    bench.write(
+        "lib/gen.py",
+        "from typing import Generic, Type, TypeVar\nfrom .base import Root\nK = TypeVar(\"K\")\n\
+         class Function:\n    def label(self): ...\nclass Known:\n    def over(self): ...\n\
+         class Generator:\n    @property\n    def known(self) -> Type[Known]: ...\n    def __getattr__(self, name: str) -> \"Generator\": ...\n    def __call__(self, *c) -> Function: ...\n\
+         func = Generator()\n\
+         class Columns(Generic[K], Root):\n    def __getattr__(self, name: str) -> Function: ...\n    def keys(self): ...\n\
+         class Wider(Columns[int]):\n    def label(self): ...\n\
+         class Outside(dict):\n    def __getattr__(self, name: str) -> Function: ...\n",
+    );
+    bench.write(
+        "app/use.py",
+        "from lib.gen import Columns, Generator, Outside, Wider, func\ndef use(c: Columns, w: Wider, o: Outside):\n    func.anything(1).label()\n    func.deep.er(1).label()\n    func.known(1).over()\n    c.id.label()\n    w.id.label()\n\
+         \x20   c.keys.label()\n    c.shared.label()\n    o.id.label()\n    make = Generator()\n    make().label()\n",
+    );
+    let mut index = bench.open();
+    let lines = |index: &Index, name: &str| -> Vec<u64> { confirmed_edges(index).into_iter().filter(|found| found.0 == "app/use.py" && found.3 == name).map(|found| found.1).collect() };
+    // Not linked: keys is the class's own (line 8), shared an ancestor's (9), and what dict has is not read (10).
+    assert_eq!(lines(&index, "label"), [3, 4, 6, 7, 12]);
+    assert_eq!(lines(&index, "over"), [5]);
+    // An ancestor in another file gains the attribute.
+    fs::write(&base, "class Root:\n    def shared(self): ...\n    def id(self): ...\n").unwrap();
+    bench.check(&mut index, &[base], "an ancestor gains the attribute");
+    assert_eq!(lines(&index, "label"), [3, 4, 12]);
+}
+
+#[test]
+fn python_names_assigned_again_and_members_of_several_ancestors_give_one_value() {
+    let bench = Bench::new("python-again");
+    bench.write(
+        "lib/kinds.py",
+        "from typing import List, Tuple\nclass A:\n    def __enter__(self): return self\n    def run(self): ...\n    def next(self) -> \"B\": ...\n\
+         class B:\n    def __enter__(self): return self\n    def run(self): ...\n\
+         def parts() -> Tuple[A, List[int], B]: ...\ndef decorate(f): return f\n\
+         class Compiled:\n    def params(self): ...\nclass Full(Compiled):\n    def params(self): ...\n\
+         class Element:\n    def compile(self) -> Compiled: ...\nclass Query(Element):\n    def compile(self) -> Full: ...\n\
+         class Rows(Query): ...\nclass Insert(Rows, Element): ...\n",
+    );
+    bench.write(
+        "app/use.py",
+        "from lib.kinds import A, B, Insert, decorate, parts\ndef twice(flag):\n    x = A()\n    x.run()\n    x = x.next()\n    x.run()\n    if flag:\n        x = A()\n        x.run()\n    x.run()\n\
+         \x20   with A() as h:\n        h.run()\n    with B() as h:\n        h.run()\n    one, some, two = parts()\n    two.run()\n\
+         def step(): ...\nstep = decorate(step)\nstep()\ndef full(i: Insert):\n    i.compile().params()\n",
+    );
+    let index = bench.open();
+    let lines = |name: &str| -> Vec<(u64, usize)> {
+        let (kinds, mut found) = (index.db(), Vec::new());
+        for (from, line, called, _, to, _, at) in confirmed(kinds).unwrap() {
+            if from == "app/use.py" && called == name {
+                found.push((line as u64, if to == "lib/kinds.py" { at.map_or(0, |(first, _)| first) } else { 0 }));
+            }
+        }
+        found.sort();
+        found
+    };
+    // run is A's at line 4 of lib/kinds.py and B's at line 8. After the if, the name means what the same block last gave it.
+    assert_eq!(lines("run"), [(4, 4), (6, 8), (9, 4), (10, 8), (12, 4), (14, 8), (16, 8)]);
+    // A function decorated under its own name is still that function.
+    assert_eq!(lines("step").iter().map(|found| found.0).collect::<Vec<_>>(), [19]);
+    // compile is Query's before Element's, so params is Full's (line 14) alone.
+    assert_eq!(lines("params"), [(21, 14)]);
 }
 
 #[test]
@@ -7131,9 +7528,9 @@ fn a_rust_alias_bound_differently_in_two_functions_links_to_neither() {
     assert_eq!(callers_of(&index, "two", "src/lib.rs"), ["src/lib.rs:15 confirmed"]);
 }
 
-/// A path through such a local (`mpsc::channel()`, `mpsc::Sender`) is linked to neither either, also where no block binds it.
+/// A path through such a local (`mpsc::channel()`) is linked by the `use` of the block it is in. Elsewhere it is what the file's `use` names.
 #[test]
-fn a_rust_path_through_a_module_name_bound_differently_in_a_function_links_to_neither() {
+fn a_rust_path_through_a_module_name_bound_differently_in_a_function_links_by_its_block() {
     let bench = Bench::new("rust-alias-paths");
     bench.write("Cargo.toml", "[package]\nname = \"tool\"\nversion = \"0.1.0\"\nedition = \"2021\"\n");
     bench.write(
@@ -7148,7 +7545,7 @@ fn a_rust_path_through_a_module_name_bound_differently_in_a_function_links_to_ne
          fn hold(tx: mpsc::Sender<u8>) {\n    tx.send(1).unwrap();\n}\n",
     );
     let index = bench.open();
-    assert_eq!(callers_of(&index, "channel", "src/lib.rs"), ["tests/t.rs:3 unconfirmed", "tests/t.rs:7 unconfirmed"]);
+    assert_eq!(callers_of(&index, "channel", "src/lib.rs"), ["tests/t.rs:7 confirmed", "tests/t.rs:3 unconfirmed"]);
     assert_eq!(callers_of(&index, "send", "src/lib.rs"), ["tests/t.rs:10 unconfirmed"]);
 }
 
@@ -7202,6 +7599,748 @@ fn rust_receivers_bound_by_closures_patterns_and_iterators_link_across_files() {
         callers_of(&index, "radius", "src/shape.rs"),
         ["src/lib.rs:4 confirmed", "src/lib.rs:7 confirmed", "src/lib.rs:11 confirmed", "src/lib.rs:16 confirmed"]
     );
+}
+
+/// Methods link on types written in an inline module, made by a macro call, and given an `impl` through a path.
+#[test]
+fn rust_methods_link_on_inline_macro_made_and_path_named_types() {
+    let bench = Bench::new("rust-type-places");
+    bench.write("Cargo.toml", "[package]\nname = \"p\"\nversion = \"0.1.0\"\nedition = \"2021\"\n");
+    bench.write(
+        "src/shape.rs",
+        "pub mod flat {\n\
+         \x20   pub struct Square;\n\
+         \x20   impl Square {\n\
+         \x20       pub fn side(&self) -> f64 { 1.0 }\n\
+         \x20   }\n\
+         }\n\
+         macro_rules! make { ($name:ident) => { pub struct $name; }; }\n\
+         make!(Disc);\n\
+         impl Disc {\n\
+         \x20   pub fn width(&self) -> f64 { 1.0 }\n\
+         }\n\
+         pub struct Ring;\n",
+    );
+    bench.write(
+        "src/more.rs",
+        "use crate::shape;\n\
+         impl shape::Ring {\n\
+         \x20   pub fn gap(&self) -> f64 { 1.0 }\n\
+         }\n",
+    );
+    bench.write(
+        "src/lib.rs",
+        "pub mod more;\n\
+         pub mod shape;\n\
+         use shape::{flat, Disc, Ring};\n\
+         pub fn all(s: &flat::Square, d: &Disc, r: &Ring) -> f64 {\n\
+         \x20   let a = s.side();\n\
+         \x20   let b = d.width();\n\
+         \x20   a + b + r.gap()\n\
+         }\n",
+    );
+    let index = bench.open();
+    assert_eq!(callers_of(&index, "side", "src/shape.rs"), ["src/lib.rs:5 confirmed"]);
+    assert_eq!(callers_of(&index, "width", "src/shape.rs"), ["src/lib.rs:6 confirmed"]);
+    assert_eq!(callers_of(&index, "gap", "src/more.rs"), ["src/lib.rs:7 confirmed"]);
+}
+
+/// A method the type does not have is looked up on the `Deref` target, but the type's own and derived methods come first.
+#[test]
+fn rust_methods_go_through_deref_after_the_types_own() {
+    let bench = Bench::new("rust-deref");
+    bench.write("Cargo.toml", "[package]\nname = \"p\"\nversion = \"0.1.0\"\nedition = \"2021\"\n");
+    bench.write(
+        "src/shape.rs",
+        "pub struct Circle;\n\
+         impl Circle {\n\
+         \x20   pub fn radius(&self) -> f64 { 1.0 }\n\
+         \x20   pub fn name(&self) -> u8 { 1 }\n\
+         }\n\
+         impl Clone for Circle {\n\
+         \x20   fn clone(&self) -> Self { Circle }\n\
+         }\n\
+         #[derive(Clone)]\n\
+         pub struct Guard {\n\
+         \x20   inner: std::rc::Rc<Circle>,\n\
+         }\n\
+         impl Guard {\n\
+         \x20   pub fn name(&self) -> u8 { 2 }\n\
+         }\n\
+         impl std::ops::Deref for Guard {\n\
+         \x20   type Target = Circle;\n\
+         \x20   fn deref(&self) -> &Circle { &self.inner }\n\
+         }\n",
+    );
+    bench.write(
+        "src/lib.rs",
+        "pub mod shape;\n\
+         use shape::Guard;\n\
+         pub fn read(guard: &Guard) -> f64 {\n\
+         \x20   guard.name();\n\
+         \x20   let _copy = guard.clone();\n\
+         \x20   guard.radius()\n\
+         }\n",
+    );
+    let index = bench.open();
+    assert_eq!(callers_of(&index, "radius", "src/shape.rs"), ["src/lib.rs:6 confirmed"]);
+    assert_eq!(callers_of(&index, "clone", "src/shape.rs"), ["src/lib.rs:5 unconfirmed"]);
+}
+
+/// The value of a function that returns its type parameter has the type written in the turbofish.
+#[test]
+fn rust_turbofish_types_the_value_of_a_generic_function() {
+    let bench = Bench::new("rust-turbofish");
+    bench.write("Cargo.toml", "[package]\nname = \"p\"\nversion = \"0.1.0\"\nedition = \"2021\"\n");
+    bench.write(
+        "src/shape.rs",
+        "pub struct Circle;\n\
+         impl Circle {\n\
+         \x20   pub fn radius(&self) -> f64 { 1.0 }\n\
+         }\n\
+         pub struct Bag;\n\
+         impl Bag {\n\
+         \x20   pub fn find<T>(&self) -> Option<T> { None }\n\
+         }\n",
+    );
+    bench.write(
+        "src/lib.rs",
+        "pub mod shape;\n\
+         use shape::{Bag, Circle};\n\
+         pub fn read(bag: &Bag) -> Option<f64> {\n\
+         \x20   let circle = bag.find::<Circle>()?;\n\
+         \x20   Some(circle.radius())\n\
+         }\n",
+    );
+    let index = bench.open();
+    assert_eq!(callers_of(&index, "radius", "src/shape.rs"), ["src/lib.rs:5 confirmed"]);
+}
+
+/// The value of `and_then`, `find_map` and a local closure is what the closure makes.
+#[test]
+fn rust_values_made_by_closures_link() {
+    let bench = Bench::new("rust-closure-results");
+    bench.write("Cargo.toml", "[package]\nname = \"p\"\nversion = \"0.1.0\"\nedition = \"2021\"\n");
+    bench.write(
+        "src/shape.rs",
+        "pub struct Circle;\n\
+         impl Circle {\n\
+         \x20   pub fn radius(&self) -> f64 { 1.0 }\n\
+         }\n\
+         pub struct Bag;\n\
+         impl Bag {\n\
+         \x20   pub fn first(&self) -> Option<Circle> { None }\n\
+         \x20   pub fn cast(from: u8) -> Option<Bag> { None }\n\
+         }\n",
+    );
+    bench.write(
+        "src/lib.rs",
+        "pub mod shape;\n\
+         use shape::Bag;\n\
+         pub fn through(bag: Option<&Bag>) -> Option<f64> {\n\
+         \x20   let circle = bag.and_then(|b| b.first())?;\n\
+         \x20   Some(circle.radius())\n\
+         }\n\
+         pub fn path(ids: &[u8]) -> Option<f64> {\n\
+         \x20   let bag = ids.iter().copied().find_map(Bag::cast)?;\n\
+         \x20   let circle = bag.first()?;\n\
+         \x20   Some(circle.radius())\n\
+         }\n\
+         pub fn local(bag: &Bag) -> Option<f64> {\n\
+         \x20   let take = |b: &Bag| b.first();\n\
+         \x20   let circle = take(bag)?;\n\
+         \x20   Some(circle.radius())\n\
+         }\n",
+    );
+    let index = bench.open();
+    assert_eq!(callers_of(&index, "radius", "src/shape.rs"), ["src/lib.rs:5 confirmed", "src/lib.rs:10 confirmed", "src/lib.rs:15 confirmed"]);
+}
+
+/// Of the modules and functions `#[cfg]` writes twice, calls link to the ones a default linux build has.
+#[test]
+fn rust_cfg_picks_the_items_of_the_default_build() {
+    let bench = Bench::new("rust-cfg");
+    bench.write("Cargo.toml", "[package]\nname = \"p\"\nversion = \"0.1.0\"\nedition = \"2021\"\n");
+    bench.write(
+        "src/sync/mod.rs",
+        "#[cfg(custom)]\n\
+         mod fake;\n\
+         #[cfg(custom)]\n\
+         pub use self::fake::*;\n\
+         #[cfg(not(custom))]\n\
+         mod real;\n\
+         #[cfg(not(custom))]\n\
+         pub use self::real::*;\n",
+    );
+    bench.write(
+        "src/sync/fake.rs",
+        "pub struct Lock;\n\
+         impl Lock {\n\
+         \x20   pub fn take(&self) {}\n\
+         }\n",
+    );
+    bench.write(
+        "src/sync/real.rs",
+        "pub struct Lock;\n\
+         impl Lock {\n\
+         \x20   pub fn take(&self) {}\n\
+         \x20   #[cfg(target_os = \"windows\")]\n\
+         \x20   pub fn wait(&self) {}\n\
+         \x20   #[cfg(not(target_os = \"windows\"))]\n\
+         \x20   pub fn wait(&self) {}\n\
+         }\n",
+    );
+    bench.write(
+        "src/lib.rs",
+        "pub mod sync;\n\
+         use sync::Lock;\n\
+         pub fn run(lock: &Lock) {\n\
+         \x20   lock.take();\n\
+         \x20   lock.wait();\n\
+         }\n",
+    );
+    let index = bench.open();
+    assert_eq!(callers_of(&index, "take", "src/sync/real.rs"), ["src/lib.rs:4 confirmed"]);
+    assert_eq!(callers_of(&index, "take", "src/sync/fake.rs"), [""; 0]);
+}
+
+/// A trait also implemented for `Option<Type>` gives no link: types are read without the wrapper, so the two cannot be told apart.
+#[test]
+fn rust_trait_methods_also_on_the_option_do_not_link() {
+    let bench = Bench::new("rust-wrapped-impl");
+    bench.write("Cargo.toml", "[package]\nname = \"p\"\nversion = \"0.1.0\"\nedition = \"2021\"\n");
+    bench.write(
+        "src/shape.rs",
+        "pub struct Circle;\n",
+    );
+    bench.write(
+        "src/ext.rs",
+        "use crate::shape::Circle;\n\
+         pub trait Named {\n\
+         \x20   fn named(&self) -> bool;\n\
+         }\n\
+         impl Named for Circle {\n\
+         \x20   fn named(&self) -> bool { true }\n\
+         }\n\
+         impl Named for Option<Circle> {\n\
+         \x20   fn named(&self) -> bool { self.is_some() }\n\
+         }\n",
+    );
+    bench.write(
+        "src/lib.rs",
+        "pub mod ext;\n\
+         pub mod shape;\n\
+         use ext::Named;\n\
+         use shape::Circle;\n\
+         pub fn run(circle: &Circle, maybe: Option<Circle>) -> bool {\n\
+         \x20   circle.named() && maybe.named()\n\
+         }\n",
+    );
+    let index = bench.open();
+    assert_eq!(callers_of(&index, "named", "src/ext.rs"), ["src/lib.rs:6 unconfirmed"]);
+}
+
+/// A closure parameter has the type the called function writes in `impl FnOnce(&mut Circle)`, `F: Fn(&Self)` or a boxed closure.
+#[test]
+fn rust_closure_parameters_take_the_type_the_called_function_writes() {
+    let bench = Bench::new("rust-handed");
+    bench.write("Cargo.toml", "[package]\nname = \"p\"\nversion = \"0.1.0\"\nedition = \"2021\"\n");
+    bench.write(
+        "src/shape.rs",
+        "pub struct Circle;\n\
+         impl Circle {\n\
+         \x20   pub fn radius(&self) -> f64 { 1.0 }\n\
+         }\n\
+         pub struct Bag;\n\
+         impl Bag {\n\
+         \x20   pub fn edit(&mut self, times: u8, change: impl FnOnce(&mut Circle)) {}\n\
+         \x20   pub fn each<F>(&self, f: F) where F: for<'a> Fn(&'a Circle, u8) -> bool {}\n\
+         \x20   pub fn later(&mut self, f: Box<dyn FnOnce(&mut Circle) + Send>) {}\n\
+         \x20   pub fn with(f: impl Fn(&Circle)) {}\n\
+         }\n",
+    );
+    bench.write(
+        "src/lib.rs",
+        "pub mod shape;\n\
+         use shape::Bag;\n\
+         pub fn run(bag: &mut Bag) {\n\
+         \x20   bag.edit(2, |circle| { circle.radius(); });\n\
+         \x20   bag.each(|circle, _| circle.radius() > 0.0);\n\
+         \x20   bag.later(Box::new(|circle| { circle.radius(); }));\n\
+         \x20   Bag::with(|circle| { circle.radius(); });\n\
+         }\n",
+    );
+    let index = bench.open();
+    assert_eq!(callers_of(&index, "radius", "src/shape.rs"), ["src/lib.rs:4 confirmed", "src/lib.rs:5 confirmed", "src/lib.rs:7 confirmed", "src/lib.rs:6 unconfirmed"]);
+}
+
+/// The closure of `Option::map` gets the value itself, also where the type is read without `Option`. A type with its own `map` decides nothing.
+#[test]
+fn rust_option_map_hands_the_value_to_its_closure() {
+    let bench = Bench::new("rust-option-map");
+    bench.write("Cargo.toml", "[package]\nname = \"p\"\nversion = \"0.1.0\"\nedition = \"2021\"\n");
+    bench.write(
+        "src/shape.rs",
+        "pub struct Circle;\n\
+         impl Circle {\n\
+         \x20   pub fn radius(&self) -> f64 { 1.0 }\n\
+         }\n\
+         pub struct Own;\n\
+         impl Own {\n\
+         \x20   pub fn map<T>(&self, f: impl Fn(u8) -> T) {}\n\
+         \x20   pub fn side(&self) -> f64 { 1.0 }\n\
+         }\n\
+         pub struct Bag;\n\
+         impl Bag {\n\
+         \x20   pub fn first(&self) -> Option<Circle> { None }\n\
+         \x20   pub fn own(&self) -> Own { Own }\n\
+         }\n",
+    );
+    bench.write(
+        "src/lib.rs",
+        "pub mod shape;\n\
+         use shape::Bag;\n\
+         pub fn run(bag: &Bag) -> Option<f64> {\n\
+         \x20   bag.own().map(|own| own.side());\n\
+         \x20   bag.first().as_ref().map(|circle| circle.radius())\n\
+         }\n",
+    );
+    let index = bench.open();
+    assert_eq!(callers_of(&index, "radius", "src/shape.rs"), ["src/lib.rs:5 confirmed"]);
+    assert_eq!(callers_of(&index, "side", "src/shape.rs"), ["src/lib.rs:4 unconfirmed"]);
+}
+
+/// Names bound by variants with several or named fields, by a struct pattern and by a variant named alone have the written field types.
+#[test]
+fn rust_names_bound_by_variant_and_struct_patterns_link() {
+    let bench = Bench::new("rust-variants");
+    bench.write("Cargo.toml", "[package]\nname = \"p\"\nversion = \"0.1.0\"\nedition = \"2021\"\n");
+    bench.write(
+        "src/shape.rs",
+        "pub struct Circle;\n\
+         impl Circle {\n\
+         \x20   pub fn radius(&self) -> f64 { 1.0 }\n\
+         }\n\
+         pub enum Shape {\n\
+         \x20   Pair(u8, Circle),\n\
+         \x20   Named { inner: Box<Circle>, size: u8 },\n\
+         }\n\
+         pub struct Bag {\n\
+         \x20   pub one: Circle,\n\
+         }\n",
+    );
+    bench.write(
+        "src/lib.rs",
+        "pub mod shape;\n\
+         use shape::{Bag, Circle, Shape};\n\
+         pub enum Local { Alone(Circle), Empty }\n\
+         pub fn arms(shape: &Shape) -> f64 {\n\
+         \x20   match shape {\n\
+         \x20       Shape::Pair(_, circle) => circle.radius(),\n\
+         \x20       Shape::Named { ref inner, .. } => inner.radius(),\n\
+         \x20   }\n\
+         }\n\
+         pub fn fields(bag: Bag) -> f64 {\n\
+         \x20   let Bag { one } = bag;\n\
+         \x20   one.radius()\n\
+         }\n\
+         pub fn alone(local: &Local) -> f64 {\n\
+         \x20   use Local::*;\n\
+         \x20   match local {\n\
+         \x20       Alone(ref circle) => circle.radius(),\n\
+         \x20       Empty => 0.0,\n\
+         \x20   }\n\
+         }\n",
+    );
+    let index = bench.open();
+    assert_eq!(callers_of(&index, "radius", "src/shape.rs"), ["src/lib.rs:6 confirmed", "src/lib.rs:7 confirmed", "src/lib.rs:12 confirmed", "src/lib.rs:17 confirmed"]);
+}
+
+/// `self.field` written with a type parameter, and `**self` in an `impl` on a pointer, are what the `impl` bounds the parameter by.
+#[test]
+fn rust_bounds_of_an_impl_type_generic_fields_and_dereferenced_self() {
+    let bench = Bench::new("rust-impl-bounds");
+    bench.write("Cargo.toml", "[package]\nname = \"p\"\nversion = \"0.1.0\"\nedition = \"2021\"\n");
+    bench.write(
+        "src/shape.rs",
+        "pub trait Area {\n\
+         \x20   fn area(&self) -> f64;\n\
+         }\n\
+         impl<A: Area> Area for Box<A> {\n\
+         \x20   fn area(&self) -> f64 { (**self).area() }\n\
+         }\n",
+    );
+    bench.write(
+        "src/lib.rs",
+        "pub mod shape;\n\
+         use shape::Area;\n\
+         pub struct Frame<T, S> {\n\
+         \x20   tag: T,\n\
+         \x20   inner: S,\n\
+         }\n\
+         impl<T, S: Area + Clone> Frame<T, S> {\n\
+         \x20   pub fn total(&self) -> f64 {\n\
+         \x20       self.inner.area()\n\
+         \x20   }\n\
+         }\n",
+    );
+    let index = bench.open();
+    assert_eq!(callers_of(&index, "area", "src/shape.rs"), ["src/lib.rs:9 confirmed", "src/shape.rs:5 confirmed"]);
+}
+
+/// Elements of a returned `Vec` and of a constant slice, `super::` in an inline module and functions called through a type alias link.
+#[test]
+fn rust_elements_super_paths_and_aliases_link() {
+    let bench = Bench::new("rust-small");
+    bench.write("Cargo.toml", "[package]\nname = \"p\"\nversion = \"0.1.0\"\nedition = \"2021\"\n");
+    bench.write(
+        "src/shape.rs",
+        "pub struct Circle;\n\
+         impl Circle {\n\
+         \x20   pub fn new() -> Circle { Circle }\n\
+         \x20   pub fn radius(&self) -> f64 { 1.0 }\n\
+         }\n\
+         pub trait Named {\n\
+         \x20   fn label(&self) -> u8;\n\
+         }\n\
+         pub type Round = Circle;\n\
+         pub const ALL: &[&dyn Named] = &[];\n\
+         pub fn all() -> Vec<Circle> { Vec::new() }\n",
+    );
+    bench.write(
+        "src/lib.rs",
+        "pub mod shape;\n\
+         use shape::{all, Round, ALL};\n\
+         pub fn run() -> f64 {\n\
+         \x20   let circles = all();\n\
+         \x20   for one in ALL { one.label(); }\n\
+         \x20   Round::new();\n\
+         \x20   circles[0].radius()\n\
+         }\n\
+         pub fn helper() {}\n\
+         mod tests {\n\
+         \x20   fn check() { super::helper(); }\n\
+         }\n",
+    );
+    let index = bench.open();
+    assert_eq!(callers_of(&index, "radius", "src/shape.rs"), ["src/lib.rs:7 confirmed"]);
+    assert_eq!(callers_of(&index, "label", "src/shape.rs"), ["src/lib.rs:5 confirmed"]);
+    assert_eq!(callers_of(&index, "new", "src/shape.rs"), ["src/lib.rs:6 confirmed", "src/shape.rs:11 unconfirmed"]);
+    assert_eq!(callers_of(&index, "helper", "src/lib.rs"), ["src/lib.rs:11 confirmed"]);
+}
+
+/// A generic alias leads to its target, except for methods an `Option` of it has too, and ones the alias and its target both write.
+#[test]
+fn rust_generic_aliases_lead_to_their_target() {
+    let bench = Bench::new("rust-generic-alias");
+    bench.write("Cargo.toml", "[package]\nname = \"p\"\nversion = \"0.1.0\"\nedition = \"2021\"\n");
+    bench.write(
+        "src/shape.rs",
+        "pub struct Pair<A, B> { pub a: A, pub b: B }\n\
+         impl<A, B> Pair<A, B> {\n\
+         \x20   pub fn swap(&self) {}\n\
+         \x20   pub fn map(&self) {}\n\
+         \x20   pub fn node(&self) {}\n\
+         }\n\
+         pub type Tagged<T> = Pair<u8, T>;\n\
+         pub type Id<N> = Tagged<Vec<N>>;\n\
+         impl<N> Id<N> {\n\
+         \x20   pub fn node(&self) {}\n\
+         }\n",
+    );
+    bench.write(
+        "src/lib.rs",
+        "pub mod shape;\n\
+         use shape::Tagged;\n\
+         pub fn run(one: &Tagged<u16>) {\n\
+         \x20   one.swap();\n\
+         \x20   one.map();\n\
+         \x20   one.node();\n\
+         }\n",
+    );
+    let index = bench.open();
+    assert_eq!(callers_of(&index, "swap", "src/shape.rs"), ["src/lib.rs:4 confirmed"]);
+    assert_eq!(callers_of(&index, "map", "src/shape.rs"), ["src/lib.rs:5 unconfirmed"]);
+    assert_eq!(callers_of(&index, "node", "src/shape.rs"), ["src/lib.rs:6 unconfirmed"]);
+}
+
+/// A type's own `map` that returns a `Result` of the type gives that type, not what its closure returns.
+#[test]
+fn rust_a_types_own_map_gives_what_it_returns() {
+    let bench = Bench::new("rust-own-map");
+    bench.write("Cargo.toml", "[package]\nname = \"p\"\nversion = \"0.1.0\"\nedition = \"2021\"\n");
+    bench.write(
+        "src/shape.rs",
+        "pub struct Circle;\n\
+         impl Circle {\n\
+         \x20   pub fn radius(&self) -> f64 { 1.0 }\n\
+         \x20   pub fn grown(&self) -> Result<Circle, u8> { Err(1) }\n\
+         }\n\
+         pub struct Frame { circle: Circle }\n\
+         impl Frame {\n\
+         \x20   pub fn total(&self) -> f64 { 2.0 }\n\
+         \x20   pub fn map(&self, change: impl FnOnce(&Circle) -> Result<Circle, u8>) -> Result<Self, u8> { Err(1) }\n\
+         }\n",
+    );
+    bench.write(
+        "src/lib.rs",
+        "pub mod shape;\n\
+         use shape::Frame;\n\
+         pub fn run(frame: &Frame) -> Result<f64, u8> {\n\
+         \x20   let frame = frame.map(|circle| circle.grown())?;\n\
+         \x20   Ok(frame.total())\n\
+         }\n",
+    );
+    let index = bench.open();
+    assert_eq!(callers_of(&index, "total", "src/shape.rs"), ["src/lib.rs:5 confirmed"]);
+}
+
+/// Two calls of one name on a line are told apart, and `Arc::new(x)` is x, except for the `clone` of the `Arc`.
+#[test]
+fn rust_calls_of_one_name_on_a_line_and_owning_pointers() {
+    let bench = Bench::new("rust-same-line");
+    bench.write("Cargo.toml", "[package]\nname = \"p\"\nversion = \"0.1.0\"\nedition = \"2021\"\n");
+    bench.write(
+        "src/shape.rs",
+        "pub struct Circle;\n\
+         impl Circle {\n\
+         \x20   pub fn new() -> Circle { Circle }\n\
+         \x20   pub fn radius(&self) -> f64 { 1.0 }\n\
+         \x20   pub fn clone(&self) -> Circle { Circle }\n\
+         }\n\
+         pub struct Bag;\n\
+         impl Bag {\n\
+         \x20   pub fn new(circle: Circle) -> Bag { Bag }\n\
+         \x20   pub fn size(&self) -> u8 { 1 }\n\
+         }\n",
+    );
+    bench.write(
+        "src/lib.rs",
+        "pub mod shape;\n\
+         use shape::{Bag, Circle};\n\
+         use std::sync::Arc;\n\
+         pub fn run() {\n\
+         \x20   let bag = Bag::new(Circle::new());\n\
+         \x20   bag.size();\n\
+         \x20   let circle = Arc::new(Circle::new());\n\
+         \x20   circle.radius();\n\
+         \x20   let other = circle.clone();\n\
+         \x20   other.radius();\n\
+         }\n",
+    );
+    let index = bench.open();
+    assert_eq!(callers_of(&index, "size", "src/shape.rs"), ["src/lib.rs:6 confirmed"]);
+    assert_eq!(callers_of(&index, "radius", "src/shape.rs"), ["src/lib.rs:8 confirmed", "src/lib.rs:10 confirmed"]);
+    assert_eq!(callers_of(&index, "clone", "src/shape.rs"), ["src/lib.rs:9 unconfirmed"]);
+}
+
+/// A `let` under a `cfg` hides no twin, so a call links as with the first one.
+#[test]
+fn rust_a_let_under_a_cfg_hides_no_other() {
+    let bench = Bench::new("rust-cfg-let");
+    bench.write("Cargo.toml", "[package]\nname = \"p\"\nversion = \"0.1.0\"\nedition = \"2021\"\n");
+    bench.write(
+        "src/lib.rs",
+        "pub fn run() -> u8 {\n\
+         \x20   #[cfg(debug_assertions)]\n\
+         \x20   let error = || 1;\n\
+         \x20   #[cfg(not(debug_assertions))]\n\
+         \x20   let error = || 2;\n\
+         \x20   error()\n\
+         }\n",
+    );
+    let index = bench.open();
+    let line: u32 = index.db().query_row("SELECT s.line FROM call c JOIN symbol s ON s.id = c.target WHERE c.name = 'error'", [], |row| row.get(0)).unwrap();
+    assert_eq!(line, 3);
+}
+
+/// A `use` in a block gives a name its meaning in that block only.
+#[test]
+fn rust_a_use_in_a_block_counts_in_that_block() {
+    let bench = Bench::new("rust-block-use");
+    bench.write("Cargo.toml", "[package]\nname = \"p\"\nversion = \"0.1.0\"\nedition = \"2021\"\n");
+    bench.write(
+        "src/one.rs",
+        "pub struct Part;\n\
+         impl Part {\n\
+         \x20   pub fn make() -> Part { Part }\n\
+         \x20   pub fn first(&self) {}\n\
+         }\n",
+    );
+    bench.write(
+        "src/two.rs",
+        "pub struct Part;\n\
+         impl Part {\n\
+         \x20   pub fn build() -> Part { Part }\n\
+         \x20   pub fn second(&self) {}\n\
+         }\n",
+    );
+    bench.write(
+        "src/lib.rs",
+        "pub mod one;\n\
+         pub mod two;\n\
+         use one::Part;\n\
+         pub fn inner() {\n\
+         \x20   use crate::two::Part;\n\
+         \x20   let part = Part::build();\n\
+         \x20   part.second();\n\
+         }\n\
+         pub fn outer() {\n\
+         \x20   let part = Part::make();\n\
+         \x20   part.first();\n\
+         }\n",
+    );
+    let index = bench.open();
+    assert_eq!(callers_of(&index, "second", "src/two.rs"), ["src/lib.rs:7 confirmed"]);
+    assert_eq!(callers_of(&index, "first", "src/one.rs"), ["src/lib.rs:11 confirmed"]);
+    assert_eq!(callers_of(&index, "make", "src/one.rs"), ["src/lib.rs:10 confirmed"]);
+}
+
+/// A path starts at a module `use super::*` brings in, and a blanket `impl` gives its trait to whatever has the bound.
+#[test]
+fn rust_star_imported_modules_and_blanket_impls_link() {
+    let bench = Bench::new("rust-blanket");
+    bench.write("Cargo.toml", "[package]\nname = \"p\"\nversion = \"0.1.0\"\nedition = \"2021\"\n");
+    bench.write(
+        "src/lib.rs",
+        "mod grammar;\n\
+         pub mod edit;\n\
+         pub mod node;\n",
+    );
+    bench.write(
+        "src/node.rs",
+        "pub trait Node {\n\
+         \x20   fn text(&self) -> u8;\n\
+         }\n\
+         pub struct Item;\n\
+         impl Node for Item {\n\
+         \x20   fn text(&self) -> u8 { 1 }\n\
+         }\n",
+    );
+    bench.write(
+        "src/edit.rs",
+        "use crate::node::Node;\n\
+         pub trait NodeExt: Node + Sized {\n\
+         \x20   fn indent(&self) -> Self;\n\
+         \x20   fn take(&self) {}\n\
+         }\n\
+         impl<N: Node> NodeExt for N {}\n",
+    );
+    bench.write(
+        "src/grammar.rs",
+        "mod args;\n\
+         mod paths;\n\
+         use crate::node::Item;\n",
+    );
+    bench.write(
+        "src/grammar/paths.rs",
+        "use super::*;\n\
+         pub(super) fn parse() -> Item { Item }\n",
+    );
+    bench.write(
+        "src/grammar/args.rs",
+        "use super::*;\n\
+         fn run() {\n\
+         \x20   let item = paths::parse();\n\
+         \x20   let item = item.indent();\n\
+         \x20   item.text();\n\
+         \x20   item.take();\n\
+         }\n",
+    );
+    let index = bench.open();
+    assert_eq!(callers_of(&index, "parse", "src/grammar/paths.rs"), ["src/grammar/args.rs:3 confirmed"]);
+    assert_eq!(callers_of(&index, "indent", "src/edit.rs"), ["src/grammar/args.rs:4 confirmed"]);
+    assert_eq!(callers_of(&index, "text", "src/node.rs"), ["src/grammar/args.rs:5 confirmed"]);
+    assert_eq!(callers_of(&index, "take", "src/edit.rs"), ["src/grammar/args.rs:6 unconfirmed"]);
+}
+
+/// A returned tuple naming a type parameter still gives its other elements; the parameter's own element links nowhere.
+#[test]
+fn rust_a_returned_tuple_with_a_type_parameter_gives_its_other_elements() {
+    let bench = Bench::new("rust-generic-tuple");
+    bench.write("Cargo.toml", "[package]\nname = \"tool\"\nversion = \"0.1.0\"\nedition = \"2021\"\n");
+    bench.write(
+        "src/editor.rs",
+        "pub struct Editor;\n\
+         impl Editor {\n    pub fn with<T>(root: &T) -> (Self, T) { todo!() }\n    pub fn replace(&self) {}\n}\n\
+         pub struct Held<K>(K);\n\
+         impl<K> Held<K> {\n    pub fn split(self) -> Option<(K, Editor)> { None }\n    pub fn text(&self) {}\n}\n",
+    );
+    bench.write(
+        "src/lib.rs",
+        "pub mod editor;\nuse editor::{Editor, Held};\n\
+         pub fn run(node: Held<u8>) {\n    let (editor, root) = Editor::with(&node);\n    editor.replace();\n    root.text();\n    let (_key, other) = node.split().unwrap();\n    other.replace();\n}\n",
+    );
+    let index = bench.open();
+    assert_eq!(callers_of(&index, "replace", "src/editor.rs"), ["src/lib.rs:5 confirmed", "src/lib.rs:8 confirmed"]);
+    assert_eq!(callers_of(&index, "text", "src/editor.rs"), ["src/lib.rs:6 unconfirmed"]);
+}
+
+/// A `let` whose value is a `match`, an `if` or a block has the type of a branch that is read.
+#[test]
+fn rust_a_branch_gives_the_type_of_the_value() {
+    let bench = Bench::new("rust-branches");
+    bench.write("Cargo.toml", "[package]\nname = \"p\"\nversion = \"0.1.0\"\nedition = \"2021\"\n");
+    bench.write(
+        "src/shape.rs",
+        "pub struct Circle;\n\
+         impl Circle {\n\
+         \x20   pub fn radius(&self) -> f64 { 1.0 }\n\
+         }\n",
+    );
+    bench.write(
+        "src/lib.rs",
+        "pub mod shape;\n\
+         use shape::Circle;\n\
+         fn make() -> Circle { Circle }\n\
+         pub fn run(found: Option<Circle>, big: bool) {\n\
+         \x20   let one = match found {\n\
+         \x20       Some(circle) => circle,\n\
+         \x20       None => return,\n\
+         \x20   };\n\
+         \x20   one.radius();\n\
+         \x20   let two = if big { make() } else { return };\n\
+         \x20   two.radius();\n\
+         \x20   let three = {\n\
+         \x20       let made = make();\n\
+         \x20       made\n\
+         \x20   };\n\
+         \x20   three.radius();\n\
+         }\n",
+    );
+    let index = bench.open();
+    assert_eq!(callers_of(&index, "radius", "src/shape.rs"), ["src/lib.rs:9 confirmed", "src/lib.rs:11 confirmed", "src/lib.rs:16 confirmed"]);
+}
+
+/// `Type::from(x)` links nowhere where a macro adds further `From`s, and is still a `Type`.
+#[test]
+fn rust_a_from_beside_ones_a_macro_makes_does_not_link() {
+    let bench = Bench::new("rust-from");
+    bench.write("Cargo.toml", "[package]\nname = \"p\"\nversion = \"0.1.0\"\nedition = \"2021\"\n");
+    bench.write(
+        "src/shape.rs",
+        "pub struct Big;\n\
+         pub struct Small;\n\
+         pub enum Any { Big(Big), Small(Small) }\n\
+         impl From<Big> for Any {\n\
+         \x20   fn from(it: Big) -> Self { Any::Big(it) }\n\
+         }\n\
+         impl_from!(Small for Any);\n\
+         impl Any {\n\
+         \x20   pub fn size(&self) -> u8 { 1 }\n\
+         }\n",
+    );
+    bench.write(
+        "src/lib.rs",
+        "pub mod shape;\n\
+         use shape::{Any, Small};\n\
+         pub fn run(small: Small) -> u8 {\n\
+         \x20   Any::from(small).size()\n\
+         }\n",
+    );
+    let index = bench.open();
+    assert_eq!(callers_of(&index, "from", "src/shape.rs"), ["src/lib.rs:4 unconfirmed"]);
+    assert_eq!(callers_of(&index, "size", "src/shape.rs"), ["src/lib.rs:4 confirmed"]);
 }
 
 /// Calls written inside expression macros (`assert_eq!`, `format!`, `vec!`) link like calls outside them.
