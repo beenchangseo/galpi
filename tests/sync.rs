@@ -8624,3 +8624,26 @@ fn java_and_rust_calls_of_one_name_link_next_to_each_other() {
         assert_eq!(callers_of(&index, name, "java/app/Circle.java"), ["java/app/Use.java:5 confirmed"]);
     }
 }
+
+/// Functions a top-level namespace exports are called on its name from other files, also when an interface has the same name. What it does not export, and a function of the same name elsewhere, are not.
+#[test]
+fn functions_a_namespace_exports_link_through_its_name() {
+    let mut bench = Bench::new("namespace");
+    let event = |once: &str| {
+        format!(
+            "export interface Event<T> {{ (listener: (e: T) => unknown): void; }}\nexport class Handle {{ close() {{}} }}\nexport function once() {{}}\nexport namespace Event {{\n function hidden() {{}}\n\
+             \x20export function {once}(): Handle {{ hidden(); return new Handle(); }}\n export function twice() {{ {once}(); }}\n}}\n"
+        )
+    };
+    bench.write("lib/event.ts", &event("once"));
+    bench.write("app/a.ts", "import { Event } from '../lib/event';\nEvent.once().close();\nEvent.twice();\nEvent.hidden();\n");
+    let mut index = bench.open();
+    assert_eq!(callers_of(&index, "once", "lib/event.ts"), ["app/a.ts:2 confirmed", "lib/event.ts:7 confirmed"]);
+    assert_eq!(callers_of(&index, "close", "lib/event.ts"), ["app/a.ts:2 confirmed"]);
+    assert_eq!(callers_of(&index, "twice", "lib/event.ts"), ["app/a.ts:3 confirmed"]);
+    assert_eq!(callers_of(&index, "hidden", "lib/event.ts"), ["lib/event.ts:6 confirmed", "app/a.ts:4 unconfirmed"]);
+
+    let changed = bench.write("lib/event.ts", &event("first"));
+    bench.check(&mut index, &[changed], "a namespace's function renamed");
+    assert_eq!(callers_of(&index, "close", "lib/event.ts"), ["app/a.ts:2 unconfirmed"]);
+}

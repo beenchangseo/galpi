@@ -36,6 +36,18 @@
 ; If the variable has a written type, that type defines the members; they are not linked to the object's functions.
 (variable_declarator !type value: (object) @members.static)
 
+; Functions a top-level namespace exports are called on its name (Event.once()), like static methods. Functions it does not export stay local, and nested namespaces are not read.
+(program [
+  (export_statement declaration: (internal_module name: (identifier) @member.of body: (statement_block (export_statement declaration: [
+    (function_declaration name: (identifier) @name)
+    (generator_function_declaration name: (identifier) @name)
+  ] @definition.function @static))))
+  (expression_statement (internal_module name: (identifier) @member.of body: (statement_block (export_statement declaration: [
+    (function_declaration name: (identifier) @name)
+    (generator_function_declaration name: (identifier) @name)
+  ] @definition.function @static))))
+])
+
 ; Parameter names written in a type are bound only inside that type. Without a scope they would bind outside and shadow same-named calls.
 [
   (function_type)
