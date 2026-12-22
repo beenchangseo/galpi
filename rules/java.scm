@@ -271,11 +271,14 @@
 (class_body (method_declaration (modifiers) @_modifiers) @access.package (#not-match? @_modifiers "(^|[ \t\n])(public|protected|private)([ \t\n]|$)"))
 (enum_body_declarations (method_declaration (modifiers) @_modifiers) @access.package (#not-match? @_modifiers "(^|[ \t\n])(public|protected|private)([ \t\n]|$)"))
 
-; Returned values. A method returns the type written before its name (@returns), with type arguments erased (Flowable<T> is Flowable). Arrays, primitive types and void are not read.
+; Returned values. A method returns the type written before its name (@returns), with type arguments erased (Flowable<T> is Flowable). Arrays and void are not read.
 ; A type parameter (<T> T f(), T of the class) is a different type at each call and is dropped (`structure` in extract.rs), as are same-named methods of one type returning different types.
 ; A call whose object is another call (g().f(), x.g().f()) looks f up in the type the definition g links to returns. That definition is the one Java's rules choose (`inherited` in query.rs).
 ((method_declaration type: [(type_identifier) @type (scoped_type_identifier) @type (generic_type . [(type_identifier) (scoped_type_identifier)] @type)] !dimensions) @returns
   (#match? @type "^[\\w$.]+$"))
+; A primitive return type is kept too: a call's value used as an argument then has that type when choosing among overloads (assertTrue(x.isEmpty()), `overload.rs`).
+; No member is looked up in it; a walk that reaches it stops there.
+((method_declaration type: [(integral_type) (floating_point_type) (boolean_type)] @type !dimensions) @returns)
 (method_invocation name: (identifier) @chain.name) @chain.call
 ; new T(...) is a T. An anonymous class (new T() { }) is a T too unless its body declares the called method (`extract.rs` filters overrides).
 ((object_creation_expression type: [(type_identifier) @base.new (generic_type . (type_identifier) @base.new)] arguments: (argument_list)) @base.at (#match? @base.at "^new"))

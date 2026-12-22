@@ -6449,7 +6449,7 @@ class C<T> {
 ";
         let facts = read("p/C.java", source);
         assert!(!facts.unreadable);
-        // Each method keeps its own type, also when same-named ones return different types (two): the query follows the one it picks. Type parameters, arrays, void and primitives are not read.
+        // Each method keeps its own type, also when same-named ones return different types (two): the query follows the one it picks. Type parameters, arrays and void are not read; a primitive is (`n`).
         let returns: Vec<_> = facts.symbols.iter().filter(|s| s.kind == "method").map(|s| (s.name.as_str(), s.returns.as_deref())).collect();
         assert_eq!(
             returns,
@@ -6465,7 +6465,7 @@ class C<T> {
                 ("list", Some("java.util.List")),
                 ("dotted", Some("q.Out.In")),
                 ("v", None),
-                ("n", None),
+                ("n", Some("int")),
                 ("ret", Some("Ret")),
                 ("m", None),
                 ("d", None)

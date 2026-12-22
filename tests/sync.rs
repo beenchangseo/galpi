@@ -1356,6 +1356,32 @@ fn java_in_a_file_where_only_methods_changed_only_files_calling_those_names_are_
     assert!(confirmed_edges(&index).contains(&edge("app/src/x/One.java", 7, "lib/src/p/Q.java", "go")));
 }
 
+/// A Java call's value passed as an argument chooses among same-arity overloads by what the producing method returns, a primitive type included:
+/// through a declared type (`s.isOpen()`), a chain (`s.self().isOpen()`), a field (`h.shop.isOpen()`) and a bare call looked up in the enclosing class's ancestors (`opened()`).
+/// Editing Shop.java so isOpen returns a String leaves no overload applicable for the three calls through it, and the untouched Use.java drops those links; restoring it brings them back.
+#[test]
+fn java_a_call_value_argument_chooses_an_overload_by_the_return_type_of_the_method_it_calls() {
+    const SHOP: &str = "package p;\n\npublic class Shop {\n    public boolean isOpen() { return true; }\n    public Shop self() { return this; }\n}\n";
+    let mut bench = Bench::new("java-call-value-argument");
+    bench.write("lib/src/p/Check.java", "package p;\n\npublic class Check {\n    public static void assertTrue(boolean b) {}\n    public static void assertTrue(java.util.function.BooleanSupplier s) {}\n}\n");
+    let shop = bench.write("lib/src/p/Shop.java", SHOP);
+    bench.write("lib/src/p/Holder.java", "package p;\n\npublic class Holder {\n    public Shop shop;\n}\n");
+    bench.write("lib/src/p/Base.java", "package p;\n\npublic class Base {\n    protected boolean opened() { return true; }\n}\n");
+    bench.write(
+        "app/src/q/Use.java",
+        "package q;\n\nimport p.*;\nimport static p.Check.assertTrue;\n\nclass Use extends Base {\n    void go(Shop s, Holder h) {\n        assertTrue(s.isOpen());\n        assertTrue(s.self().isOpen());\n        assertTrue(h.shop.isOpen());\n        assertTrue(opened());\n    }\n}\n",
+    );
+    let mut index = bench.open();
+    let chosen = |index: &Index| -> Vec<u64> { confirmed_edges(index).into_iter().filter(|edge| edge.3 == "assertTrue").map(|edge| edge.1).collect() };
+    assert_eq!(chosen(&index), [8, 9, 10, 11]);
+    fs::write(&shop, SHOP.replace("public boolean isOpen()", "public String isOpen()")).unwrap();
+    bench.check(&mut index, &[shop.clone()], "isOpen returns a String");
+    assert_eq!(chosen(&index), [11]);
+    fs::write(&shop, SHOP).unwrap();
+    bench.check(&mut index, &[shop], "restore it");
+    assert_eq!(chosen(&index), [8, 9, 10, 11]);
+}
+
 #[test]
 fn java_an_overload_chosen_by_argument_types_is_chosen_again_when_an_import_resolving_an_argument_ancestor_or_parameter_type_changes() {
     const D: &str = "package p;\n\nimport a.Foo;\n\npublic class D {\n    public static void f(Foo x) {}\n    public static void f(Object o) {}\n    public static void f(String s) {}\n}\n";

@@ -1367,7 +1367,7 @@ thread_local! {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn inherited(
+pub(crate) fn inherited(
     db: &Connection,
     implicit: &[(&str, &str, i64)],
     origin: &(i64, String),
