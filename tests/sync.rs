@@ -8677,3 +8677,81 @@ fn rust_macros_of_well_known_crates_are_written_out() {
     bench.check(&mut index, &[flags], "and from its own again");
     assert_eq!(found(&index, "flags"), of_flags);
 }
+
+#[test]
+fn rust_types_and_functions_of_well_known_crates() {
+    let mut bench = Bench::new("rust-listed-crates");
+    bench.write("Cargo.toml", "[package]\nname = \"p\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\neither = \"1\"\nitertools = \"0.14\"\nrustc-hash = \"2\"\nsmallvec = \"1\"\n");
+    bench.write("src/lib.rs", "mod iter;\nmod kinds;\nmod named;\nmod own;\nmod used;\n");
+    bench.write(
+        "src/kinds.rs",
+        "pub struct One;\n\
+         impl One { pub fn go(&self) {} pub fn next(&self) -> Option<One> { None } }\n\
+         pub struct Two;\n\
+         impl Two { pub fn go(&self) {} }\n",
+    );
+    let used = bench.write(
+        "src/used.rs",
+        "use crate::kinds::{One, Two};\n\
+         use either::Either;\n\
+         use itertools::Itertools;\n\
+         use rustc_hash::FxHashMap;\n\
+         use smallvec::SmallVec;\n\
+         use std::iter::successors;\n\
+         use std::{iter, mem};\n\
+         fn either(of: Either<One, Two>) { match of { Either::Left(it) => it.go(), Either::Right(it) => it.go() } }\n\
+         fn left(of: Either<One, Two>) { of.left().unwrap().go(); of.either(|it| it.go(), |it| it.go()); }\n\
+         fn made(of: One) { match Either::Left(of) { Either::Left(it) => it.go(), Either::Right(it) => it.go() } }\n\
+         fn map(of: FxHashMap<u8, One>) { of.get(&1).unwrap().go(); for it in of.values() { it.go(); } }\n\
+         fn small(mut of: SmallVec<[Two; 4]>) { of.pop().unwrap().go(); of[0].go(); for it in of.iter() { it.go(); } }\n\
+         fn after(of: One) { successors(Some(of), |it| it.next()).for_each(|it| it.go()); }\n\
+         fn both(a: Vec<One>, b: Vec<Two>) { for (x, y) in iter::zip(a, b) { x.go(); y.go(); } }\n\
+         fn taken(of: &mut Vec<One>) { for it in mem::take(of) { it.go(); } }\n\
+         fn when(of: bool) { of.then(|| Two).unwrap().go(); }\n\
+         fn every(of: Vec<One>) { of.into_iter().collect_vec()[0].go(); }\n",
+    );
+    // The repository's own names win: a trait with `collect_vec`, and a module `iter`.
+    bench.write(
+        "src/own.rs",
+        "use crate::kinds::{One, Two};\n\
+         use crate::iter;\n\
+         trait Collects { fn collect_vec(&self) -> Two; }\n\
+         impl<T: Iterator<Item = One>> Collects for T { fn collect_vec(&self) -> Two { Two } }\n\
+         fn every(of: Vec<One>) { of.into_iter().collect_vec().go(); }\n\
+         fn after(of: One) { iter::successors(Some(of), |it| it.next()).go(); }\n",
+    );
+    bench.write("src/iter.rs", "use crate::kinds::Two;\npub fn successors<T>(of: Option<T>, next: impl Fn(&T) -> Option<T>) -> Two { Two }\n");
+    // A trait's method for a type of another crate that calls the type's own, and one that calls itself.
+    bench.write(
+        "src/named.rs",
+        "use smallvec::SmallVec;\n\
+         trait Empty { fn is_empty(&self) -> bool; }\n\
+         impl<T> Empty for SmallVec<[T; 2]> { fn is_empty(&self) -> bool { self.is_empty() } }\n\
+         enum Fault { Inner(Box<Fault>), Last }\n\
+         impl Fault { fn last(&self) -> bool { match self { Fault::Inner(of) => of.last(), Fault::Last => true } } }\n",
+    );
+    let mut index = bench.open();
+    settle(&mut index);
+    // (line of the call, name, file and line of the definition)
+    let found = |index: &Index, of: &str| -> Vec<(i64, String, String, usize)> {
+        let mut found: Vec<_> = confirmed(index.db())
+            .unwrap()
+            .into_iter()
+            .filter(|(from, ..)| *from == format!("src/{of}.rs"))
+            .filter_map(|(_, line, name, _, to, _, at)| Some((line as i64, name.to_string(), to.trim_start_matches("src/").to_string(), at?.0)))
+            .collect();
+        found.sort();
+        found
+    };
+    let row = |line: i64, name: &str, to: &str, at: usize| (line, name.to_string(), to.to_string(), at);
+    let (one, two) = (|line| row(line, "go", "kinds.rs", 2), |line| row(line, "go", "kinds.rs", 4));
+    let next = |line| row(line, "next", "kinds.rs", 2);
+    let of_used = [one(8), two(8), one(9), one(9), two(9), one(10), one(11), one(11), two(12), two(12), two(12), one(13), next(13), one(14), two(14), one(15), two(16), one(17)];
+    assert_eq!(found(&index, "used"), of_used);
+    assert_eq!(found(&index, "own"), [row(5, "collect_vec", "own.rs", 4), two(5), two(6), next(6)]);
+    assert_eq!(found(&index, "named"), [row(5, "last", "named.rs", 5)]);
+    let text = fs::read_to_string(&used).unwrap();
+    fs::write(&used, text.replace("use std::iter::successors;", "use elsewhere::successors;")).unwrap();
+    bench.check(&mut index, &[used], "the function comes from another crate");
+    assert_eq!(found(&index, "used"), of_used.into_iter().filter(|(line, ..)| *line != 13).collect::<Vec<_>>());
+}
