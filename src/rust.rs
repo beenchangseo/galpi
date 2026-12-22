@@ -481,6 +481,7 @@ pub(crate) fn enrich(mut facts: Facts, called: Vec<usize>, named: &[usize], open
         block_is_module: false,
         block_uses: Vec::new(),
         on_self: HashSet::new(),
+        in_left_out: false,
         left_out: HashSet::new(),
         left_out_uses: Vec::new(),
         built_globs: HashSet::new(),
@@ -509,7 +510,7 @@ pub(crate) fn enrich(mut facts: Facts, called: Vec<usize>, named: &[usize], open
 
     // A derived method is on the type itself, so a call on it does not go on to the `Deref` target.
     facts.typed.extend(derived.into_iter().filter(|(ty, _)| dereferenced.contains(ty)).map(|(ty, method)| Typed { holder: ty, name: method.to_string(), of: String::new(), rank: 0 }));
-    yield_to_built(&mut facts, &left_out);
+    let types_left_out = yield_to_built(&mut facts, &left_out);
     hold_themselves(&mut facts);
     part_aliases(&mut facts);
     follow_closures(&mut facts.calls, closure_results, &closures);
@@ -623,6 +624,9 @@ pub(crate) fn enrich(mut facts: Facts, called: Vec<usize>, named: &[usize], open
     // What `rust_types.rs` reads. The names it writes get a row where the ones above left them out.
     let (impls, wanted) = crate::rust_read::read(root, source, original, &sym_by_span_name, &call_at, &mut facts.symbols, &mut facts.calls, &block_uses);
     facts.typed.extend(impls);
+    for idx in types_left_out {
+        facts.symbols[idx].written = None;
+    }
     // A star import inside a function would give a prelude name its meaning in the whole file.
     const PRELUDE: &[&str] = &["Option", "Result", "String", "Vec", "Box", "Iterator", "IntoIterator", "Fn", "FnMut", "FnOnce", "Clone", "Default", "Into", "From", "Send", "Sync", "Sized", "Copy", "AsRef", "ToString"];
     for of in wanted.into_iter().filter(|of| !of.starts_with("std::") && !top_types.contains_key(of) && !explicit_locals.contains(of) && (has_glob && !PRELUDE.contains(&of.as_str()) || of.contains("::"))) {
@@ -765,7 +769,9 @@ struct WalkCtx<'a> {
     open_variants: HashMap<String, Option<String>>,
     /// Names made of several bounds (`Read + Seek`), whose ancestors are recorded.
     joined_bounds: HashSet<String>,
-    /// Definitions `#[cfg]` leaves out of a default build (`cfg_holds`).
+    /// Whether an inline module around is left out like the definitions below.
+    in_left_out: bool,
+    /// Definitions `#[cfg]` leaves out of the build that is read (`cfg_holds`).
     left_out: HashSet<usize>,
     /// `use`s left out of that build (paths, `::` first, `pub`, the inline modules around), and the inline modules with a star import under a `#[cfg]` that holds.
     left_out_uses: Vec<LeftOutUse>,
@@ -845,7 +851,9 @@ fn follow_block_uses(
     }
 }
 
-/// Whether a `cfg` predicate holds in the one build that is read (linux, no `--cfg` flags of its own, like the build Go files are read in). None if that depends on features, tests or the machine.
+/// Whether a `cfg` predicate holds in the one build that is read: x86-64 linux, no `--cfg` flags of its own, like the build Go files are read in, with every cargo feature on.
+/// Cargo wants features to only add to a crate, so that build is a valid one, and it has the most code. None if it depends on tests or the build profile.
+// shortcut: definitions under features that exclude each other stay undecided, read the default features of `Cargo.toml` if that matters.
 pub(crate) fn cfg_holds(cfg: &str) -> Option<bool> {
     let cfg = cfg.trim();
     if let Some((op, inner)) = cfg.strip_suffix(')').and_then(|cfg| cfg.split_once('(')) {
@@ -877,6 +885,12 @@ pub(crate) fn cfg_holds(cfg: &str) -> Option<bool> {
         return match key.trim() {
             "target_os" => Some(value == "linux"),
             "target_family" => Some(value == "unix"),
+            "target_arch" => Some(value == "x86_64"),
+            "target_pointer_width" => Some(value == "64"),
+            "target_endian" => Some(value == "little"),
+            "target_env" => Some(value == "gnu"),
+            "target_has_atomic" => Some(value != "128"),
+            "feature" => Some(true),
             _ => None,
         };
     }
@@ -888,10 +902,11 @@ pub(crate) fn cfg_holds(cfg: &str) -> Option<bool> {
     }
 }
 
-/// Where `#[cfg]` writes one definition several times, only those of the build that is read are reached by name, and calls settled on another move to it.
-fn yield_to_built(facts: &mut Facts, left_out: &HashSet<usize>) {
+/// Where `#[cfg]` writes one definition several times, only those of the build that is read are reached by name, and calls settled on another move to it. Returns the types among the others.
+fn yield_to_built(facts: &mut Facts, left_out: &HashSet<usize>) -> Vec<usize> {
+    let mut types = Vec::new();
     if left_out.is_empty() {
-        return;
+        return types;
     }
     let mut built: HashMap<(String, Option<String>), Vec<usize>> = HashMap::new();
     for (idx, symbol) in facts.symbols.iter().enumerate().filter(|(idx, symbol)| symbol.binding.is_some() && !left_out.contains(idx)) {
@@ -904,15 +919,19 @@ fn yield_to_built(facts: &mut Facts, left_out: &HashSet<usize>) {
             // A type written several times is already read as one type; hiding one of them would make the name look like a nested type.
             if matches!(symbol.kind.as_str(), "function" | "method") {
                 symbol.binding = None;
+            } else {
+                types.push(idx);
             }
             moved.insert(idx, if let [only] = twins.as_slice() { Some(*only) } else { None });
         }
     }
-    for call in &mut facts.calls {
+    // What is itself left out is built together with the others.
+    for call in facts.calls.iter_mut().filter(|call| call.caller.is_none_or(|caller| !left_out.contains(&caller))) {
         if let Some(to) = call.target.and_then(|target| moved.get(&target)) {
             call.target = to.or(call.target);
         }
     }
+    types
 }
 
 /// `impl AstId<N> { fn node() }` on an alias and `impl Shared<A, B> { fn node() }` on its target write one method for different type arguments. Types here are read without arguments,
@@ -1143,8 +1162,11 @@ impl<'a> WalkCtx<'a> {
             self.record_zero_arg_macro(node);
             return;
         }
-        if matches!(kind, "function_item" | "struct_item" | "enum_item" | "type_item" | "const_item" | "static_item") && self.cfg_off() {
+        if matches!(kind, "function_item" | "struct_item" | "enum_item" | "trait_item" | "type_item" | "const_item" | "static_item") && self.cfg_off() {
             self.left_out.extend(self.symbols_of(node));
+            if kind == "trait_item" {
+                self.leave_out_items(node);
+            }
         }
         let pushed_scope = matches!(kind, "function_item" | "block" | "closure_expression" | "for_expression" | "if_expression" | "while_expression" | "match_arm" | "impl_item" | "mod_item");
         if pushed_scope {
@@ -1307,9 +1329,18 @@ impl<'a> WalkCtx<'a> {
         }
     }
 
-    /// Whether a `#[cfg(..)]` above the item leaves it out of a default build.
+    /// Leaves out what stands in the body of an `impl` or a trait.
+    fn leave_out_items(&mut self, node: Node) {
+        let Some(body) = node.child_by_field_name("body") else { return };
+        let mut w = body.walk();
+        for item in body.named_children(&mut w) {
+            self.left_out.extend(self.symbols_of(item));
+        }
+    }
+
+    /// Whether a `#[cfg(..)]` above the item or an inline module around it leaves it out of the build that is read.
     fn cfg_off(&self) -> bool {
-        self.above.iter().any(|text| text.strip_prefix("#[cfg(").and_then(|text| text.trim_end().strip_suffix(")]")).is_some_and(|cfg| cfg_holds(cfg) == Some(false)))
+        self.in_left_out || self.above.iter().any(|text| text.strip_prefix("#[cfg(").and_then(|text| text.trim_end().strip_suffix(")]")).is_some_and(|cfg| cfg_holds(cfg) == Some(false)))
     }
 
     fn record_proc_macro_derive(&mut self, node: Node) {
@@ -1720,12 +1751,15 @@ impl<'a> WalkCtx<'a> {
             let prefix = if self.mod_stack.is_empty() { name.clone() } else { format!("{}::{name}", self.mod_stack.join("::")) };
             self.exports.push(Export { name: prefix.clone(), local: Some(prefix.clone()), from: None });
             self.mod_stack.push(name);
+            let around = self.in_left_out;
+            self.in_left_out = self.cfg_off();
             // Export direct items of inline module under `prefix::item` and attach container.
             let mut w = body.walk();
             for child in body.named_children(&mut w) {
                 self.register_inline_mod_item(&prefix, child);
             }
             self.walk_children(body, None);
+            self.in_left_out = around;
             self.mod_stack.pop();
         } else {
             // External module `mod foo;`
@@ -1981,12 +2015,7 @@ impl<'a> WalkCtx<'a> {
                 }
             }
             if self.cfg_off() {
-                if let Some(body) = node.child_by_field_name("body") {
-                    let mut w = body.walk();
-                    for item in body.named_children(&mut w) {
-                        self.left_out.extend(self.symbols_of(item));
-                    }
-                }
+                self.leave_out_items(node);
             }
             let (inner, arguments) = (self.impl_inner(node), self.impl_arguments(node));
             let pointer = node.child_by_field_name("type").is_some_and(|written| self.unwrapped(written).is_none_or(|inner| inner.id() != written.id()));
