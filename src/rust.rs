@@ -2631,8 +2631,10 @@ impl RustWorkspace {
                     }
                 }
             }
-            // 3. Check direct child file module `mod seg;`.
-            if let Some(child) = self.files.get(&cur_file).and_then(|n| n.children.get(&mod_key)) {
+            // 3. Check direct child file module `mod seg;`. As the last segment, an item re-exported under the same name comes first
+            //    (`mod canonicalize; pub use self::canonicalize::canonicalize;` makes `fs::canonicalize` the function).
+            let reexported = is_last && !is_glob && self.exports.get(&cur_file).is_some_and(|e| e.reexports.contains_key(&mod_key));
+            if let Some(child) = self.files.get(&cur_file).and_then(|n| n.children.get(&mod_key)).filter(|_| !reexported) {
                 cur_file = child.clone();
                 inline_prefix = None;
                 idx += 1;

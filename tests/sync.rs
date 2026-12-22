@@ -6600,6 +6600,19 @@ fn a_rust_path_through_a_used_name_does_not_fall_back_to_the_crates_module() {
     assert_eq!(callers_of(&index, "stderr", "src/io/mod.rs"), ["src/out.rs:3 unconfirmed"]);
 }
 
+/// A path ending in a name a module re-exports from a child module of the same name (`mod canonicalize; pub use self::canonicalize::canonicalize;`) is the item.
+#[test]
+fn a_rust_path_to_an_item_reexported_from_a_same_named_module_links_to_the_item() {
+    let bench = Bench::new("rust-reexport-same-name");
+    bench.write("Cargo.toml", "[package]\nname = \"tool\"\nversion = \"0.1.0\"\nedition = \"2021\"\n");
+    bench.write("src/lib.rs", "pub mod fs;\n");
+    bench.write("src/fs/mod.rs", "mod canonicalize;\npub use self::canonicalize::canonicalize;\n");
+    bench.write("src/fs/canonicalize.rs", "pub fn canonicalize() -> u8 {\n    1\n}\n");
+    bench.write("tests/t.rs", "use tool::fs;\nfn run() -> u8 {\n    fs::canonicalize()\n}\n");
+    let index = bench.open();
+    assert_eq!(callers_of(&index, "canonicalize", "src/fs/canonicalize.rs"), ["tests/t.rs:3 confirmed"]);
+}
+
 /// Method calls on a closure parameter and a `match`/`if let` binding link through types another file writes.
 #[test]
 fn rust_receivers_bound_by_closures_patterns_and_iterators_link_across_files() {
