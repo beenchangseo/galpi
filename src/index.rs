@@ -57,7 +57,7 @@ CREATE TABLE file (id INTEGER PRIMARY KEY AUTOINCREMENT, path TEXT NOT NULL UNIQ
 --   '<k>' is a member returning its class's type parameter at position k, which the walk fills from the classes it climbed (FILLED in query.rs).
 -- passes is 1 for a function that returns the same type as its first argument (add<T>(o: T): T). The type of the argument value is that call's arg.
 -- It is 2 for a function that returns its own first type parameter: a call that writes a type argument (arg '<X>') returns that one, and only one that writes none returns `returns`. 3 is a later type parameter, whose argument is not read.
--- 5 is for a function that returns an instance of the class its first argument names (get<T>(key: T): InstanceType<T>), and 6 for a function or class with properties of type '^' or '^<k>' (typed).
+-- 5 is for a function that returns an instance of the class its first argument names (get<T>(key: T): InstanceType<T>), 6 for a function with properties of type '^' or a type that makes its own first type parameter, and 7 for a class with properties of type '^<k>' (typed).
 -- 4 is as 2, only for calls that give the fewest arguments arity accepts: the overloads needing more return something else.
 -- arity is the argument count a method takes, in languages that tell overloads apart by count (Java). With varargs it is the parameter count negated (accepts one fewer and up).
 --   NULL when the parameter list could not be read (accepts any count), and for other languages and definitions.
@@ -96,6 +96,7 @@ CREATE INDEX call_by_reference ON call (file) WHERE instr(expr, 'm(') > 0;
 -- A name starting with ':' is a static property of class holder (TypeScript, JavaScript): C.p.f() reads it, instances do not.
 -- A type '^' is an instance of the class the first argument names in the call that returned holder's value, and '^<k>' one of the class passed for holder's own type parameter at position k.
 --   A row '<k>' of type '^X' passes the class X itself (typeof X).
+-- A row '^' holds what a class of that type makes: '<0>' for a type whose construct signature makes its first type parameter, and the type argument Y for a function returning X<Y>.
 -- Names are as written. At query time they are followed through this file's imports to the defining file.
 -- A row of holder '.' says only that a Java file writes a type with its package (`NAMED` in extract.rs).
 -- rank is the order in which an ancestor (name '') is named. Written from 1 only in languages that look up members in order (Python); otherwise 0.

@@ -3004,7 +3004,7 @@ fn content_py(dice: &mut Dice) -> String {
     let held = ["mk9()", "k9", "H9().first()", "C9()", "maker()", "self.left"];
     lines.push(format!(
         "class H({}):\n    def __init__(self):\n        self.left, self.right = self.both()\n        self.kept = {}\n    def both(self): return {}, {}\n    def first(self):\n        v = {}\n        return v\n    @contextmanager\n    def held(self): yield {}\n    def __getattr__(self, name) -> C9: ...\n    def __call__(self) -> {}: ...",
-        ["", "H9"][dice.roll(2)],
+        ["", "H9", "C9"][dice.roll(3)],
         dice.pick(&held),
         dice.pick(&held),
         dice.pick(&held),
@@ -3015,8 +3015,8 @@ fn content_py(dice: &mut Dice) -> String {
     lines.push(format!("def pair(): return {}, {}", dice.pick(&held[..5]), dice.pick(&held[..5])));
     lines.push("g9 = None".to_string());
     lines.push(format!(
-        "def taken():\n    global g9\n    g9 = mk9()\n    one, two = pair9(); one.{}(); two.{}()\n    h = H9(); h.left.{}(); h.right.{}(); h.kept.{}(); h.first().{}()\n    with h.held() as v: v.{}()\n    g9.{}()\n    h.other.{}(); h.asked(1).{}(); h().{}()",
-        name(dice), name(dice), name(dice), name(dice), name(dice), name(dice), name(dice), name(dice), name(dice), name(dice), name(dice)
+        "def taken():\n    global g9\n    g9 = mk9()\n    one, two = pair9(); one.{}(); two.{}()\n    h = H9(); h.left.{}(); h.right.{}(); h.kept.{}(); h.first().{}()\n    with h.held() as v: v.{}()\n    g9.{}()\n    h.{}.{}(); h.{}(1).{}(); h().{}()",
+        name(dice), name(dice), name(dice), name(dice), name(dice), name(dice), name(dice), name(dice), name(dice), name(dice), name(dice), name(dice), name(dice)
     ));
     // A name assigned again, one bound by two with statements, and positions of a written list.
     lines.push(format!(
@@ -6170,6 +6170,17 @@ fn a_function_returning_its_own_type_parameter_returns_what_the_call_or_the_defa
     assert_eq!(callers_of(&index, "listen", "lib/app.ts"), [&["app/a.ts:4 confirmed", "app/a.ts:3 unconfirmed"][..], &rest].concat());
 }
 
+/// A Python file in the same index does not make a type parameter bound by an interface with ancestors a Python type variable: the call on the value still links.
+#[test]
+fn a_type_parameter_bound_by_an_interface_with_ancestors_is_followed_next_to_python_files() {
+    let bench = Bench::new("spare_next_to_python");
+    bench.write("lib/app.ts", "export interface Base { close(): void }\nexport interface App extends Base { listen(): void }\nexport class Module {\n app<T extends App = App>(name?: string): T { return null as any; }\n}\n");
+    bench.write("app/a.ts", "import { Module } from '../lib/app';\nexport function a(module: Module) {\n module.app().listen();\n}\n");
+    bench.write("tools/a.py", "class A:\n    def go(self):\n        return self\n\ndef a():\n    A().go()\n");
+    let index = bench.open();
+    assert_eq!(callers_of(&index, "listen", "lib/app.ts"), ["app/a.ts:3 confirmed"]);
+}
+
 /// Overloads returning different types are told apart by the fewest arguments they need: a call giving no more than that means one of those needing no more, and is followed when they agree.
 #[test]
 fn a_call_with_the_fewest_arguments_picks_the_overloads_that_need_no_more() {
@@ -6301,6 +6312,79 @@ fn a_field_holding_an_instance_of_the_class_given_to_its_class_is_followed() {
     bench.check(&mut index, &edited, "another class is given");
     assert_eq!(found(&index, "lib/repo.ts"), [""; 0]);
     assert_eq!(found(&index, "lib/other.ts"), lines);
+}
+
+/// `new (mix())()` is a Y when mix is written to return X<Y> and the interface X<T> has a construct signature making its T. A construct signature making something else, an interface without one,
+/// and a return type that is not one name inside X say nothing about it.
+#[test]
+fn an_instance_of_a_class_a_function_returned_is_followed_to_the_type_the_class_makes() {
+    let mut bench = Bench::new("mixin");
+    let types = |makes: &str| {
+        format!(
+            "export interface Type<T = any> extends Function {{ new (...args: any[]): {makes}; }}\nexport interface Fixed<T> {{ new (): Other; }}\nexport interface Holder<T> {{ make(): T; }}\n\
+             export interface Other {{ size(): number; }}\n"
+        )
+    };
+    bench.write("lib/type.ts", &types("T"));
+    bench.write("lib/hook.ts", "export interface Hook { run(): void; }\nexport interface Later { run(): void; }\n");
+    let mix = |of: &str| {
+        format!(
+            "import {{ Type, Fixed, Holder }} from './type';\nimport {{ Hook, Later }} from './hook';\nexport function mix(name: string): Type<{of}> {{ return class {{}} as any; }}\n\
+             export const arrow = (): Type<Hook> => null as any;\nexport function fixed(): Fixed<Hook> {{ return null as any; }}\nexport function holder(): Holder<Hook> {{ return null as any; }}\n\
+             export function wrapped(): Type<Partial<Hook>> {{ return null as any; }}\nexport function own<T>(key: T): Type<T> {{ return null as any; }}\n"
+        )
+    };
+    bench.write("lib/mix.ts", &mix("Hook"));
+    bench.write(
+        "app/a.ts",
+        "import { mix, arrow, fixed, holder, wrapped, own } from '../lib/mix';\nexport function a() {\n const made = new (mix('a'))();\n made.run();\n new (mix('b'))().run();\n new (arrow())().run();\n\
+         \x20new (fixed())().run();\n new (holder())().run();\n new (wrapped())().run();\n new (own(1))().run();\n mix('c').run();\n}\n",
+    );
+    let mut index = bench.open();
+    let found = |index: &Index| callers_of(index, "run", "lib/hook.ts").into_iter().filter(|line| line.ends_with(" confirmed")).collect::<Vec<_>>();
+    assert_eq!(found(&index), ["app/a.ts:4 confirmed", "app/a.ts:5 confirmed", "app/a.ts:6 confirmed"]);
+    let edited = bench.write("lib/type.ts", &types("Other"));
+    bench.check(&mut index, &[edited], "the construct signature makes another type");
+    assert_eq!(found(&index), [""; 0]);
+    let edited = [bench.write("lib/type.ts", &types("T")), bench.write("lib/mix.ts", &mix("Missing"))];
+    bench.check(&mut index, &edited, "the function returns a class of another type");
+    assert_eq!(found(&index), ["app/a.ts:6 confirmed"]);
+}
+
+/// A function of an object written in a property of an object a top-level variable holds is called through the path of properties. A value spread after the property, or after the function, may overwrite it, and a variable
+/// with a written type has that type's members.
+#[test]
+fn a_function_in_a_nested_object_is_called_through_its_path() {
+    let mut bench = Bench::new("nested-objects");
+    let lib = |tail: &str| {
+        format!(
+            "const other = () => ({{}});\nexport const factory = {{\n errors: {{\n  invalid: () => 1,\n  deep: {{ worst() {{}} }},\n }},\n lost: {{ covered() {{}}, ...other(), kept() {{}} }}{tail}\n}};\n\
+             export const typed: Shape = {{ errors: {{ hidden() {{}} }} }};\n"
+        )
+    };
+    bench.write("lib/factory.ts", &lib(""));
+    bench.write(
+        "app/a.ts",
+        "import { factory, typed } from '../lib/factory';\nexport function a() {\n factory.errors.invalid();\n factory.errors.deep.worst();\n factory.lost.covered();\n factory.lost.kept();\n typed.errors.hidden();\n\
+         \x20factory.invalid();\n factory.other.invalid();\n}\n",
+    );
+    let mut index = bench.open();
+    let found = |index: &Index, name: &str| callers_of(index, name, "lib/factory.ts").into_iter().filter(|line| line.ends_with(" confirmed")).collect::<Vec<_>>();
+    assert_eq!(found(&index, "invalid"), ["app/a.ts:3 confirmed"]);
+    assert_eq!(found(&index, "worst"), ["app/a.ts:4 confirmed"]);
+    assert_eq!(found(&index, "kept"), ["app/a.ts:6 confirmed"]);
+    for name in ["covered", "hidden"] {
+        assert_eq!(found(&index, name), [""; 0], "{name}");
+    }
+    let edited = bench.write("lib/factory.ts", &lib(", ...other()"));
+    bench.check(&mut index, &[edited], "a value spread after the properties");
+    for name in ["invalid", "worst", "kept"] {
+        assert_eq!(found(&index, name), [""; 0], "{name}");
+    }
+    let edited = bench.write("lib/factory.ts", &lib("").replace(" errors: {", " faults: {"));
+    bench.check(&mut index, &[edited], "the property has another name");
+    assert_eq!(found(&index, "invalid"), [""; 0]);
+    assert_eq!(found(&index, "kept"), ["app/a.ts:6 confirmed"]);
 }
 
 /// When the receiver is a value a function returned, the member is looked up in the return type of the definition the producing call linked to, and confirmed.
@@ -6474,12 +6558,14 @@ fn python_attributes_a_class_lacks_and_calls_of_its_values_are_followed() {
 #[test]
 fn python_names_assigned_again_and_members_of_several_ancestors_give_one_value() {
     let bench = Bench::new("python-again");
+    bench.write("lib/__init__.py", "");
+    bench.write("lib/plain.py", "class Compiled:\n    def params(self): ...\n");
     bench.write(
         "lib/kinds.py",
-        "from typing import List, Tuple\nclass A:\n    def __enter__(self): return self\n    def run(self): ...\n    def next(self) -> \"B\": ...\n\
+        "from typing import List, Tuple; from .plain import Compiled\nclass A:\n    def __enter__(self): return self\n    def run(self): ...\n    def next(self) -> \"B\": ...\n\
          class B:\n    def __enter__(self): return self\n    def run(self): ...\n\
          def parts() -> Tuple[A, List[int], B]: ...\ndef decorate(f): return f\n\
-         class Compiled:\n    def params(self): ...\nclass Full(Compiled):\n    def params(self): ...\n\
+         \n\nclass Full(Compiled):\n    def params(self): ...\n\
          class Element:\n    def compile(self) -> Compiled: ...\nclass Query(Element):\n    def compile(self) -> Full: ...\n\
          class Rows(Query): ...\nclass Insert(Rows, Element): ...\n",
     );
@@ -6506,6 +6592,8 @@ fn python_names_assigned_again_and_members_of_several_ancestors_give_one_value()
     assert_eq!(lines("step").iter().map(|found| found.0).collect::<Vec<_>>(), [19]);
     // compile is Query's before Element's, so params is Full's (line 14) alone.
     assert_eq!(lines("params"), [(21, 14)]);
+    // An answer worked out during the query drops Compiled's params as well.
+    both_ways(&index, "members of several ancestors");
 }
 
 #[test]

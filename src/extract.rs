@@ -44,8 +44,9 @@ pub struct Symbol {
     pub returns: Option<String>,
     /// 1: returns the same type as its first argument (`add<T>(o: T): T`). The type of the argument value is that call's `Call::arg`.
     /// 2: returns its own first type parameter, so a call that writes a type argument (`make<X>()`) returns that; a call that writes none returns `returns`, if known. 3: the same for a later type parameter, whose argument is not read.
-    /// 5: returns an instance of the class its first argument names (`get<T>(key: T): InstanceType<T>`). 6: what it makes (a function's returned object, a class's instance) has properties holding an instance of a class
-    /// it was given: rows of type '^' (the class the call's first argument names) or '^<k>' (the class's type parameter at position k).
+    /// 5: returns an instance of the class its first argument names (`get<T>(key: T): InstanceType<T>`). 6: a function whose returned object has properties holding an instance of the class
+    /// the call's first argument names (rows of type '^'), or a type whose construct signature makes its first type parameter (row '^', '<0>'). 7: a class with properties holding an instance of the class given
+    /// for its type parameter at position k (rows of type '^<k>').
     /// 4: as 2, only for calls giving as many arguments as `arity` accepts at least, since its overloads needing more return something else.
     pub passes: u8,
     /// Argument count a method takes, in languages that tell overloads apart by count (Java). With varargs it is the parameter count negated (accepts one fewer and up).
@@ -311,6 +312,11 @@ enum Role {
     /// A field holding an instance of the class that its own class's type parameter (`FieldInstanceOf`) stands for.
     FieldInstance,
     FieldInstanceOf,
+    /// The type a type's construct signature makes. When it is that type's first type parameter, a class of that type makes its first type argument (row `^`, `<0>`).
+    Makes,
+    /// The only type argument written in a function's return type, and the function (row of the function, `^`).
+    ReturnsMade,
+    ReturnsMadeBy,
     /// A generic class's constructor and the written type of its first parameter.
     MadeWith,
     MadeFirst,
@@ -423,6 +429,10 @@ enum Role {
     /// Its row is (holder, ':asset', '.asset'), a property leading on at a top-level name of the file, and for a spread name (holder, '', name) as for an ancestor (STATIC_CLASS, NAMED_SELECT in query.rs).
     MemberNamed,
     MemberOver,
+    /// An object written as the value of a property (`NestedKey`) of another object (`NestedPair`, key and value). Where a top-level variable holds the outermost one, its functions are members of the type named by its path (`factory.errors`).
+    Nested,
+    NestedKey,
+    NestedPair,
     MemberFrom,
     /// A member called directly on the holder's name.
     Static,
@@ -490,6 +500,8 @@ const EACH: &str = "[]";
 const SENT: &str = "<-";
 /// A step that calls a value. The value of calling a name written with a function type (`f()`) is the value through this step from that function type.
 const CALLED: &str = "()";
+/// Name of the step to an instance of the class a value is (`new (mix())()`).
+const INSTANCE: &str = "^";
 /// Steps that take the value at one position out of a list of values: the results of a call that returns several (`a, b := f()`). `#1` is the second.
 /// A function returning several values has the written result list as its return type, and one row per readable result takes it out by position. Positions past the last step are not read.
 /// The first value has no step: the list's row for it has an empty name, the row of an ancestor, so the list is its first value wherever no later one is taken out (`x, err := f()`, and `f().m()` in code being edited).
@@ -620,6 +632,10 @@ impl Rules {
                 "hop.each" => Role::HopBy(EACH),
                 "hop.sent" => Role::HopBy(SENT),
                 "hop.called" => Role::HopBy(CALLED),
+                "hop.made" => Role::HopBy(INSTANCE),
+                "makes" => Role::Makes,
+                "returns.made" => Role::ReturnsMade,
+                "returns.made.by" => Role::ReturnsMadeBy,
                 "type.held" => Role::TypeHeld,
                 "type.each" => Role::TypeOf(EACH),
                 "type.sent" => Role::TypeOf(SENT),
@@ -731,6 +747,9 @@ impl Rules {
                 "members.static" => Role::MembersStatic,
                 "member.named" => Role::MemberNamed,
                 "member.over" => Role::MemberOver,
+                "nested" => Role::Nested,
+                "nested.key" => Role::NestedKey,
+                "nested.pair" => Role::NestedPair,
                 "member.from" => Role::MemberFrom,
                 "static" => Role::Static,
                 "static.inherited" => Role::StaticInherited,
@@ -1200,11 +1219,16 @@ fn structure<'a>(rules: &'a Rules, tree: &tree_sitter::Tree, source: &'a str, re
     // Functions returning an instance of the class their first argument is (`Role::PassesInstance`), fields of the class's own given class (`Role::FieldInstance`), and generic classes -> the type of their constructor's first parameter.
     let mut instancing: HashSet<Span> = HashSet::new();
     let mut instance_fields: Vec<(Node, &str)> = Vec::new();
+    // Types construct signatures make (`Role::Makes`), and the type argument of functions' return types (`Role::ReturnsMade`).
+    let mut makes: Vec<Node> = Vec::new();
+    let mut making: Vec<(Span, &str)> = Vec::new();
     let mut made_firsts: HashMap<Span, &str> = HashMap::new();
     // Signatures (`Role::Signature`): the node -> its parameter list and how many parameters that holds.
     let mut overloads: HashMap<Span, (Span, usize)> = HashMap::new();
     // Names that are properties of an object held in a variable (`Role::MemberNamed`), or spread in it (`Role::MemberFrom`, true). Where each object starts -> where the values spread in it start.
     let mut member_names: Vec<(Node, bool)> = Vec::new();
+    // Objects written in properties of objects, with the property's name and the property itself (`Role::Nested`).
+    let mut nested: Vec<(Span, &str, Node)> = Vec::new();
     let mut member_over: HashMap<usize, BTreeSet<usize>> = HashMap::new();
     // Counted list → (count, has a syntax error). Lists with varargs, and per list the number of parameters not counted.
     let mut lists: HashMap<Span, (usize, bool)> = HashMap::new();
@@ -1263,6 +1287,8 @@ fn structure<'a>(rules: &'a Rules, tree: &tree_sitter::Tree, source: &'a str, re
         let (mut spare, mut arg_written, mut arg_type) = (None, false, None);
         let (mut passes_node, mut instance, mut handed_value, mut arg_class) = (None, false, None, false);
         let (mut field_instance, mut instance_of, mut made_with, mut made_first) = (None, None, None, None);
+        let (mut returns_made, mut returns_made_by) = (None, None);
+        let (mut nested_object, mut nested_key, mut nested_pair) = (None, None, None);
         let (bound_before, mut after, mut shadows) = (bindings.len(), None, None);
         let (mut bound_of, mut first_bound) = (None, None);
         for capture in found.captures() {
@@ -1366,6 +1392,9 @@ fn structure<'a>(rules: &'a Rules, tree: &tree_sitter::Tree, source: &'a str, re
                 Role::ExtendsArgClass => arg_class = true,
                 Role::FieldInstance => field_instance = Some(node),
                 Role::FieldInstanceOf => instance_of = node.utf8_text(text).ok(),
+                Role::Makes => makes.push(node),
+                Role::ReturnsMade => returns_made = node.utf8_text(text).ok(),
+                Role::ReturnsMadeBy => returns_made_by = Some(span(node)),
                 Role::MadeWith => made_with = Some(node),
                 Role::MadeFirst => made_first = node.utf8_text(text).ok(),
                 Role::Context => context = node.utf8_text(text).ok(),
@@ -1393,6 +1422,9 @@ fn structure<'a>(rules: &'a Rules, tree: &tree_sitter::Tree, source: &'a str, re
                 Role::ArgWritten => arg_written = true,
                 Role::ArgType => arg_type = node.utf8_text(text).ok(),
                 Role::TopType => drop(top_types.insert(node.start_byte())),
+                Role::Nested => nested_object = Some(span(node)),
+                Role::NestedPair => nested_pair = Some(node),
+                Role::NestedKey => nested_key = node.utf8_text(text).ok(),
                 Role::MemberNamed => member_names.push((node, false)),
                 Role::MemberFrom => member_names.push((node, true)),
                 Role::MemberOver => drop(member_over.entry(node.parent().map_or(0, |object| object.start_byte())).or_default().insert(node.start_byte())),
@@ -1594,6 +1626,12 @@ fn structure<'a>(rules: &'a Rules, tree: &tree_sitter::Tree, source: &'a str, re
         }
         if let Some(function) = passes_node {
             if instance { &mut instancing } else { &mut passing }.insert(function);
+        }
+        if let (Some(object), Some(key), Some(pair)) = (nested_object, nested_key, nested_pair) {
+            nested.push((object, key, pair));
+        }
+        if let (Some(function), Some(of)) = (returns_made_by, returns_made) {
+            making.push((function, of));
         }
         if let (Some(field), Some(of)) = (field_instance, instance_of) {
             instance_fields.push((field, of));
@@ -1942,6 +1980,33 @@ fn structure<'a>(rules: &'a Rules, tree: &tree_sitter::Tree, source: &'a str, re
         // Other files read the name at this file's top level, so it is the one bound there or not bound in this file (imported).
         if scope_of.get(&definitions[holder].name_at) == Some(&None) && at.is_none_or(|at| scope_of.get(&at) == Some(&None)) {
             named_members.push((holder, name, from));
+        }
+    }
+    // Objects in properties of an object a top-level variable holds: the object -> its path. Each is a type of its own, whose functions are its members, and a property row leads to it from the object around it.
+    // shortcut: calls in the variable's own file stay unlinked, as every path of properties from such a variable there; when such calls matter, record that path like an imported name's.
+    let mut nested_rows: Vec<(String, String, String)> = Vec::new();
+    let mut paths: HashMap<Span, String> = HashMap::new();
+    nested.sort_by_key(|&(object, ..)| object);
+    for (object, key, pair) in nested {
+        let Some(outer) = pair.parent().filter(|_| !statics.is_empty()) else { continue };
+        // A value spread after the property may overwrite it.
+        if member_over.get(&outer.start_byte()).is_some_and(|over| over.iter().any(|&at| at > object.0)) {
+            continue;
+        }
+        let top = || first_at.get(&span(Some(outer).filter(|outer| statics.contains(&span(*outer)))?.parent()?)).filter(|&&holder| scope_of.get(&definitions[holder].name_at) == Some(&None));
+        let (around, name) = match (paths.get(&span(outer)), top()) {
+            (Some(path), _) => (path.clone(), key.to_string()),
+            (None, Some(&holder)) => (definitions[holder].name.to_string(), format!(":{key}")),
+            _ => continue,
+        };
+        let path = format!("{around}.{key}");
+        nested_rows.push((around, name, path.clone()));
+        paths.insert(object, path);
+    }
+    for (symbol, d) in symbols.iter_mut().zip(&definitions).filter(|_| !paths.is_empty()) {
+        let Some((body, path)) = d.above.and_then(|(body, _)| Some((body, paths.get(&body)?))) else { continue };
+        if member_over.get(&body.0).is_none_or(|over| over.iter().all(|&at| at < d.whole.0)) {
+            (symbol.container, symbol.binding) = (Some(path.clone()), Some(Binding::Member));
         }
     }
     // T in func f[T I](x T) is not the package's T. If a type name is bound there to a type name of an inner scope, that type is not read.
@@ -2310,6 +2375,9 @@ fn structure<'a>(rules: &'a Rules, tree: &tree_sitter::Tree, source: &'a str, re
             write(definitions[alias].name, "", name, EITHER);
         }
     }
+    for (around, name, path) in &nested_rows {
+        write(around, name, path, 0);
+    }
     for &(holder, name, from) in &named_members {
         match from {
             true => write(definitions[holder].name, "", name, 0),
@@ -2601,11 +2669,29 @@ fn structure<'a>(rules: &'a Rules, tree: &tree_sitter::Tree, source: &'a str, re
             giving.extend((of == "^").then_some(made));
         }
     }
+    for node in makes {
+        let (Some(&holder), Ok(of)) = (held(node), node.utf8_text(text)) else { continue };
+        if position_in(definitions[holder].whole, of) == Some(0) {
+            typed.push(Typed { holder: definitions[holder].name.to_string(), name: INSTANCE.to_string(), of: "<0>".to_string(), rank: 0 });
+            giving.push(holder);
+        }
+    }
+    for (function, of) in making {
+        let Some(&made) = first_at.get(&function).or_else(|| first_at.get(function_parent.get(&function)?)) else { continue };
+        let d = &definitions[made];
+        // Rows are found by name, so only the file's top level, where a name is one function. Not overloads, whose body's return type is not what a call gives.
+        if scope_of.get(&d.name_at) == Some(&None) && !multi_bound.contains_key(&(None, d.name)) && generics.get(of).is_none_or(|scopes| !scopes.contains(&function)) {
+            typed.push(Typed { holder: d.name.to_string(), name: INSTANCE.to_string(), of: of.to_string(), rank: 0 });
+        }
+    }
     for made in named {
         symbols[made].returns = Some(definitions[made].name.to_string());
     }
-    for holder in given_fields.into_keys().map(|(holder, _)| holder).chain(giving) {
+    for holder in giving {
         symbols[holder].passes = 6;
+    }
+    for (holder, _) in given_fields.into_keys() {
+        symbols[holder].passes = 7;
     }
     typed.sort();
     typed.dedup();
@@ -4030,7 +4116,7 @@ mod tests {
                 ("save", "method", Some("D"), Some(Binding::Member), 9),
             ]
         );
-        // Variables inside functions are not definitions. A function held in an object inside an object is not a member.
+        // Variables inside functions are not definitions. A function held in an object inside an object is a member of the type named by the path to that object.
         let facts = read("a.ts", "function f() { const local = wrap(g); }\nexport const o = { deep: { key: () => 1 } };\nlet later;\n");
         let got: Vec<_> = facts.symbols.iter().map(|s| (s.name.as_str(), s.kind.as_str(), s.container.as_deref(), s.binding)).collect();
         assert_eq!(
@@ -4038,7 +4124,7 @@ mod tests {
             vec![
                 ("f", "function", None, Some(Binding::Module)),
                 ("o", "variable", None, Some(Binding::Module)),
-                ("key", "function", Some("o"), None),
+                ("key", "function", Some("o.deep"), Some(Binding::Member)),
                 ("later", "variable", None, Some(Binding::Module)),
             ]
         );
