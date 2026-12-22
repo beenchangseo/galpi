@@ -44,6 +44,7 @@ pub struct Symbol {
     pub returns: Option<String>,
     /// 1: returns the same type as its first argument (`add<T>(o: T): T`). The type of the argument value is that call's `Call::arg`.
     /// 2: returns its own first type parameter, so a call that writes a type argument (`make<X>()`) returns that; a call that writes none returns `returns`, if known. 3: the same for a later type parameter, whose argument is not read.
+    /// 4: as 2, only for calls giving as many arguments as `arity` accepts at least, since its overloads needing more return something else.
     pub passes: u8,
     /// Argument count a method takes, in languages that tell overloads apart by count (Java). With varargs it is the parameter count negated (accepts one fewer and up).
     /// None for a method whose parameter list could not be read, and for other definitions.
@@ -264,6 +265,8 @@ enum Role {
     Parameter,
     /// The name of a type parameter whose default type or bound (`Type`) is the type of a value returned as that parameter when nothing else sets it (`make<T extends B = D>(): T`).
     Spare,
+    /// The parameter list of a signature without a body, one overload of its name. `AritySkip` marks the parameters a call may leave out.
+    Signature,
     /// The first type argument written in a call (`make<X>()`), and its name when it is one name.
     ArgWritten,
     ArgType,
@@ -592,6 +595,7 @@ impl Rules {
                 "split.nth" => Role::SplitNth,
                 "parameter" => Role::Parameter,
                 "spare" => Role::Spare,
+                "signature" => Role::Signature,
                 "arg.written" => Role::ArgWritten,
                 "arg.type" => Role::ArgType,
                 "top.type" => Role::TopType,
@@ -1093,6 +1097,8 @@ fn structure<'a>(rules: &'a Rules, tree: &tree_sitter::Tree, source: &'a str, re
     let mut spares: HashMap<usize, &str> = HashMap::new();
     let mut args_written: HashMap<Span, &str> = HashMap::new();
     let mut top_types: HashSet<usize> = HashSet::new();
+    // Signatures (`Role::Signature`): the node -> its parameter list and how many parameters that holds.
+    let mut overloads: HashMap<Span, (Span, usize)> = HashMap::new();
     // Names that are properties of an object held in a variable (`Role::MemberNamed`), or spread in it (`Role::MemberFrom`, true). Where each object starts -> where the values spread in it start.
     let mut member_names: Vec<(Node, bool)> = Vec::new();
     let mut member_over: HashMap<usize, BTreeSet<usize>> = HashMap::new();
@@ -1240,6 +1246,11 @@ fn structure<'a>(rules: &'a Rules, tree: &tree_sitter::Tree, source: &'a str, re
                 Role::EitherType => either_type = node.utf8_text(text).ok(),
                 Role::EitherNone => drop(either_none.insert(span(node))),
                 Role::Spare => spare = Some(node.start_byte()),
+                Role::Signature => {
+                    let mut walker = node.walk();
+                    let count = node.named_children(&mut walker).filter(|n| !n.is_extra()).count();
+                    overloads.extend(node.parent().map(|signature| (span(signature), (span(node), count))));
+                }
                 Role::ArgWritten => arg_written = true,
                 Role::ArgType => arg_type = node.utf8_text(text).ok(),
                 Role::TopType => drop(top_types.insert(node.start_byte())),
@@ -2010,6 +2021,24 @@ fn structure<'a>(rules: &'a Rules, tree: &tree_sitter::Tree, source: &'a str, re
             let (least, most) = agreed[&(owner(d.whole).map(|holder| definitions[holder].name), d.name)];
             if least != 0 && symbols[index].passes == 0 {
                 symbols[index].passes = most;
+            }
+        }
+        // Of overloads that differ, a call giving the fewest arguments any of them needs means one that needs no more. If those return the same type, such a call returns it.
+        let mut sets: HashMap<(Option<&str>, &str), Vec<usize>> = HashMap::new();
+        for (index, d) in definitions.iter().enumerate() {
+            sets.entry((owner(d.whole).map(|holder| definitions[holder].name), d.name)).or_default().push(index);
+        }
+        for set in sets.into_values().filter(|set| set.iter().any(|&index| how[index] != 0)) {
+            if set.iter().any(|&index| symbols[index].returns.is_some()) {
+                continue;
+            }
+            let needs: Vec<(usize, usize)> =
+                set.iter().filter_map(|&index| overloads.get(&definitions[index].whole).map(|(list, count)| (index, count.saturating_sub(skip_in.get(list).copied().unwrap_or(0))))).collect();
+            let Some(fewest) = needs.iter().map(|&(_, need)| need).min().filter(|_| set.len() <= needs.len() + 1) else { continue };
+            let mut open = needs.iter().filter(|&&(_, need)| need == fewest).map(|&(index, _)| gives.get(&definitions[index].whole).copied().filter(|_| how[index] == 2));
+            let Some(of) = open.next().flatten().filter(|of| open.all(|other| other == Some(*of))) else { continue };
+            for index in set {
+                (symbols[index].passes, symbols[index].returns, symbols[index].arity) = (4, Some(of.to_string()), Some(-(fewest as i64) - 1));
             }
         }
     }
@@ -3328,6 +3357,23 @@ fn structure<'a>(rules: &'a Rules, tree: &tree_sitter::Tree, source: &'a str, re
             }
         }
     }
+    // Argument counts of the calls whose value is called on, for overloads in other files (`Symbol::passes` 4).
+    if roles.contains(&Role::Signature) {
+        let producing: HashSet<usize> = calls.iter().filter_map(|call| call.value).collect();
+        for (&at, &index) in call_index.iter().filter(|(_, index)| producing.contains(index)) {
+            let mut around = tree.root_node().descendant_for_byte_range(at, at + calls[index].name.len());
+            let list = loop {
+                let Some(node) = around else { break None };
+                match node.child_by_field_name("arguments") {
+                    Some(list) => break Some(list).filter(|list| list.start_byte() > at),
+                    None => around = node.parent(),
+                }
+            };
+            let Some(list) = list.filter(|list| !list.has_error() && !rest_in.contains(&span(*list))) else { continue };
+            let mut walker = list.walk();
+            calls[index].arity = Some(list.named_children(&mut walker).filter(|node| !node.is_extra()).count());
+        }
+    }
     // If the first value held in a property whose type could not be read is a name with a written type (self.repo = repo) or a value a function in the same file returned (self.x = self.make()),
     // the property has that type. Used when another file calls through that property.
     for (&(holder, name), &at) in &field_at {
@@ -3405,6 +3451,10 @@ fn structure<'a>(rules: &'a Rules, tree: &tree_sitter::Tree, source: &'a str, re
 /// The type of the value `call` returned when it calls definition `target` of the same file: the type argument it writes if that is what the definition returns, or the definition's return type.
 fn value_type<'a>(symbols: &'a [Symbol], call: &'a Call, target: usize) -> Option<&'a str> {
     let symbol = &symbols[target];
+    // Which overload the call means is left to the query.
+    if symbol.passes == 4 {
+        return None;
+    }
     match call.arg.as_deref().and_then(|arg| arg.strip_prefix('<')).filter(|_| symbol.passes >= 2) {
         Some(written) => Some(written.trim_end_matches('>')).filter(|of| symbol.passes == 2 && !of.is_empty()),
         None => symbol.returns.as_deref(),

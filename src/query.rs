@@ -388,7 +388,7 @@ const PASSING_SEED: &str = "\n        UNION
           CROSS JOIN call k ON k.id = c.value
           LEFT JOIN import i ON i.file = k.file AND i.local = trim(k.arg, '<>')
           LEFT JOIN export e ON e.file = i.def_file AND e.name = i.def_name AND e.from_name IS NULL AND e.local IS NOT NULL
-         WHERE (s.passes = 1 OR s.passes = 2 AND k.arg LIKE '<%') AND k.arg <> '<>' AND c.target IS NULL";
+         WHERE (s.passes = 1 OR (s.passes = 2 OR s.passes = 4 AND k.arity = -s.arity - 1) AND k.arg LIKE '<%') AND k.arg <> '<>' AND c.target IS NULL";
 
 const PASSING_WALK: &str = "\n        UNION
         SELECT c.id, c.name, COALESCE(e.file, k.file), COALESCE(e.local, trim(k.arg, '<>')), c.field, NULL, NULL, w.far & 5, {took}s.id || ';' END, {apart_of_arg}
@@ -398,9 +398,9 @@ const PASSING_WALK: &str = "\n        UNION
           CROSS JOIN call c ON c.value = w.call
           LEFT JOIN import i ON i.file = k.file AND i.local = trim(k.arg, '<>')
           LEFT JOIN export e ON e.file = i.def_file AND e.name = i.def_name AND e.from_name IS NULL AND e.local IS NOT NULL
-         WHERE w.field IS NULL AND w.apart AND (s.passes = 1 OR s.passes = 2 AND k.arg LIKE '<%') AND k.arg <> '<>' AND c.target IS NULL{onward}";
+         WHERE w.field IS NULL AND w.apart AND (s.passes = 1 OR (s.passes = 2 OR s.passes = 4 AND k.arity = -s.arity - 1) AND k.arg LIKE '<%') AND k.arg <> '<>' AND c.target IS NULL{onward}";
 
-const GIVEN_OK: &str = " AND (s.passes < 2 OR NOT EXISTS (SELECT 1 FROM call g WHERE g.id = c.value AND g.arg LIKE '<%'))";
+const GIVEN_OK: &str = " AND (s.passes < 2 OR NOT EXISTS (SELECT 1 FROM call g WHERE g.id = c.value AND (g.arg LIKE '<%' OR s.passes = 4 AND g.arity IS NOT -s.arity - 1)))";
 
 /// Go calls through a top-level name of another file that holds a call's value (`var x = p.F()`, a row of rank `MADE` in `extract.rs`). Not a step: such a name is reached only from the call's own object.
 /// The object is the receiver (`x.m()`), the first segment of the path after an empty via (`x.f.m()`), or another package's name moved to via (`p.X.m()`, `package_facts`). Its import row points to the defining file.

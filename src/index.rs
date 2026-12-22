@@ -57,6 +57,7 @@ CREATE TABLE file (id INTEGER PRIMARY KEY AUTOINCREMENT, path TEXT NOT NULL UNIQ
 --   '<k>' is a member returning its class's type parameter at position k, which the walk fills from the classes it climbed (FILLED in query.rs).
 -- passes is 1 for a function that returns the same type as its first argument (add<T>(o: T): T). The type of the argument value is that call's arg.
 -- It is 2 for a function that returns its own first type parameter: a call that writes a type argument (arg '<X>') returns that one, and only one that writes none returns `returns`. 3 is a later type parameter, whose argument is not read.
+-- 4 is as 2, only for calls that give the fewest arguments arity accepts: the overloads needing more return something else.
 -- arity is the argument count a method takes, in languages that tell overloads apart by count (Java). With varargs it is the parameter count negated (accepts one fewer and up).
 --   NULL when the parameter list could not be read (accepts any count), and for other languages and definitions.
 -- params holds the parameter types written on a method, for languages that tell overloads apart by parameter types (Java). Joined with commas as written, without whitespace; varargs get a trailing ....
@@ -75,7 +76,7 @@ CREATE INDEX symbol_by_name ON symbol (name);
 -- Members are looked up in that type and its ancestors at query time (typed).
 -- value is the call when the object is the value that call in the same file returned (f() in f().g()). The member is looked up in the returns of the definition that call links to.
 -- arg is the type name of the first argument (T in new T(), a name with a written type). As written; at query time it is followed through this file's imports.
--- arity is the argument count written in a Java method call. NULL when the argument list could not be read, and for other calls.
+-- arity is the argument count written in a Java method call, or in a TypeScript or JavaScript call whose value is called on. NULL when the argument list could not be read, and for other calls.
 -- Java bare method calls, this.f() and this(...) get a same-file target when exactly one method of that name in the enclosing type fits the argument count.
 -- free is 1 for a Java bare method call when no enclosing or outer type declares that name and none can hold members the engine does not read; otherwise NULL.
 --   Only these calls link to statically imported methods (STATIC_IMPORTED in query.rs).

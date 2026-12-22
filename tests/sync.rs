@@ -5979,6 +5979,31 @@ fn a_function_returning_its_own_type_parameter_returns_what_the_call_or_the_defa
     assert_eq!(callers_of(&index, "listen", "lib/app.ts"), [&["app/a.ts:4 confirmed", "app/a.ts:3 unconfirmed"][..], &rest].concat());
 }
 
+/// Overloads returning different types are told apart by the fewest arguments they need: a call giving no more than that means one of those needing no more, and is followed when they agree.
+#[test]
+fn a_call_with_the_fewest_arguments_picks_the_overloads_that_need_no_more() {
+    let mut bench = Bench::new("fewest");
+    let lib = |second: &str| {
+        format!(
+            "export interface App {{ listen(): void }}\nexport interface Special extends App {{ special(): void }}\ntype From<A> = A extends {{ app: infer X }} ? X : App;\n\
+             export class Factory {{\n create<A extends object, T extends App = From<A>>(module: string, {second}: A): Promise<T>;\n create<T extends App = App>(module: string, options?: object): Promise<T>;\n\
+             \x20async create(module: string, options?: object): Promise<any> {{}}\n}}\nexport const factory = new Factory();\n"
+        )
+    };
+    bench.write("lib/factory.ts", &lib("adapter"));
+    bench.write(
+        "app/a.ts",
+        "import { factory, Special } from '../lib/factory';\nexport async function a(rest: [string, object]) {\n const one = await factory.create('m');\n one.listen();\n const two = await factory.create('m', {});\n two.listen();\n\
+         \x20const written = await factory.create<Special>('m');\n written.special();\n const spread = await factory.create(...rest);\n spread.listen();\n}\n",
+    );
+    let mut index = bench.open();
+    assert_eq!(callers_of(&index, "listen", "lib/factory.ts"), ["app/a.ts:4 confirmed", "app/a.ts:6 unconfirmed", "app/a.ts:10 unconfirmed"]);
+    assert_eq!(callers_of(&index, "special", "lib/factory.ts"), ["app/a.ts:8 confirmed"]);
+    let edited = bench.write("lib/factory.ts", &lib("adapter?"));
+    bench.check(&mut index, &[edited], "the first overload needs one argument too");
+    assert_eq!(callers_of(&index, "listen", "lib/factory.ts"), ["app/a.ts:4 unconfirmed", "app/a.ts:6 unconfirmed", "app/a.ts:10 unconfirmed"]);
+}
+
 /// When the receiver is a value a function returned, the member is looked up in the return type of the definition the producing call linked to, and confirmed.
 #[test]
 fn python_imports_and_types_are_followed_through_to_members() {

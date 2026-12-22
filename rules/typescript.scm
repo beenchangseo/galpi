@@ -249,6 +249,12 @@
 ; A type parameter's default type, or without one its bound (make<T extends B = D>(): T). A function returning its own parameter returns the type argument the call writes, and without one that type when no argument sets it.
 (type_parameter name: (type_identifier) @spare value: (default_type [(type_identifier) @type (generic_type name: (type_identifier) @type)]))
 (type_parameter name: (type_identifier) @spare constraint: (constraint [(type_identifier) @type (generic_type name: (type_identifier) @type)]) !value)
+; Overloads: the parameters a call must give an argument for are those not optional, not rest and not this.
+(method_signature parameters: (formal_parameters) @signature)
+(function_signature parameters: (formal_parameters) @signature)
+(method_signature parameters: (formal_parameters [(optional_parameter) (required_parameter pattern: [(rest_pattern) (this)])] @arity.skip))
+(function_signature parameters: (formal_parameters [(optional_parameter) (required_parameter pattern: [(rest_pattern) (this)])] @arity.skip))
+(arguments (spread_element) @arity.rest)
 (call_expression type_arguments: (type_arguments . (_) @arg.written)) @arg
 (call_expression type_arguments: (type_arguments . [(type_identifier) @arg.type (generic_type name: (type_identifier) @arg.type)])) @arg
 ; An interface at the file's top level is one type with a class or another interface of that name there (declaration merging).
