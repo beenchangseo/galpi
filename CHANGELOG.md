@@ -2,6 +2,16 @@
 
 Notable changes per release. An index written by an older storage format is rebuilt on first open, so no release needs a manual migration.
 
+## 0.2.1
+
+Correctness fixes for repositories that mix Rust with other languages, and for Rust names that two blocks bind to different items. Storage format goes to 24, so an index written by 0.2.0 or older is rebuilt on first open and drops the links 0.2.0 settled wrongly.
+
+- Fixed a Rust-only rule (a same-named `static` member stops the climb to ancestors) applying to TypeScript classes whenever a settle chunk held a Rust file. A fresh `vscode` index again gives 15 confirmed callers for the copilot `BaseEdit.compose` (0.2.0 gave 13), and its non-Rust confirmed links equal those of the same tree without `.rs` files.
+- Unconfirmed callers and their candidate lists now stay within the definition's language family (TypeScript and JavaScript are one).
+- A Rust name that `use` declarations bind to different items inside blocks (`use crate::f::one as pick;` in one function, `use crate::f::two as pick;` in another) is no longer confirmed to either. Wrong receiver links against `rust-analyzer` drop on `ripgrep` (`0.10% → 0.04%`), `helix` (`0.29% → 0.25%`) and `tokio` (`3.06% → 3.05%`), and 11 links that were right become unconfirmed.
+- `galpi status` states that it reads each agent's user-level config only. A plugin or a project `.mcp.json` that serves galpi is not shown there.
+- The perf gate's default repositories now include `rust-ripgrep`.
+
 ## 0.2.0
 
 Adds Rust as Galpi's 5th indexed language. Storage format stays at 23, so existing indexes open without a rebuild and TypeScript, Python, Go, and Java graphs stay row-for-row identical.
