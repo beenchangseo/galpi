@@ -851,7 +851,7 @@ impl Extractor {
         let Some(tree) = tree else {
             return Facts { unreadable: true, ..Facts::default() };
         };
-        let mut read = structure(&self.rules[at].1, &tree, source, lang.receiver_type, lang.implicit);
+        let mut read = structure(&self.rules[at].1, &tree, source, lang.receiver_type, lang.implicit, matches!(lang.imports, Imports::ModuleRecord));
         let Structure { mut symbols, mut calls, typed, imports: ts_imports, export_equals, export_aliases, ns_exports, named_at, .. } = match lang.imports {
             Imports::Captures => return python_facts(read),
             Imports::Packages => {
@@ -924,6 +924,19 @@ impl Extractor {
         for (call, of) in written.calls {
             calls[call].expr = Some(of);
         }
+        // Calls of held values nothing says more about are not kept.
+        let mut to = Vec::with_capacity(calls.len());
+        let mut next = 0;
+        for call in &calls {
+            let kept = !(call.lexical && call.via.as_deref() == Some(HELD) && call.expr.is_none());
+            to.push(kept.then_some(next));
+            next += usize::from(kept);
+        }
+        let mut places = to.iter();
+        calls.retain(|_| places.next().is_some_and(Option::is_some));
+        for call in &mut calls {
+            call.value = call.value.and_then(|value| to[value]);
+        }
         // A call through a whole-module import name (`ns.f()`) is recorded as importing f under the name `ns.f`. Then the import link follows through to the definition.
         let mut through: Vec<Import> = calls
             .iter()
@@ -951,6 +964,9 @@ impl Extractor {
         Facts { unreadable, symbols, calls, typed, imports, exports, typing: written.rows }
     }
 }
+
+/// `Call::via` of a call of a name that holds a value. No type has this name, and with it the call is not of an imported name.
+const HELD: &str = "=";
 
 /// The local name of a member read of a module imported where it is used starts with this and a space.
 pub(crate) const IMPORTED: &str = "import";
@@ -1037,7 +1053,7 @@ struct Imported {
     top: bool,
 }
 
-fn structure<'a>(rules: &'a Rules, tree: &tree_sitter::Tree, source: &'a str, receiver_type: &str, implicit: &[(&str, &str, i64)]) -> Structure {
+fn structure<'a>(rules: &'a Rules, tree: &tree_sitter::Tree, source: &'a str, receiver_type: &str, implicit: &[(&str, &str, i64)], keeps_held: bool) -> Structure {
     struct Definition<'a> {
         name: &'a str,
         kind: &'a str,
@@ -2927,7 +2943,8 @@ fn structure<'a>(rules: &'a Rules, tree: &tree_sitter::Tree, source: &'a str, re
                 Some((Some(&symbol), _)) => target = Some(symbol),
                 Some((None, Some((hop, _, From::Value(from))))) => (through, split, split_hop) = (Some(from), true, hop),
                 Some((None, Some((hop, _, From::Type(of))))) => (via, field) = (Some(of), hop.map(str::to_string)),
-                // It calls a value held in some other parameter or variable. Which definition is unknown, so it is not kept.
+                // It calls a value held in some other parameter or variable. Which definition is unknown, so it is not kept. For TypeScript `ts_read.rs` says that (`HELD`).
+                Some((None, None)) if keeps_held => via = Some(HELD),
                 Some((None, None)) => continue,
                 None => {}
             }

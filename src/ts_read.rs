@@ -4,6 +4,7 @@
 //! - a row (name, text) per declared name, for the table `typing` (index.rs): a class with its members, an interface, an alias, a function, a variable, an enum, a namespace. Other files read these.
 //!   `NS.f` is what namespace NS declares, `C~0` the first C declared inside a function.
 //! - what each call through an object is made on (`Call::expr`), and the row named '' with the values those texts share. Only the file's own calls are judged from it.
+//!   A call of a name an object pattern declares (`const { f } = x; f()`) has `=` and the property it takes.
 //!
 //! One pass over a text reads it. Tabs separate a text's pieces: the first is the one meant, `Ln;` names piece n. Lines separate a class's members, carriage returns the declarations of one name.
 //!
@@ -19,6 +20,9 @@
 //! from k on, `(V` or `wV` a call or `new` of V, then type arguments `<T,..>`, then `A` and arguments (`*V` spread) and `)`, `{..}` an object literal of `=name;V` `~name;V` (shorthand) `&name;V` (getter) `*V` (spread), `aV..)` a list,
 //! `f` a function (what it is written for, its signature), `Pn;k;` parameter k of function n, `|V..)` one of these, `oVV` a || b, `yVV` a && b, `!V` awaited, `eV` what a loop over V takes, `Kname;` a class itself,
 //! `$name;` this in class name, `Tn;` this in object literal n, `Sname;` super in class name, `ispec;` an imported module, `G..)V` V as the checks around it narrow it.
+//!
+//! A check: a letter, `+` when it holds or `-`, then `iV` it is an instance of V, `tname;` typeof, `cn;k;` call n says so of its argument k (-1: of what it is called on), `=name;V..)` its property (or it itself) is one of V, `hname;` it has
+//! a property, `bname;` its property is true, `aV` it was given V, `|..)..))` one of these lists of checks holds.
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fmt::Write;
 
@@ -141,6 +145,10 @@ enum Guard {
     Same(String, Vec<Id>, bool),
     Has(String, bool),
     True(String, bool),
+    /// It was given this value.
+    Given(Id),
+    /// What one of these lists says holds.
+    Any(Vec<Vec<Guard>>),
 }
 
 #[derive(Default)]
@@ -152,6 +160,8 @@ struct Local {
     constant: bool,
     /// It holds a function or class: which of the file's definitions of its name.
     definition: Option<usize>,
+    /// The property an object pattern takes it from.
+    part: Option<Id>,
 }
 
 struct Var {
@@ -251,10 +261,18 @@ struct Reader<'a, 't> {
     counted: HashMap<String, usize>,
     /// Top-level names declared without a value, with the local that collects what they are given.
     given: HashMap<String, usize>,
+    /// The constructor being read: its `this` (`thises`), and how many functions and scopes are around its statements.
+    making: Option<(usize, usize, usize)>,
+    /// What that constructor gives the fields of its class.
+    made: HashMap<String, Vec<Id>>,
     /// Values of a condition's nodes, so that reading what it checks does not read it again.
     kept: HashMap<usize, Id>,
     keeping: usize,
     roots: Vec<(usize, Id)>,
+    /// Calls of a name alone.
+    named_roots: Vec<(usize, Bound)>,
+    /// The properties object patterns take names of the file from.
+    parts: HashMap<String, Id>,
     out: Written,
     depth: usize,
 }
@@ -367,6 +385,26 @@ fn inferred<'t>(node: Option<Node<'t>>, out: &mut Vec<Node<'t>>) {
 }
 
 /// The nodes of a union or intersection, which the grammar nests to the left.
+/// Whether a type may have several alternatives beside undefined: a union, or a name that may stand for one.
+fn alternatives(ty: &str) -> bool {
+    let Some(union) = ty.strip_prefix("|(") else { return ty.starts_with(|first: char| first.is_alphabetic() || matches!(first, '_' | '$')) };
+    let (mut depth, mut quoted, mut from, mut count) = (0, false, 0, 0);
+    for (at, one) in union.bytes().enumerate() {
+        match one {
+            b'"' => quoted = !quoted,
+            _ if quoted => {}
+            b'(' | b'<' | b'[' | b'{' => depth += 1,
+            b')' | b'>' | b']' | b'}' if depth > 0 => depth -= 1,
+            b',' | b')' if depth == 0 => {
+                count += usize::from(&union[from..at] != UNDEFINED);
+                from = at + 1;
+            }
+            _ => {}
+        }
+    }
+    count > 1
+}
+
 fn flat<'t>(node: Node<'t>, kind: &str, out: &mut Vec<Node<'t>>) {
     for one in children(node) {
         if one.kind() == kind {
@@ -408,9 +446,13 @@ pub(crate) fn read<'t>(root: Node<'t>, text: &'t str, names: &[&str], symbol_at:
         whole: HashSet::new(),
         counted: HashMap::new(),
         given: HashMap::new(),
+        making: None,
+        made: HashMap::new(),
         kept: HashMap::new(),
         keeping: 0,
         roots: Vec::new(),
+        named_roots: Vec::new(),
+        parts: HashMap::new(),
         out: Written::default(),
         depth: 0,
     };
@@ -621,6 +663,7 @@ impl<'t> Reader<'_, 't> {
                             let name = self.text(one).to_string();
                             taken.push(name.clone());
                             let part = self.prop(from, name);
+                            self.part_of(one, part);
                             self.take(one, part, None);
                         }
                         "object_assignment_pattern" => {
@@ -628,6 +671,7 @@ impl<'t> Reader<'_, 't> {
                             let name = self.text(left).to_string();
                             taken.push(name.clone());
                             let part = self.prop(from, name);
+                            self.part_of(left, part);
                             let default = self.expr(right, Wanted::Like(part));
                             let part = self.put(Value::Or(part, default));
                             self.take(left, part, None);
@@ -641,6 +685,7 @@ impl<'t> Reader<'_, 't> {
                                 }
                                 None => UNREAD,
                             };
+                            self.part_of(value, part);
                             self.take(value, part, None);
                         }
                         "rest_pattern" => {
@@ -683,10 +728,21 @@ impl<'t> Reader<'_, 't> {
         }
     }
 
+    /// A call of a name an object pattern declares is a call of the property it takes.
+    fn part_of(&mut self, pattern: Node<'t>, part: Id) {
+        let name = if pattern.kind() == "assignment_pattern" { pattern.child_by_field_name("left").unwrap_or(pattern) } else { pattern };
+        match self.bound(self.text(name)).cloned() {
+            Some(Bound::Local(local)) => self.locals[local].part = self.locals[local].part.or(Some(part)),
+            Some(Bound::Row(row)) => drop(self.parts.entry(row).or_insert(part)),
+            None => {}
+        }
+    }
+
     /// `[a, b] = x`, `({ a } = x)`: names declared without a value learn from it.
     fn take_assigned(&mut self, pattern: Node<'t>, from: Id) {
         match pattern.kind() {
             "identifier" | "shorthand_property_identifier_pattern" => self.assign(self.text(pattern), from),
+            "member_expression" => self.assign_field(pattern, from),
             "object_pattern" => {
                 for one in children(pattern) {
                     let (key, value) = match one.kind() {
@@ -708,6 +764,20 @@ impl<'t> Reader<'_, 't> {
             }
             _ => {}
         }
+    }
+
+    /// `this.a = x` right in a constructor: what a field declared with no type and no value is.
+    fn assign_field(&mut self, place: Node<'t>, value: Id) {
+        let (Some(of), Some(name), Some((this, functions, scopes))) = (place.child_by_field_name("object"), place.child_by_field_name("property"), self.making) else { return };
+        if of.kind() != "this" || self.this.last() != Some(&this) || self.returns.len() != functions {
+            return;
+        }
+        let values = self.made.entry(self.text(name).to_string()).or_default();
+        if self.scopes.len() == scopes {
+            // Whatever it was given before is gone.
+            values.clear();
+        }
+        values.push(value);
     }
 
     fn assign(&mut self, name: &str, value: Id) {
@@ -1581,24 +1651,14 @@ impl<'t> Reader<'_, 't> {
         let facts = std::mem::take(&mut self.facts);
         self.facts = facts.iter().filter(|(path, _)| self.steady(path)).cloned().collect();
         self.scopes.push(HashMap::new());
-        let mut own = None;
         let mut at = 0;
         if let Some(one) = node.child_by_field_name("parameter") {
             self.param(one, None, of, 0, &mut params);
         }
-        for one in node.child_by_field_name("parameters").map(children).unwrap_or_default() {
-            let Some((pattern, typescript)) = Self::pattern(one) else { continue };
-            if pattern.kind() == "this" {
-                own = self.annotation(one.child_by_field_name("type"));
-                continue;
-            }
-            for decorator in children(one).into_iter().filter(|one| one.kind() == "decorator") {
-                self.visit(decorator);
-            }
-            self.param(pattern, one.child_by_field_name("value").filter(|_| typescript), of, at, &mut params);
-            at += 1;
-        }
+        let list = node.child_by_field_name("parameters").map(children).unwrap_or_default();
         if !arrow {
+            // `this: T` comes first. Default values may read it.
+            let own = list.first().filter(|one| Self::pattern(**one).is_some_and(|(pattern, _)| pattern.kind() == "this")).and_then(|one| self.annotation(one.child_by_field_name("type")));
             let this = match own {
                 Some(ty) => {
                     self.thises.push(This::Typed(ty));
@@ -1607,6 +1667,14 @@ impl<'t> Reader<'_, 't> {
                 None => this,
             };
             self.this.push(this);
+        }
+        for one in list {
+            let Some((pattern, typescript)) = Self::pattern(one).filter(|(pattern, _)| pattern.kind() != "this") else { continue };
+            for decorator in children(one).into_iter().filter(|one| one.kind() == "decorator") {
+                self.visit(decorator);
+            }
+            self.param(pattern, one.child_by_field_name("value").filter(|_| typescript), of, at, &mut params);
+            at += 1;
         }
         self.returns.push(Vec::new());
         let generator = marks.star || node.kind().starts_with("generator");
@@ -1704,6 +1772,8 @@ impl<'t> Reader<'_, 't> {
         let count = self.thises.len();
         let space = self.space.take();
         let mut members: Vec<Member> = Vec::new();
+        // Fields declared with a name alone, and what the constructor gives them.
+        let (mut bare, mut made) = (Vec::new(), HashMap::new());
         for one in node.child_by_field_name("body").map(children).unwrap_or_default() {
             let Marks { fixed, optional, get, set, .. } = marks(one);
             let named = one.child_by_field_name("name").or_else(|| one.child_by_field_name("property"));
@@ -1714,11 +1784,15 @@ impl<'t> Reader<'_, 't> {
             let definition = named.and_then(|name| self.definition(name));
             match one.kind() {
                 "method_definition" => {
+                    let constructs = name.as_deref() == Some("constructor");
+                    let around = constructs.then(|| (self.making.replace((this(false, count), self.returns.len() + 1, self.scopes.len() + 1)), std::mem::take(&mut self.made)));
                     let sig = self.function_sig(one, None, this(fixed, count));
-                    let Some(name) = name else { continue };
-                    if name == "constructor" {
+                    if let Some((making, outer)) = around {
+                        self.making = making;
+                        made = std::mem::replace(&mut self.made, outer);
                         members.extend(self.properties(one, &sig));
                     }
+                    let Some(name) = name else { continue };
                     let same = |known: &&Member| known.name == name && known.fixed == fixed;
                     let what = match (get, set) {
                         (true, _) => What::Get(sig),
@@ -1754,7 +1828,10 @@ impl<'t> Reader<'_, 't> {
                     let what = match (ty, value) {
                         (Some(ty), _) => What::Typed(ty),
                         (None, Some(value)) => What::Value(value),
-                        (None, None) => What::Typed(ANY.to_string()),
+                        (None, None) => {
+                            bare.push(members.len());
+                            What::Typed(ANY.to_string())
+                        }
                     };
                     members.push(Member { fixed, optional, name, what, definition });
                 }
@@ -1774,6 +1851,12 @@ impl<'t> Reader<'_, 't> {
                 }
                 "decorator" => self.visit(one),
                 _ => {}
+            }
+        }
+        for at in bare {
+            if let Some(mut values) = made.remove(&members[at].name).filter(|_| !members[at].fixed) {
+                let value = if values.len() == 1 { values.remove(0) } else { self.put(Value::Either(values)) };
+                members[at].what = What::Value(value);
             }
         }
         self.space = space;
@@ -1996,19 +2079,19 @@ impl<'t> Reader<'_, 't> {
                 }
                 let into = self.expr(left, Wanted::Nothing);
                 let value = self.expr(right, Wanted::Like(self.bare(into)));
-                if left.kind() == "identifier" {
-                    self.assign(self.text(left), value);
+                match left.kind() {
+                    "identifier" => self.assign(self.text(left), value),
+                    "member_expression" => self.assign_field(left, value),
+                    _ => {}
                 }
-                // What the place was checked for no longer holds.
-                if let Some(path) = self.path(into) {
-                    self.facts.retain(|(of, _)| !of.strip_prefix(&path).is_some_and(|rest| rest.is_empty() || rest.starts_with('.')));
-                }
+                self.forget(into);
                 value
             }
             "augmented_assignment_expression" => {
                 let (Some(left), Some(right)) = (field("left"), field("right")) else { return UNREAD };
                 let into = self.expr(left, Wanted::Nothing);
                 let value = self.expr(right, Wanted::Like(self.bare(into)));
+                self.forget(into);
                 match field("operator").map_or("", |operator| operator.kind()) {
                     "??=" | "||=" => {
                         self.assign(self.text(left), value);
@@ -2176,6 +2259,12 @@ impl<'t> Reader<'_, 't> {
             around = function.kind();
             function = inner;
         }
+        if function.kind() == "identifier"
+            && let Some(&call) = self.call_index.get(&function.start_byte()).filter(|call| (self.asked)(**call))
+            && let Some(bound) = self.bound(self.text(function)).cloned()
+        {
+            self.named_roots.push((call, bound));
+        }
         let id = self.put(Value::Unread);
         let callee = match (function.kind(), function.child_by_field_name("object"), function.child_by_field_name("property")) {
             ("member_expression", Some(object), Some(name)) => {
@@ -2329,6 +2418,16 @@ impl<'t> Reader<'_, 't> {
         self.facts.truncate(facts);
     }
 
+    /// What a place given a new value was checked for no longer holds. The facts stay in their places, for `truncate`.
+    fn forget(&mut self, place: Id) {
+        let Some(path) = self.path(place) else { return };
+        for (of, _) in &mut self.facts {
+            if of.strip_prefix(&path).is_some_and(|rest| rest.is_empty() || rest.starts_with('.')) {
+                of.clear();
+            }
+        }
+    }
+
     fn fact(&mut self, id: Id, guard: Guard) {
         if let Some(path) = self.path(id) {
             self.facts.push((path, guard));
@@ -2356,6 +2455,22 @@ impl<'t> Reader<'_, 't> {
                     "||" if !holds => {
                         self.assume(Some(left), false);
                         self.assume(Some(right), false);
+                    }
+                    "&&" | "||" => {
+                        // One side is why, the right one only when the left is not.
+                        let start = self.facts.len();
+                        self.assume(Some(left), holds);
+                        let one = self.facts.split_off(start);
+                        self.assume(Some(left), !holds);
+                        self.assume(Some(right), holds);
+                        let other = self.facts.split_off(start);
+                        let mut paths: Vec<&String> = one.iter().map(|(path, _)| path).filter(|path| other.iter().any(|(of, _)| of == *path)).collect();
+                        paths.sort_unstable();
+                        paths.dedup();
+                        for path in paths {
+                            let lists = [&one, &other].map(|facts| facts.iter().filter(|(of, _)| of == path).map(|(_, guard)| guard.clone()).collect());
+                            self.facts.push((path.clone(), Guard::Any(lists.into())));
+                        }
                     }
                     "instanceof" => {
                         let (of, class) = (self.seen(left), self.plain(self.seen(right)));
@@ -2468,6 +2583,17 @@ impl<'t> Reader<'_, 't> {
                 out.calls.push((call, text));
             }
         }
+        for (call, bound) in &self.named_roots {
+            let part = match bound {
+                Bound::Local(local) => self.locals[*local].part,
+                Bound::Row(row) => self.parts.get(row).copied(),
+            };
+            if let Some(part) = part.filter(|part| matches!(self.values[*part], Value::Prop(..))) {
+                let mut text = String::from("=");
+                self.write(part, &mut body, &mut text);
+                out.calls.push((*call, text));
+            }
+        }
         self.finish_block(&mut body);
         // The type parameters the body names. A bound may name more of them.
         let mut head = String::new();
@@ -2503,7 +2629,11 @@ impl<'t> Reader<'_, 't> {
                 Shared::Local(local) => {
                     let known = &self.locals[local];
                     match (&known.ty, known.value) {
-                        (Some(ty), _) => {
+                        (Some(ty), value) => {
+                            // Of several alternatives the value tells which one it is, until another is given.
+                            if let Some(value) = value.filter(|value| known.assigned.is_empty() && self.tells(*value) && alternatives(ty)) {
+                                self.write_guards(&[Guard::Given(value)], block, &mut text);
+                            }
                             text.push(':');
                             self.copy(ty, block, &mut text);
                         }
@@ -2514,6 +2644,11 @@ impl<'t> Reader<'_, 't> {
             }
             block.pieces.push(text);
         }
+    }
+
+    /// Whether a value has a type of its own, and not the one it is written for.
+    fn tells(&self, value: Id) -> bool {
+        !matches!(self.values[value], Value::Unread | Value::Typed(_) | Value::Object(_) | Value::List(_) | Value::Func(_))
     }
 
     fn write_all(&self, values: &[Id], block: &mut Block, out: &mut String) {
@@ -2748,15 +2883,17 @@ impl<'t> Reader<'_, 't> {
             Value::Module(spec) => write!(out, "i{spec};").expect("a String"),
             Value::Param(func, at) => write!(out, "P{};{at};", block.share(Shared::Value(*func))).expect("a String"),
             Value::Checked(of, guards) => {
-                out.push('G');
-                for guard in guards {
-                    self.write_guard(guard, block, out);
-                }
-                out.push(')');
+                self.write_guards(guards, block, out);
                 self.write(*of, block, out);
             }
             Value::Call(_) | Value::Object(_) | Value::List(_) | Value::Func(_) | Value::Either(_) => write!(out, "L{};", block.share(Shared::Value(id))).expect("a String"),
         }
+    }
+
+    fn write_guards(&self, guards: &[Guard], block: &mut Block, out: &mut String) {
+        out.push('G');
+        guards.iter().for_each(|guard| self.write_guard(guard, block, out));
+        out.push(')');
     }
 
     fn write_guard(&self, guard: &Guard, block: &mut Block, out: &mut String) {
@@ -2775,6 +2912,18 @@ impl<'t> Reader<'_, 't> {
             }
             Guard::Has(name, holds) => write!(out, "h{}{name};", sign(*holds)).expect("a String"),
             Guard::True(name, holds) => write!(out, "b{}{name};", sign(*holds)).expect("a String"),
+            Guard::Given(value) => {
+                out.push_str("a+");
+                self.write(*value, block, out);
+            }
+            Guard::Any(lists) => {
+                out.push_str("|+");
+                for list in lists {
+                    list.iter().for_each(|guard| self.write_guard(guard, block, out));
+                    out.push(')');
+                }
+                out.push(')');
+            }
         }
     }
 

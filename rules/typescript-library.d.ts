@@ -9,7 +9,7 @@ type Pick<T, K extends keyof T> = { [P in K]: T[P] };
 type Record<K extends keyof any, T> = { [P in K]: T };
 type Exclude<T, U> = T extends U ? never : T;
 type Extract<T, U> = T extends U ? T : never;
-type Omit<T, K extends keyof any> = { [P in Exclude<keyof T, K>]: T[P] };
+type Omit<T, K extends keyof any> = Pick<T, Exclude<keyof T, K>>;
 type NonNullable<T> = T & {};
 type Parameters<T> = T extends (...args: infer P) => any ? P : never;
 type ConstructorParameters<T> = T extends abstract new (...args: infer P) => any ? P : never;
@@ -75,6 +75,8 @@ interface Function {
   arguments: any;
   caller: Function;
 }
+/** What `f.bind(self, first)` gives. */
+type $Bound<R> = (...args: any[]) => R;
 interface FunctionConstructor { new (...args: string[]): Function; (...args: string[]): Function; readonly prototype: Function }
 declare const Function: FunctionConstructor;
 

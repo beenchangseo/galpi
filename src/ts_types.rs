@@ -79,12 +79,15 @@ const FALSE: Ty = 12;
 /// `Type::Var(THIS_VAR)`: in what `raw` gives, the type the member was looked up on.
 const THIS: Ty = 13;
 const THIS_VAR: Var = 0;
+/// From outside the repository: its members are not known, but none is defined here.
+const AWAY: Ty = 14;
 
 const BASIC: [Type; 13] = [Type::Dark, Type::Any, Type::Unknown, Type::Never, Type::Undefined, Type::String, Type::Number, Type::Boolean, Type::Symbol, Type::BigInt, Type::Object, Type::True, Type::False];
 
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
 enum Type {
     Dark,
+    Away,
     Any,
     Unknown,
     Never,
@@ -260,6 +263,10 @@ enum Check {
     Same(Option<Name>, Vec<ValueId>),
     Has(Name),
     True(Name),
+    /// It was given this value.
+    Given(ValueId),
+    /// What one of these lists says holds.
+    Any(Vec<Vec<Guard>>),
 }
 
 #[derive(Clone)]
@@ -340,7 +347,7 @@ struct Part {
 }
 
 enum Kind {
-    Class { base: Base, lines: HashMap<(bool, Name), Vec<usize>>, order: Vec<(bool, Name)> },
+    Class { base: Base, faces: Vec<NodeId>, lines: HashMap<(bool, Name), Vec<usize>>, order: Vec<(bool, Name)> },
     Interface { faces: Vec<NodeId>, body: Rc<[Member]> },
     Alias(NodeId),
     Enum(Rc<[Name]>),
@@ -547,6 +554,8 @@ struct Common {
     async_iterator: Name,
     default: Name,
     bind: Name,
+    apply: Name,
+    direct: Name,
 }
 
 pub(crate) struct Rules<'a> {
@@ -583,6 +592,11 @@ pub(crate) struct Rules<'a> {
     height: u32,
     head: u32,
     empty: Rc<[Var]>,
+}
+
+/// The property a call is a call of: its name, or for a name an object pattern declares the one it takes.
+pub(crate) fn called<'t>(name: &'t str, expr: &'t str) -> &'t str {
+    expr.strip_prefix("=.").and_then(|rest| rest.split_once(';')).map_or(name, |(property, _)| property)
 }
 
 /// The definitions the calls refer to, for those these rules decide. `calls` are (call, its file, its name, what it is made on).
@@ -684,7 +698,7 @@ impl<'a> Rules<'a> {
             db,
             names: Vec::new(),
             name_at: HashMap::new(),
-            common: Common { call: 0, new: 0, index: 0, constructor: 0, prototype: 0, iterator: 0, async_iterator: 0, default: 0, bind: 0 },
+            common: Common { call: 0, new: 0, index: 0, constructor: 0, prototype: 0, iterator: 0, async_iterator: 0, default: 0, bind: 0, apply: 0, direct: 0 },
             decls: Vec::new(),
             decl_at: HashMap::new(),
             bodies: HashMap::new(),
@@ -714,7 +728,7 @@ impl<'a> Rules<'a> {
             head: 0,
             empty,
         };
-        for basic in BASIC.into_iter().chain([Type::Var(THIS_VAR)]) {
+        for basic in BASIC.into_iter().chain([Type::Var(THIS_VAR), Type::Away]) {
             rules.ty(basic);
         }
         rules.common = Common {
@@ -727,6 +741,8 @@ impl<'a> Rules<'a> {
             async_iterator: rules.name("[Symbol.asyncIterator]"),
             default: rules.name("default"),
             bind: rules.name("bind"),
+            apply: rules.name("apply"),
+            direct: rules.name("call"),
         };
         rules
     }
@@ -746,8 +762,12 @@ impl<'a> Rules<'a> {
 
     fn link_read(&mut self, file: i64, name: &str, expr: &str) -> Read<Vec<i64>> {
         let Some(block) = self.body(file)? else { return Ok(Vec::new()) };
-        let value = self.read_value(block, &mut Cursor { text: expr, at: 0 });
-        let name = self.name(name);
+        let property = expr.starts_with('=');
+        let value = self.read_value(block, &mut Cursor { text: expr, at: usize::from(property) });
+        let (value, name) = match self.values[value as usize] {
+            Value::Prop(name, of) if property => (of, name),
+            _ => (value, self.name(name)),
+        };
         let found = self.taken(value, name)?;
         let mut out = Vec::new();
         for def in found.defs.iter().filter(|_| found.there == Some(true)) {
@@ -1270,6 +1290,18 @@ impl<'a> Rules<'a> {
             }
             b'h' => Check::Has(self.name(at.until(b';'))),
             b'b' => Check::True(self.name(at.until(b';'))),
+            b'a' => Check::Given(self.read_value(block, at)),
+            b'|' => {
+                let mut lists = Vec::new();
+                while !at.done() && !at.eat(b')') {
+                    let mut list = Vec::new();
+                    while !at.done() && !at.eat(b')') {
+                        list.push(self.read_guard(block, at));
+                    }
+                    lists.push(list);
+                }
+                Check::Any(lists)
+            }
             _ => {
                 at.at = at.text.len();
                 Check::Told(0, -2)
@@ -1362,6 +1394,10 @@ impl<'a> Rules<'a> {
                     }
                     _ => Base::None,
                 };
+                let mut faces = Vec::new();
+                while at.eat(b'|') {
+                    faces.push(self.read_node(block, &mut at));
+                }
                 let (mut lines, mut order): (HashMap<(bool, Name), Vec<usize>>, Vec<(bool, Name)>) = Default::default();
                 let mut from = head as usize + 1;
                 while from < part.len() {
@@ -1378,7 +1414,7 @@ impl<'a> Rules<'a> {
                     known.push(self.lines.len() - 1);
                     from = to + 1;
                 }
-                Kind::Class { base, lines, order }
+                Kind::Class { base, faces, lines, order }
             }
             b'I' => {
                 let mut faces = Vec::new();
@@ -1466,15 +1502,16 @@ impl<'a> Rules<'a> {
             return Ok(known);
         }
         let text = self.text(local);
-        let row: Option<(String, Option<i64>, Option<i64>, Option<String>)> = self
+        let row: Option<(String, Option<i64>, Option<i64>, Option<String>, String)> = self
             .db
-            .prepare_cached("SELECT name, target, def_file, def_name FROM import WHERE file = ?1 AND local = ?2 ORDER BY def_file IS NULL, spec, name LIMIT 1")?
-            .query_row(params![file, &*text], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)))
+            .prepare_cached("SELECT name, target, def_file, def_name, spec FROM import WHERE file = ?1 AND local = ?2 ORDER BY def_file IS NULL, spec, name LIMIT 1")?
+            .query_row(params![file, &*text], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)))
             .optional()?;
-        let found = row.map(|(name, target, def_file, def_name)| Import {
+        let found = row.map(|(name, target, def_file, def_name, spec)| Import {
             def: def_file.zip(def_name).map(|(file, name)| (file, self.name(&name))),
             whole: target.filter(|_| name == "*"),
-            away: target.is_none() && def_file.is_none(),
+            // A path that leads nowhere may be to a file here that is not read.
+            away: target.is_none() && def_file.is_none() && spec.starts_with(|first: char| first.is_ascii_alphanumeric() || first == '@') && !spec.starts_with("@/"),
         });
         self.imports.insert((file, local), found);
         Ok(found)
@@ -1504,6 +1541,19 @@ impl<'a> Rules<'a> {
         }
         self.things.insert((file, text, as_type), found);
         Ok(found)
+    }
+
+    /// What a name the repository does not declare is: from outside when it is a global name or one imported from a package.
+    fn outside(&mut self, file: i64, text: Name) -> Read<Ty> {
+        let whole = self.text(text);
+        let first = self.name(whole.split('.').next().unwrap_or(""));
+        if file == GLOBAL || self.decl(file, first)?.is_some() {
+            return Ok(DARK);
+        }
+        Ok(match self.import(file, first)? {
+            Some(import) if !import.away => DARK,
+            _ => AWAY,
+        })
     }
 
     /// Whether a file's name (or the first of dotted ones) comes from outside the repository, or is its own.
@@ -1837,7 +1887,7 @@ impl<'a> Rules<'a> {
                     self.applied(decl, args)
                 }
                 Some(Thing::Case(decl, name)) => self.ty(Type::Case(decl, name)),
-                _ => DARK,
+                _ => self.outside(file, name)?,
             },
             Node::KeyOf(of) => {
                 let of = self.closed(of, env)?;
@@ -2138,7 +2188,7 @@ impl<'a> Rules<'a> {
         let shown = self.shown(of)?;
         match self.types[shown as usize] {
             Type::Any | Type::Never => return Ok(STRING),
-            Type::Dark => return Ok(DARK),
+            Type::Dark | Type::Away => return Ok(DARK),
             Type::Unknown => return Ok(NEVER),
             Type::Var(_) => return Ok(self.ty(Type::Keys(shown))),
             Type::Tuple(_) | Type::Listed(_) => return Ok(NUMBER),
@@ -2328,6 +2378,7 @@ impl<'a> Rules<'a> {
                     let one = self.mapped_at(mapped, env, NUMBER)?;
                     return Ok(self.ty(Type::Instance(decl, Rc::from([one]))));
                 }
+                Type::Away => return Ok(DARK),
                 Type::Any | Type::Dark | Type::Never => return Ok(shown),
                 Type::Union(list) => {
                     // Over a union it holds for each member.
@@ -2397,7 +2448,7 @@ impl<'a> Rules<'a> {
 
     fn find_in(&mut self, of: Ty, name: Name) -> Read<Rc<Found>> {
         match self.types[of as usize].clone() {
-            Type::Dark | Type::Written(..) | Type::Alias(..) => Ok(Given::dark()),
+            Type::Dark | Type::Away | Type::Written(..) | Type::Alias(..) => Ok(Given::dark()),
             Type::Any => Ok(Self::there(ANY)),
             Type::Unknown | Type::Never | Type::Undefined => Ok(Self::absent()),
             Type::String | Type::Text(_) => self.in_global("String", Vec::new(), name),
@@ -2462,7 +2513,8 @@ impl<'a> Rules<'a> {
             }
             Type::Union(list) => {
                 let (mut types, mut defs, mut optional) = (Vec::new(), Vec::new(), false);
-                for one in list.iter().filter(|one| **one != UNDEFINED) {
+                let away = list.contains(&AWAY);
+                for one in list.iter().filter(|one| **one != UNDEFINED && **one != AWAY) {
                     let found = self.find(*one, name)?;
                     match found.there {
                         Some(true) => {
@@ -2477,9 +2529,9 @@ impl<'a> Rules<'a> {
                     }
                 }
                 if types.is_empty() {
-                    return Ok(Self::absent());
+                    return Ok(if away { Given::dark() } else { Self::absent() });
                 }
-                let ty = self.unite(types);
+                let ty = if away { DARK } else { self.unite(types) };
                 Ok(Rc::new(Found { there: Some(true), ty, defs, optional }))
             }
             Type::Both(list) => {
@@ -2505,6 +2557,8 @@ impl<'a> Rules<'a> {
                 }
                 Ok(match types[..] {
                     [] if dark => Given::dark(),
+                    // Which of them it is, is not known (`unsure`).
+                    [_, _, ..] if dark => Given::dark(),
                     [] => Self::absent(),
                     [ty] => Rc::new(Found { there: Some(true), ty, defs, optional }),
                     _ => Rc::new(Found { there: Some(true), ty: self.ty(Type::Both(Rc::from(types))), defs, optional }),
@@ -2754,8 +2808,8 @@ impl<'a> Rules<'a> {
     /// What `new` of a value makes.
     fn made_by(&mut self, of: Ty) -> Read<Ty> {
         let shown = self.shown(of)?;
-        if shown == ANY {
-            return Ok(ANY);
+        if matches!(shown, ANY | AWAY) {
+            return Ok(shown);
         }
         let Some(forms) = self.forms(shown, true)? else { return Ok(DARK) };
         let mut out = Vec::new();
@@ -3186,7 +3240,7 @@ impl<'a> Rules<'a> {
         if a == b {
             return Ok(true);
         }
-        if a == UNDEFINED || self.is_unit(a) && self.is_unit(b) || matches!(a, DARK | ANY | UNKNOWN) || matches!(b, DARK | UNDEFINED | UNKNOWN | OBJECT) {
+        if a == UNDEFINED || self.is_unit(a) && self.is_unit(b) || matches!(a, DARK | AWAY | ANY | UNKNOWN) || matches!(b, DARK | AWAY | UNDEFINED | UNKNOWN | OBJECT) {
             return Ok(false);
         }
         if let (Type::Instance(from, _), Type::Instance(to, _)) = (self.types[a as usize].clone(), self.types[b as usize].clone())
@@ -3328,6 +3382,8 @@ impl<'a> Rules<'a> {
         let shown = self.shown(of)?;
         match self.types[shown as usize] {
             Type::Dark => return Ok(Seen::Dark),
+            // It may be made from what the language has, not from what is declared here.
+            Type::Away => return Ok(if self.decls[decl as usize].file == GLOBAL { Seen::Dark } else { Seen::No }),
             Type::Instance(own, ref args) if own == decl => return Ok(Seen::Yes(args.clone())),
             _ => {}
         }
@@ -3400,7 +3456,7 @@ impl<'a> Rules<'a> {
         let shown = self.shown(of)?;
         let plain = |rules: &Self, sigs: &[SigId], env: Env| sigs.iter().map(|&sig| Form { sig: Some(sig), env, made: None, vars: rules.sigs[sig as usize].vars.clone() }).collect::<Vec<_>>();
         Ok(match self.types[shown as usize].clone() {
-            Type::Dark | Type::Any => None,
+            Type::Dark | Type::Away | Type::Any => None,
             Type::Fn(sigs, env) if !new => Some(plain(self, &sigs, env)),
             Type::New(sigs, env) if new => Some(plain(self, &sigs, env)),
             Type::Function(decl) => {
@@ -3553,7 +3609,7 @@ impl<'a> Rules<'a> {
         let shown = self.shown(wanted)?;
         let list: Vec<Ty> = match self.types[shown as usize].clone() {
             Type::Union(list) => list.to_vec(),
-            Type::Dark => return Ok(Some(DARK)),
+            Type::Dark | Type::Away => return Ok(Some(DARK)),
             _ => vec![shown],
         };
         let needed = of.params.iter().filter(|param| !param.optional && !param.rest).count();
@@ -3940,15 +3996,41 @@ impl<'a> Rules<'a> {
             0 => Ok(Choice::Dark),
             1 => Ok(Choice::One(left.remove(0))),
             _ => {
+                // Those without type parameters may all give one type, but for undefined.
+                if left.iter().any(|form| !form.vars.is_empty()) {
+                    return Ok(Choice::Dark);
+                }
                 let mut gives = Vec::new();
                 for form in &left {
-                    gives.push(self.gives(form)?);
+                    let one = self.gives(form)?;
+                    gives.push(self.filled_type(one, 0)?);
                 }
                 gives.dedup();
-                // Without type parameters equal results are one result.
-                if gives.len() == 1 && left.iter().all(|form| form.vars.is_empty()) { Ok(Choice::One(left.remove(0))) } else { Ok(Choice::Dark) }
+                Ok(if gives.len() == 1 && gives[0] != DARK { Choice::One(left.remove(0)) } else { Choice::Dark })
             }
         }
+    }
+
+    /// A type without undefined, also in what it is made of.
+    fn filled_type(&mut self, of: Ty, depth: u8) -> Read<Ty> {
+        let shown = self.shown(of)?;
+        Ok(match self.types[shown as usize].clone() {
+            Type::Union(list) => {
+                let mut out = Vec::new();
+                for one in list.iter().filter(|one| **one != UNDEFINED) {
+                    out.push(self.filled_type(*one, depth)?);
+                }
+                self.unite(out)
+            }
+            Type::Instance(decl, args) if depth < COMPARED => {
+                let mut out = Vec::new();
+                for arg in args.iter() {
+                    out.push(self.filled_type(*arg, depth + 1)?);
+                }
+                self.ty(Type::Instance(decl, Rc::from(out)))
+            }
+            _ => shown,
+        })
     }
 
     /// Whether the parameters a call leaves out may be left out: their types allow undefined.
@@ -4050,13 +4132,52 @@ impl<'a> Rules<'a> {
 
     /// The type a call gives.
     fn called(&mut self, call: ValueId) -> Read<Ty> {
+        let of = self.call_of(call);
+        if of.new && self.value(of.callee)? == AWAY {
+            return Ok(AWAY);
+        }
+        if let Some(ty) = self.called_through(&of)? {
+            return Ok(ty);
+        }
         let choice = self.choice(call)?;
         self.result(call, &choice)
     }
 
+    /// `f.bind(x)`, `f.call(x, ..)` and `f.apply(x, ..)` of a function.
+    fn called_through(&mut self, of: &Call) -> Read<Option<Ty>> {
+        let Value::Prop(name, func) = self.values[of.callee as usize] else { return Ok(None) };
+        let bind = name == self.common.bind;
+        if !(bind || name == self.common.direct || name == self.common.apply) || of.new {
+            return Ok(None);
+        }
+        let ty = self.value(func)?;
+        let shown = self.shown(ty)?;
+        if !matches!(self.types[shown as usize], Type::Fn(..) | Type::Function(_)) || self.taken(func, name)?.defs.first().is_some() {
+            return Ok(None);
+        }
+        if bind && of.given.len() < 2 {
+            return Ok(Some(shown));
+        }
+        // Of several overloads the last is what is known.
+        let Some(form) = self.forms(shown, false)?.and_then(|mut forms| forms.pop()).filter(|form| form.vars.is_empty()) else { return Ok(Some(DARK)) };
+        let gives = self.gives(&form)?;
+        Ok(Some(if bind { self.global("$Bound", vec![gives])? } else { gives }))
+    }
+
     fn result(&mut self, call: ValueId, choice: &Choice) -> Read<Ty> {
         match choice {
-            Choice::Dark => Ok(DARK),
+            Choice::Dark => {
+                // Whichever constructor `new` uses, it makes an instance of the class.
+                let of = self.call_of(call);
+                let shown = if of.new { self.value(of.callee)? } else { DARK };
+                let shown = self.shown(shown)?;
+                let Type::Side(decl) = self.types[shown as usize] else { return Ok(DARK) };
+                let mut args = vec![DARK; self.own_vars(decl).len()];
+                for (arg, ty) in args.iter_mut().zip(&of.types) {
+                    *arg = self.close(*ty, 0);
+                }
+                Ok(self.ty(Type::Instance(decl, Rc::from(args))))
+            }
             Choice::Any => Ok(ANY),
             Choice::One(form) => {
                 let ty = self.gives(form)?;
@@ -4405,7 +4526,7 @@ impl<'a> Rules<'a> {
                 Some(Thing::Decl(decl)) => self.declared_value(decl),
                 Some(Thing::Case(decl, name)) => Ok(self.ty(Type::Case(decl, name))),
                 Some(Thing::Whole(file)) => Ok(self.ty(Type::Module(file))),
-                None => Ok(DARK),
+                None => self.outside(file, name),
             },
             Value::Piece(n) => self.keep(Key::Piece(block, n), |rules| {
                 let piece = rules.piece(block, n);
@@ -4413,7 +4534,12 @@ impl<'a> Rules<'a> {
             }),
             Value::Prop(name, of) => {
                 let found = self.taken(of, name)?;
-                Ok(if found.there == Some(true) { found.ty } else { DARK })
+                if found.there == Some(true) {
+                    return Ok(found.ty);
+                }
+                // `window.localStorage`
+                let named = matches!(self.values[of as usize], Value::Name(_) | Value::Prop(..));
+                Ok(if named && self.value(of)? == AWAY { AWAY } else { DARK })
             }
             Value::Index(of, by) => {
                 let (of, by) = (self.value(of)?, self.value(by)?);
@@ -4617,6 +4743,7 @@ impl<'a> Rules<'a> {
                 let to = match self.types[shown as usize] {
                     Type::Side(decl) => self.applied(decl, Vec::new()),
                     _ => match self.made_by(shown)? {
+                        AWAY => AWAY,
                         DARK | ANY => {
                             let found = self.find(shown, self.common.prototype)?;
                             if found.there == Some(true) && found.ty != ANY { found.ty } else { return Ok(if guard.holds { DARK } else { of }) }
@@ -4624,9 +4751,40 @@ impl<'a> Rules<'a> {
                         made => made,
                     },
                 };
-                self.kinds(of, to, guard.holds)
+                self.kinds(of, to, guard.holds, true)
             }
             Check::TypeOf(name) => self.narrowed_typeof(of, *name, guard.holds),
+            Check::Given(value) => {
+                let shown = self.shown(of)?;
+                if !matches!(self.types[shown as usize], Type::Union(_)) {
+                    return Ok(of);
+                }
+                let given = self.value(*value)?;
+                let given = self.shown(given)?;
+                let given: Vec<Ty> = self.members_of(given).into_iter().filter(|one| *one != UNDEFINED).collect();
+                let mut left = Vec::new();
+                for one in self.members_of(shown) {
+                    let mut stays = false;
+                    for given in &given {
+                        stays |= matches!(*given, DARK | AWAY | ANY) || self.fits(*given, one, 0)? != Some(false);
+                    }
+                    if stays {
+                        left.push(one);
+                    }
+                }
+                Ok(if left.is_empty() { of } else { self.unite(left) })
+            }
+            Check::Any(lists) => {
+                let mut each = Vec::new();
+                for list in lists {
+                    let mut one = of;
+                    for guard in list {
+                        one = self.narrowed(block, one, guard)?;
+                    }
+                    each.push(one);
+                }
+                Ok(self.unite(each))
+            }
             Check::Told(call, at) => {
                 let call = self.piece(block, *call);
                 let choice = self.choice(call)?;
@@ -4638,7 +4796,7 @@ impl<'a> Rules<'a> {
                 }
                 let ty = self.closed(ty, form.env)?;
                 let to = self.filled(call, form, ty, u32::MAX)?;
-                self.kinds(of, to, guard.holds)
+                self.kinds(of, to, guard.holds, false)
             }
             Check::Same(None, values) => {
                 let shown = self.shown(of)?;
@@ -4754,8 +4912,8 @@ impl<'a> Rules<'a> {
         Ok(false)
     }
 
-    /// The part of a type that is a `to`, or the part that is not.
-    fn kinds(&mut self, of: Ty, to: Ty, holds: bool) -> Read<Ty> {
+    /// The part of a type that is a `to`, or the part that is not. `derived`: as `instanceof` tells, by what classes extend.
+    fn kinds(&mut self, of: Ty, to: Ty, holds: bool, derived: bool) -> Read<Ty> {
         let shown = self.shown(of)?;
         let to_shown = self.shown(to)?;
         if to_shown == DARK {
@@ -4764,46 +4922,118 @@ impl<'a> Rules<'a> {
         if matches!(shown, DARK | ANY | UNKNOWN) {
             return Ok(if holds { to } else { of });
         }
-        let mut out = Vec::new();
-        let list = self.members_of(shown);
-        let mut crossed = Vec::new();
-        for one in list {
-            match self.fits(one, to_shown, 0)? {
-                Some(true) => {
-                    if holds {
-                        out.push(one);
-                    }
+        // Per alternative, what it is when the check holds: itself, `to`, not known which of them, or None when it is neither.
+        let (mut kept, mut rest) = (Vec::new(), Vec::new());
+        let mut whole = true;
+        for one in self.members_of(shown) {
+            let is = if one == to_shown {
+                Some(one)
+            } else if one == DARK {
+                Some(to)
+            } else if derived {
+                match (self.is_from(one, to_shown)?, self.is_from(to_shown, one)?) {
+                    (Some(true), _) => Some(one),
+                    (_, Some(true)) => Some(to),
+                    (Some(false), Some(false)) => None,
+                    _ => Some(self.unsure(one, to)),
                 }
-                Some(false) => {
-                    if !holds {
-                        out.push(one);
-                        continue;
-                    }
-                    if one == UNDEFINED {
-                        continue;
-                    }
-                    // `to` may be one of its kinds.
-                    match self.fits(to_shown, one, 0)? {
-                        Some(true) => out.push(to),
-                        _ => crossed.push(one),
-                    }
+            } else {
+                let declared = self.extends(to_shown, one)? || self.promises(to_shown, one, 0)?;
+                match self.fits(one, to_shown, 0)? {
+                    Some(true) if declared && self.narrower(to_shown, one)? => Some(to),
+                    Some(true) => Some(one),
+                    None if declared => Some(to),
+                    Some(false) if one == UNDEFINED => None,
+                    sure => match self.fits(to_shown, one, 0)? {
+                        Some(true) => Some(to),
+                        Some(false) if sure.is_some() => None,
+                        _ => Some(self.unsure(one, to)),
+                    },
                 }
-                None => {
-                    if holds {
-                        // Not known whether it is one already: it is at least that.
-                        out.push(if one == DARK { to } else { self.ty(Type::Both(Rc::from([one, to]))) });
-                    } else {
-                        out.push(one);
-                    }
-                }
+            };
+            whole &= is.is_none();
+            kept.extend(is);
+            if is != Some(one) {
+                rest.push(one);
             }
         }
-        if holds && out.is_empty() {
-            for one in crossed {
-                out.push(self.ty(Type::Both(Rc::from([one, to]))));
+        if !holds {
+            return Ok(self.unite(rest));
+        }
+        if whole {
+            // None is: the value is both.
+            let left: Vec<Ty> = self.members_of(shown).into_iter().filter(|one| *one != UNDEFINED).collect();
+            for one in left {
+                kept.push(match (self.fits(to_shown, one, 0)?, self.fits(one, to_shown, 0)?) {
+                    (Some(true), _) => to,
+                    (Some(false), Some(true)) => one,
+                    (Some(false), Some(false)) => self.ty(Type::Both(Rc::from([one, to]))),
+                    _ => self.unsure(one, to),
+                });
+            }
+            if kept.len() > 1 && kept.contains(&to) {
+                return Ok(to);
             }
         }
-        Ok(self.unite(out))
+        Ok(self.unite(kept))
+    }
+
+    /// A value that is a `one` and a `to`, when it is not known which of them the compiler takes it for.
+    fn unsure(&mut self, one: Ty, to: Ty) -> Ty {
+        self.ty(Type::Both(Rc::from([one, to, DARK])))
+    }
+
+    /// Whether a class or interface is, or extends, another.
+    fn is_from(&mut self, one: Ty, other: Ty) -> Read<Option<bool>> {
+        match self.types[other as usize] {
+            Type::Instance(decl, _) => Ok(match self.seen_as(one, decl)? {
+                Seen::Yes(_) => Some(true),
+                Seen::No => Some(false),
+                Seen::Dark => None,
+            }),
+            Type::Away => Ok(if self.is_simple(one) { Some(false) } else { None }),
+            _ => Ok(if self.is_simple(one) || self.is_simple(other) { Some(false) } else { self.fits(one, other, 0)? }),
+        }
+    }
+
+    /// Whether a declared kind of a type says more than it: it has a member more, or one that is never undefined.
+    fn narrower(&mut self, kind: Ty, of: Ty) -> Read<bool> {
+        let Some(names) = self.names_of(kind)? else { return Ok(true) };
+        for name in names.iter() {
+            let (own, other) = (self.find(kind, *name)?, self.find(of, *name)?);
+            if own.optional || own.there != Some(true) || own.defs == other.defs && own.ty == other.ty {
+                continue;
+            }
+            if other.there != Some(true) || other.optional || self.may_be_empty(other.ty)? && !self.may_be_empty(own.ty)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Whether a value, or what a function gives, may be undefined.
+    fn may_be_empty(&mut self, of: Ty) -> Read<bool> {
+        let of = match self.types[of as usize] {
+            Type::Fn(..) => match self.forms(of, false)?.and_then(|mut forms| forms.pop()) {
+                Some(form) => self.gives(&form)?,
+                None => return Ok(false),
+            },
+            _ => of,
+        };
+        let shown = self.shown(of)?;
+        Ok(matches!(&self.types[shown as usize], Type::Union(list) if list.contains(&UNDEFINED)))
+    }
+
+    /// Whether a class or interface is declared as a kind of another.
+    fn extends(&mut self, one: Ty, other: Ty) -> Read<bool> {
+        let (Type::Instance(..), Type::Instance(decl, wanted)) = (self.types[one as usize].clone(), self.types[other as usize].clone()) else { return Ok(false) };
+        let Seen::Yes(given) = self.seen_as(one, decl)? else { return Ok(false) };
+        for (given, wanted) in given.iter().zip(wanted.iter()) {
+            if self.fits(*given, *wanted, 1)? != Some(true) {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 
     fn narrowed_typeof(&mut self, of: Ty, name: Name, holds: bool) -> Read<Ty> {
@@ -4868,11 +5098,11 @@ impl<'a> Rules<'a> {
         if (a, b) != (one, other) {
             return self.fits(a, b, depth);
         }
-        if a == DARK || b == DARK {
-            return Ok(None);
-        }
         if a == ANY {
             return Ok(Some(b != NEVER));
+        }
+        if matches!(a, DARK | AWAY) || matches!(b, DARK | AWAY) {
+            return Ok(None);
         }
         let (left, right) = (self.types[a as usize].clone(), self.types[b as usize].clone());
         // A union must fit whole. Undefined is left out: whether a check removed it is not always known.
@@ -4921,11 +5151,7 @@ impl<'a> Rules<'a> {
                 if bound == a {
                     return Ok(None);
                 }
-                return Ok(match self.fits(bound, b, depth)? {
-                    Some(true) => Some(true),
-                    // Its value may be of a narrower type than its bound.
-                    _ => None,
-                });
+                return self.fits(bound, b, depth);
             }
             (_, Type::Var(_) | Type::At(..) | Type::Keys(_) | Type::Awaited(_)) => return Ok(None),
             (Type::Text(_), Type::String) | (Type::Digits(_), Type::Number) | (Type::True | Type::False, Type::Boolean) => return Ok(Some(true)),
@@ -5022,6 +5248,9 @@ impl<'a> Rules<'a> {
                 Seen::Dark => return Ok(None),
                 Seen::No => {}
             }
+            if self.promises(a, b, 0)? {
+                return Ok(Some(true));
+            }
             // Types with private members are only what they are declared as.
             if self.is_closed(*decl) {
                 return Ok(Some(false));
@@ -5031,6 +5260,28 @@ impl<'a> Rules<'a> {
             return Ok(Some(false));
         }
         self.fits_members(a, b, depth)
+    }
+
+    /// Whether a class, or one it extends, is declared to implement an interface. The compiler has checked that it does.
+    fn promises(&mut self, one: Ty, other: Ty, depth: u8) -> Read<bool> {
+        let Type::Instance(own, args) = self.types[one as usize].clone() else { return Ok(false) };
+        let parts = self.decls[own as usize].parts.clone();
+        for (at, part) in parts.iter().enumerate() {
+            let Kind::Class { base, faces, .. } = &part.kind else { continue };
+            let env = self.part_env(own, at, &args);
+            for &face in faces {
+                let face = self.closed(face, env)?;
+                let face = self.shown(face)?;
+                if face == other || self.extends(face, other)? {
+                    return Ok(true);
+                }
+            }
+            if !matches!(base, Base::None) && depth < 20 {
+                let base = self.base(*base, env)?;
+                return self.promises(base, other, depth + 1);
+            }
+        }
+        Ok(false)
     }
 
     /// Whether a class has private or protected members written with `#`.
@@ -5236,12 +5487,44 @@ export type Turned<T> = { [P in keyof T]: Box<T[P]> };
 export type Given<T> = T extends Box<infer U> ? U : never;
 export const lazy = <T,>(by: () => T) => ({ get value(): T { return by(); } });
 export namespace Space { export class In { r2() {} } export function open(): In { return null!; } }
+export const stored = { getItem(key: string) { return null; } };
+import { Outside } from 'outside';
+export class Away<T extends Outside = Outside> extends Outside<T> { r() {} }
+export function parsed(one: string): R;
+export function parsed(one: number): R | undefined;
+export function parsed(one: any): any {}
+export function owned<T>(by: string, of: T): Box<T>;
+export function owned<T>(by: object, of: T): Box<T>;
+export function owned<T>(by: any, of: T): Box<T> { return null!; }
+export class Holder {
+    readonly early = owned(this, new R());
+    readonly late;
+    readonly last;
+    private other: Q | undefined;
+    constructor(q: Q) {
+        this.late = owned(this, q);
+        if (q) { this.last = q; } else { this.last = new R(); }
+    }
+    pass(by: number): R { return null!; }
+}
+export interface Shut { getOne(): R | null; isOpen(): this is Open; }
+export interface Open extends Shut {
+    getOne(): R;
+}
+export class Faced implements Face {
+    kind = 'face' as const;
+    face() {}
+    #own = 1;
+}
+export type Reader = { type: 'r'; r(): void };
+export type Writer = { type: 'w'; w(): void };
+export type Closer = { type: 'c'; c(): void };
 ";
 
-    const HEAD: &str = "import { R, S, Q, Box, Boxed, Id, Accessor, Maker, Emitter, Event, Shape, Any3, Face, Other, Tagged, Kind, Partly, Turned, Given } from './types';
-import { same, either, first, made, call, through, pick, isR, assertQ, over, handled, later, some, bare, pair, parted, ids, lazy, Space } from './types';
+    const HEAD: &str = "import { R, S, Q, Box, Boxed, Id, Accessor, Maker, Emitter, Event, Shape, Any3, Face, Other, Tagged, Kind, Partly, Turned, Given, Shut, Reader, Writer, Closer } from './types';
+import { same, either, first, made, call, through, pick, isR, assertQ, over, handled, later, some, bare, pair, parted, ids, lazy, Space, Holder, Faced, stored, Away, parsed } from './types';
 import * as all from './types';
-export async function use(r: R, s: S, q: Q, rs: R[], box: Box<R>, map: Map<string, Q>, id: Id<Q>, access: Accessor, maker: Maker, shape: Shape, one: Any3, emitter: Emitter<R>, on: Event<Q>, tagged: Tagged, u: unknown, a: any, maybe: R | undefined, yes: boolean, rq: R | Q, text: string) {
+export async function use(r: R, s: S, q: Q, rs: R[], box: Box<R>, map: Map<string, Q>, id: Id<Q>, access: Accessor, maker: Maker, shape: Shape, one: Any3, emitter: Emitter<R>, on: Event<Q>, tagged: Tagged, u: unknown, a: any, maybe: R | undefined, yes: boolean, rq: R | Q, text: string, holder: Holder, shut: Shut, rwc: Reader | Writer | Closer) {
 ";
 
     /// Each case is a statement, a method it calls, and the line of `TYPES` the call must link to (its start), or \"\" for no link.
@@ -5309,6 +5592,9 @@ export async function use(r: R, s: S, q: Q, rs: R[], box: Box<R>, map: Map<strin
                 ("new Boxed(a).get().r();", "r", "r() {}"),
                 ("new Box(q).get().q();", "q", "q() {}"),
                 ("Box.make(q).item.q();", "q", "q() {}"),
+                ("holder.early.get().r();", "r", "r() {}"),
+                ("holder.late.get().q();", "q", "q() {}"),
+                ("const x = holder.last; if (x instanceof Q) x.q();", "q", "q() {}"),
                 ("box.map(x => x.toQ()).get().q();", "q", "q() {}"),
                 ("box.map(x => x.toQ()).get().r();", "r", ""),
                 ("map.get('a')!.q();", "q", "q() {}"),
@@ -5363,9 +5649,17 @@ export async function use(r: R, s: S, q: Q, rs: R[], box: Box<R>, map: Map<strin
                 ("const { left, right: z } = parted(); z.q();", "q", "q() {}"),
                 ("const { nested: { deep } } = shape; deep.q();", "q", "q() {}"),
                 ("const { r: x, ...rest } = shape; rest.q.q();", "q", "q() {}"),
+                ("const { act } = shape; act();", "act", "export interface Shape"),
+                ("const { act: go } = shape; go();", "go", "export interface Shape"),
+                ("const f = ({ act = () => {} }: Shape) => act();", "act", "export interface Shape"),
+                ("new Away(a).r();", "r", "r() {}"),
+                ("parsed(a).r();", "r", "r() {}"),
                 ("lazy(() => q).value.q();", "q", "q() {}"),
                 ("const f = () => yes ? r : s; f().r();", "r", "r() {}"),
                 ("const f = () => yes ? r : q; f().r();", "r", ""),
+                ("const f = holder.pass.bind(holder); f(1).r();", "r", "r() {}"),
+                ("const f = holder.pass.bind(holder, 1); f().r();", "r", "r() {}"),
+                ("holder.pass.call(holder, 1).r();", "r", "r() {}"),
                 ("over('a').r();", "r", "r() {}"),
                 ("over(1).q();", "q", "q() {}"),
                 ("over(a).q();", "q", ""),
@@ -5389,6 +5683,14 @@ export async function use(r: R, s: S, q: Q, rs: R[], box: Box<R>, map: Map<strin
                 ("if ('face' in one) one.face();", "face", "export interface Face"),
                 ("if (tagged.tag === Kind.B) tagged.value.q();", "q", "q() {}"),
                 ("u instanceof R && u.r();", "r", "r() {}"),
+                ("if (!shut.isOpen()) return; shut.getOne();", "getOne", "getOne(): R;"),
+                ("shut.getOne();", "getOne", "export interface Shut"),
+                ("if (one instanceof Faced) one.face();", "face", "face() {}"),
+                ("if (rwc.type === 'r' || rwc.type === 'w') { if (rwc.type !== 'w') rwc.r(); }", "r", "export type Reader"),
+                ("if (rwc.type !== 'r' && rwc.type !== 'w') return; if (rwc.type !== 'r') rwc.w();", "w", "export type Writer"),
+                ("if (!isR(rq) && !(rq instanceof S)) rq.q();", "q", "q() {}"),
+                ("const x: R | Q = new Q(); x.q();", "q", "q() {}"),
+                ("let x: Reader | Writer = a; if (x.type === 'r') { x = a; if (x.type === 'r') return; x.w(); }", "w", "export type Writer"),
                 ("const x = maybe ?? q; if (x instanceof R) x.r();", "r", "r() {}"),
             ],
         );
@@ -5428,7 +5730,279 @@ export async function use(r: R, s: S, q: Q, rs: R[], box: Box<R>, map: Map<strin
                 ("let x; if (yes) x = r; else x = s; x.r();", "r", "r() {}"),
                 ("(maybe || s).r();", "r", "r() {}"),
                 ("(yes && r || s).r();", "r", "r() {}"),
+                ("(yes ? localStorage : stored).getItem('a');", "getItem", "export const stored"),
             ],
         );
+    }
+
+    /// Shows how a call of an index is worked out. DB is the index, AT its file:line, NAME the called name, DEPTH how deep to go (12).
+    /// DB=x.sqlite AT=a.ts:3 NAME=run cargo test --lib explain -- --ignored --nocapture
+    #[test]
+    #[ignore = "a tool for looking into one call"]
+    fn explain() {
+        let get = |name: &str| std::env::var(name).unwrap_or_default();
+        let (at, name) = (get("AT"), get("NAME"));
+        let (path, line) = at.rsplit_once(':').unwrap();
+        let db = crate::index::reader(std::path::Path::new(&get("DB"))).unwrap();
+        let work = || {
+            let mut rules = super::Rules::new(&db);
+            let mut calls = db.prepare("SELECT c.file, c.expr FROM call c JOIN file f ON f.id = c.file WHERE f.path = ?1 AND c.line = ?2 AND c.name = ?3").unwrap();
+            let calls: Vec<(i64, Option<String>)> = calls.query_map(rusqlite::params![path, line.parse::<i64>().unwrap(), name], |row| Ok((row.get(0)?, row.get(1)?))).unwrap().map(Result::unwrap).collect();
+            for (file, expr) in calls {
+                let expr = expr.unwrap_or_default();
+                println!("{at} {name}: {expr}");
+                let Ok(Some(block)) = rules.body(file) else { continue };
+                let value = rules.read_value(block, &mut super::Cursor { text: &expr, at: 0 });
+                rules.explain(value, 1, get("DEPTH").parse().unwrap_or(12));
+                println!("links {:?}, cost {}, height {}", rules.link(file, &name, &expr).unwrap(), rules.cost, rules.height);
+            }
+        };
+        struct Lent<T>(T);
+        // SAFETY: this thread waits for the other.
+        unsafe impl<T> Send for Lent<T> {}
+        let work = Lent(work);
+        std::thread::scope(|scope| {
+            std::thread::Builder::new()
+                .stack_size(super::STACK)
+                .spawn_scoped(scope, move || {
+                    let work = work;
+                    (work.0)()
+                })
+                .unwrap();
+        });
+    }
+}
+
+#[cfg(test)]
+impl Rules<'_> {
+    fn explain(&mut self, value: ValueId, indent: usize, depth: usize) {
+        let block = self.value_block[value as usize];
+        let pad = "  ".repeat(indent);
+        (self.depth, self.cost, self.height) = (0, 0, 0);
+        let ty = match self.value(value) {
+            Ok(ty) => {
+                let shown = self.shown(ty).unwrap_or(DARK);
+                if shown == ty { self.say(ty, 3) } else { format!("{}  =  {}", self.say(ty, 2), self.say(shown, 3)) }
+            }
+            Err(Stop::Cycle) => "stopped: cycle".into(),
+            Err(_) => "stopped: too deep".into(),
+        };
+        let inner: Vec<(String, ValueId)> = match self.values[value as usize].clone() {
+            Value::Piece(n) => vec![(format!("L{n}"), self.piece(block, n))],
+            Value::Prop(name, of) => vec![(format!(".{}", self.text(name)), of)],
+            Value::Index(of, by) => vec![("[of".into(), of), ("by".into(), by)],
+            Value::Nth(at, of) => vec![(format!("item {at} of"), of)],
+            Value::Without(_, of) | Value::From(_, of) => vec![("rest of".into(), of)],
+            Value::Await(of) => vec![("await".into(), of)],
+            Value::Each(of) => vec![("each of".into(), of)],
+            Value::Or(one, other) => vec![("or".into(), one), ("".into(), other)],
+            Value::And(_, other) => vec![("and".into(), other)],
+            Value::Either(list) => list.iter().map(|one| ("either".into(), *one)).collect(),
+            Value::Checked(guards, of) => vec![(format!("checked by {}", guards.len()), of)],
+            Value::Call(of) => std::iter::once(("callee".to_string(), of.callee)).chain(of.given.iter().map(|(_, given)| ("given".into(), *given))).collect(),
+            Value::ThisOf(n) => vec![("this of".into(), self.piece(block, n))],
+            Value::List(items) => items.iter().take(4).map(|(_, item)| ("item".into(), *item)).collect(),
+            _ => Vec::new(),
+        };
+        let kind = match &self.values[value as usize] {
+            Value::Unread => "unread".to_string(),
+            Value::Typed(_) => "typed".into(),
+            Value::Name(name) => format!("name {}", self.text(*name)),
+            Value::Object(members) => format!("object of {}", members.len()),
+            Value::Func(_) => "function".into(),
+            Value::Class(name) => format!("class {}", self.text(*name)),
+            Value::This(name) => format!("this of {}", self.text(*name)),
+            Value::Super(name, _) => format!("super of {}", self.text(*name)),
+            Value::Module(name) => format!("module {}", self.text(*name)),
+            Value::Call(of) => (if of.new { "new" } else { "call" }).into(),
+            Value::Param(_, at) => format!("parameter {at}"),
+            _ => String::new(),
+        };
+        println!("{pad}{kind}: {ty}");
+        if depth == 0 {
+            return;
+        }
+        if let Value::Call(_) = self.values[value as usize] {
+            let choice = match self.choice(value) {
+                Ok(choice) => self.say_choice(&choice),
+                Err(_) => "stopped".into(),
+            };
+            println!("{pad}  uses {choice}");
+        }
+        if let Value::Param(func, _) = self.values[value as usize]
+            && let func = self.piece(block, func)
+            && let Value::Func(sig) = self.values[func as usize]
+        {
+            let of = self.sigs[sig as usize].clone();
+            let wanted = match self.wanted(of.block, &of.wanted) {
+                Ok(Some(wanted)) => {
+                    let shown = self.shown(wanted).unwrap_or(DARK);
+                    format!("{}  =  {}", self.say(wanted, 2), self.say(shown, 3))
+                }
+                Ok(None) => "nothing".into(),
+                Err(_) => "stopped".into(),
+            };
+            println!("{pad}  written for {}: {wanted}", self.say_wanted(&of.wanted));
+            let mut place = &of.wanted;
+            while let Wanted::Member(_, of) | Wanted::Element(_, of) = place {
+                place = of;
+            }
+            if let Wanted::Argument(call, _) | Wanted::ReturnOf(call) = place {
+                let call = self.piece(of.block, *call);
+                self.explain(call, indent + 2, depth - 1);
+            }
+        }
+        if let Value::Prop(name, of) = self.values[value as usize]
+            && matches!(self.value(value), Ok(DARK | AWAY | ANY))
+        {
+            let of = self.value(of).unwrap_or(DARK);
+            let of = self.shown(of).unwrap_or(DARK);
+            let of = self.bound(of).unwrap_or(DARK);
+            self.explain_member(of, name, indent, depth);
+        }
+        for (what, inner) in inner {
+            println!("{pad}  {what}");
+            self.explain(inner, indent + 2, depth - 1);
+        }
+    }
+
+    /// How a member's type is written, and how it is worked out when it is a value.
+    fn explain_member(&mut self, of: Ty, name: Name, indent: usize, depth: usize) {
+        let pad = "  ".repeat(indent);
+        match self.types[of as usize].clone() {
+            Type::Instance(decl, _) => {
+                let parts = self.decls[decl as usize].parts.clone();
+                for part in parts.iter() {
+                    let whats: Vec<Member> = match &part.kind {
+                        Kind::Class { lines, .. } => lines.get(&(false, name)).into_iter().flatten().copied().collect::<Vec<_>>().into_iter().map(|line| self.line(line)).collect(),
+                        Kind::Interface { body, .. } => body.iter().filter(|member| member.name == name).cloned().collect(),
+                        _ => Vec::new(),
+                    };
+                    for member in whats {
+                        match member.what {
+                            What::Value(value) => {
+                                println!("{pad}  declared {} by the value", self.text(name));
+                                self.explain(value, indent + 2, depth - 1);
+                            }
+                            What::Typed(node) => println!("{pad}  declared {}: {}", self.text(name), self.say_node(node, 4)),
+                            _ => println!("{pad}  declared {} by a method", self.text(name)),
+                        }
+                    }
+                }
+            }
+            Type::Made(value, _) => {
+                if let Value::Object(members) = self.values[value as usize].clone() {
+                    for held in members.iter().filter(|held| held.name == name) {
+                        println!("{pad}  held {}", self.text(name));
+                        self.explain(held.value, indent + 2, depth - 1);
+                    }
+                }
+            }
+            Type::Both(list) | Type::Union(list) => list.iter().for_each(|one| self.explain_member(*one, name, indent, depth)),
+            _ => {}
+        }
+    }
+
+    fn say_wanted(&self, of: &Wanted) -> String {
+        match of {
+            Wanted::Nothing => "nothing".into(),
+            Wanted::Argument(_, at) => format!("argument {at}"),
+            Wanted::Member(name, of) => format!("member {} of {}", self.text(*name), self.say_wanted(of)),
+            Wanted::Element(at, of) => format!("item {at} of {}", self.say_wanted(of)),
+            Wanted::ReturnOf(_) => "what a function returns".into(),
+            Wanted::Type(_) => "a type".into(),
+            Wanted::Like(_) => "a value".into(),
+            Wanted::Attribute(name, _) => format!("attribute {}", self.text(*name)),
+        }
+    }
+
+    fn say_choice(&mut self, choice: &Choice) -> String {
+        match choice {
+            Choice::Dark => "an unknown overload".into(),
+            Choice::Any => "any".into(),
+            Choice::One(form) => {
+                let gives = self.gives(form).unwrap_or(DARK);
+                let params: Vec<String> = form.sig.map_or(Vec::new(), |sig| {
+                    (0..self.sigs[sig as usize].params.len()).map(|at| self.param_own(sig, at, form.env).unwrap_or(DARK)).collect::<Vec<_>>().into_iter().map(|ty| self.say(ty, 2)).collect()
+                });
+                format!("({}) => {} with {} type parameters", params.join(", "), self.say(gives, 2), form.vars.len())
+            }
+            Choice::Each(list) => list.iter().map(|one| self.say_choice(one)).collect::<Vec<_>>().join(" and "),
+        }
+    }
+
+    fn say_node(&self, node: NodeId, depth: u8) -> String {
+        let list = |of: &[NodeId]| of.iter().map(|one| self.say_node(*one, depth - 1)).collect::<Vec<_>>().join(", ");
+        if depth == 0 {
+            return "..".into();
+        }
+        match &self.nodes[node as usize] {
+            Node::Known(ty) => self.say(*ty, depth - 1),
+            Node::Var(var) => format!("T{var}"),
+            Node::Named(_, name, given) => format!("{}<{}>", self.text(*name), list(given)),
+            Node::Union(of) => format!("({})", list(of).replace(", ", " | ")),
+            Node::Both(of) => format!("({})", list(of).replace(", ", " & ")),
+            Node::Tuple(of) => format!("[{}]", list(&of.iter().map(|(_, of)| *of).collect::<Vec<_>>())),
+            Node::Object(members) => format!("{{{}}}", members.iter().take(6).map(|member| self.text(member.name).to_string()).collect::<Vec<_>>().join(", ")),
+            Node::Fn(_) => "function type".into(),
+            Node::New(_) => "new type".into(),
+            Node::TypeOf(_) => "typeof ..".into(),
+            Node::KeyOf(of) => format!("keyof {}", self.say_node(*of, depth - 1)),
+            Node::At(of, by) => format!("{}[{}]", self.say_node(*of, depth - 1), self.say_node(*by, depth - 1)),
+            Node::When(when) => format!("({} extends {} ? {} : {})", self.say_node(when.left, depth - 1), self.say_node(when.right, depth - 1), self.say_node(when.yes, depth - 1), self.say_node(when.no, depth - 1)),
+            Node::Mapped(mapped) => format!("{{[T{} in {}]: {}}}", mapped.var, self.say_node(mapped.keys, depth - 1), self.say_node(mapped.ty, depth - 1)),
+        }
+    }
+
+    fn say(&self, ty: Ty, depth: u8) -> String {
+        if depth == 0 {
+            return "..".into();
+        }
+        let list = |of: &[Ty], by: &str| of.iter().take(12).map(|one| self.say(*one, depth - 1)).collect::<Vec<_>>().join(by);
+        let named = |decl: &DeclId| self.text(self.decls[*decl as usize].name).to_string();
+        let env = |of: Env| self.envs[of as usize].iter().map(|(var, ty)| format!("T{var}={}", self.say(*ty, depth - 1))).collect::<Vec<_>>().join(", ");
+        match &self.types[ty as usize] {
+            Type::Dark => "DARK".into(),
+            Type::Away => "AWAY".into(),
+            Type::Any => "any".into(),
+            Type::Unknown => "unknown".into(),
+            Type::Never => "never".into(),
+            Type::Undefined => "undefined".into(),
+            Type::String => "string".into(),
+            Type::Number => "number".into(),
+            Type::Boolean => "boolean".into(),
+            Type::Symbol => "symbol".into(),
+            Type::BigInt => "bigint".into(),
+            Type::Object => "object".into(),
+            Type::True => "true".into(),
+            Type::False => "false".into(),
+            Type::Text(name) => format!("'{}'", self.text(*name)),
+            Type::Digits(name) => self.text(*name).to_string(),
+            Type::Written(node, own) => format!("[{} with {}]", self.say_node(*node, depth), env(*own)),
+            Type::Alias(decl, args) | Type::Instance(decl, args) => format!("{}<{}>", named(decl), list(args, ", ")),
+            Type::Side(decl) => format!("class {}", named(decl)),
+            Type::Enum(decl) | Type::EnumSide(decl) => format!("enum {}", named(decl)),
+            Type::Case(decl, name) => format!("{}.{}", named(decl), self.text(*name)),
+            Type::Space(decl) => format!("namespace {}", named(decl)),
+            Type::Module(file) => format!("module {file}"),
+            Type::Shape(node, own) => format!("{}({})", self.say_node(*node, depth), env(*own)),
+            Type::Mapped(node, own) => format!("{}({})", self.say_node(*node, depth), env(*own)),
+            Type::Keys(of) => format!("keyof {}", self.say(*of, depth - 1)),
+            Type::At(of, by) => format!("{}[{}]", self.say(*of, depth - 1), self.say(*by, depth - 1)),
+            Type::Awaited(of) => format!("awaited {}", self.say(*of, depth - 1)),
+            Type::Fn(sigs, own) => format!("function x{}({})", sigs.len(), env(*own)),
+            Type::New(sigs, own) => format!("new x{}({})", sigs.len(), env(*own)),
+            Type::Function(decl) => format!("function {}", named(decl)),
+            Type::Made(value, _) => match &self.values[*value as usize] {
+                Value::Object(members) => format!("made {{{}}}", members.iter().take(8).map(|held| self.text(held.name).to_string()).collect::<Vec<_>>().join(", ")),
+                _ => "made".into(),
+            },
+            Type::Tuple(slots) => format!("[{}]", list(&slots.iter().map(|(_, ty)| *ty).collect::<Vec<_>>(), ", ")),
+            Type::Listed(slots) => format!("list[{}]", list(&slots.iter().map(|(_, ty)| *ty).collect::<Vec<_>>(), ", ")),
+            Type::Union(of) => format!("({})", list(of, " | ")),
+            Type::Both(of) => format!("({})", list(of, " & ")),
+            Type::Var(var) => format!("T{var}"),
+            Type::Rest(of, _) => format!("part of {}", self.say(*of, depth - 1)),
+        }
     }
 }

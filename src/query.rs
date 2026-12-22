@@ -704,6 +704,9 @@ fn through_type(db: &Connection, scope: Scope) -> rusqlite::Result<Vec<Typed>> {
     if rust_files && !(java_files || go_files || py_files || ts_files) {
         return rust_typed(db, scope);
     }
+    if ts_files && !(java_files || go_files || py_files || rust_files) {
+        return ts_typed(db, scope);
+    }
     let java = java && java_files;
     let passing = passes > 0 && ts_files;
     // Whether a call is dropped with the ancestor its value came from (`gone` below) is read from the rows of the call that made the value, so with Python files the asked name is picked out after that.
@@ -1169,13 +1172,14 @@ fn through_type(db: &Connection, scope: Scope) -> rusqlite::Result<Vec<Typed>> {
         settled.extend(rust_typed(db, scope)?);
     }
     if ts_files {
-        settled.extend(ts_typed(db, scope, &linked)?);
+        settled.retain(|typed| !lang::of(&typed.4.0).is_some_and(|lang| matches!(lang.resolver, lang::Resolver::Oxc)));
+        settled.extend(ts_typed(db, scope)?);
     }
     Ok(settled)
 }
 
 /// TypeScript and JavaScript calls nothing above linked, by the types and values the code writes (`ts_types.rs`). A call has a row per definition: each overload, each member of a union.
-fn ts_typed(db: &Connection, scope: Scope, linked: &HashSet<i64>) -> rusqlite::Result<Vec<Typed>> {
+fn ts_typed(db: &Connection, scope: Scope) -> rusqlite::Result<Vec<Typed>> {
     const TYPED: &str = "SELECT c.id, s.id, k.container, k.name, f.path, c.line, c.name, c.lexical, d.path, s.name, s.line, s.end_line, c.file, s.file
            FROM call c CROSS JOIN symbol s ON s.id = ?2 CROSS JOIN file f ON f.id = c.file CROSS JOIN file d ON d.id = s.file LEFT JOIN symbol k ON k.id = c.caller WHERE c.id = ?1";
     let ours = written_in(&scope, lang::Resolver::Oxc);
@@ -1191,12 +1195,13 @@ fn ts_typed(db: &Connection, scope: Scope, linked: &HashSet<i64>) -> rusqlite::R
     // Only names the repository defines can link.
     let mut defined: HashMap<String, bool> = HashMap::new();
     let mut known = db.prepare_cached("SELECT EXISTS (SELECT 1 FROM symbol WHERE name = ?1)")?;
-    for (.., name, _) in &rows {
+    for (.., name, expr) in &rows {
+        let name = ts_types::called(name, expr);
         if !defined.contains_key(name) {
-            defined.insert(name.clone(), known.query_row([name], |row| row.get(0))?);
+            defined.insert(name.to_string(), known.query_row([name], |row| row.get(0))?);
         }
     }
-    rows.retain(|(call, _, name, _)| !linked.contains(call) && defined[name]);
+    rows.retain(|(.., name, expr)| defined[ts_types::called(name, expr)]);
     // Calls other queries link through an imported name are theirs.
     let mut theirs = db.prepare_cached(&format!("SELECT {} FROM call c WHERE c.id = ?1", receiver_settled()))?;
     let mut out = Vec::new();
