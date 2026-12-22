@@ -5612,6 +5612,31 @@ fn a_type_parameter_returned_by_an_ancestor_is_filled_from_the_extends_clauses_c
     assert_eq!(at(&index, "save", "lib/model.ts"), ["app/docs.ts:8 confirmed"]);
 }
 
+/// A member called on a type alias naming several types is the definition all of them find, and nothing once one of them finds another.
+#[test]
+fn a_member_of_a_type_alias_naming_several_types_is_linked_only_while_they_agree() {
+    let mut bench = Bench::new("either");
+    bench.write("lib/ext.ts", "export class Ext { bind() {} }\n");
+    let mark = |body: &str| format!("import {{ Ext }} from './ext';\nexport class Mark extends Ext {{ {body} }}\n");
+    bench.write("lib/mark.ts", &mark(""));
+    bench.write("lib/node.ts", "import { Ext } from './ext';\nexport class Node extends Ext {}\n");
+    bench.write("lib/types.ts", "import { Ext } from './ext';\nimport { Mark } from './mark';\nimport { Node } from './node';\nexport type Any = Ext | Mark | Node | null;\n");
+    bench.write("app/use.ts", "import type { Any } from '../lib/types';\nexport function use(x: Any) {\n  x.bind();\n}\n");
+    let mut index = bench.open();
+    assert_eq!(callers_of(&index, "bind", "lib/ext.ts"), ["app/use.ts:3 confirmed"]);
+    // Mark now writes its own bind: the types disagree.
+    let edited = bench.write("lib/mark.ts", &mark("bind() {}"));
+    bench.check(&mut index, &[edited], "one of the types now writes the member itself");
+    assert_eq!(callers_of(&index, "bind", "lib/ext.ts"), ["app/use.ts:3 unconfirmed"]);
+    let edited = bench.write("lib/mark.ts", &mark(""));
+    bench.check(&mut index, &[edited], "the types agree again");
+    assert_eq!(callers_of(&index, "bind", "lib/ext.ts"), ["app/use.ts:3 confirmed"]);
+    // A type the engine cannot follow joins the alias.
+    let edited = bench.write("lib/types.ts", "import { Ext } from './ext';\nimport { Mark } from './mark';\nexport type Any = Ext | Mark | string;\n");
+    bench.check(&mut index, &[edited], "the alias names a type not read");
+    assert_eq!(callers_of(&index, "bind", "lib/ext.ts"), ["app/use.ts:3 unconfirmed"]);
+}
+
 /// An imported top-level variable holding a call's value is followed through that call: the type it was called on, its properties, and what the method returns.
 #[test]
 fn an_imported_variable_made_by_a_call_is_followed_through_that_call() {

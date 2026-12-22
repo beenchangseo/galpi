@@ -59,6 +59,11 @@
 (interface_body) @members
 ; An object type alias (type Props = { a: T, f(): R }) is read like an interface body: its properties and methods are that alias's.
 (type_alias_declaration value: (object_type) @members)
+; A type alias naming several types (type A = B | C | null) is one of them: each named type is a row of rank EITHER, and a member is found only when all of them find the same one.
+; null and undefined add no type. If any other alternative is written (string, { a: T }, B[]), no row is written.
+(type_alias_declaration value: (union_type) @extends.either)
+(union_type [(type_identifier) @either.type (generic_type name: (type_identifier) @either.type)] @either)
+(union_type (literal_type [(null) (undefined)]) @either.none)
 
 ; Written types ("written types"). Only types written as a single name (T, T<..>) are read. Without a written type, it is the T of a value held from new T().
 ; T | null, T | undefined and T | null | undefined are read as T too: the only members callable on that value are T's. Every type position in this file works the same way.

@@ -16,7 +16,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
 
 use crate::{
-    extract::{NESTED, SUPERCLASS, fits},
+    extract::{EITHER, NESTED, SUPERCLASS, fits},
     index::{View, fingerprint, view},
     lang, overload,
 };
@@ -175,6 +175,8 @@ fn receiver_settled() -> String {
 ///   A marked step does not continue through the value a property with a function type returned. No language that records such rows has embedded ancestors.
 ///   The step does not climb to an ancestor whose name was not read (a row whose written type is ''). Climbing would read the remaining path as that file's top-level names.
 /// - A call on a class name whose class lacks the static member (`C.f()`) goes to the class's static side (`STATIC_CLASS`): the climb looks for static members instead of instance members.
+/// - A type that is one of several (rows of rank `EITHER`, `type A = B | C`) is climbed only for the member called, not for a property, and only as the first climb. The step carries a mark (the fifth bit of far)
+///   that `through_type` keeps only where each of the types finds the same one definition (`either`). A marked step does not continue through the value the member returned.
 /// - The calls to look at are picked by starting from their table, not by `IN (table)`. With `IN`, the list was rebuilt over and over inside the steps, and `dispose` in vscode took 6 seconds.
 const THROUGH_TYPE: &str = "WITH RECURSIVE {bridge}, {need}
     made(call, symbol) AS (
@@ -224,9 +226,9 @@ const THROUGH_TYPE: &str = "WITH RECURSIVE {bridge}, {need}
           JOIN import i ON i.file = w.file AND i.local = {first} AND i.def_name = '*'
          WHERE w.name = '' AND instr(w.field, '.') > 0{py_dotted_star}{py_class}{static_class}{held_path}{rust_type}
         UNION
-        SELECT w.call, w.member, CASE WHEN t.type = '@this' THEN COALESCE(w.ofile, w.file) ELSE COALESCE(e.file, t.file) END, CASE WHEN t.type = '@this' THEN COALESCE(w.oname, w.name) ELSE COALESCE(e.local, t.type) END, CASE WHEN t.name = '' THEN w.field WHEN instr(w.field, '.') > 0 THEN substr(w.field, instr(w.field, '.') + 1) END, CASE WHEN t.name = '' THEN COALESCE(w.ofile, w.file) END, CASE WHEN t.name = '' THEN COALESCE(w.oname, w.name) END, CASE WHEN t.name = '' THEN w.far | {wide} ELSE w.far & 5 END, CASE WHEN t.name = '' THEN w.trail ELSE {held}0 || ';' END END, CASE WHEN t.type = '@this' THEN 1 ELSE {apart_of_type} END
+        SELECT w.call, w.member, CASE WHEN t.type = '@this' THEN COALESCE(w.ofile, w.file) ELSE COALESCE(e.file, t.file) END, CASE WHEN t.type = '@this' THEN COALESCE(w.oname, w.name) ELSE COALESCE(e.local, t.type) END, CASE WHEN t.name = '' THEN w.field WHEN instr(w.field, '.') > 0 THEN substr(w.field, instr(w.field, '.') + 1) END, CASE WHEN t.name = '' THEN COALESCE(w.ofile, w.file) END, CASE WHEN t.name = '' THEN COALESCE(w.oname, w.name) END, CASE WHEN t.name = '' THEN w.far | {wide} | 16 * (t.rank = {either}) ELSE w.far & 5 END, CASE WHEN t.name = '' THEN w.trail ELSE {held}0 || ';' END END, CASE WHEN t.type = '@this' THEN 1 ELSE {apart_of_type} END
           FROM walk w
-          JOIN typed t ON t.file = w.file AND t.holder = w.name AND t.name IN ({first}, '') AND ((t.name = {first} AND t.type <> '') OR (t.name = '' AND t.type <> '' AND NOT CASE
+          JOIN typed t ON t.file = w.file AND t.holder = w.name AND t.name IN ({first}, '') AND ((t.name = {first} AND t.type <> '') OR (t.name = '' AND t.type <> '' AND (t.rank <> {either} OR w.field IS NULL AND w.ofile IS NULL) AND NOT CASE
                 WHEN w.field IS NULL AND (w.far & 8) <> 0 THEN EXISTS (SELECT 1 FROM symbol s WHERE s.file = w.file AND s.name = w.member AND s.container = w.name AND s.binding = 'static')
                 WHEN w.field IS NULL THEN EXISTS (SELECT 1 FROM symbol s WHERE s.file = w.file AND s.name = w.member AND s.container = w.name AND s.binding IN ('member', 'shared'))
                     OR EXISTS (SELECT 1 FROM typed x WHERE x.file = w.file AND x.holder = w.name AND x.name = w.member){elsewhere}{rust_elsewhere}
@@ -241,7 +243,7 @@ const THROUGH_TYPE: &str = "WITH RECURSIVE {bridge}, {need}
           CROSS JOIN call c ON c.value = w.call
           LEFT JOIN import i ON i.file = s.file AND i.local = s.returns
           LEFT JOIN export e ON e.file = i.def_file AND e.name = i.def_name AND e.from_name IS NULL AND e.local IS NOT NULL{filled_join}
-         WHERE w.field IS NULL AND w.apart AND s.returns IS NOT NULL AND c.target IS NULL{filled_ok}{multi_ret_ok}{onward}{cross_walk}
+         WHERE w.field IS NULL AND w.apart AND (w.far & 16) = 0 AND s.returns IS NOT NULL AND c.target IS NULL{filled_ok}{multi_ret_ok}{onward}{cross_walk}
         UNION
         SELECT c.id, c.name, CASE WHEN t.type = '@this' THEN COALESCE(w.ofile, w.file) ELSE COALESCE(e.file, t.file) END, CASE WHEN t.type = '@this' THEN COALESCE(w.oname, w.name) ELSE COALESCE(e.local, t.type) END, c.field, NULL, NULL, w.far, w.trail, CASE WHEN t.type = '@this' THEN 1 ELSE {apart_of_type} END
           FROM walk w
@@ -249,7 +251,7 @@ const THROUGH_TYPE: &str = "WITH RECURSIVE {bridge}, {need}
           CROSS JOIN call c ON c.value = w.call
           LEFT JOIN import i ON i.file = t.file AND i.local = t.type
           LEFT JOIN export e ON e.file = i.def_file AND e.name = i.def_name AND e.from_name IS NULL AND e.local IS NOT NULL
-         WHERE w.field IS NULL AND (w.far & 2) = 0 AND w.apart AND c.target IS NULL{onward}{passing_walk}{rust_walk}
+         WHERE w.field IS NULL AND (w.far & 18) = 0 AND w.apart AND c.target IS NULL{onward}{passing_walk}{rust_walk}
     )
     SELECT c.id, s.id, f.path, c.line, k.container, k.name, c.name, d.path, s.name, s.line, s.end_line, c.lexical, c.file, s.file, w.ofile, w.oname, w.name, w.far, w.trail, c.arity, c.args
       FROM walk w
@@ -780,6 +782,7 @@ fn through_type(db: &Connection, scope: Scope) -> rusqlite::Result<Vec<Typed>> {
         .replace("{agreed}", AGREED)
         .replace("{agreed_of_super_via}", &agreed_of_super_via)
         .replace("{wide}", &wide)
+        .replace("{either}", &EITHER.to_string())
         .replace("{took}", &took)
         .replace("{gated}", &gated)
         .replace("{imported}", &imported)
@@ -908,6 +911,23 @@ fn through_type(db: &Connection, scope: Scope) -> rusqlite::Result<Vec<Typed>> {
     }
     let mut chosen = chosen.into_iter();
     rows.retain(|_| chosen.next().unwrap_or(false));
+    // A member found through a type that is one of several (fifth bit of far) is kept only if each of them finds that one definition.
+    let mut agreed: HashMap<((i64, String), String), Option<i64>> = HashMap::new();
+    let mut kept = Vec::with_capacity(rows.len());
+    for (typed, origin, _, far, ..) in &rows {
+        let Some(origin) = origin.as_ref().filter(|_| far & 16 != 0) else {
+            kept.push(far & 16 == 0);
+            continue;
+        };
+        let key = (origin.clone(), typed.4.5.clone());
+        if !agreed.contains_key(&key) {
+            let found = either(db, &key.0, &key.1)?;
+            agreed.insert(key.clone(), found);
+        }
+        kept.push(agreed[&key] == Some(typed.1));
+    }
+    let mut kept = kept.into_iter();
+    rows.retain(|_| kept.next().unwrap_or(false));
     // A call that, climbing from one class, found the member in two or more ancestors keeps only the earliest in the ancestor order.
     let mut found: HashMap<(i64, &(i64, String)), HashSet<(i64, &str)>> = HashMap::new();
     for (typed, origin, class, ..) in &rows {
@@ -970,6 +990,33 @@ fn through_type(db: &Connection, scope: Scope) -> rusqlite::Result<Vec<Typed>> {
         settled.extend(imported_typed(db, scope)?);
     }
     Ok(settled)
+}
+
+/// The one definition of `member` that every type `holder` is one of (rows of rank `EITHER`) finds, climbing all its ancestors as the walk resolves them (THROUGH_TYPE).
+/// None if any of them finds none, two or more, or one another finds not. A type found again on the way is not climbed twice.
+fn either(db: &Connection, holder: &(i64, String), member: &str) -> rusqlite::Result<Option<i64>> {
+    const ONE_OF: &str = "SELECT COALESCE(e.file, t.file), COALESCE(e.local, t.type) FROM typed t
+          LEFT JOIN import i ON i.file = t.file AND i.local = t.type
+          LEFT JOIN export e ON e.file = i.def_file AND e.name = i.def_name AND e.from_name IS NULL AND e.local IS NOT NULL
+         WHERE t.file = ?1 AND t.holder = ?2 AND t.name = '' AND t.rank = ?3";
+    const FOUND: &str = "WITH RECURSIVE up(file, name) AS (
+            SELECT ?1, ?2
+            UNION
+            SELECT COALESCE(e.file, t.file), COALESCE(e.local, t.type) FROM up u
+              CROSS JOIN typed t ON t.file = u.file AND t.holder = u.name AND t.name = '' AND t.type <> ''
+              LEFT JOIN import i ON i.file = t.file AND i.local = t.type
+              LEFT JOIN export e ON e.file = i.def_file AND e.name = i.def_name AND e.from_name IS NULL AND e.local IS NOT NULL)
+        SELECT DISTINCT s.id FROM up u CROSS JOIN symbol s ON s.file = u.file AND s.container = u.name AND s.name = ?3 AND s.binding IN ('member', 'shared')";
+    let types: Vec<(i64, String)> = db.prepare_cached(ONE_OF)?.query_map(params![holder.0, holder.1, EITHER], |row| Ok((row.get(0)?, row.get(1)?)))?.collect::<Result<_, _>>()?;
+    let mut agreed = None;
+    for (file, name) in types {
+        let found: Vec<i64> = db.prepare_cached(FOUND)?.query_map(params![file, name, member], |row| row.get(0))?.collect::<Result<_, _>>()?;
+        match found[..] {
+            [one] if agreed.is_none_or(|agreed| agreed == one) => agreed = Some(one),
+            _ => return Ok(None),
+        }
+    }
+    Ok(agreed)
 }
 
 /// The types method `id` returns, resolved where it is declared as the walk resolves them (THROUGH_TYPE): (file, name) per row.

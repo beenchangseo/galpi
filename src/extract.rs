@@ -131,6 +131,9 @@ pub const SAME: u32 = u32::MAX - 1;
 /// Rank of the superclass a class names with extends. Interfaces (implements, an interface's extends) have rank 0.
 /// Used by languages that look up members in the class chain (class, superclass, ...) before interfaces (Java; `inherited` in query.rs).
 pub const SUPERCLASS: u32 = u32::MAX - 2;
+/// Rank of each type a type alias names as alternatives (`type A = B | C`, `Role::ExtendsEither`). The holder is one of them, not all: a member called on it is that definition only
+/// if each of them finds that same one definition (`either` in query.rs).
+pub const EITHER: u32 = u32::MAX - 3;
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Import {
@@ -306,6 +309,13 @@ enum Role {
     /// of its class returns '<j>' (`FILLED`) instead of nothing, and the walk fills it from those rows along the classes it climbed (query.rs).
     ExtendsArg,
     ExtendsArgs,
+    /// The node listing the alternatives a type alias is (`type A = B | C | null`). Each alternative is a child; a child of the same kind as this node lists more of them.
+    /// An alternative that is a type name is `Either` (the alternative) with `EitherType` (the name); one adding no type is `EitherNone` (null).
+    /// Each name is written as a row (holder, '', name) of rank `EITHER`. If any alternative is neither, no row is written.
+    ExtendsEither,
+    Either,
+    EitherType,
+    EitherNone,
     /// Where this is defined anew.
     ThisScope,
     /// Where the type of this is written separately. this inside it is not the holder.
@@ -531,6 +541,10 @@ impl Rules {
                 "extends.class" => Role::ExtendsClass,
                 "extends.arg" => Role::ExtendsArg,
                 "extends.args" => Role::ExtendsArgs,
+                "extends.either" => Role::ExtendsEither,
+                "either" => Role::Either,
+                "either.type" => Role::EitherType,
+                "either.none" => Role::EitherNone,
                 "inherits" => Role::Inherits,
                 "inherits.super" => Role::InheritsSuper,
                 "inherits.qualified" => Role::InheritsQualified,
@@ -986,6 +1000,10 @@ fn structure<'a>(rules: &'a Rules, tree: &tree_sitter::Tree, source: &'a str, re
     let mut generic_order: HashMap<Span, Vec<(usize, &str)>> = HashMap::new();
     // Type arguments written in extends clauses: (the argument list, the argument's name).
     let mut extends_args: Vec<(Node, Node)> = Vec::new();
+    // Alternatives of type aliases (`Role::ExtendsEither`): the lists, the alternatives that are type names (with the name), and those adding no type.
+    let mut either_lists: Vec<Node> = Vec::new();
+    let mut either_named: HashMap<Span, &str> = HashMap::new();
+    let mut either_none: HashSet<Span> = HashSet::new();
     // Counted list → (count, has a syntax error). Lists with varargs, and per list the number of parameters not counted.
     let mut lists: HashMap<Span, (usize, bool)> = HashMap::new();
     // Argument types (Java, `Call::args`): argument list → its arguments; argument → a literal's type, a written type (new T(), a cast), a name.
@@ -1038,6 +1056,7 @@ fn structure<'a>(rules: &'a Rules, tree: &tree_sitter::Tree, source: &'a str, re
         let (mut arity, mut seek) = (None, None);
         let (mut bounded, mut bound): (Option<Node>, Option<&str>) = (None, None);
         let (mut extends_arg, mut extends_list, mut generic_at) = (None, None, None);
+        let (mut either, mut either_type) = (None, None);
         let (bound_before, mut after) = (bindings.len(), None);
         let (mut argument_typed, mut argument_written, mut declared, mut declared_type, mut bound_of, mut first_bound) = (None, None, None, None, None, None);
         for capture in found.captures() {
@@ -1113,6 +1132,10 @@ fn structure<'a>(rules: &'a Rules, tree: &tree_sitter::Tree, source: &'a str, re
                 Role::Generic => (generic, generic_at) = (node.utf8_text(text).ok(), Some(node.start_byte())),
                 Role::ExtendsArg => extends_arg = Some(node),
                 Role::ExtendsArgs => extends_list = Some(node),
+                Role::ExtendsEither => either_lists.push(node),
+                Role::Either => either = Some(node),
+                Role::EitherType => either_type = node.utf8_text(text).ok(),
+                Role::EitherNone => drop(either_none.insert(span(node))),
                 Role::GenericScope => generic_scope = Some(node),
                 Role::Bounded => bounded = Some(node),
                 Role::Bound => bound = node.utf8_text(text).ok(),
@@ -1313,6 +1336,9 @@ fn structure<'a>(rules: &'a Rules, tree: &tree_sitter::Tree, source: &'a str, re
         }
         if let (Some(arg), Some(list)) = (extends_arg, extends_list) {
             extends_args.push((list, arg));
+        }
+        if let (Some(node), Some(name)) = (either, either_type) {
+            either_named.insert(span(node), name);
         }
         if let (Some(name), Some(of)) = (bounded, bound) {
             bounds.insert(name.start_byte(), of);
@@ -1853,6 +1879,24 @@ fn structure<'a>(rules: &'a Rules, tree: &tree_sitter::Tree, source: &'a str, re
         let whole = definitions[class].whole;
         let own = generics.get(name).filter(|scopes| scopes.contains(&whole)).and_then(|_| position_in(whole, name));
         write(definitions[class].name, &format!("<{position}>"), &own.map_or_else(|| name.to_string(), |own| format!("<{own}>")), 0);
+    }
+    // The alternatives a type alias is (`Role::ExtendsEither`), one row each. A list with an alternative not read gives none.
+    for &list in &either_lists {
+        let Some(alias) = std::iter::successors(list.parent(), |node| node.parent()).find_map(|node| first_at.get(&span(node)).copied()) else { continue };
+        let (mut names, mut lists, mut whole) = (Vec::new(), vec![list], true);
+        while let Some(node) = lists.pop() {
+            let mut cursor = node.walk();
+            for child in node.named_children(&mut cursor).filter(|child| !child.is_extra()) {
+                match either_named.get(&span(child)) {
+                    _ if child.kind_id() == list.kind_id() => lists.push(child),
+                    Some(&name) => names.push(name),
+                    None => whole &= either_none.contains(&span(child)),
+                }
+            }
+        }
+        for name in names.into_iter().filter(|_| whole) {
+            write(definitions[alias].name, "", name, EITHER);
+        }
     }
     // Local class/interface definitions that share their name with another class/interface in this file (rejected by APART at query time).
     // Resolving direct calls on such local classes by climbing single-base local chains within the file restores visibility without changing schema.
@@ -3901,6 +3945,17 @@ mod tests {
         let found: Vec<_> = facts.calls.iter().map(|call| (call.line, call.name.as_str(), call.via.as_deref())).collect();
         // A name matches the property of the same key; one with no such property (x) or with a type not written as a name (z) is not read.
         assert_eq!(found, vec![(1, "save", Some("Doc")), (2, "save", Some("Doc")), (2, "save", None), (2, "save", None)]);
+    }
+
+    #[test]
+    fn type_aliases_naming_several_types_write_each_as_one_of_them() {
+        let facts = read(
+            "a.ts",
+            "type Any = Ext | Mark<any> | Node | null;\ntype Lead =\n  | A\n  | B;\ntype Mixed = A | string;\ntype Shaped = A | { b: B };\nfunction f(x: A | B) {}\n",
+        );
+        let typed: Vec<_> = facts.typed.iter().map(|t| (t.holder.as_str(), t.name.as_str(), t.of.as_str(), t.rank)).collect();
+        // null adds no type. An alias with an alternative not read (string, an object type) writes none, and a union written in place is not read.
+        assert_eq!(typed, vec![("Any", "", "Ext", EITHER), ("Any", "", "Mark", EITHER), ("Any", "", "Node", EITHER), ("Lead", "", "A", EITHER), ("Lead", "", "B", EITHER)]);
     }
 
     #[test]
