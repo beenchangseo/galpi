@@ -5,6 +5,7 @@ pub mod lang;
 mod overload;
 pub mod query;
 pub(crate) mod rust;
+mod rust_macros;
 mod rust_read;
 mod rust_types;
 pub mod serve;

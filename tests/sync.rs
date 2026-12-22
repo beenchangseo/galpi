@@ -8240,3 +8240,114 @@ fn rust_names_an_inline_module_uses_for_itself() {
     bench.check(&mut index, &[lib], "the last module uses a type of the crate");
     assert_eq!(linked(&index, "src/near.rs"), ["src/lib.rs:4", "src/lib.rs:9", "src/lib.rs:13"]);
 }
+
+/// What a macro of the same file makes is read as if it were written there. A name given to the macro keeps its line; what the macro itself writes has the lines of the call.
+#[test]
+fn rust_macros_of_the_same_file_are_written_out() {
+    let mut bench = Bench::new("rust-macros-written-out");
+    bench.write("Cargo.toml", "[package]\nname = \"p\"\nversion = \"0.1.0\"\nedition = \"2021\"\n");
+    let ids = bench.write(
+        "src/ids.rs",
+        "macro_rules! _ids {\n\
+         \x20   ($($(#[$meta:meta])* $name:ident($of:ty)),* $(,)?) => { $(\n\
+         \x20       $(#[$meta])*\n\
+         \x20       pub struct $name($of);\n\
+         \x20       raw!($name, $of);\n\
+         \x20   )* };\n\
+         }\n\
+         macro_rules! raw {\n\
+         \x20   ($name:ident, $of:ty) => { impl $name { pub fn raw(&self) -> &$of { self.seen(); &self.0 } fn seen(&self) {} } };\n\
+         }\n\
+         use _ids as ids;\n\
+         pub struct Name;\n\
+         impl Name { pub fn shout(&self) {} }\n\
+         #[rustfmt::skip]\n\
+         ids! {\n\
+         \x20   UserId(Name),\n\
+         \x20   #[derive(Clone)] PostId(Vec<Vec<Name>>),\n\
+         }\n",
+    );
+    bench.write(
+        "src/lib.rs",
+        "mod ids;\n\
+         use ids::{PostId, UserId};\n\
+         fn user(id: UserId) { id.raw().shout(); }\n\
+         fn post(id: PostId) { id.raw(); }\n",
+    );
+    let mut index = bench.open();
+    settle(&mut index);
+    assert_eq!(callers_of(&index, "raw", "src/ids.rs"), ["src/lib.rs:3 confirmed", "src/lib.rs:4 confirmed"]);
+    assert_eq!(callers_of(&index, "shout", "src/ids.rs"), ["src/lib.rs:3 confirmed"]);
+    // Calls the macro writes are written in no place of their own.
+    assert_eq!(callers_of(&index, "seen", "src/ids.rs"), [""; 0]);
+    let lines = |index: &Index| -> Vec<(String, usize, usize)> {
+        let mut rows = index.db().prepare("SELECT s.name, s.line, s.end_line FROM symbol s JOIN file f ON f.id = s.file WHERE f.path = 'src/ids.rs' AND s.name IN ('UserId', 'PostId', 'raw') ORDER BY s.line, s.id").unwrap();
+        rows.query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?))).unwrap().collect::<Result<_, _>>().unwrap()
+    };
+    let at = |name: &str, line, end_line| (name.to_string(), line, end_line);
+    assert_eq!(lines(&index), [at("raw", 14, 18), at("raw", 14, 18), at("UserId", 16, 16), at("PostId", 17, 17)]);
+
+    let text = fs::read_to_string(&ids).unwrap();
+    fs::write(&ids, text.replace("ids! {\n", "ids! {\n    NoteId(Name),\n").replace("pub fn raw(&self)", "pub fn raw(self: &Self)")).unwrap();
+    bench.check(&mut index, std::slice::from_ref(&ids), "one more is given");
+    assert_eq!(lines(&index), [at("raw", 14, 19), at("raw", 14, 19), at("raw", 14, 19), at("UserId", 17, 17), at("PostId", 18, 18)]);
+    fs::write(&ids, text.replace("macro_rules! raw {", "macro_rules! other {")).unwrap();
+    bench.check(&mut index, &[ids], "no macro here is named raw");
+    assert_eq!(lines(&index), [at("UserId", 16, 16), at("PostId", 17, 17)]);
+}
+
+/// Macros in the code of a function: an argument is used as the macro uses it, but the macro's own names stay its own. A macro of another file stays closed.
+#[test]
+fn rust_macros_written_out_keep_their_own_names() {
+    let mut bench = Bench::new("rust-macros-own-names");
+    bench.write("Cargo.toml", "[package]\nname = \"p\"\nversion = \"0.1.0\"\nedition = \"2021\"\n");
+    bench.write("src/elsewhere.rs", "macro_rules! grown { ($name:ident) => { impl $name { pub fn grown(&self) {} } }; }\n");
+    let lib = bench.write(
+        "src/lib.rs",
+        "#[macro_use] mod elsewhere;\n\
+         struct Circle;\n\
+         impl Circle { fn area(&self) {} fn edge(&self) {} }\n\
+         struct Square;\n\
+         impl Square { fn area(&self) {} fn edge(&self) {} }\n\
+         macro_rules! call { ($on:expr, $by:ident) => { let got = $on; got.$by(); }; }\n\
+         macro_rules! both { ($first:expr, $second:expr) => { let got = $first; $second; }; }\n\
+         macro_rules! twice {\n\
+         \x20   ($($test:tt)*) => {\n\
+         \x20       mod one { $($test)* fn made() -> crate::Circle { crate::Circle } }\n\
+         \x20       mod two { $($test)* fn made() -> crate::Square { crate::Square } }\n\
+         \x20   };\n\
+         }\n\
+         macro_rules! sizes { ($first:expr) => { fn small() -> u8 { $first } fn large() -> u8 { $first } }; }\n\
+         fn by_name(square: Square) { call!(square, area); }\n\
+         fn other_name(got: Square) { both!(Circle, got.area()); }\n\
+         twice! {\n\
+         \x20   fn uses() {\n\
+         \x20       made().edge();\n\
+         \x20   }\n\
+         }\n\
+         #[cfg(windows)]\n\
+         sizes!(1);\n\
+         #[cfg(unix)]\n\
+         sizes!(2);\n\
+         fn size() { large(); }\n\
+         grown!(Circle);\n\
+         fn unknown(circle: Circle) { circle.grown(); }\n\
+         fn after(got: Square) { call!(Circle, edge); got.area(); }\n",
+    );
+    let mut index = bench.open();
+    settle(&mut index);
+    // (line of the call, name, line of the definition)
+    let found = |index: &Index| -> Vec<(i64, String, usize)> {
+        let mut found: Vec<(i64, String, usize)> = confirmed(index.db()).unwrap().into_iter().filter(|(_, _, _, _, to, ..)| to == "src/lib.rs").map(|(_, line, name, _, _, _, at)| (line as i64, name, at.unwrap().0)).collect();
+        found.sort();
+        found
+    };
+    let link = |line, name: &str, to| (line, name.to_string(), to);
+    assert_eq!(found(&index), [link(15, "area", 5), link(16, "area", 5), link(19, "edge", 3), link(19, "made", 17), link(26, "large", 24), link(29, "area", 5)]);
+    let uses: i64 = index.db().query_row("SELECT count(*) FROM symbol WHERE name = 'uses'", [], |row| row.get(0)).unwrap();
+    assert_eq!(uses, 1);
+    let text = fs::read_to_string(&lib).unwrap();
+    fs::write(&lib, text.replace("grown!(Circle);", "macro_rules! grown { ($name:ident) => { impl $name { fn grown(&self) {} } }; }\ngrown!(Circle);")).unwrap();
+    bench.check(&mut index, &[lib], "the file has the macro itself");
+    assert!(found(&index).contains(&link(29, "grown", 28)));
+}
