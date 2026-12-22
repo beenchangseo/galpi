@@ -2670,6 +2670,11 @@ impl RustWorkspace {
     /// - `local = "shape::solid::Cube"` -> path `shape::solid::Cube`
     /// - `local = "Round"` / `"Cube"` -> looks up `name` across the file's glob imports (`use shape::Kind::*`, `use shape::solid::*`) and crate scope!
     pub(crate) fn resolve_scope(&self, from: &str, name: &str, local: &str, from_uses: &[(String, String, String)]) -> Option<(i64, String)> {
+        // A path through a name that `use`s in blocks bind to different items (`clashing`, left out of `from_uses`) means neither (`mpsc::channel`, `mpsc::Sender`).
+        let head = local.split(['.', ':']).next().unwrap_or(local);
+        if head != local && self.exports.get(from).is_some_and(|e| e.block_uses.contains(head)) && !from_uses.iter().any(|(_, _, bound)| bound == head) {
+            return None;
+        }
         // 1. Module/crate-qualified call (`util.helper` -> `util::helper`, `shape::units.to_cm` -> `shape::units::to_cm`).
         if let Some((prefix, member)) = local.rsplit_once('.') {
             let path = format!("{prefix}::{member}");

@@ -6567,6 +6567,27 @@ fn a_rust_alias_bound_differently_in_two_functions_links_to_neither() {
     assert_eq!(callers_of(&index, "two", "src/lib.rs"), ["src/lib.rs:15 confirmed"]);
 }
 
+/// A path through such a local (`mpsc::channel()`, `mpsc::Sender`) is linked to neither either, also where no block binds it.
+#[test]
+fn a_rust_path_through_a_module_name_bound_differently_in_a_function_links_to_neither() {
+    let bench = Bench::new("rust-alias-paths");
+    bench.write("Cargo.toml", "[package]\nname = \"tool\"\nversion = \"0.1.0\"\nedition = \"2021\"\n");
+    bench.write(
+        "src/lib.rs",
+        "pub mod sync {\n    pub mod mpsc {\n        pub fn channel() -> u8 { 1 }\n        pub struct Sender;\n        impl Sender {\n            pub fn send(&self) {}\n        }\n    }\n}\n",
+    );
+    bench.write(
+        "tests/t.rs",
+        "use std::sync::mpsc;\n\
+         fn theirs() {\n    let _ = mpsc::channel::<u8>();\n}\n\
+         fn ours() -> u8 {\n    use tool::sync::mpsc;\n    mpsc::channel()\n}\n\
+         fn hold(tx: mpsc::Sender<u8>) {\n    tx.send(1).unwrap();\n}\n",
+    );
+    let index = bench.open();
+    assert_eq!(callers_of(&index, "channel", "src/lib.rs"), ["tests/t.rs:3 unconfirmed", "tests/t.rs:7 unconfirmed"]);
+    assert_eq!(callers_of(&index, "send", "src/lib.rs"), ["tests/t.rs:10 unconfirmed"]);
+}
+
 /// Method calls on a closure parameter and a `match`/`if let` binding link through types another file writes.
 #[test]
 fn rust_receivers_bound_by_closures_patterns_and_iterators_link_across_files() {
