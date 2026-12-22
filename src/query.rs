@@ -18,7 +18,7 @@ use serde_json::{Value, json};
 use crate::{
     extract::{EITHER, MADE, NESTED, SUPERCLASS, fits},
     index::{View, fingerprint, view},
-    lang, overload,
+    java_types, lang, overload,
 };
 
 /// Default number of answer lines given at once.
@@ -1022,6 +1022,8 @@ fn through_type(db: &Connection, scope: Scope) -> rusqlite::Result<Vec<Typed>> {
         settled.extend(imported_typed(db, scope)?);
         let linked: HashSet<i64> = settled.iter().map(|typed| typed.0).collect();
         settled.extend(valued(db, scope, &linked)?);
+        let linked: HashSet<i64> = settled.iter().map(|typed| typed.0).collect();
+        settled.extend(java_typed(db, scope, &linked)?);
     }
     Ok(settled)
 }
@@ -1090,6 +1092,41 @@ fn valued(db: &Connection, scope: Scope, linked: &HashSet<i64>) -> rusqlite::Res
             def = inherited(db, lang.implicit, &origin, &member, given, &mut false, Some(&args), &mut false)?;
         }
         let Some(def) = def else { continue };
+        out.push(db.prepare_cached(TYPED)?.query_row(params![call, def], |row| {
+            let confirmed = (row.get(4)?, row.get(5)?, row.get(6)?, row.get(7)?, row.get(8)?, row.get(9)?, Some((row.get(10)?, row.get(11)?)));
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, confirmed, row.get(12)?, row.get(13)?))
+        })?);
+    }
+    Ok(out)
+}
+
+/// Java calls nothing above linked, by the types of their receivers and arguments with type arguments (`java_types.rs`).
+fn java_typed(db: &Connection, scope: Scope, linked: &HashSet<i64>) -> rusqlite::Result<Vec<Typed>> {
+    // As in `outward`.
+    const TYPED: &str = "SELECT c.id, s.id, k.container, k.name, f.path, c.line, c.name, c.lexical, d.path, s.name, s.line, s.end_line, c.file, s.file
+           FROM call c CROSS JOIN symbol s ON s.id = ?2 CROSS JOIN file f ON f.id = c.file CROSS JOIN file d ON d.id = s.file LEFT JOIN symbol k ON k.id = c.caller WHERE c.id = ?1";
+    let (calls, asked, name) = match scope {
+        Scope::Named(name) => ("call c", " AND c.name = ?1", Some(name)),
+        Scope::Everything => ("call c", "", None),
+        Scope::Chunk => (CHUNK, "", None),
+    };
+    let rows: Vec<(i64, String)> = db
+        .prepare_cached(&format!("SELECT c.id, c.name FROM {calls} WHERE c.target IS NULL AND c.expr IS NOT NULL{asked}"))?
+        .query_map(rusqlite::params_from_iter(name), |row| Ok((row.get(0)?, row.get(1)?)))?
+        .collect::<Result<_, _>>()?;
+    // Calls other queries link (THROUGH_HOLDER, STATIC_IMPORTED) are theirs.
+    let settled_sql = format!("SELECT {} OR EXISTS (SELECT 1 FROM import i JOIN symbol s ON s.file = i.target AND s.name = c.name AND substr(i.spec, -length('.' || s.container || '.' || i.name)) = '.' || s.container || '.' || i.name
+           WHERE i.file = c.file AND (c.name = i.name OR i.name = '*') AND {STATIC_IMPORTED_ONLY}) FROM call c WHERE c.id = ?1", receiver_settled());
+    let mut rules = java_types::Rules::new(db);
+    let mut out = Vec::new();
+    for (call, name) in rows {
+        if linked.contains(&call) || !rules.has_method(&name)? {
+            continue;
+        }
+        let Some(def) = rules.link(call)? else { continue };
+        if db.prepare_cached(&settled_sql)?.query_row([call], |row| row.get::<_, bool>(0))? {
+            continue;
+        }
         out.push(db.prepare_cached(TYPED)?.query_row(params![call, def], |row| {
             let confirmed = (row.get(4)?, row.get(5)?, row.get(6)?, row.get(7)?, row.get(8)?, row.get(9)?, Some((row.get(10)?, row.get(11)?)));
             Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, confirmed, row.get(12)?, row.get(13)?))

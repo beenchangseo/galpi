@@ -1854,6 +1854,7 @@ impl<'a> WalkCtx<'a> {
                                 args: None,
                                 free: false,
                                 outer: None,
+                                expr: None,
                             });
                         } else if prev_text == Some("::") {
                             // Path call `A::B::name(...)` inside macro args
@@ -1911,6 +1912,7 @@ impl<'a> WalkCtx<'a> {
                                 args: None,
                                 free: false,
                                 outer: None,
+                                expr: None,
                             });
                         } else {
                             // Bare call `name(...)` inside macro args (`Meters(m)`, `to_cm(...)`, `render(...)`, `b(...)`, `lost(1)`)
@@ -1939,6 +1941,7 @@ impl<'a> WalkCtx<'a> {
                                 args: None,
                                 free: false,
                                 outer: None,
+                                expr: None,
                             });
                         }
                     }

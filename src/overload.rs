@@ -56,7 +56,7 @@ struct Type {
 }
 
 /// JLS 5.1.2 widening primitive conversion, which is also primitive subtyping (JLS 4.10.1).
-fn widens(from: &str, to: &str) -> bool {
+pub(crate) fn widens(from: &str, to: &str) -> bool {
     let wider: &[&str] = match from {
         "byte" => &["short", "int", "long", "float", "double"],
         "short" | "char" => &["int", "long", "float", "double"],
@@ -93,6 +93,8 @@ struct Known {
     /// (repository types reached, outside types reached, every ancestor was read)
     above: HashMap<(i64, String), (Vec<(i64, String)>, Vec<String>, bool)>,
     qualified: HashMap<String, Option<Base>>,
+    /// Package name → its files, read once: `export` has no index by package.
+    packages: Option<HashMap<String, Vec<i64>>>,
     /// Whether any type in the repository has this simple name.
     anywhere: HashMap<String, bool>,
     /// Whether every type named `(file, name)` in the repository is non-interface (class, enum, record, annotation).
@@ -128,6 +130,16 @@ pub(crate) fn value_type(db: &Connection, file: i64, call: i64, field: Option<&s
     });
     KNOWN.with(|known| known.replace(types.known));
     found
+}
+
+/// Every package of the repository with its files.
+pub(crate) fn packages(db: &Connection) -> rusqlite::Result<HashMap<String, Vec<i64>>> {
+    let mut found: HashMap<String, Vec<i64>> = HashMap::new();
+    for row in db.prepare_cached("SELECT local, file FROM export WHERE name = '' AND local IS NOT NULL")?.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))? {
+        let (package, file): (String, i64) = row?;
+        found.entry(package).or_default().push(file);
+    }
+    Ok(found)
 }
 
 /// Drops what earlier `choose` calls on this thread read. Call before judging against rows that may have changed.
@@ -199,12 +211,16 @@ impl Types<'_> {
             return Ok(known.clone());
         }
         let Some((package, last)) = name.rsplit_once('.') else { return Ok(None) };
-        let files: Vec<i64> = self
-            .db
-            .prepare_cached("SELECT p.file FROM export p CROSS JOIN export t ON t.file = p.file AND t.name = ?2 AND t.from_name IS NULL WHERE p.name = '' AND p.local = ?1")?
-            .query_map(params![package, last], |row| row.get(0))?
-            .collect::<Result<_, _>>()?;
-        let package_known: bool = self.db.prepare_cached("SELECT EXISTS (SELECT 1 FROM export WHERE name = '' AND local = ?1)")?.query_row([package], |row| row.get(0))?;
+        if self.known.packages.is_none() {
+            self.known.packages = Some(packages(self.db)?);
+        }
+        let among = self.known.packages.as_ref().and_then(|packages| packages.get(package)).cloned().unwrap_or_default();
+        let package_known = !among.is_empty();
+        let mut files = Vec::new();
+        for file in among {
+            let declared: i64 = self.db.prepare_cached("SELECT count(*) FROM export WHERE file = ?1 AND name = ?2 AND from_name IS NULL")?.query_row(params![file, last], |row| row.get(0))?;
+            files.extend((0..declared).map(|_| file));
+        }
         let found = match files[..] {
             [only] => Some(Base::Repo(only, last.to_string())),
             [] if !package_known || (package == "java.lang" && JAVA_LANG.contains(&last)) => Some(Base::Outside(name.to_string())),

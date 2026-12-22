@@ -55,6 +55,8 @@ pub struct Symbol {
     /// A private method starts with `-`, a protected one with `#`, one of package access with `~`.
     /// None when the parameter list could not be read, and for every other definition.
     pub accepts: Option<String>,
+    /// What a Java type, method or constructor writes, with type parameters and type arguments, as `java.rs` describes. None for every other definition, and when the parameter list could not be read.
+    pub written: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -107,6 +109,8 @@ pub struct Call {
     /// A Java bare call whose `via` is the T of the anonymous class (new T() { }) around it: the name of the class whose body holds that anonymous class.
     /// When T and its ancestors lack the name, Java looks there next (`outward` in query.rs).
     pub outer: Option<String>,
+    /// What a Java call is made on and its arguments, as `java.rs` describes. None for calls of other languages.
+    pub expr: Option<String>,
 }
 
 /// One type written in the source: the type name written on property `name` of class `holder` (fields, constructor parameter properties).
@@ -734,7 +738,7 @@ impl Extractor {
         let Some(tree) = tree else {
             return Facts { unreadable: true, ..Facts::default() };
         };
-        let read = structure(&self.rules[at].1, &tree, source, lang.receiver_type, lang.implicit);
+        let mut read = structure(&self.rules[at].1, &tree, source, lang.receiver_type, lang.implicit);
         let Structure { mut symbols, calls, typed, imports: ts_imports, export_equals, export_aliases, ns_exports, .. } = match lang.imports {
             Imports::Captures => return python_facts(read),
             Imports::Packages => {
@@ -742,7 +746,12 @@ impl Extractor {
                 let aside = lang.build.as_ref().is_some_and(|build| build.excludes(file, source, read.imports.iter().map(|import| import.module.as_str())));
                 return package_facts(read, aside);
             }
-            Imports::Types => return type_facts(read),
+            Imports::Types => {
+                let written = crate::java::read(tree.root_node(), source, &read.named_at.0, &read.named_at.1, &mut read.symbols, &mut read.calls);
+                let declared: HashSet<&str> = read.symbols.iter().filter(|symbol| matches!(symbol.kind.as_str(), "class" | "interface" | "enum" | "record" | "annotation")).map(|symbol| symbol.name.as_str()).collect();
+                read.unbound.extend(written.into_iter().filter(|name| name.starts_with(|c: char| c.is_ascii_uppercase()) && !name.contains('.') && !declared.contains(name.as_str())));
+                return type_facts(read);
+            }
             Imports::Rust => {
                 let mut calls = read.calls;
                 crate::rust::drop_macro_names(&mut calls, &macro_names);
@@ -878,6 +887,8 @@ struct Structure {
     export_equals: Vec<String>,
     export_aliases: Vec<(String, String, String)>,
     ns_exports: Vec<(String, usize)>,
+    /// Definitions and calls by where their names start: (into `symbols`, into `calls`).
+    named_at: (HashMap<usize, usize>, HashMap<usize, usize>),
     /// There was a syntax error.
     broken: bool,
 }
@@ -1649,6 +1660,7 @@ fn structure<'a>(rules: &'a Rules, tree: &tree_sitter::Tree, source: &'a str, re
             passes: false,
             arity,
             accepts: None,
+            written: None,
             // Join each parameter's type pieces in written order (array dimensions written after the name make two pieces). Unknown when the list has a syntax error.
             params: param_lists.get(&d.whole).filter(|broken| !**broken).map(|_| {
                 let mut pieces = params_of.get(&d.whole).cloned().unwrap_or_default();
@@ -3067,6 +3079,7 @@ fn structure<'a>(rules: &'a Rules, tree: &tree_sitter::Tree, source: &'a str, re
             args,
             free,
             outer: outer.filter(|_| via.is_some() && target.is_none()),
+            expr: None,
         });
     }
     for (call, value) in calls.iter_mut().zip(values) {
@@ -3279,6 +3292,7 @@ fn structure<'a>(rules: &'a Rules, tree: &tree_sitter::Tree, source: &'a str, re
         export_equals: export_equals.into_iter().map(str::to_string).collect(),
         export_aliases: export_aliases.into_iter().map(|(a, f, m)| (a.to_string(), f.to_string(), m.to_string())).collect(),
         ns_exports,
+        named_at: (symbol_at, call_index),
         broken: tree.root_node().has_error(),
     }
 }
@@ -6473,9 +6487,9 @@ record R(int v) implements Api { void z() { go(); } }
             ]
         );
         // super(...) building a superclass from another file links through a row importing that class as super. An ancestor this file neither declares nor imports (Root) gets an empty-spec row.
-        // Names written with their package (a.b.Outer.Hook, java.io.Serializable) get no row. A parameter type (String) gets one too, for choosing overloads by argument type (`overload.rs`).
+        // Names written with their package (a.b.Outer.Hook, java.io.Serializable) get no row. Every other type a declaration writes (String, Integer, Runnable) gets one too, for reading types (`overload.rs`, `java_types.rs`).
         let imports: Vec<_> = facts.imports.iter().map(|import| (import.spec.as_str(), import.name.as_str(), import.local.as_str())).collect();
-        assert_eq!(imports, [("a.b.Base", "Base", "Base"), ("", "Root", "Root"), ("", "String", "String"), ("a.b.Base", "Base", "super")]);
+        assert_eq!(imports, [("a.b.Base", "Base", "Base"), ("", "Integer", "Integer"), ("", "Root", "Root"), ("", "Runnable", "Runnable"), ("", "String", "String"), ("a.b.Base", "Base", "super")]);
         // A file building two superclasses gets a row for each, and each super(...) keeps the name of the one it builds.
         let facts = read("src/q/Two.java", "package q;\nclass B extends A {\n    B() { super(); }\n    static class D extends C {\n        D() { super(1); }\n    }\n}\n");
         let imports: Vec<_> = facts.imports.iter().filter(|import| import.local == "super").map(|import| (import.spec.as_str(), import.name.as_str())).collect();

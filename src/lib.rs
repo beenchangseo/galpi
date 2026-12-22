@@ -2,6 +2,8 @@ pub mod extract;
 pub mod index;
 pub mod install;
 pub mod lang;
+mod java;
+mod java_types;
 mod overload;
 pub mod query;
 pub(crate) mod rust;
