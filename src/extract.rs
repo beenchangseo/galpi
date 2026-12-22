@@ -3758,6 +3758,27 @@ mod tests {
     }
 
     #[test]
+    fn object_type_aliases_are_read_like_interface_bodies() {
+        let facts = read(
+            "a.ts",
+            "type Props = { doc: Doc; docs: Doc[]; page: () => Page; loose: any; get(name: string): string; nested: { inner: Inner } };\n\
+             type Pair = [Doc, Doc];\n\
+             function view({ doc }: Props, props: Props) { doc.save(); props.doc.save(); props.get('a'); }\n",
+        );
+        let typed: Vec<_> = facts.typed.iter().map(|t| (t.holder.as_str(), t.name.as_str(), t.of.as_str())).collect();
+        // Properties directly in the object type are the alias's; a property of an object type nested inside (inner) is not.
+        assert_eq!(
+            typed,
+            vec![("Props", "doc", "Doc"), ("Props", "docs", ""), ("Props", "docs[]", "Doc"), ("Props", "loose", ""), ("Props", "nested", ""), ("Props", "page", ""), ("Props", "page()", "Page")]
+        );
+        // A method written in the alias is its member.
+        let get = facts.symbols.iter().find(|symbol| symbol.name == "get").unwrap();
+        assert_eq!((get.container.as_deref(), get.binding), (Some("Props"), Some(Binding::Member)));
+        let found: Vec<_> = facts.calls.iter().map(|call| (call.name.as_str(), call.via.as_deref(), call.field.as_deref())).collect();
+        assert_eq!(found, vec![("save", Some("Props"), Some("doc")), ("save", Some("Props"), Some("doc")), ("get", Some("Props"), None)]);
+    }
+
+    #[test]
     fn reads_return_types_of_functions_returning_this_or_another_call() {
         let facts = read(
             "a.ts",
