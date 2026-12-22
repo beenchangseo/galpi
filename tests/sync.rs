@@ -8501,3 +8501,43 @@ fn rust_self_is_what_its_type_says() {
     bench.check(&mut index, &[lib], "self is a reference");
     assert!(found(&index).contains(&(18, 4)));
 }
+
+#[test]
+fn rust_values_of_calls_a_macros_rule_writes() {
+    let mut bench = Bench::new("rust-ruled-calls");
+    bench.write("Cargo.toml", "[package]\nname = \"p\"\nversion = \"0.1.0\"\nedition = \"2021\"\n");
+    let lib = bench.write(
+        "src/lib.rs",
+        "struct Maker;\n\
+         impl Maker { fn new() -> Maker { Maker } fn build(&self, of: u8) -> Reader { Reader } }\n\
+         struct Reader;\n\
+         impl Reader { fn size(&self) {} fn each(&self, of: u8, take: impl Fn(&Shape)) {} }\n\
+         struct Shape;\n\
+         impl Shape { fn size(&self) {} }\n\
+         fn open() -> Reader { Reader }\n\
+         fn shape(of: u8) -> Shape { Shape }\n\
+         macro_rules! made { ($name:ident, $call:ident) => { fn $name() { let maker = Maker::new(); let reader = maker.build(1); reader.$call(); } }; }\n\
+         made!(one, size);\n\
+         macro_rules! opened { ($name:ident, $call:ident) => { fn $name() { open().$call(); } }; }\n\
+         opened!(two, size);\n\
+         macro_rules! handed { ($name:ident, $call:ident) => { fn $name() { open().each(1, |shape| shape.$call()); } }; }\n\
+         handed!(three, size);\n\
+         macro_rules! unknown { ($name:ident, $call:ident) => { fn $name() { elsewhere().$call(); } }; }\n\
+         unknown!(four, size);\n\
+         fn passed(of: Option<u8>) { of.map(shape).unwrap().size(); }\n\
+         mod inside { use outside::shape; fn passed(of: Option<u8>) { of.map(shape).unwrap().size(); } }\n",
+    );
+    let mut index = bench.open();
+    settle(&mut index);
+    // (line of the call, line of the definition)
+    let found = |index: &Index| -> Vec<(i64, usize)> {
+        let mut found: Vec<(i64, usize)> = confirmed(index.db()).unwrap().into_iter().filter(|(_, _, name, ..)| name == "size").map(|(_, line, _, _, _, _, at)| (line as i64, at.unwrap().0)).collect();
+        found.sort();
+        found
+    };
+    assert_eq!(found(&index), [(10, 4), (12, 4), (14, 6), (17, 6)]);
+    let text = fs::read_to_string(&lib).unwrap();
+    fs::write(&lib, text.replace("fn open() -> Reader { Reader }", "fn open() -> Shape { Shape }")).unwrap();
+    bench.check(&mut index, &[lib], "the function a rule calls gives another type");
+    assert_eq!(found(&index), [(10, 4), (12, 6), (17, 6)]);
+}

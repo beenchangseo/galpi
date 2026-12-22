@@ -11,6 +11,7 @@
 //! `Call::expr` is what the call is made on, a `<A,B>` piece when type arguments are written, and one piece per argument, joined with `|`. What it is made on is an expression, or `P(path)` for `path(..)`. An expression is one of:
 //! - `t(Type)` a value of a type, `s()` self, `g(path)` a constant, `c(N)` the value of the file's Nth call, `k(path;E...)` a value made by `Some(E)` and the like, `T(E;E)` a tuple, `A(E)` an array
 //! - `f(E;name)` a field, `v(E;path;name)` a field of a variant or struct a pattern names, `i(E)` an element by index, `e(E)` what a for loop takes from E
+//! - `m(ON;NAME;PIECE...)` the value of a call of NAME that has no row: the rule of a macro writes it. N below may be one, too
 //! - `d(E)` `*E` (`*self` of a `&self` is `s()`), `q(E)` `E?`, `w(E)` `E.await`, `o(E)` what calling E gives, `b(E;E)` branches of one type, `l(COUNT;E)` a closure and its value, `p(N;I;J)` parameter J of the closure that is argument I of call N, and nothing for what is not read
 use std::collections::{BTreeSet, HashMap};
 use std::rc::Rc;
@@ -216,6 +217,16 @@ impl<'t> Reader<'_, 't> {
             Some(one) => format!("{}{}", one.spec, &path[head.len()..]),
             None => path,
         }
+    }
+
+    /// A name of a value or function, in full where a `use` in a block around gives it.
+    fn used(&mut self, node: Node<'t>) -> String {
+        let name = self.text(node);
+        let path = self.meant(name.to_string(), node);
+        if path != name {
+            self.want(&path);
+        }
+        path
     }
 
     fn push(&self, word: &str, out: &mut String) {
@@ -426,7 +437,7 @@ impl<'t> Reader<'_, 't> {
                 let name = self.text(node);
                 match self.locals.iter().rev().find(|(of, _)| *of == name) {
                     Some((_, of)) => of.to_string(),
-                    None => format!("g({name})"),
+                    None => format!("g({})", self.used(node)),
                 }
             }
             "self" => self.this.clone(),
@@ -578,7 +589,7 @@ impl<'t> Reader<'_, 't> {
     }
 
     /// A closure. `made` is the call and the position it is an argument of.
-    fn closure(&mut self, node: Node<'t>, made: Option<(usize, usize)>) -> String {
+    fn closure(&mut self, node: Node<'t>, made: Option<(&str, usize)>) -> String {
         let mark = self.locals.len();
         let params = node.child_by_field_id(FIELDS.parameters).map(|node| self.listed(node)).unwrap_or_default();
         for (nth, param) in &params {
@@ -609,7 +620,7 @@ impl<'t> Reader<'_, 't> {
         }
         let (on, name) = match func.kind() {
             "field_expression" => (func.child_by_field_id(FIELDS.value).map_or(NONE.to_string(), |value| self.value(value)), func.child_by_field_id(FIELDS.field)),
-            "identifier" if !self.locals.iter().any(|(of, _)| *of == self.text(func)) => (format!("P({})", self.text(func)), Some(func)),
+            "identifier" if !self.locals.iter().any(|(of, _)| *of == self.text(func)) => (format!("P({})", self.used(func)), Some(func)),
             "scoped_identifier" => {
                 let path = self.part(Some(func));
                 if let Some((of, _)) = path.rsplit_once("::") {
@@ -624,39 +635,47 @@ impl<'t> Reader<'_, 't> {
             },
         };
         let id = name.and_then(|name| self.call_at.get(&name.start_byte()).copied());
+        // A call that the rule of a macro writes has no row, so it is written out where its value is used. `Some(x)` and an opened `name!(x)` are no calls.
+        let ruled = id.is_none() && on != NONE && name.is_some_and(|name| {
+            func.kind() == "field_expression" || self.text(name).starts_with(|c: char| c.is_lowercase() || c == '_') && !self.original[func.end_byte()..].trim_start().starts_with('!')
+        });
+        let head = if ruled { format!("m({on};{}", name.map_or("", |name| self.text(name))) } else { on };
+        // What is given to a call after what it is made on: type arguments, then one piece per argument.
+        let whole = |by: char, pieces: &[String]| Some(&given).filter(|given| !given.is_empty()).into_iter().chain(pieces).fold(head.clone(), |out, piece| format!("{out}{by}{piece}"));
         let mut pieces = Vec::new();
         for (at, argument) in arguments.into_iter().enumerate() {
             // `&|x| ..` is given where `&dyn Fn(X)` is asked for.
             let argument = if argument.kind() == "reference_expression" { argument.child_by_field_id(FIELDS.value).unwrap_or(argument) } else { argument };
             pieces.push(match argument.kind() {
-                "closure_expression" => self.closure(argument, id.map(|id| (id, at))),
+                "closure_expression" => {
+                    let call = if ruled { Some(whole(';', &pieces) + ")") } else { id.map(|id| id.to_string()) };
+                    self.closure(argument, call.as_deref().map(|call| (call, at)))
+                }
                 _ => self.value(argument),
             });
         }
-        let Some(id) = id else {
-            // `Some(x)` and the like are no calls of the graph.
+        if id.is_none() && !ruled {
             if matches!(last(self.text(func)), "pin" | "pin_mut") && node.parent().is_some_and(|around| around.kind() == "expression_statement") {
                 self.pin(node.child_by_field_id(FIELDS.arguments).map_or("", |given| self.text(given)));
             }
-            return match on.strip_prefix("P(").and_then(|path| path.strip_suffix(')')) {
+            return match head.strip_prefix("P(").and_then(|path| path.strip_suffix(')')) {
                 Some(path) => format!("k({path};{})", pieces.join(";")),
-                None if name.is_none() => on,
-                None => NONE.to_string(),
+                None => head,
             };
-        };
-        if on == NONE {
-            return on;
+        }
+        if head == NONE {
+            return head;
         }
         while pieces.last().is_some_and(|last| last == NONE) {
             pieces.pop();
         }
-        let mut expr = on;
-        for piece in Some(given).filter(|given| !given.is_empty()).into_iter().chain(pieces) {
-            expr.push('|');
-            expr.push_str(&piece);
+        match id {
+            Some(id) => {
+                self.exprs.push((id, whole('|', &pieces)));
+                format!("c({id})")
+            }
+            None => whole(';', &pieces) + ")",
         }
-        self.exprs.push((id, expr));
-        format!("c({id})")
     }
 
     /// Gives the names of a pattern their part of `of`.

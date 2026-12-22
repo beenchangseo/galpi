@@ -289,6 +289,10 @@ impl<'s> Cursor<'s> {
     }
 }
 
+fn of_std(path: &str) -> bool {
+    ["std::", "core::", "alloc::"].iter().any(|of| path.starts_with(of))
+}
+
 fn named(name: &'static str, args: Vec<Ty>) -> Ty {
     Ty::Named(Id::Library(name), args.into())
 }
@@ -442,7 +446,7 @@ impl<'a> Rules<'a> {
         let outside = rows.iter().map(|(_, def, spec, name)| def.as_deref().unwrap_or(if spec.is_empty() { name } else { spec })).find(|of| of.contains("::")).unwrap_or(path);
         let outside = others().0.get(outside).copied().unwrap_or(outside);
         let of = last(outside);
-        let known = !outside.contains("::") || ["std::", "core::", "alloc::"].iter().any(|of| outside.starts_with(of)) || ALIKE.contains(&of);
+        let known = !outside.contains("::") || of_std(outside) || ALIKE.contains(&of);
         Ok(Some(listed(of).filter(|_| known).unwrap_or_else(|| Id::Other(outside.into()))))
     }
 
@@ -1383,24 +1387,35 @@ impl<'a> Rules<'a> {
         }
         let Some(row) = self.row(call)? else { return Ok(None) };
         self.depth += 1;
-        let on = split(&row.expr, '|')[0].to_string();
-        let found = match on.strip_prefix("P(").and_then(|path| path.strip_suffix(')')) {
-            Some(path) => match row.target {
-                Some(target) => self.linked(&row, path, target)?,
-                None => self.function(&row, path)?,
-            },
-            None => {
-                let of = self.value(&on, &row)?;
-                // `fn len(&self) { self.len() }` in a trait's `impl` for a type of another crate calls that type's own method.
-                self.find(&of, &row.name, &row)?.filter(|choice| choice.id.is_none() || choice.id != row.caller || !matches!(of, Ty::Named(Id::Other(_), _)))
-            }
-        }
-        .map(Rc::new);
+        let found = self.chosen(&row)?;
         self.depth -= 1;
         if !self.cut {
             self.choices.insert(call, found.clone());
         }
         Ok(found)
+    }
+
+    fn chosen(&mut self, row: &Row) -> Read<Option<Rc<Choice>>> {
+        let on = split(&row.expr, '|')[0];
+        let found = match on.strip_prefix("P(").and_then(|path| path.strip_suffix(')')) {
+            Some(path) => match row.target {
+                Some(target) => self.linked(row, path, target)?,
+                None => self.function(row, path)?,
+            },
+            None => {
+                let of = self.value(on, row)?;
+                // `fn len(&self) { self.len() }` in a trait's `impl` for a type of another crate calls that type's own method.
+                self.find(&of, &row.name, row)?.filter(|choice| choice.id.is_none() || choice.id != row.caller || !matches!(of, Ty::Named(Id::Other(_), _)))
+            }
+        };
+        Ok(found.map(Rc::new))
+    }
+
+    /// A call without a row, from the text `m(..)` writes for it: what it is made on, its name and the pieces.
+    fn ruled(row: &Row, inner: &str) -> Row {
+        let parts = split(inner, ';');
+        let expr = parts.iter().take(1).chain(parts.iter().skip(2)).copied().collect::<Vec<_>>().join("|");
+        Row { file: row.file, name: parts.get(1).copied().unwrap_or("").to_string(), caller: row.caller, target: None, expr }
     }
 
     /// The function a path names.
@@ -1414,11 +1429,18 @@ impl<'a> Rules<'a> {
             }
         };
         let local = if prefix.is_empty() { name.to_string() } else { format!("{prefix}.{name}") };
-        let defined: Vec<(i64, String)> = self
+        let rows: Vec<(Option<(i64, String)>, bool)> = self
             .db
-            .prepare_cached("SELECT DISTINCT def_file, def_name FROM import WHERE file = ?1 AND local IN (?2, ?3) AND def_file IS NOT NULL")?
-            .query_map(params![row.file, local, path], |row| Ok((row.get(0)?, row.get(1)?)))?
+            .prepare_cached("SELECT DISTINCT def_file, def_name, spec <> '' FROM import WHERE file = ?1 AND local IN (?2, ?3)")?
+            .query_map(params![row.file, local, path], |row| Ok((row.get::<_, Option<i64>>(0)?.zip(row.get(1)?), row.get(2)?)))?
             .collect::<Result<_, _>>()?;
+        let mut defined: Vec<(i64, String)> = rows.iter().filter_map(|(of, _)| of.clone()).collect();
+        defined.sort();
+        defined.dedup();
+        // A function of the file itself, when no `use` gives the name.
+        if prefix.is_empty() && defined.is_empty() && !rows.iter().any(|(_, used)| *used) {
+            defined.push((row.file, name.to_string()));
+        }
         if let [(file, name)] = &defined[..] {
             let found: Vec<Method> = self
                 .db
@@ -1454,7 +1476,13 @@ impl<'a> Rules<'a> {
             return Ok(Ty::Unknown);
         }
         self.depth += 1;
-        let found = self.given(call)?;
+        let found = match self.row(call)? {
+            Some(row) => {
+                let choice = self.choose(call)?;
+                self.given(&row, choice)?
+            }
+            None => Ty::Unknown,
+        };
         self.depth -= 1;
         if !self.cut {
             self.values.insert(call, found.clone());
@@ -1462,31 +1490,30 @@ impl<'a> Rules<'a> {
         Ok(found)
     }
 
-    fn given(&mut self, call: i64) -> Read<Ty> {
-        let Some(row) = self.row(call)? else { return Ok(Ty::Unknown) };
+    fn given(&mut self, row: &Row, choice: Option<Rc<Choice>>) -> Read<Ty> {
         let pieces = split(&row.expr, '|');
         if let ("P(Arc::clone)" | "P(Rc::clone)", Some(piece)) = (pieces[0], pieces.get(1)) {
-            return self.value(piece, &row);
+            return self.value(piece, row);
         }
-        let Some(choice) = self.choose(call)? else {
+        let Some(choice) = choice else {
             // A value made by a tuple struct or a variant.
             return match pieces[0].strip_prefix("P(").and_then(|path| path.strip_suffix(')')) {
                 Some(path) => match path.rsplit_once("::") {
                     // What the standard traits say these return.
                     Some((of, "default" | "from" | "from_iter")) => {
-                        let scope = self.scope(&row)?;
+                        let scope = self.scope(row)?;
                         let of = self.parse(of, &scope)?;
                         self.fill(&of, &Vec::new())
                     }
-                    _ => self.made(path, &pieces[1..], &row),
+                    _ => self.made(path, &pieces[1..], row),
                 },
-                None => self.named_result(&pieces, &row),
+                None => self.named_result(&pieces, row),
             };
         };
         let mut filled = choice.filled.clone();
         fit(&choice.signature.this, &filled.iter().find(|(name, _)| **name == *"Self").map_or(Ty::Unknown, |(_, of)| of.clone()), &mut filled);
         let turbofish = pieces.get(1).filter(|piece| piece.starts_with('<'));
-        let scope = self.scope(&row)?;
+        let scope = self.scope(row)?;
         if let Some(piece) = turbofish {
             // `collect::<Vec<_>>()`: what is left open is the item.
             if choice.id.is_none() && row.name == "collect" {
@@ -1504,7 +1531,7 @@ impl<'a> Rules<'a> {
         }
         if has_param(&choice.signature.returns) {
             let given: Vec<&str> = pieces[1 + usize::from(turbofish.is_some())..].to_vec();
-            self.infer(&choice.signature, &given, &row, &mut filled, usize::MAX)?;
+            self.infer(&choice.signature, &given, row, &mut filled, usize::MAX)?;
         }
         // A function extraction linked: `Self` is the type its `impl` is for.
         if !filled.iter().any(|(name, _)| **name == *"Self") {
@@ -1570,7 +1597,7 @@ impl<'a> Rules<'a> {
     /// `Some(x)`, `Point(x, y)`, `Shape::Circle(c)`.
     fn made(&mut self, path: &str, given: &[&str], row: &Row) -> Read<Ty> {
         let first = |rules: &mut Self| given.first().map_or(Ok(Ty::Unknown), |piece| rules.value(piece, row));
-        match path {
+        match if of_std(path) { last(path) } else { path } {
             "Some" => return Ok(named("Option", vec![first(self)?])),
             "Ok" => return Ok(named("Result", vec![first(self)?, Ty::Unknown])),
             "Err" => return Ok(named("Result", vec![Ty::Unknown, first(self)?])),
@@ -1679,6 +1706,11 @@ impl<'a> Rules<'a> {
             'c' => {
                 let call = self.nth(row.file, inner)?;
                 self.result(call)?
+            }
+            'm' => {
+                let row = Self::ruled(row, inner);
+                let choice = self.chosen(&row)?;
+                self.given(&row, choice)?
             }
             'g' => self.constant(inner, row)?,
             'k' => self.made(parts[0], &parts[1..], row)?,
@@ -1807,8 +1839,18 @@ impl<'a> Rules<'a> {
 
     /// Parameter `nth` of the closure that is argument `at` of a call.
     fn handed(&mut self, call: &str, at: usize, nth: usize, row: &Row) -> Read<Ty> {
-        let call = self.nth(row.file, call)?;
-        let (Some(row), Some(choice)) = (self.row(call)?, self.choose(call)?) else { return Ok(Ty::Unknown) };
+        let (row, choice) = match call.strip_prefix("m(").and_then(|call| call.strip_suffix(')')) {
+            Some(inner) => {
+                let row = Self::ruled(row, inner);
+                let choice = self.chosen(&row)?;
+                (Some(Rc::new(row)), choice)
+            }
+            None => {
+                let call = self.nth(row.file, call)?;
+                (self.row(call)?, self.choose(call)?)
+            }
+        };
+        let (Some(row), Some(choice)) = (row, choice) else { return Ok(Ty::Unknown) };
         let pieces = split(&row.expr, '|');
         let skip = usize::from(choice.signature.method && row.expr.starts_with("P("));
         let Some(Ty::Fn(params, _)) = at.checked_sub(skip).and_then(|at| choice.signature.params.get(at)) else { return Ok(Ty::Unknown) };
