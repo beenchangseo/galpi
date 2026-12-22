@@ -1,5 +1,5 @@
 # Lightweight performance and index-parity regression gate (interleaved A/B: PR head vs base on the same runner).
-# Catches first-index/edit/query/RSS regressions and accidental index changes across all four languages.
+# Catches first-index/edit/query/RSS regressions and accidental index changes across all five languages.
 # Add the `semantic-change` PR label when a change intentionally alters index rows (switches parity from strict to warn).
 name: perf-gate
 
@@ -23,7 +23,7 @@ on:
         default: "main"
       repos:
         description: "Space-separated corpus repositories"
-        default: "outline py-django go-prometheus java-junit java-netty"
+        default: "outline py-django go-prometheus java-junit java-netty rust-ripgrep"
       runs:
         description: "First-index A/B rounds"
         default: "3"
@@ -45,7 +45,7 @@ jobs:
   perf-gate:
     runs-on: ubuntu-24.04
     env:
-      GATE_REPOS: ${{ inputs.repos || 'outline py-django go-prometheus java-junit java-netty' }}
+      GATE_REPOS: ${{ inputs.repos || 'outline py-django go-prometheus java-junit java-netty rust-ripgrep' }}
       GATE_RUNS: ${{ inputs.runs || '3' }}
       GATE_PARITY: ${{ inputs.parity || (contains(github.event.pull_request.labels.*.name, 'semantic-change') && 'warn' || 'strict') }}
       GATE_MODE: ${{ inputs.mode || 'fail' }}
@@ -77,7 +77,7 @@ jobs:
       - name: Fetch selected corpus repositories
         run: |
           set -eu
-          for list in typescript python go java; do
+          for list in typescript python go java rust; do
             ONLY="$GATE_REPOS" sh measure/fetch-corpus.sh .corpus "measure/corpus/$list.txt"
           done
 

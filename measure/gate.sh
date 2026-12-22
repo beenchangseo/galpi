@@ -9,7 +9,7 @@
 # Usage:
 #   GALPI=<head binary> GALPI_BASE=<base binary> [RUNS=3] [CAP=300] [PARITY=strict|warn|skip] [GATE_MODE=fail|warn] [ALLOW_OVERLAP=0|1] \
 #     sh measure/gate.sh [output folder] [repository name...]
-# Default repositories (5 across all 4 languages): outline py-django go-prometheus java-junit java-netty
+# Default repositories (6 across all 5 languages): outline py-django go-prometheus java-junit java-netty rust-ripgrep
 # Needs: node 24 (node:sqlite), python3, downloaded repositories (.corpus/ or CORPUS=<folder>).
 set -eu
 
@@ -21,7 +21,7 @@ GALPI=${GALPI:-"$root/target/release/galpi"}
 out=${1:-"$root/target/measure-gate"}
 [ $# -eq 0 ] || shift
 if [ $# -eq 0 ]; then
-  set -- outline py-django go-prometheus java-junit java-netty
+  set -- outline py-django go-prometheus java-junit java-netty rust-ripgrep
 fi
 
 CORPUS=${CORPUS:-"$root/.corpus"}
