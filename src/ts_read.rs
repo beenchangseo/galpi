@@ -7,7 +7,7 @@
 //!
 //! One pass over a text reads it. Tabs separate a text's pieces: the first is the one meant, `Ln;` names piece n. Lines separate a class's members, carriage returns the declarations of one name.
 //!
-//! A type: `Name<T,..>` or `Name;` (dotted through a namespace), `%n;` a type parameter, `$` this, `"text"` `#1;` `!t` `!f` literals, `=x` a built-in one (`PREDEFINED`), `|(T,..)` union, `&(T,..)` intersection, `[T,-T,*T]` a tuple
+//! A type: `Name<T,..>` or `Name;` (dotted through a namespace), `%n;` a type parameter, `"text"` `#1;` `!t` `!f` literals, `=x` a built-in one (`PREDEFINED`) or this (`=t`), `|(T,..)` union, `&(T,..)` intersection, `[T,-T,*T]` a tuple
 //! (optional, rest), `{members}` an object type, `(..)..` or `<..>(..)..` a signature, `'` and a signature for what `new` makes, `@V` typeof, `^T` keyof, `:(T,T)` T[K], `?(T,T,T,T)` conditional, `+%n;` and maybe `:T` infer,
 //! `~(%n;T,T,flags,T)` mapped (key, keys, renamed key or `_`, `-` or `+`, value), a backquote for a template literal.
 //! A member of an object type: `-` when optional, its name and `;` (`()` a call, `new()` a construct signature, `[]` an index signature), then `:T` or a signature, `#n;` when it is the file's nth definition of its name.
@@ -17,8 +17,8 @@
 //!
 //! A value: `_` not read, `:T` something of type T, `Nname;` a name of the file, an import or a global, `Ln;` a shared one, `.name;V` a property, `[VV` an element, `nk;V` item k, `rnames;V` an object without these, `Rk;V` a list
 //! from k on, `(V` or `wV` a call or `new` of V, then type arguments `<T,..>`, then `A` and arguments (`*V` spread) and `)`, `{..}` an object literal of `=name;V` `~name;V` (shorthand) `&name;V` (getter) `*V` (spread), `aV..)` a list,
-//! `f` a function (what it is written for, its signature), `Pn;k;` parameter k of function n, `|V..)` one of these, `oVV` a || b, `yVV` a && b, `!V` awaited, `eV` what a loop over V takes, `Kname;` a class itself, `$` this of the
-//! class the row declares, `$name;` this in class name, `Tn;` this in object literal n, `Sname;` super in class name, `ispec;` an imported module, `G..)V` V as the checks around it narrow it.
+//! `f` a function (what it is written for, its signature), `Pn;k;` parameter k of function n, `|V..)` one of these, `oVV` a || b, `yVV` a && b, `!V` awaited, `eV` what a loop over V takes, `Kname;` a class itself,
+//! `$name;` this in class name, `Tn;` this in object literal n, `Sname;` super in class name, `ispec;` an imported module, `G..)V` V as the checks around it narrow it.
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fmt::Write;
 
@@ -239,6 +239,8 @@ struct Reader<'a, 't> {
     types: Vec<(&'t str, TypeName)>,
     facts: Vec<(String, Guard)>,
     returns: Vec<Vec<Id>>,
+    /// Whether each function around is a generator: it gives what it yields, not what it returns.
+    generators: Vec<bool>,
     /// What a value returned from each function around is written for, innermost last.
     inside: Vec<Wanted>,
     /// Where declared names go: `Some("")` at the top of the file, `Some("NS.")` in a namespace, None in a function or block.
@@ -262,6 +264,8 @@ const NUMBER: &str = "=n";
 const STRING: &str = "=s";
 const UNKNOWN: &str = "=k";
 const ANY: &str = "=a";
+/// The type `this` in a declaration.
+const THIS: &str = "=t";
 
 /// `=` and a letter.
 const PREDEFINED: [(&str, &str); 11] = [
@@ -386,6 +390,7 @@ pub(crate) fn read<'t>(root: Node<'t>, text: &'t str, names: &[&str], symbol_at:
         types: Vec::new(),
         facts: Vec::new(),
         returns: Vec::new(),
+        generators: Vec::new(),
         inside: Vec::new(),
         space: Some(String::new()),
         whole: HashSet::new(),
@@ -868,7 +873,11 @@ impl<'t> Reader<'_, 't> {
                 (_, "null" | "undefined") => out.push_str(UNDEFINED),
                 _ => out.push_str(ANY),
             },
-            "this_type" | "this" => out.push('$'),
+            "this_type" | "this" => match self.this.last().map(|this| &self.thises[*this]) {
+                // In a body the class is named: the text may be read apart from it.
+                Some(This::Class(row, false)) => write!(out, "@${row};").expect("a String"),
+                _ => out.push_str(THIS),
+            },
             "function_type" | "constructor_type" => {
                 if node.kind() == "constructor_type" {
                     out.push('\'');
@@ -947,7 +956,10 @@ impl<'t> Reader<'_, 't> {
             write!(out, ".{property};").expect("a String");
         }
         if *name == "this" {
-            return out.push('$');
+            return match self.this.last().map(|this| &self.thises[*this]) {
+                Some(This::Class(row, fixed)) => write!(out, "{}{row};", if *fixed { 'K' } else { '$' }).expect("a String"),
+                _ => out.push('_'),
+            };
         }
         match self.bound(name) {
             Some(Bound::Local(local)) => write!(out, "{LOCAL}{local};").expect("a String"),
@@ -1443,7 +1455,9 @@ impl<'t> Reader<'_, 't> {
                     Some(value) => self.expr(value, wanted),
                     None => self.typed(UNDEFINED),
                 };
-                if let Some(returns) = self.returns.last_mut() {
+                if let Some(returns) = self.returns.last_mut()
+                    && self.generators.last() == Some(&false)
+                {
                     returns.push(value);
                 }
             }
@@ -1580,6 +1594,7 @@ impl<'t> Reader<'_, 't> {
         }
         self.returns.push(Vec::new());
         let generator = marks.star || node.kind().starts_with("generator");
+        self.generators.push(generator);
         let wanted = match (&written, of) {
             (_, _) if generator => Wanted::Nothing,
             (Some(Returns::Written(ty)), _) if marks.asynchronous => Wanted::Type(format!("Awaited<{ty}>")),
@@ -1601,6 +1616,7 @@ impl<'t> Reader<'_, 't> {
             None => {}
         }
         self.inside.pop();
+        self.generators.pop();
         let values = self.returns.pop().unwrap_or_default();
         if !arrow {
             self.this.pop();
@@ -1872,6 +1888,16 @@ impl<'t> Reader<'_, 't> {
             }
             "call_expression" => self.call(node, false),
             "new_expression" => self.call(node, true),
+            "yield_expression" => {
+                let of = first(node).map_or(UNREAD, |inner| self.expr(inner, Wanted::Nothing));
+                let each = if token(node, "*") { self.put(Value::Each(of)) } else { of };
+                if self.generators.last() == Some(&true)
+                    && let Some(yields) = self.returns.last_mut()
+                {
+                    yields.push(each);
+                }
+                UNREAD
+            }
             "await_expression" => {
                 let of = first(node).map_or(UNREAD, |inner| self.expr(inner, Wanted::Nothing));
                 self.put(Value::Await(of))
@@ -2392,7 +2418,7 @@ impl<'t> Reader<'_, 't> {
             }
             whole.push_str(&text);
         }
-        let mut body = Block::new(&[], &[], None);
+        let mut body = Block::new(&[], &[]);
         for &(call, of) in &self.roots {
             let mut text = String::new();
             self.write(of, &mut body, &mut text);
@@ -2457,9 +2483,9 @@ impl<'t> Reader<'_, 't> {
     }
 
     /// One line of a row with what it shares. Without its value when that is too large.
-    fn line(&self, vars: &[usize], outer: &[usize], class: Option<&str>, write: &dyn Fn(&mut Block, &mut String, bool)) -> String {
+    fn line(&self, vars: &[usize], outer: &[usize], write: &dyn Fn(&mut Block, &mut String, bool)) -> String {
         for whole in [true, false] {
-            let mut block = Block::new(vars, outer, class);
+            let mut block = Block::new(vars, outer);
             let mut text = String::new();
             write(&mut block, &mut text, whole);
             self.finish_block(&mut block);
@@ -2488,7 +2514,7 @@ impl<'t> Reader<'_, 't> {
         };
         match &row.part {
             Part::Class { vars, base, faces, members, definition } => {
-                let mut text = self.line(vars, outer, Some(&row.name), &|block, out, whole| {
+                let mut text = self.line(vars, outer, &|block, out, whole| {
                     out.push('C');
                     if !vars.is_empty() {
                         let mut list = String::new();
@@ -2515,7 +2541,7 @@ impl<'t> Reader<'_, 't> {
                 });
                 for member in members {
                     text.push('\n');
-                    text.push_str(&self.line(vars, outer, Some(&row.name), &|block, out, whole| {
+                    text.push_str(&self.line(vars, outer, &|block, out, whole| {
                         write!(out, "{}{}{};", if member.fixed { ':' } else { '.' }, if member.optional { "-" } else { "" }, member.name).expect("a String");
                         match &member.what {
                             What::Typed(ty) => {
@@ -2538,7 +2564,7 @@ impl<'t> Reader<'_, 't> {
                 }
                 text
             }
-            Part::Interface { vars, faces, body } => self.line(vars, outer, None, &|block, out, _| {
+            Part::Interface { vars, faces, body } => self.line(vars, outer, &|block, out, _| {
                 out.push('I');
                 if !vars.is_empty() {
                     let mut list = String::new();
@@ -2551,7 +2577,7 @@ impl<'t> Reader<'_, 't> {
                 }
                 self.copy(body, block, out);
             }),
-            Part::Alias { vars, of } => self.line(vars, outer, None, &|block, out, _| {
+            Part::Alias { vars, of } => self.line(vars, outer, &|block, out, _| {
                 out.push('A');
                 if !vars.is_empty() {
                     let mut list = String::new();
@@ -2563,14 +2589,14 @@ impl<'t> Reader<'_, 't> {
                 self.copy(of, block, out);
             }),
             Part::Enum(members) => format!("E{}", members.iter().fold(String::new(), |all, name| all + name + ";")),
-            Part::Function { sig, definition, .. } => self.line(&[], outer, None, &|block, out, whole| {
+            Part::Function { sig, definition, .. } => self.line(&[], outer, &|block, out, whole| {
                 out.push('F');
                 if let Some(sig) = sig {
                     sig_text(sig, block, out, whole);
                 }
                 nth(*definition, out);
             }),
-            Part::Variable { ty, value, definition } => self.line(&[], outer, None, &|block, out, whole| {
+            Part::Variable { ty, value, definition } => self.line(&[], outer, &|block, out, whole| {
                 out.push('V');
                 match (ty, value) {
                     (Some(ty), _) => {
@@ -2668,7 +2694,6 @@ impl<'t> Reader<'_, 't> {
             }
             Value::Class(row) => write!(out, "K{row};").expect("a String"),
             Value::This(this) => match &self.thises[*this] {
-                This::Class(row, false) if block.class.as_deref() == Some(row) => out.push('$'),
                 This::Class(row, false) => write!(out, "${row};").expect("a String"),
                 This::Class(row, true) => write!(out, "K{row};").expect("a String"),
                 This::Object(object) => write!(out, "T{};", block.share(Shared::Value(*object))).expect("a String"),
@@ -2819,12 +2844,11 @@ struct Block {
     /// Type parameters by the numbers they get, from 1.
     vars: Vec<usize>,
     outer: Vec<usize>,
-    class: Option<String>,
 }
 
 impl Block {
-    fn new(vars: &[usize], outer: &[usize], class: Option<&str>) -> Block {
-        Block { placed: HashMap::new(), waiting: VecDeque::new(), pieces: Vec::new(), vars: vars.to_vec(), outer: outer.to_vec(), class: class.map(str::to_string) }
+    fn new(vars: &[usize], outer: &[usize]) -> Block {
+        Block { placed: HashMap::new(), waiting: VecDeque::new(), pieces: Vec::new(), vars: vars.to_vec(), outer: outer.to_vec() }
     }
 
     fn share(&mut self, shared: Shared) -> usize {

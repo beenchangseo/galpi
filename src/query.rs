@@ -18,7 +18,7 @@ use serde_json::{Value, json};
 use crate::{
     extract::{EITHER, MADE, NESTED, SAME, SUPERCLASS, fits},
     index::{View, fingerprint, view},
-    java_types, lang, rust_types,
+    java_types, lang, rust_types, ts_types,
 };
 
 /// Default number of answer lines given at once.
@@ -1168,7 +1168,50 @@ fn through_type(db: &Connection, scope: Scope) -> rusqlite::Result<Vec<Typed>> {
         settled.retain(|typed| !lang::of(&typed.4.0).is_some_and(|lang| matches!(lang.resolver, lang::Resolver::Rust)));
         settled.extend(rust_typed(db, scope)?);
     }
+    if ts_files {
+        settled.extend(ts_typed(db, scope, &linked)?);
+    }
     Ok(settled)
+}
+
+/// TypeScript and JavaScript calls nothing above linked, by the types and values the code writes (`ts_types.rs`). A call has a row per definition: each overload, each member of a union.
+fn ts_typed(db: &Connection, scope: Scope, linked: &HashSet<i64>) -> rusqlite::Result<Vec<Typed>> {
+    const TYPED: &str = "SELECT c.id, s.id, k.container, k.name, f.path, c.line, c.name, c.lexical, d.path, s.name, s.line, s.end_line, c.file, s.file
+           FROM call c CROSS JOIN symbol s ON s.id = ?2 CROSS JOIN file f ON f.id = c.file CROSS JOIN file d ON d.id = s.file LEFT JOIN symbol k ON k.id = c.caller WHERE c.id = ?1";
+    let ours = written_in(&scope, lang::Resolver::Oxc);
+    let (calls, asked, name) = match scope {
+        Scope::Named(name) => ("call c", " AND c.name = ?1", Some(name)),
+        Scope::Everything => ("call c", "", None),
+        Scope::Chunk => (CHUNK, "", None),
+    };
+    let mut rows: Vec<(i64, i64, String, String)> = db
+        .prepare_cached(&format!("SELECT c.id, c.file, c.name, c.expr FROM {calls} WHERE c.target IS NULL AND c.expr IS NOT NULL{asked}{ours}"))?
+        .query_map(rusqlite::params_from_iter(name), |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)))?
+        .collect::<Result<_, _>>()?;
+    // Only names the repository defines can link.
+    let mut defined: HashMap<String, bool> = HashMap::new();
+    let mut known = db.prepare_cached("SELECT EXISTS (SELECT 1 FROM symbol WHERE name = ?1)")?;
+    for (.., name, _) in &rows {
+        if !defined.contains_key(name) {
+            defined.insert(name.clone(), known.query_row([name], |row| row.get(0))?);
+        }
+    }
+    rows.retain(|(call, _, name, _)| !linked.contains(call) && defined[name]);
+    // Calls other queries link through an imported name are theirs.
+    let mut theirs = db.prepare_cached(&format!("SELECT {} FROM call c WHERE c.id = ?1", receiver_settled()))?;
+    let mut out = Vec::new();
+    for (call, defs) in ts_types::links(db, &rows)? {
+        if theirs.query_row([call], |row| row.get(0))? {
+            continue;
+        }
+        for def in defs {
+            out.push(db.prepare_cached(TYPED)?.query_row(params![call, def], |row| {
+                let confirmed = (row.get(4)?, row.get(5)?, row.get(6)?, row.get(7)?, row.get(8)?, row.get(9)?, Some((row.get(10)?, row.get(11)?)));
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, confirmed, row.get(12)?, row.get(13)?))
+            })?);
+        }
+    }
+    Ok(out)
 }
 
 /// Rust calls by the types the code writes (`rust_types.rs`).

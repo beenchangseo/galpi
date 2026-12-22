@@ -10,4 +10,5 @@ mod rust_read;
 mod rust_types;
 pub mod serve;
 mod ts_read;
+mod ts_types;
 mod typescript;
