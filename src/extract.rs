@@ -3904,6 +3904,24 @@ mod tests {
     }
 
     #[test]
+    fn a_conditional_with_null_or_undefined_in_one_branch_is_the_value_of_the_other() {
+        for file in ["a.ts", "a.js"] {
+            let facts = read(
+                file,
+                "function use(flag, other) {\n\
+                 const a = flag ? make() : null; a.find();\n\
+                 const b = flag ? undefined : await load(); b.find();\n\
+                 const c = flag ? make() : other(); c.find();\n\
+                 }\n",
+            );
+            let name = |index: usize| facts.calls[index].name.as_str();
+            let found: Vec<_> = facts.calls.iter().filter(|call| call.name == "find").map(|call| (call.line, call.value.map(name))).collect();
+            // Two branches that are both values are not one value.
+            assert_eq!(found, vec![(2, Some("make")), (3, Some("load")), (4, None)], "{file}");
+        }
+    }
+
+    #[test]
     fn top_level_variables_made_by_a_call_record_that_calls_path() {
         let facts = read(
             "a.ts",

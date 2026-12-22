@@ -140,6 +140,9 @@
 (call_expression function: [(identifier) @chain.name (member_expression property: (property_identifier) @chain.name)]) @chain.call
 (await_expression (_) @chain.of) @chain.same
 (parenthesized_expression (_) @chain.of) @chain.same
+; A conditional with null or undefined in one branch equals the other branch, as T | null reads as T.
+(ternary_expression consequence: (_) @chain.of alternative: [(null) (undefined)]) @chain.same
+(ternary_expression consequence: [(null) (undefined)] alternative: (_) @chain.of) @chain.same
 
 ; Places where this is newly bound. Arrow functions keep the outer this.
 [
