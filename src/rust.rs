@@ -3,9 +3,7 @@
 use std::{
     cell::RefCell,
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
-    fs,
     hash::{DefaultHasher, Hash, Hasher},
-    path::Path,
 };
 
 use toml_edit::{DocumentMut, Item, TableLike};
@@ -3415,6 +3413,15 @@ struct FileExports {
     macro_calls: Vec<String>,
 }
 
+/// What the manifests say, as one value to keep in the index. The version is in it because another version may resolve the same manifests and rows by other rules.
+pub(crate) fn fingerprint(manifests: &[(String, String)]) -> String {
+    let mut sorted: Vec<_> = manifests.iter().collect();
+    sorted.sort();
+    let mut hash = DefaultHasher::new();
+    (env!("CARGO_PKG_VERSION"), sorted).hash(&mut hash);
+    format!("{:016x}", hash.finish())
+}
+
 /// Resolves Rust `mod` declarations, `use`/`pub use` paths, and empty-spec scope lookups across Cargo workspaces.
 #[derive(Default)]
 pub(crate) struct RustWorkspace {
@@ -3445,25 +3452,14 @@ impl RustWorkspace {
     /// Builds the workspace, crate target list, and module trees from `Cargo.toml` manifests on disk
     /// and the indexed `.rs` files' export rows in SQLite.
     pub(crate) fn build(
-        root: &Path,
-        configs: &[String],
+        configs: &[(String, String)],
         rs_files: &HashMap<String, i64>,
         raw_exports: &HashMap<String, Vec<(String, Option<String>, Option<String>, Option<String>)>>,
     ) -> RustWorkspace {
         let mut ws = RustWorkspace { path_to_id: rs_files.clone(), id_to_path: rs_files.iter().map(|(path, id)| (*id, path.clone())).collect(), ..Default::default() };
 
         // 1. Parse every Cargo.toml in the repository.
-        let mut manifests: BTreeMap<String, DocumentMut> = BTreeMap::new();
-        for cfg in configs {
-            if cfg.rsplit('/').next() == Some("Cargo.toml") {
-                if let Ok(text) = fs::read_to_string(root.join(cfg)) {
-                    if let Ok(doc) = text.parse::<DocumentMut>() {
-                        let dir = parent_dir(cfg).to_string();
-                        manifests.insert(dir, doc);
-                    }
-                }
-            }
-        }
+        let manifests: BTreeMap<String, DocumentMut> = configs.iter().filter_map(|(path, text)| Some((parent_dir(path).to_string(), text.parse().ok()?))).collect();
         // Collect `[workspace.dependencies]` and `[patch.crates-io]` per workspace dir.
         let mut ws_deps: HashMap<String, HashMap<String, (String, Option<String>)>> = HashMap::new();
         let mut ws_patches: HashMap<String, HashMap<String, String>> = HashMap::new();
@@ -4341,6 +4337,8 @@ fn resolve_mod_file(from: &str, is_root_style: bool, mod_key: &str, path_overrid
 
 #[cfg(test)]
 mod tests {
+    use std::{fs, path::Path};
+
     use super::*;
     use crate::extract::Extractor;
 
@@ -4678,7 +4676,7 @@ pub fn run() {
         write("app/tests/test/helpers.rs", "pub fn helper_fn() {}\n");
         write("app/tests/test/suite.rs", "use super::*;\nfn run() { helper_fn(); }\n");
 
-        let configs = vec!["Cargo.toml".into(), "core/Cargo.toml".into(), "app/Cargo.toml".into()];
+        let configs = ["Cargo.toml", "core/Cargo.toml", "app/Cargo.toml"].map(|path| (path.to_string(), fs::read_to_string(dir.join(path)).unwrap()));
         let rs_paths = [
             "core/src/lib.rs",
             "core/src/crate_root.rs",
@@ -4704,7 +4702,7 @@ pub fn run() {
             raw_exports.insert((*path).to_string(), rows);
         }
 
-        let ws = RustWorkspace::build(&dir, &configs, &rs_files, &raw_exports);
+        let ws = RustWorkspace::build(&configs, &rs_files, &raw_exports);
         assert_eq!(ws.resolve_spec("app/src/lib.rs", "my_core::Thing"), Some(rs_files["core/src/inner.rs"]));
         assert_eq!(ws.resolve_spec("app/src/lib.rs", "my_core::exported_mac"), Some(rs_files["core/src/inner.rs"]));
         assert_eq!(ws.resolve_spec("core/src/inner.rs", "crate::lib::*"), Some(rs_files["core/src/lib.rs"]));
