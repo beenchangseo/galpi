@@ -13,13 +13,15 @@ use std::sync::OnceLock;
 
 use rusqlite::{Connection, OptionalExtension, params};
 
-use crate::rust_read::{IMPL, last};
+use crate::rust_read::{IMPL, LET, last};
 
 const LIBRARY: &str = include_str!("../rules/rust-library.txt");
 /// Values nest only as deep as code does; the limit guards the stack.
 const DEEPEST: usize = 40;
 /// Pointers and results other crates offer under the library's names, with the same methods (`triomphe::Arc`, `anyhow::Result`).
 const ALIKE: &[&str] = &["Arc", "Rc", "Box", "Result", "Option"];
+/// Types of `LIBRARY` that are iterators.
+const ITERATORS: &[&str] = &["Iter", "Range", "RangeInclusive", "Peekable"];
 
 type Read<T> = rusqlite::Result<T>;
 type Name = Rc<str>;
@@ -33,6 +35,19 @@ enum Id {
     Library(&'static str),
     /// Any other, by the name written.
     Other(Name),
+}
+
+impl Id {
+    /// The name `impl`s are kept under.
+    fn own(&self) -> &str {
+        match self {
+            Id::Repo(_, name) => name,
+            Id::Library("[]") => "",
+            // A type of another crate has the methods the repository's traits give it.
+            Id::Library(name) => last(name),
+            Id::Other(name) => last(name),
+        }
+    }
 }
 
 #[derive(Clone, PartialEq, Debug)]
@@ -68,7 +83,7 @@ fn library() -> &'static HashMap<&'static str, LibraryType> {
     READ.get_or_init(|| {
         let mut types = HashMap::new();
         let mut of = "";
-        for line in LIBRARY.lines().filter(|line| !line.is_empty() && !line.starts_with("//")) {
+        for line in LIBRARY.lines().filter(|line| !line.is_empty() && !line.starts_with(['/', '=', '^'])) {
             if let Some(head) = line.strip_prefix('#') {
                 let written = head.split([' ']).next().unwrap_or("");
                 let at = written.find('<').unwrap_or(written.len());
@@ -85,6 +100,30 @@ fn library() -> &'static HashMap<&'static str, LibraryType> {
             }
         }
         types
+    })
+}
+
+/// A trait of another crate that `LIBRARY` lists: the trait it builds on and its own methods.
+struct OtherTrait {
+    above: &'static str,
+    methods: Vec<&'static str>,
+}
+
+/// What `LIBRARY` says of other crates' names: other paths to one name, and traits.
+fn others() -> &'static (HashMap<&'static str, &'static str>, HashMap<&'static str, OtherTrait>) {
+    static READ: OnceLock<(HashMap<&'static str, &'static str>, HashMap<&'static str, OtherTrait>)> = OnceLock::new();
+    READ.get_or_init(|| {
+        let (mut paths, mut traits) = (HashMap::new(), HashMap::new());
+        for line in LIBRARY.lines() {
+            if let Some((name, same)) = line.strip_prefix('=').and_then(|line| line.split_once(' ')) {
+                paths.extend(same.split(' ').map(|other| (other, name)));
+            } else if let Some(line) = line.strip_prefix('^') {
+                let mut words = line.split(' ');
+                let (name, above) = words.next().and_then(|head| head.split_once('<')).unwrap_or_default();
+                traits.insert(name, OtherTrait { above, methods: words.collect() });
+            }
+        }
+        (paths, traits)
     })
 }
 
@@ -214,6 +253,7 @@ pub(crate) struct Rules<'a> {
     signatures: HashMap<i64, Rc<Signature>>,
     listed: HashMap<(&'static str, &'static str), Rc<Signature>>,
     scoped: HashMap<(i64, Id), bool>,
+    within: HashMap<i64, Option<Id>>,
     scopes: HashMap<(i64, Option<i64>), Rc<Scope>>,
     firsts: HashMap<i64, i64>,
     rows: HashMap<i64, Option<Rc<Row>>>,
@@ -222,8 +262,12 @@ pub(crate) struct Rules<'a> {
     depth: usize,
     /// Of the field read last (`held`).
     placed: bool,
-    /// `DEEPEST` stopped a reading: what comes of it is not kept.
-    cut: bool,
+    /// Open locals (`LET`).
+    opens: HashMap<(i64, i64), Ty>,
+    /// What is being read now: the function of a call, the value of a call, an open local.
+    reading: Vec<(char, i64, i64)>,
+    /// The first of `reading` that a reading went back to, counted from 1, or 0 where `DEEPEST` stopped it. What comes of such a reading is not kept: it is another one when read on its own.
+    cut: usize,
 }
 
 struct Cursor<'s> {
@@ -264,8 +308,38 @@ impl<'s> Cursor<'s> {
     }
 }
 
+/// The type that `project()` of `pin_project!` was called on, and whether `of` is what that gives.
+fn projected(of: Ty) -> (Ty, bool) {
+    match of {
+        Ty::Named(Id::Library("PinProjection"), args) => (args.first().cloned().unwrap_or(Ty::Unknown), true),
+        of => (of, false),
+    }
+}
+
+/// What a reference refers to that was kept because it stands behind another.
+fn referred(of: Ty) -> Ty {
+    match of {
+        Ty::Named(Id::Library("&"), args) => args[0].clone(),
+        of => of,
+    }
+}
+
+/// Whether a type is one of another crate than the standard library.
+fn foreign(id: &Id) -> bool {
+    matches!(id, Id::Other(_)) || matches!(id, Id::Library(name) if name.contains("::") && last(name).starts_with(char::is_uppercase))
+}
+
+fn of_std(path: &str) -> bool {
+    ["std::", "core::", "alloc::"].iter().any(|of| path.starts_with(of))
+}
+
 fn named(name: &'static str, args: Vec<Ty>) -> Ty {
     Ty::Named(Id::Library(name), args.into())
+}
+
+/// Whether a value has one of these standard traits is not stored: the code compiles, so it is taken to.
+fn every_value_has(of: &Id) -> bool {
+    matches!(of, Id::Other(name) if matches!(last(name), "Sized" | "Clone" | "Send" | "Sync" | "Unpin" | "Debug" | "Default" | "Into" | "Display" | "Copy" | "Eq" | "PartialEq" | "Hash" | "Ord"))
 }
 
 fn has_param(of: &Ty) -> bool {
@@ -306,6 +380,100 @@ fn fit(pattern: &Ty, of: &Ty, filled: &mut Filled) -> bool {
     }
 }
 
+/// What a value is without the pointers around it: `Box<dyn Fn(A) -> B>` is called like what it holds.
+fn pointed(of: Ty) -> Ty {
+    let mut of = referred(of);
+    while let Ty::Named(Id::Library("Box" | "Rc" | "Arc"), args) = &of {
+        of = args.first().cloned().unwrap_or(Ty::Unknown);
+    }
+    of
+}
+
+/// Whether a part of a type is not known.
+fn open(of: &Ty) -> bool {
+    match of {
+        Ty::Unknown => true,
+        Ty::Named(_, args) | Ty::Tuple(args) => args.iter().any(open),
+        _ => false,
+    }
+}
+
+/// A type with what it leaves open taken from another reading of it.
+fn met(of: &Ty, other: &Ty) -> Ty {
+    let all = |ones: &[Ty], others: &[Ty]| ones.iter().zip(others).map(|(one, other)| met(one, other)).collect::<Rc<[Ty]>>();
+    match (of, other) {
+        (Ty::Unknown, _) => other.clone(),
+        (Ty::Named(id, args), Ty::Named(known, given)) if id == known && args.len() == given.len() => Ty::Named(id.clone(), all(args, given)),
+        (Ty::Tuple(ones), Ty::Tuple(others)) if ones.len() == others.len() => Ty::Tuple(all(ones, others)),
+        _ => of.clone(),
+    }
+}
+
+/// The type of an open local with what another reading of it, of a part of it or of what it dereferences to says.
+fn refined(of: &Ty, told: &Ty) -> Ty {
+    match (of, told) {
+        (Ty::Tuple(ones), Ty::Tuple(others)) => Ty::Tuple(ones.iter().enumerate().map(|(at, one)| others.get(at).map_or(one.clone(), |other| refined(one, other))).collect()),
+        (Ty::Named(id, args), Ty::Named(other, given)) if id != other => {
+            // `&mut Vec<T>` is given where `&mut [T]` is asked for.
+            if *other == Id::Library("[]") && matches!(id, Id::Library(name) if library()[name].deref == "[T]") {
+                return Ty::Named(id.clone(), Rc::new([met(&args[0], &given[0])]));
+            }
+            Ty::Named(id.clone(), args.iter().map(|arg| if matches!(arg, Ty::Named(..)) { refined(arg, told) } else { arg.clone() }).collect())
+        }
+        _ => met(of, told),
+    }
+}
+
+/// The type a method is called on, in terms of its type parameters.
+fn on(choice: &Choice) -> Ty {
+    let this = choice.filled.iter().find(|(name, _)| **name == *"Self").map(|(_, of)| of);
+    match (choice.id, this) {
+        (None, Some(Ty::Named(id @ Id::Library(name), _))) => Ty::Named(id.clone(), library()[name].vars.iter().map(|name| Ty::Param((*name).into())).collect()),
+        (None, _) => Ty::Unknown,
+        _ => choice.signature.this.clone(),
+    }
+}
+
+/// The items that a call of `collect()` and the like puts into the type it is asked for.
+fn gives(row: &Row, choice: &Choice) -> Option<Ty> {
+    let gathers = choice.id.is_none() && matches!(row.name.as_str(), "collect" | "unzip" | "partition");
+    gathers.then(|| choice.filled.iter().find(|(name, _)| **name == *"T").map_or(Ty::Unknown, |(_, of)| of.clone()))
+}
+
+/// What that call makes of these items when a type with open parts is asked for.
+fn gathered(name: &str, asked: &Ty, item: &Ty) -> Ty {
+    match (asked, item) {
+        (Ty::Tuple(asked), Ty::Tuple(items)) if name == "unzip" && asked.len() == items.len() => Ty::Tuple(asked.iter().zip(items.iter()).map(|(asked, item)| gathered("collect", asked, item)).collect()),
+        (Ty::Tuple(asked), _) if name == "partition" => Ty::Tuple(asked.iter().map(|asked| gathered("collect", asked, item)).collect()),
+        (Ty::Named(id @ Id::Library("Option" | "Result"), args), Ty::Named(of, given)) if id == of && !args.is_empty() => {
+            Ty::Named(id.clone(), args.iter().zip(given.iter()).enumerate().map(|(at, (asked, given))| if at == 0 { gathered(name, asked, given) } else { met(asked, given) }).collect())
+        }
+        // `Box<[_]>`
+        (Ty::Named(id @ Id::Library("Box" | "Rc" | "Arc"), args), _) if matches!(args.first(), Some(Ty::Named(Id::Library("[]"), _))) => Ty::Named(id.clone(), Rc::new([gathered(name, &args[0], item)])),
+        (Ty::Named(id @ Id::Library(of), args), _) => {
+            let filled: Vec<Ty> = match (library()[of].item, item) {
+                ("T", _) => vec![item.clone()],
+                ("(K,V)", Ty::Tuple(items)) => items.to_vec(),
+                ("" | "(K,V)", _) => Vec::new(),
+                // The parameter of a `SmallVec` is an array of its items.
+                _ => vec![named("[]", vec![item.clone()])],
+            };
+            Ty::Named(id.clone(), args.iter().enumerate().map(|(at, asked)| filled.get(at).map_or(asked.clone(), |of| met(asked, of))).collect())
+        }
+        _ => asked.clone(),
+    }
+}
+
+/// Whether `of` is what `pattern` asks for and nothing else could be. A type parameter alone takes too much to tell.
+fn exact(pattern: &Ty, of: &Ty) -> bool {
+    let all = |ones: &[Ty], others: &[Ty]| ones.len() == others.len() && ones.iter().zip(others).all(|(one, other)| matches!(one, Ty::Param(_)) || exact(one, other));
+    match (pattern, of) {
+        (Ty::Named(one, args), Ty::Named(other, given)) => one == other && all(args, given),
+        (Ty::Tuple(ones), Ty::Tuple(others)) => all(ones, others),
+        _ => false,
+    }
+}
+
 impl<'a> Rules<'a> {
     pub(crate) fn new(db: &'a Connection) -> Self {
         Rules {
@@ -318,6 +486,7 @@ impl<'a> Rules<'a> {
             signatures: HashMap::new(),
             listed: HashMap::new(),
             scoped: HashMap::new(),
+            within: HashMap::new(),
             scopes: HashMap::new(),
             firsts: HashMap::new(),
             rows: HashMap::new(),
@@ -325,17 +494,43 @@ impl<'a> Rules<'a> {
             values: HashMap::new(),
             depth: 0,
             placed: false,
-            cut: false,
+            opens: HashMap::new(),
+            reading: Vec::new(),
+            cut: usize::MAX,
         }
     }
 
     /// The method a call made on a value refers to, when these rules decide it.
     pub(crate) fn link(&mut self, call: i64, name: &str) -> Read<Option<i64>> {
-        self.cut = false;
-        if self.named_methods(name)?.is_empty() {
-            return Ok(None);
+        self.cut = usize::MAX;
+        let method = if self.named_methods(name)?.is_empty() { None } else { self.choose(call)?.and_then(|choice| choice.id) };
+        if method.is_none() && name.starts_with(|c: char| c.is_ascii_uppercase()) {
+            return self.built(call, name);
         }
-        Ok(self.choose(call)?.and_then(|choice| choice.id))
+        Ok(method)
+    }
+
+    /// The variant `Self::Circle(..)` or `Alias::Circle(..)` builds. An enum declared in a function counts there only, before others of its name.
+    fn built(&mut self, call: i64, name: &str) -> Read<Option<i64>> {
+        const INSIDE: &str = "s.line <= v.line AND s.end_line >= v.line AND substr(s.written, 1, 1) IN ('f', 'i', 't')";
+        let Some(row) = self.row(call)? else { return Ok(None) };
+        let Some((of, _)) = split(&row.expr, '|')[0].strip_prefix("P(").and_then(|path| path.rsplit_once("::")) else { return Ok(None) };
+        let scope = self.scope(&row)?;
+        let Ty::Named(Id::Repo(file, of), _) = self.parse(of, &scope)? else { return Ok(None) };
+        let around: Vec<i64> = self
+            .db
+            .prepare_cached(&format!("SELECT s.line FROM call v JOIN symbol s ON s.file = v.file AND {INSIDE} WHERE v.id = ?1 AND v.file = ?2"))?
+            .query_map([call, file], |row| row.get(0))?
+            .collect::<Result<_, _>>()?;
+        let mut found: Vec<(i64, i64)> = self
+            .db
+            .prepare_cached(&format!("SELECT coalesce((SELECT max(s.line) FROM symbol s WHERE s.file = v.file AND {INSIDE}), 0), v.id FROM symbol v WHERE v.file = ?1 AND v.name = ?2 AND v.container = ?3 AND v.kind = 'variable' AND v.binding = 'static'"))?
+            .query_map(params![file, name, &*of], |row| Ok((row.get(0)?, row.get(1)?)))?
+            .collect::<Result<_, _>>()?;
+        found.retain(|(inside, _)| *inside == 0 || around.contains(inside));
+        let nearest = found.iter().map(|(inside, _)| *inside).max();
+        found.retain(|(inside, _)| Some(*inside) == nearest);
+        Ok(if let [(_, only)] = found[..] { Some(only) } else { None })
     }
 
     // Names and types.
@@ -358,7 +553,7 @@ impl<'a> Rules<'a> {
         if !path.contains("::") {
             let here: bool = self
                 .db
-                .prepare_cached("SELECT EXISTS (SELECT 1 FROM symbol WHERE file = ?1 AND name = ?2 AND kind IN ('class', 'enum', 'interface', 'type'))")?
+                .prepare_cached("SELECT EXISTS (SELECT 1 FROM symbol WHERE file = ?1 AND name = ?2 AND substr(written, 1, 1) IN ('S', 'A', 'T'))")?
                 .query_row(params![file, path], |row| row.get(0))?;
             if here {
                 return Ok(Some(Id::Repo(file, path.into())));
@@ -384,10 +579,12 @@ impl<'a> Rules<'a> {
                 return Ok(Some(Id::Repo(file, path.into())));
             }
         }
-        let outside = rows.iter().map(|(_, _, spec, name)| if spec.is_empty() { name.as_str() } else { spec.as_str() }).find(|of| of.contains("::")).unwrap_or(path);
+        let outside = rows.iter().map(|(_, def, spec, name)| def.as_deref().unwrap_or(if spec.is_empty() { name } else { spec })).find(|of| of.contains("::")).unwrap_or(path);
+        let outside = others().0.get(outside).copied().unwrap_or(outside);
         let of = last(outside);
-        let known = !outside.contains("::") || ["std::", "core::", "alloc::"].iter().any(|of| outside.starts_with(of)) || ALIKE.contains(&of);
-        Ok(Some(listed(of).filter(|_| known).unwrap_or_else(|| Id::Other(outside.into()))))
+        let known = !outside.contains("::") || of_std(outside) || ALIKE.contains(&of);
+        let whole = ["core::", "alloc::"].iter().find_map(|of| outside.strip_prefix(of)).map_or(outside.to_string(), |rest| format!("std::{rest}"));
+        Ok(Some(listed(&whole).or_else(|| listed(of).filter(|_| known)).unwrap_or_else(|| Id::Other(whole.into()))))
     }
 
     fn info(&mut self, id: &Id) -> Read<Option<Rc<Info>>> {
@@ -418,7 +615,7 @@ impl<'a> Rules<'a> {
 
     fn ty(&mut self, at: &mut Cursor, scope: &Scope) -> Read<Ty> {
         if self.depth >= DEEPEST {
-            self.cut = true;
+            self.cut = 0;
             at.at = at.text.len();
             return Ok(Ty::Unknown);
         }
@@ -544,7 +741,11 @@ impl<'a> Rules<'a> {
                     found.extend(self.bounds(at, scope)?);
                     at.close();
                 }
-                c if c.is_ascii_alphabetic() || c == b':' => found.push(self.ty(at, scope)?),
+                c if c.is_ascii_alphabetic() || c == b':' => found.push(match self.ty(at, scope)? {
+                    // What bounds a type is a trait, so one of another crate is too.
+                    Ty::Named(id @ Id::Other(_), args) => Ty::Bound(Rc::new([Trait { id, args, parts: Vec::new() }])),
+                    of => of,
+                }),
                 _ => break,
             }
             if at.peek() != b'+' {
@@ -611,6 +812,8 @@ impl<'a> Rules<'a> {
                     _ => Ok(Ty::Named(id, args.into())),
                 }
             }
+            // Only a trait is written with its associated types.
+            Id::Other(_) if !parts.is_empty() => Ok(Ty::Bound(Rc::new([Trait { id, args: args.into(), parts }]))),
             _ => Ok(Ty::Named(id, args.into())),
         }
     }
@@ -642,16 +845,17 @@ impl<'a> Rules<'a> {
     /// The associated type `name` of a type, of trait `of_trait` when given.
     fn part(&mut self, of: &Ty, name: &str, of_trait: Option<&str>) -> Read<Ty> {
         if self.depth >= DEEPEST {
-            self.cut = true;
+            self.cut = 0;
             return Ok(Ty::Unknown);
         }
         self.depth += 1;
-        let found = self.part_of(of, name, of_trait);
+        let found = self.part_of(of, name, of_trait, None);
         self.depth -= 1;
         found
     }
 
-    fn part_of(&mut self, of: &Ty, name: &str, of_trait: Option<&str>) -> Read<Ty> {
+    /// `by` is what the trait must be for (`Index<by>`).
+    fn part_of(&mut self, of: &Ty, name: &str, of_trait: Option<&str>, by: Option<&Ty>) -> Read<Ty> {
         match of {
             Ty::Bound(traits) => {
                 for of_one in self.above(traits)? {
@@ -697,6 +901,9 @@ impl<'a> Rules<'a> {
                     if of_trait.is_some_and(|want| !one.of.as_ref().is_some_and(|of| matches!(&of.id, Id::Library(name) if *name == want) || matches!(&of.id, Id::Other(name) if last(name) == want))) {
                         continue;
                     }
+                    if by.is_some_and(|by| !one.of.as_ref().and_then(|of| of.args.first()).is_some_and(|arg| exact(arg, by))) {
+                        continue;
+                    }
                     let Some(text) = split(&one.parts, ';').into_iter().find_map(|item| item.strip_prefix(name)?.strip_prefix('=')) else { continue };
                     let mut filled = Vec::new();
                     if !fit(&one.this, of, &mut filled) {
@@ -723,6 +930,13 @@ impl<'a> Rules<'a> {
         while at < found.len() && found.len() < 30 {
             let one = found[at].clone();
             at += 1;
+            if let Id::Other(name) = &one.id {
+                let above = others().1.get(&**name).map_or("", |of| of.above);
+                if !above.is_empty() && !found.iter().any(|known| known.id == Id::Other(above.into())) {
+                    found.push(Trait { id: Id::Other(above.into()), ..one });
+                }
+                continue;
+            }
             let Id::Repo(file, _) = one.id else { continue };
             let Some(info) = self.info(&one.id)?.filter(|info| info.kind == 'T') else { continue };
             let vars = info.vars.iter().enumerate().map(|(at, (name, _))| (name.clone(), one.args.get(at).cloned().unwrap_or(Ty::Unknown))).collect();
@@ -782,10 +996,12 @@ impl<'a> Rules<'a> {
     }
 
     /// Whether a file may call the methods of a trait: it declares or imports it, or star-imports a file that does.
+    /// A path written in the file (`impl task::Schedule for ..`) has a row too, and brings the trait into scope in that `impl` only.
     /// A row without a local name is a `use` inside a function that gives a name of the file another meaning there: it counts for no other place.
-    fn in_scope(&mut self, file: i64, of: &Id) -> Read<bool> {
+    fn in_scope(&mut self, from: &Row, of: &Id) -> Read<bool> {
         let Id::Repo(at, name) = of else { return Ok(true) };
-        if *at == file {
+        let file = from.file;
+        if *at == file || self.within(from)?.as_ref() == Some(of) {
             return Ok(true);
         }
         let key = (file, of.clone());
@@ -795,7 +1011,7 @@ impl<'a> Rules<'a> {
         let found = self
             .db
             .prepare_cached(
-                "SELECT EXISTS (SELECT 1 FROM import i WHERE i.file = ?1 AND i.def_file = ?2 AND i.def_name = ?3
+                "SELECT EXISTS (SELECT 1 FROM import i WHERE i.file = ?1 AND i.def_file = ?2 AND i.def_name = ?3 AND instr(i.local || i.name, ':') = 0
                                       AND NOT (i.local = '' AND EXISTS (SELECT 1 FROM import o WHERE o.file = ?1 AND o.local = ?3)))
                      OR EXISTS (SELECT 1 FROM import g WHERE g.file = ?1 AND g.name = '*' AND g.spec LIKE '%*' AND (g.target = ?2 OR EXISTS (SELECT 1 FROM import i WHERE i.file = g.target AND i.def_file = ?2 AND i.def_name = ?3)))",
             )?
@@ -804,10 +1020,25 @@ impl<'a> Rules<'a> {
         Ok(found)
     }
 
+    /// The trait whose `impl` a call stands in.
+    fn within(&mut self, from: &Row) -> Read<Option<Id>> {
+        let Some(caller) = from.caller else { return Ok(None) };
+        if let Some(known) = self.within.get(&caller) {
+            return Ok(known.clone());
+        }
+        let written: Option<String> = self.db.prepare_cached("SELECT written FROM symbol WHERE id = ?1 AND substr(written, 1, 1) = 'i'")?.query_row([caller], |row| row.get(0)).optional()?;
+        let found = match written.as_deref().map(|written| split(written, '|')).and_then(|parts| parts.get(2).copied()).filter(|of| !of.is_empty()) {
+            Some(of) => self.resolve(from.file, of.split('<').next().unwrap_or(of))?,
+            None => None,
+        };
+        self.within.insert(caller, found.clone());
+        Ok(found)
+    }
+
     /// Whether a type has a trait of the repository.
     fn has(&mut self, of: &Ty, wanted: &Id) -> Read<bool> {
         if self.depth >= DEEPEST {
-            self.cut = true;
+            self.cut = 0;
             return Ok(false);
         }
         self.depth += 1;
@@ -828,6 +1059,12 @@ impl<'a> Rules<'a> {
                     return Ok(true);
                 }
             }
+            Ty::Named(id, _) if foreign(id) => {}
+            Ty::Named(Id::Library(name), _) if ITERATORS.contains(name) => {
+                if *wanted == Id::Library("Iterator") {
+                    return Ok(true);
+                }
+            }
             _ => return Ok(false),
         }
         if !matches!(wanted, Id::Repo(..)) {
@@ -838,18 +1075,24 @@ impl<'a> Rules<'a> {
             let scope = Scope { file: one.file, vars: Vec::new(), this: Some(of.clone()) };
             let bounds = one.vars.iter().find(|(of, _)| of == name).map_or("", |(_, bounds)| bounds).to_string();
             let bounds = self.bounds(&mut Cursor { text: &bounds, at: 0 }, &scope)?;
+            let mut asked = Vec::new();
             let mut every = !bounds.is_empty();
             for bound in bounds {
                 let id = match bound {
                     Ty::Bound(of) if !of.is_empty() => of[0].id.clone(),
-                    // Whether a value has a standard trait is not stored: the code compiles, so it is taken to.
-                    Ty::Named(Id::Other(name), _) if matches!(last(&name), "Sized" | "Clone" | "Send" | "Sync" | "Unpin" | "Debug" | "Default" | "Into" | "Display" | "Copy" | "Eq" | "PartialEq" | "Hash" | "Ord") => continue,
                     _ => {
                         every = false;
                         break;
                     }
                 };
-                every = every && self.has(of, &id)?;
+                if !every_value_has(&id) {
+                    every = every && self.has(of, &id)?;
+                    asked.push(id);
+                }
+            }
+            // A bound's own methods come before those of a trait in scope, and what another crate's trait has is not known.
+            if let (true, Ty::Bound(traits)) = (every, of) {
+                every = self.above(traits)?.iter().all(|of| !matches!(&of.id, Id::Other(name) if !others().1.contains_key(&**name)) || every_value_has(&of.id) || asked.contains(&of.id));
             }
             if every {
                 return Ok(true);
@@ -892,9 +1135,9 @@ impl<'a> Rules<'a> {
                 }
             };
             for method in found.of_types.get(&alias).filter(|_| known).cloned().into_iter().flatten() {
-                if let Ty::Named(Id::Repo(_, of), _) = &self.signature(&method)?.this {
-                    if **of != *alias {
-                        found.of_types.entry(of.to_string()).or_default().push(method);
+                if let Ty::Named(of, _) = &self.signature(&method)?.this {
+                    if of.own() != alias {
+                        found.of_types.entry(of.own().to_string()).or_default().push(method);
                     }
                 }
             }
@@ -958,6 +1201,43 @@ impl<'a> Rules<'a> {
         Ok(Some(found))
     }
 
+    /// Whether a value is a reference, which types here do not say: the type it is written with does.
+    fn referenced(&mut self, expr: &str, row: &Row) -> Read<Option<bool>> {
+        let (inner, opened) = match expr.strip_prefix("q(") {
+            Some(inner) => (&inner[..inner.len() - 1], true),
+            None => (expr, false),
+        };
+        const WRITTEN: &str = "SELECT written FROM symbol WHERE id = ?1 AND substr(written, 1, 1) IN ('f', 'i', 't')";
+        let written = |id: Option<i64>, at: usize| -> Read<Option<String>> {
+            let written: Option<String> = self.db.prepare_cached(WRITTEN)?.query_row([id], |row| row.get(0)).optional()?;
+            Ok(written.as_deref().map(|written| split(written, '|')).filter(|parts| parts.len() == 9 && !parts[0].contains('a')).map(|parts| parts[at].to_string()))
+        };
+        let text = match inner.split_once('(') {
+            Some(("t", of)) => Some(of[..of.len() - 1].to_string()),
+            Some(("s", _)) => match written(row.caller, 6)?.as_deref().map(|given| split(given, ';')[0]) {
+                Some("self:own") => Some("Self".to_string()),
+                Some("self") => Some("&Self".to_string()),
+                _ => None,
+            },
+            Some(("c", at)) => {
+                let call = self.nth(row.file, &at[..at.len() - 1])?;
+                let Some(choice) = self.choose(call)? else { return Ok(None) };
+                let returns = match &choice.signature.returns {
+                    Ty::Named(_, args) if opened => args.first().cloned().unwrap_or(Ty::Unknown),
+                    of => of.clone(),
+                };
+                // What a type parameter stands for may be a reference.
+                if !matches!(returns, Ty::Named(..)) {
+                    return Ok(None);
+                }
+                written(choice.id, 7)?
+            }
+            _ => None,
+        };
+        let text = text.as_deref().and_then(|text| if opened { text.split_once('<').map(|(_, inner)| inner) } else { Some(text) });
+        Ok(text.map(|text| text.starts_with('&')))
+    }
+
     fn found(&mut self, method: &Method, of: &Ty, mut filled: Filled) -> Read<Look> {
         filled.push(("Self".into(), of.clone()));
         Ok(Look::Found(Choice { id: Some(method.id), signature: self.signature(method)?, filled }))
@@ -972,18 +1252,33 @@ impl<'a> Rules<'a> {
     }
 
     /// Method `name` of a type itself, before anything it dereferences to.
-    /// `file` is where the call stands: a trait's method counts only where the trait is in scope. `pinned`: `of` is what a `Pin` holds.
-    fn look(&mut self, of: &Ty, name: &str, file: i64, pinned: bool) -> Read<Look> {
+    /// `from` is the call: a trait's method counts only where the trait is in scope. `pinned`: `of` is what a `Pin` holds.
+    fn look(&mut self, of: &Ty, name: &str, from: &Row, pinned: bool, on: &str) -> Read<Look> {
         let methods = self.named_methods(name)?;
         match of {
-            Ty::Named(id @ (Id::Repo(..) | Id::Library(_)), args) => {
+            // `impl Trait for &T` comes before what the reference refers to.
+            Ty::Named(Id::Library("&"), args) => {
+                let mut fits: Vec<(Rc<Method>, Filled)> = Vec::new();
+                for method in methods.of_types.values().flatten().filter(|method| method.parts[3].starts_with('&')) {
+                    let signature = self.signature(method)?;
+                    let Some(of_trait) = &signature.of else { continue };
+                    let mut filled = Vec::new();
+                    if fit(&signature.this, &args[0], &mut filled) && (!matches!(signature.this, Ty::Param(_)) || self.has(&args[0], &of_trait.id)?) && self.in_scope(from, &of_trait.id)? {
+                        fits.push((method.clone(), filled));
+                    }
+                }
+                match fits.len() {
+                    0 => Ok(Look::Missing),
+                    1 => {
+                        let (method, filled) = fits.remove(0);
+                        self.found(&method, of, filled)
+                    }
+                    _ => Ok(Look::Unsure),
+                }
+            }
+            Ty::Named(id, args) => {
                 let mut fits: Vec<(Rc<Method>, Filled, bool)> = Vec::new();
-                let own = match id {
-                    Id::Repo(_, name) => &**name,
-                    Id::Library("[]") => "",
-                    Id::Library(name) => name,
-                    Id::Other(_) => "",
-                };
+                let own = id.own();
                 // The library's own methods come first.
                 if let Id::Library(library_name) = id {
                     match (*library_name, name) {
@@ -1003,8 +1298,15 @@ impl<'a> Rules<'a> {
                     if let found @ Look::Found(_) = self.of_library(library_name, args, of, name)? {
                         return Ok(found);
                     }
-                    if matches!(*library_name, "Iter" | "Range" | "RangeInclusive" | "Peekable") {
-                        return self.of_library("Iterator", args, of, name);
+                    if ITERATORS.contains(library_name) {
+                        // What `Iterator` does not have comes from a trait in scope: one of the repository, or else of another crate.
+                        return Ok(match self.of_library("Iterator", args, of, name)? {
+                            Look::Missing => match self.of_traits(of, name, &methods, from)? {
+                                Some(found) => found,
+                                None => self.of_library("+Iterator", args, of, name)?,
+                            },
+                            found => found,
+                        });
                     }
                 }
                 for method in methods.of_types.get(own).into_iter().flatten() {
@@ -1012,19 +1314,40 @@ impl<'a> Rules<'a> {
                     let mut filled = Vec::new();
                     let held = pinned || !signature.pinned || !matches!(id, Id::Library(_));
                     let in_scope = match &signature.of {
-                        Some(of) => self.in_scope(file, &of.id)?,
+                        Some(of) => self.in_scope(from, &of.id)?,
                         None => true,
                     };
                     if held && in_scope && matches!(&signature.this, Ty::Named(known, _) if known == id) && fit(&signature.this, of, &mut filled) {
                         fits.push((method.clone(), filled, signature.of.is_some()));
                     }
                 }
+                // Only the crate of a type can give it methods of its own.
+                if matches!(id, Id::Other(_)) {
+                    fits.retain(|(.., of_trait)| *of_trait);
+                }
                 // From another file, a method not `pub` may be out of reach and a trait's method the one called.
-                if fits.iter().any(|(method, _, of_trait)| !of_trait && (method.file == file || !method.parts[0].contains('p'))) {
+                if fits.iter().any(|(method, _, of_trait)| !of_trait && (method.file == from.file || !method.parts[0].contains('p'))) {
                     fits.retain(|(.., of_trait)| !of_trait);
                 }
                 if fits.iter().any(|(method, ..)| !method.left_out) {
                     fits.retain(|(method, ..)| !method.left_out);
+                }
+                // `impl Trait for &T` too, and the method takes `self` by value: it depends on whether this one is a reference.
+                if fits.first().is_some_and(|(method, _, of_trait)| *of_trait && method.parts[6].starts_with("self:own")) {
+                    let of_trait = self.signature(&fits[0].0)?.of.as_ref().map(|of| of.id.clone());
+                    for method in methods.of_types.values().flatten().filter(|method| method.parts[3].starts_with('&')) {
+                        let signature = self.signature(method)?;
+                        if matches!(signature.this, Ty::Param(_)) && signature.of.as_ref().map(|of| &of.id) == of_trait.as_ref() {
+                            let mut filled = Vec::new();
+                            fit(&signature.this, of, &mut filled);
+                            fits.push((method.clone(), filled, true));
+                        }
+                    }
+                    let of_reference = |(method, ..): &(Rc<Method>, Filled, bool)| method.parts[3].starts_with('&');
+                    if fits.iter().any(of_reference) && !fits.iter().all(of_reference) {
+                        let Some(referenced) = self.referenced(on, from)? else { return Ok(Look::Unsure) };
+                        fits.retain(|fit| of_reference(fit) == referenced);
+                    }
                 }
                 match fits.len() {
                     0 => {}
@@ -1032,12 +1355,32 @@ impl<'a> Rules<'a> {
                         let (method, filled, _) = fits.remove(0);
                         return self.found(&method, of, filled);
                     }
-                    _ => return Ok(Look::Unsure),
+                    _ => {
+                        // `let path: &Path = file.as_ref();` is the one of `AsRef<Path>`.
+                        let Some(asked) = split(&from.expr, '|').last().and_then(|piece| piece.strip_prefix('>')) else { return Ok(Look::Unsure) };
+                        let asked = self.value(asked, from)?;
+                        let mut meant = Vec::new();
+                        for (method, filled, _) in fits {
+                            if self.signature(&method)?.of.as_ref().and_then(|of| of.args.first()).is_some_and(|arg| exact(arg, &asked)) {
+                                meant.push((method, filled));
+                            }
+                        }
+                        let (Some((method, filled)), true) = (meant.pop(), meant.is_empty()) else { return Ok(Look::Unsure) };
+                        return self.found(&method, of, filled);
+                    }
+                }
+                if foreign(id) {
+                    // An `impl` for a type of this name, read by another path, may be for this one.
+                    if methods.of_types.contains_key(own) {
+                        return Ok(Look::Unsure);
+                    }
+                    let further = matches!(id, Id::Library(name) if !library()[name].deref.is_empty());
+                    return Ok(self.of_traits(of, name, &methods, from)?.unwrap_or(if further { Look::Missing } else { Look::Unsure }));
                 }
                 if !matches!(id, Id::Repo(..)) {
                     return Ok(if pinned || library()[own_name(id)].deref.is_empty() { Look::Unsure } else { Look::Missing });
                 }
-                if let Some(found) = self.of_traits(of, &methods, file)? {
+                if let Some(found) = self.of_traits(of, name, &methods, from)? {
                     return Ok(found);
                 }
                 for one in self.impls(id, false)?.iter() {
@@ -1078,7 +1421,7 @@ impl<'a> Rules<'a> {
                         return Ok(found);
                     }
                 }
-                if let Some(found) = self.of_traits(of, &methods, file)? {
+                if let Some(found) = self.of_traits(of, name, &methods, from)? {
                     return Ok(found);
                 }
                 Ok(match name {
@@ -1098,11 +1441,16 @@ impl<'a> Rules<'a> {
     }
 
     /// A method a trait of the repository gives a type.
-    fn of_traits(&mut self, of: &Ty, methods: &Methods, file: i64) -> Read<Option<Look>> {
+    fn of_traits(&mut self, of: &Ty, name: &str, methods: &Methods, from: &Row) -> Read<Option<Look>> {
+        if let Ty::Bound(traits) = of {
+            if self.above(traits)?.iter().any(|of| matches!(&of.id, Id::Other(of) if others().1.get(&**of).is_some_and(|of| of.methods.contains(&name)))) {
+                return Ok(Some(Look::Unsure));
+            }
+        }
         let mut fits = Vec::new();
         for method in &methods.of_traits {
             let id = Id::Repo(method.file, method.parts[2].as_str().into());
-            if self.in_scope(file, &id)? && self.has(of, &id)? {
+            if self.in_scope(from, &id)? && self.has(of, &id)? {
                 fits.push(method.clone());
             }
         }
@@ -1110,6 +1458,26 @@ impl<'a> Rules<'a> {
             0 => Ok(None),
             1 => {
                 let id = Id::Repo(fits[0].file, fits[0].parts[2].as_str().into());
+                // `impl<T: Bound> Trait for T` may write the method.
+                let direct = match of {
+                    Ty::Named(own @ Id::Repo(..), _) => self.impls(own, false)?.iter().any(|one| one.of.as_ref().is_some_and(|of| of.id == id)),
+                    Ty::Bound(traits) => self.above(traits)?.iter().any(|of| of.id == id),
+                    _ => false,
+                };
+                if !direct {
+                    let mut wide = Vec::new();
+                    for method in methods.of_types.values().flatten() {
+                        let signature = self.signature(method)?;
+                        if matches!(signature.this, Ty::Param(_)) && !method.parts[3].starts_with('&') && signature.of.as_ref().is_some_and(|of| of.id == id) {
+                            wide.push(method.clone());
+                        }
+                    }
+                    match &wide[..] {
+                        [] => {}
+                        [method] => return self.found(method, of, Vec::new()).map(Some),
+                        _ => return Ok(Some(Look::Unsure)),
+                    }
+                }
                 let args = match of {
                     Ty::Named(own @ Id::Repo(..), _) => self.impls(own, false)?.iter().find_map(|one| one.of.as_ref().filter(|of| of.id == id).map(|of| of.args.clone())),
                     _ => None,
@@ -1122,14 +1490,20 @@ impl<'a> Rules<'a> {
     }
 
     /// Method `name` of a value of type `of`, through what it dereferences to.
-    fn find(&mut self, of: &Ty, name: &str, file: i64) -> Read<Option<Choice>> {
+    fn find(&mut self, of: &Ty, name: &str, from: &Row) -> Read<Option<Choice>> {
         let (mut of, mut pinned) = (of.clone(), false);
+        let (mut pointed, mut first) = (false, true);
         for _ in 0..8 {
-            match self.look(&of, name, file, pinned)? {
+            let on = if first { split(&from.expr, '|')[0] } else { "" };
+            first = false;
+            match self.look(&of, name, from, pinned, on)? {
+                // Those traits are written for pointers to what has them as well, and the pointer's method comes first.
+                Look::Found(choice) if pointed && !choice.signature.pinned && matches!(&choice.signature.of, Some(Trait { id: Id::Other(of), .. }) if others().1.contains_key(&**of)) => return Ok(None),
                 Look::Found(choice) => return Ok(Some(choice)),
                 Look::Unsure => return Ok(None),
                 Look::Missing => {
                     pinned = matches!(of, Ty::Named(Id::Library("Pin"), _));
+                    pointed |= pinned || matches!(of, Ty::Named(Id::Library("Box"), _));
                     of = self.part(&of, "Target", Some("Deref"))?;
                 }
             }
@@ -1175,18 +1549,16 @@ impl<'a> Rules<'a> {
         if let Some(known) = self.scopes.get(&key) {
             return Ok(known.clone());
         }
-        let written: Option<String> = match row.caller {
-            // A closure given a name (`let f = |x| ..`) is a caller too: the function around it has the types.
-            Some(caller) => self
-                .db
-                .prepare_cached(
-                    "SELECT s.written FROM symbol k CROSS JOIN symbol s ON s.file = k.file AND s.line <= k.line AND s.end_line >= k.end_line AND substr(s.written, 1, 1) IN ('f', 'i', 't')
-                      WHERE k.id = ?1 ORDER BY s.id = k.id DESC, s.line DESC LIMIT 1",
-                )?
-                .query_row([caller], |row| row.get(0))
-                .optional()?,
-            None => None,
-        };
+        const OWN: &str = "SELECT written FROM symbol WHERE id = ?1 AND substr(written, 1, 1) IN ('f', 'i', 't')";
+        // A closure given a name (`let f = |x| ..`) is a caller too: the function around it has the types.
+        const AROUND: &str = "SELECT s.written FROM symbol k CROSS JOIN symbol s ON s.file = k.file AND s.line <= k.line AND s.end_line >= k.end_line AND substr(s.written, 1, 1) IN ('f', 'i', 't')
+                               WHERE k.id = ?1 ORDER BY s.line DESC LIMIT 1";
+        let mut written: Option<String> = None;
+        for find in [OWN, AROUND] {
+            if let (Some(caller), None) = (row.caller, &written) {
+                written = self.db.prepare_cached(find)?.query_row([caller], |row| row.get(0)).optional()?;
+            }
+        }
         let mut scope = Scope { file: row.file, vars: Vec::new(), this: None };
         let parts = written.as_deref().map(|written| split(written, '|')).filter(|parts| parts.len() == 9);
         if let Some(parts) = parts {
@@ -1235,33 +1607,59 @@ impl<'a> Rules<'a> {
         if let Some(known) = self.choices.get(&call) {
             return Ok(known.clone());
         }
-        if self.depth >= DEEPEST {
-            self.cut = true;
-            return Ok(None);
-        }
         let Some(row) = self.row(call)? else { return Ok(None) };
-        self.depth += 1;
-        let on = split(&row.expr, '|')[0].to_string();
-        let found = match on.strip_prefix("P(").and_then(|path| path.strip_suffix(')')) {
-            Some(path) => match row.target {
-                Some(target) => self.linked(&row, path, target)?,
-                None => self.function(&row, path)?,
-            },
-            None => {
-                let of = self.value(&on, &row)?;
-                self.find(&of, &row.name, row.file)?
-            }
-        }
-        .map(Rc::new);
-        self.depth -= 1;
-        if !self.cut {
+        let (found, whole) = self.once(('f', call, 0), |rules| rules.chosen(&row))?;
+        let found = found.flatten();
+        if whole {
             self.choices.insert(call, found.clone());
         }
         Ok(found)
     }
 
+    /// Reads something, unless it is being read already. Also says whether what comes of it may be kept.
+    fn once<T>(&mut self, of: (char, i64, i64), read: impl FnOnce(&mut Self) -> Read<T>) -> Read<(Option<T>, bool)> {
+        let known = self.reading.iter().position(|known| *known == of);
+        if known.is_some() || self.depth >= DEEPEST {
+            self.cut = self.cut.min(known.map_or(0, |at| at + 1));
+            return Ok((None, false));
+        }
+        let around = std::mem::replace(&mut self.cut, usize::MAX);
+        self.reading.push(of);
+        self.depth += 1;
+        let found = read(self)?;
+        self.depth -= 1;
+        self.reading.pop();
+        let whole = self.cut > self.reading.len();
+        self.cut = if whole { around } else { self.cut.min(around) };
+        Ok((Some(found), whole))
+    }
+
+    fn chosen(&mut self, row: &Row) -> Read<Option<Rc<Choice>>> {
+        let on = split(&row.expr, '|')[0];
+        let found = match on.strip_prefix("P(").and_then(|path| path.strip_suffix(')')) {
+            Some(path) => match row.target {
+                Some(target) => self.linked(row, path, target)?,
+                None => self.function(row, path, &split(&row.expr, '|')[1..])?,
+            },
+            None => {
+                let of = self.value(on, row)?;
+                // `fn len(&self) { self.len() }` in a trait's `impl` for a type of another crate calls that type's own method.
+                let itself = |choice: &Choice| choice.id == row.caller && matches!((&of, &choice.signature.this), (Ty::Named(id, _), Ty::Named(of, _)) if id == of && !matches!(id, Id::Repo(..)));
+                self.find(&of, &row.name, row)?.filter(|choice| choice.id.is_none() || !itself(choice))
+            }
+        };
+        Ok(found.map(Rc::new))
+    }
+
+    /// A call without a row, from the text `m(..)` writes for it: what it is made on, its name and the pieces.
+    fn ruled(row: &Row, inner: &str) -> Row {
+        let parts = split(inner, ';');
+        let expr = parts.iter().take(1).chain(parts.iter().skip(2)).copied().collect::<Vec<_>>().join("|");
+        Row { file: row.file, name: parts.get(1).copied().unwrap_or("").to_string(), caller: row.caller, target: None, expr }
+    }
+
     /// The function a path names.
-    fn function(&mut self, row: &Row, path: &str) -> Read<Option<Choice>> {
+    fn function(&mut self, row: &Row, path: &str, given: &[&str]) -> Read<Option<Choice>> {
         let cut = split(path, ':');
         let (prefix, name) = match cut.len() {
             1 => ("", path),
@@ -1271,11 +1669,18 @@ impl<'a> Rules<'a> {
             }
         };
         let local = if prefix.is_empty() { name.to_string() } else { format!("{prefix}.{name}") };
-        let defined: Vec<(i64, String)> = self
+        let rows: Vec<(Option<(i64, String)>, String)> = self
             .db
-            .prepare_cached("SELECT DISTINCT def_file, def_name FROM import WHERE file = ?1 AND local = ?2 AND def_file IS NOT NULL")?
-            .query_map(params![row.file, local], |row| Ok((row.get(0)?, row.get(1)?)))?
+            .prepare_cached("SELECT DISTINCT def_file, def_name, spec FROM import WHERE file = ?1 AND local IN (?2, ?3)")?
+            .query_map(params![row.file, local, path], |row| Ok((row.get::<_, Option<i64>>(0)?.zip(row.get(1)?), row.get(2)?)))?
             .collect::<Result<_, _>>()?;
+        let mut defined: Vec<(i64, String)> = rows.iter().filter_map(|(of, _)| of.clone()).collect();
+        defined.sort();
+        defined.dedup();
+        // A function of the file itself, when no `use` gives the name.
+        if prefix.is_empty() && defined.is_empty() && rows.iter().all(|(_, spec)| spec.is_empty()) {
+            defined.push((row.file, name.to_string()));
+        }
         if let [(file, name)] = &defined[..] {
             let found: Vec<Method> = self
                 .db
@@ -1286,17 +1691,67 @@ impl<'a> Rules<'a> {
                 return Ok(Some(Choice { id: Some(found.id), signature: self.signature(found)?, filled: Vec::new() }));
             }
         }
-        if prefix.is_empty() {
-            return Ok(None);
-        }
         let scope = self.scope(row)?;
-        let of = self.parse(prefix, &scope)?;
+        // `use std::iter::successors;`
+        let used = match rows.iter().find_map(|(.., spec)| spec.rsplit_once("::")) {
+            Some((of, last)) if prefix.is_empty() && last == name && defined.is_empty() => of,
+            // `Some(x)`. The other names listed there are macros.
+            _ if prefix.is_empty() => {
+                let made = if name.starts_with(|c: char| c.is_uppercase()) && rows.iter().all(|(of, spec)| of.is_none() && spec.is_empty()) { self.listed("+prelude", name)? } else { None };
+                return Ok(made.map(|signature| Choice { id: None, signature, filled: Vec::new() }));
+            }
+            _ => prefix,
+        };
+        let of = self.parse(used, &scope)?;
         let of = self.fill(&of, &Vec::new())?;
         // A library type has more functions of its own than `LIBRARY` lists (`Arc::from_raw`).
-        let listed = matches!(of, Ty::Named(Id::Library(_), _));
-        Ok(match self.look(&of, name, row.file, true)? {
+        let listed = matches!(&of, Ty::Named(id @ Id::Library(_), _) if !foreign(id));
+        match self.look(&of, name, row, true, "")? {
             // Which `impl From<..>` is meant depends on the argument, and macros and derives write more of them.
-            Look::Found(choice) if choice.id.is_none() || !listed && !choice.signature.of.as_ref().is_some_and(|of| matches!(of.id, Id::Other(_)) && !of.args.is_empty()) => Some(choice),
+            Look::Found(choice) if choice.id.is_none() || !listed && !choice.signature.of.as_ref().is_some_and(|of| matches!(of.id, Id::Other(_)) && !of.args.is_empty()) => Ok(Some(choice)),
+            _ => match given.first().map(|piece| piece.strip_prefix('>').ok_or(piece)) {
+                // `Default::default()` is that of the type asked for.
+                Some(Ok(asked)) => {
+                    let this = self.value(asked, row)?;
+                    let choice = if let Look::Found(choice) = self.look(&this, name, row, true, "")? { Some(choice) } else { None };
+                    Ok(choice.filter(|choice| matches!(&of, Ty::Named(id @ Id::Other(_), _) if choice.signature.of.as_ref().is_some_and(|of| of.id == *id))))
+                }
+                Some(Err(piece)) => self.by_argument(&of, name, piece, row),
+                None => Ok(None),
+            },
+        }
+    }
+
+    /// `X::from(a)` where X has several `impl From<A>`: for the type of a there is at most one. `Display::fmt(&x, f)`: the one for the type of x.
+    fn by_argument(&mut self, of: &Ty, name: &str, piece: &str, row: &Row) -> Read<Option<Choice>> {
+        let Ty::Named(id, wanted) = of else { return Ok(None) };
+        let methods = self.named_methods(name)?;
+        let first = self.value(piece, row)?;
+        // `Ord::cmp(a, b)` with a `&&X` is the one of `&X`.
+        let placed = !piece.starts_with("f(") && !piece.starts_with("v(") || self.placed;
+        let Ty::Named(first_id, _) = &first else { return Ok(None) };
+        let mut fits = Vec::new();
+        for method in methods.of_types.get(id.own()).into_iter().flatten() {
+            let signature = self.signature(method)?;
+            let by_trait = signature.of.as_ref().is_some_and(|of| !of.args.is_empty()) && !signature.method;
+            if by_trait && matches!(&signature.this, Ty::Named(known, _) if known == id) && signature.params.first().is_some_and(|param| exact(param, &first)) {
+                fits.push((method.clone(), of.clone()));
+            }
+        }
+        if placed && matches!(id, Id::Other(_)) {
+            for method in methods.of_types.get(first_id.own()).into_iter().flatten() {
+                let signature = self.signature(method)?;
+                let of_trait = signature.of.as_ref().is_some_and(|of| of.id == *id && (wanted.is_empty() || of.args.iter().zip(wanted.iter()).all(|(one, other)| exact(one, other))));
+                if of_trait && signature.method && exact(&signature.this, &first) {
+                    fits.push((method.clone(), first.clone()));
+                }
+            }
+        }
+        let [(method, this)] = &fits[..] else { return Ok(None) };
+        let mut filled = Vec::new();
+        fit(&self.signature(method)?.this, this, &mut filled);
+        Ok(match self.found(method, this, filled)? {
+            Look::Found(choice) => Some(choice),
             _ => None,
         })
     }
@@ -1306,50 +1761,47 @@ impl<'a> Rules<'a> {
         if let Some(known) = self.values.get(&call) {
             return Ok(known.clone());
         }
-        if self.depth >= DEEPEST {
-            self.cut = true;
-            return Ok(Ty::Unknown);
-        }
-        self.depth += 1;
-        let found = self.given(call)?;
-        self.depth -= 1;
-        if !self.cut {
+        let Some(row) = self.row(call)? else { return Ok(Ty::Unknown) };
+        let (found, whole) = self.once(('v', call, 0), |rules| {
+            let choice = rules.choose(call)?;
+            rules.given(&row, choice)
+        })?;
+        let found = found.unwrap_or(Ty::Unknown);
+        if whole {
             self.values.insert(call, found.clone());
         }
         Ok(found)
     }
 
-    fn given(&mut self, call: i64) -> Read<Ty> {
-        let Some(row) = self.row(call)? else { return Ok(Ty::Unknown) };
+    fn given(&mut self, row: &Row, choice: Option<Rc<Choice>>) -> Read<Ty> {
         let pieces = split(&row.expr, '|');
-        let Some(choice) = self.choose(call)? else {
+        if let ("P(Arc::clone)" | "P(Rc::clone)", Some(piece)) = (pieces[0], pieces.get(1)) {
+            return self.value(piece, row);
+        }
+        let Some(choice) = choice else {
             // A value made by a tuple struct or a variant.
             return match pieces[0].strip_prefix("P(").and_then(|path| path.strip_suffix(')')) {
                 Some(path) => match path.rsplit_once("::") {
                     // What the standard traits say these return.
                     Some((of, "default" | "from" | "from_iter")) => {
-                        let scope = self.scope(&row)?;
+                        let scope = self.scope(row)?;
                         let of = self.parse(of, &scope)?;
                         self.fill(&of, &Vec::new())
                     }
-                    Some(("Arc" | "Rc", "clone")) => pieces.get(1).map_or(Ok(Ty::Unknown), |piece| self.value(piece, &row)),
-                    _ => self.made(path, &pieces[1..], &row),
+                    _ => self.made(path, &pieces[1..], row),
                 },
-                None => self.named_result(&pieces, &row),
+                None => self.named_result(&pieces, row),
             };
         };
         let mut filled = choice.filled.clone();
         fit(&choice.signature.this, &filled.iter().find(|(name, _)| **name == *"Self").map_or(Ty::Unknown, |(_, of)| of.clone()), &mut filled);
         let turbofish = pieces.get(1).filter(|piece| piece.starts_with('<'));
-        let scope = self.scope(&row)?;
+        let scope = self.scope(row)?;
         if let Some(piece) = turbofish {
-            // `collect::<Vec<_>>()`: what is left open is the item.
-            if choice.id.is_none() && row.name == "collect" {
-                let item = filled.iter().find(|(name, _)| **name == *"T").map_or(Ty::Unknown, |(_, of)| of.clone());
-                return Ok(match self.parse(&piece[1..piece.len() - 1], &scope)? {
-                    Ty::Named(id, args) if args.len() == 1 && args[0] == Ty::Unknown => Ty::Named(id, Rc::new([item])),
-                    of => self.fill(&of, &Vec::new())?,
-                });
+            // `collect::<Vec<_>>()`
+            if let Some(item) = gives(row, &choice) {
+                let asked = self.parse(&piece[1..piece.len() - 1], &scope)?;
+                return Ok(gathered(&row.name, &self.fill(&asked, &Vec::new())?, &item));
             }
             let (given, _) = self.list(&mut Cursor { text: piece, at: 1 }, &scope, b'>')?;
             for (name, of) in choice.signature.vars.iter().zip(&given) {
@@ -1359,7 +1811,7 @@ impl<'a> Rules<'a> {
         }
         if has_param(&choice.signature.returns) {
             let given: Vec<&str> = pieces[1 + usize::from(turbofish.is_some())..].to_vec();
-            self.infer(&choice.signature, &given, &row, &mut filled, usize::MAX)?;
+            self.infer(&choice.signature, &given, row, &mut filled, usize::MAX)?;
         }
         // A function extraction linked: `Self` is the type its `impl` is for.
         if !filled.iter().any(|(name, _)| **name == *"Self") {
@@ -1402,6 +1854,8 @@ impl<'a> Rules<'a> {
                 (Ty::Fn(..), Some(path)) => self.passed(path, row)?,
                 _ => self.value(piece, row)?,
             };
+            // `extend(items)`
+            let of = if matches!(param, Ty::Named(Id::Library("IntoIterator"), _)) { named("IntoIterator", vec![self.part(&of, "Item", None)?]) } else { of };
             fit(param, &of, filled);
         }
         Ok(())
@@ -1409,7 +1863,7 @@ impl<'a> Rules<'a> {
 
     /// A function given by its path (`.map(Point::new)`), and what it returns.
     fn passed(&mut self, path: &str, row: &Row) -> Read<Ty> {
-        let returns = match self.function(row, path)? {
+        let returns = match self.function(row, path, &[])? {
             Some(choice) => {
                 let mut filled = choice.filled.clone();
                 if !filled.iter().any(|(name, _)| **name == *"Self") {
@@ -1424,19 +1878,22 @@ impl<'a> Rules<'a> {
 
     /// `Some(x)`, `Point(x, y)`, `Shape::Circle(c)`.
     fn made(&mut self, path: &str, given: &[&str], row: &Row) -> Read<Ty> {
-        let first = |rules: &mut Self| given.first().map_or(Ok(Ty::Unknown), |piece| rules.value(piece, row));
-        match path {
-            "Some" => return Ok(named("Option", vec![first(self)?])),
-            "Ok" => return Ok(named("Result", vec![first(self)?, Ty::Unknown])),
-            "Err" => return Ok(named("Result", vec![Ty::Unknown, first(self)?])),
-            "vec" => return Ok(named("Vec", vec![first(self)?])),
-            "pin" => return Ok(named("Pin", vec![first(self)?])),
-            "format" => return Ok(named("String", Vec::new())),
-            "dbg" if given.len() == 1 => return first(self),
-            "async" => return Ok(named("Future", vec![first(self)?])),
-            _ => {}
-        }
         let scope = self.scope(row)?;
+        let listed = match path.rsplit_once("::") {
+            Some((of, name)) if !of_std(path) => match self.parse(of, &scope)? {
+                Ty::Named(Id::Library(of), _) => self.listed(of, name)?,
+                _ => None,
+            },
+            _ => self.listed("+prelude", last(path))?,
+        };
+        if let Some(signature) = listed {
+            let mut filled = Vec::new();
+            // `dbg!(a, b)` gives both.
+            if given.len() == signature.params.len() || signature.params.len() == 1 && path != "dbg" {
+                self.infer(&signature, given, row, &mut filled, usize::MAX)?;
+            }
+            return self.fill(&signature.returns, &filled);
+        }
         let Some((id, under)) = self.variant(path, &scope)? else { return Ok(Ty::Unknown) };
         let Id::Repo(file, _) = id else { return Ok(Ty::Unknown) };
         let Some(info) = self.info(&id)?.filter(|info| info.kind == 'S') else { return Ok(Ty::Unknown) };
@@ -1462,7 +1919,7 @@ impl<'a> Rules<'a> {
             }
         }
         if let Some((of, name)) = path.rsplit_once("::") {
-            if let Ty::Named(id @ Id::Repo(..), _) = self.parse(of, scope)? {
+            if let (Ty::Named(id @ Id::Repo(..), _), _) = projected(self.parse(of, scope)?) {
                 return Ok(Some((id, format!("{name}."))));
             }
         }
@@ -1477,12 +1934,15 @@ impl<'a> Rules<'a> {
 
     /// The type of field `name` of a value.
     fn field(&mut self, of: &Ty, name: &str) -> Read<Ty> {
-        let mut of = of.clone();
+        let (mut of, projected) = projected(of.clone());
         for _ in 0..8 {
             match &of {
-                Ty::Tuple(parts) => return Ok(name.parse::<usize>().ok().and_then(|at| parts.get(at).cloned()).unwrap_or(Ty::Unknown)),
+                Ty::Tuple(parts) => {
+                    self.placed = false;
+                    return Ok(name.parse::<usize>().ok().and_then(|at| parts.get(at).cloned()).unwrap_or(Ty::Unknown));
+                }
                 Ty::Named(id @ Id::Repo(..), args) => {
-                    if let Some(found) = self.held(id, args, name)? {
+                    if let Some(found) = self.held(id, args, name, projected)? {
                         return Ok(found);
                     }
                 }
@@ -1496,22 +1956,26 @@ impl<'a> Rules<'a> {
         Ok(Ty::Unknown)
     }
 
-    /// A field's type. `placed` says whether it is written as a value, not a reference.
-    fn held(&mut self, id: &Id, args: &Rc<[Ty]>, name: &str) -> Read<Option<Ty>> {
+    /// A field's type, or what `project()` gives for it. `placed` says whether it is known to be written as a value, not a reference.
+    fn held(&mut self, id: &Id, args: &Rc<[Ty]>, name: &str, projected: bool) -> Read<Option<Ty>> {
         let Id::Repo(file, _) = id else { return Ok(None) };
         let Some(info) = self.info(id)?.filter(|info| info.kind == 'S') else { return Ok(None) };
-        let key = format!("{name}:");
-        let Some(written) = split(&info.parts[0], ';').into_iter().find_map(|field| field.strip_prefix(&key)) else { return Ok(None) };
-        self.placed = !written.starts_with('&');
+        let fields = split(&info.parts[0], ';');
+        let written = |key: String| fields.iter().find_map(|field| field.strip_prefix(&key));
+        let pinned = if projected { written(format!("{name}!:")) } else { None };
+        let Some(written) = pinned.or_else(|| written(format!("{name}:"))) else { return Ok(None) };
         let vars = info.vars.iter().enumerate().map(|(at, (name, _))| (name.clone(), args.get(at).cloned().unwrap_or(Ty::Unknown))).collect();
         let found = self.parse(written, &Scope { file: *file, vars, this: Some(Ty::Named(id.clone(), args.clone())) })?;
-        self.fill(&found, &Vec::new()).map(Some)
+        let found = self.fill(&found, &Vec::new())?;
+        self.placed = !projected && !written.starts_with('&');
+        // `project()` gives a reference to the field, which is one itself.
+        Ok(Some(if projected && written.starts_with('&') { named("&", vec![found]) } else { found }))
     }
 
     /// The type of an expression (`rust_read.rs`).
     fn value(&mut self, expr: &str, row: &Row) -> Read<Ty> {
         if self.depth >= DEEPEST {
-            self.cut = true;
+            self.cut = 0;
             return Ok(Ty::Unknown);
         }
         self.depth += 1;
@@ -1521,7 +1985,7 @@ impl<'a> Rules<'a> {
     }
 
     fn valued(&mut self, expr: &str, row: &Row) -> Read<Ty> {
-        let letter = expr.chars().next().unwrap_or('u');
+        let letter = expr.chars().next().unwrap_or(' ');
         let inner = expr.get(2..expr.len().saturating_sub(1)).unwrap_or("");
         let parts = split(inner, ';');
         Ok(match letter {
@@ -1535,6 +1999,34 @@ impl<'a> Rules<'a> {
                 let call = self.nth(row.file, inner)?;
                 self.result(call)?
             }
+            'u' => self.opened(inner, row)?,
+            'a' if parts.len() == 2 => {
+                let scope = self.scope(row)?;
+                let asked = self.parse(parts[0], &scope)?;
+                let asked = self.fill(&asked, &Vec::new())?;
+                // `let x: Vec<_> = items.collect()`, or `items.collect::<Result<_, _>>()?`
+                let tried = parts[1].strip_prefix("q(").and_then(|of| of.strip_suffix(')'));
+                if let Some(at) = tried.unwrap_or(parts[1]).strip_prefix("c(").and_then(|of| of.strip_suffix(')')) {
+                    let call = self.nth(row.file, at)?;
+                    if let (Some(row), Some(choice)) = (self.row(call)?, self.choose(call)?) {
+                        if let Some(item) = gives(&row, &choice) {
+                            return Ok(match (&item, tried) {
+                                (Ty::Named(Id::Library("Option" | "Result"), args), Some(_)) => gathered(&row.name, &asked, args.first().unwrap_or(&Ty::Unknown)),
+                                (_, Some(_)) => asked,
+                                (_, None) => gathered(&row.name, &asked, &item),
+                            });
+                        }
+                    }
+                }
+                let of = self.value(parts[1], row)?;
+                let met = met(&asked, &of);
+                if open(&met) && of != Ty::Unknown { of } else { met }
+            }
+            'm' => {
+                let row = Self::ruled(row, inner);
+                let choice = self.chosen(&row)?;
+                self.given(&row, choice)?
+            }
             'g' => self.constant(inner, row)?,
             'k' => self.made(parts[0], &parts[1..], row)?,
             'T' => Ty::Tuple(parts.iter().filter(|_| !inner.is_empty()).map(|part| self.value(part, row)).collect::<Read<_>>()?),
@@ -1544,13 +2036,23 @@ impl<'a> Rules<'a> {
                 self.field(&of, parts.get(1).unwrap_or(&""))?
             }
             'v' if parts.len() == 3 => {
-                let of = self.value(parts[0], row)?;
-                match (parts[1], &of) {
-                    ("Some" | "Ok", Ty::Named(Id::Library("Option" | "Result"), args)) => return Ok(args.first().cloned().unwrap_or(Ty::Unknown)),
-                    ("Err", Ty::Named(Id::Library("Result"), args)) => return Ok(args.get(1).cloned().unwrap_or(Ty::Unknown)),
-                    ("Some" | "Ok" | "Err", _) => return Ok(Ty::Unknown),
-                    _ => {}
+                let of = referred(self.value(parts[0], row)?);
+                if let Ty::Named(Id::Library(library_name), _) = &of {
+                    // A variant is listed as the function that makes it.
+                    let name = last(parts[1]);
+                    let made = self.listed(library_name, name)?.map_or_else(|| self.listed("+prelude", name), |of| Ok(Some(of)))?;
+                    if let Some(signature) = made {
+                        let mut filled = Vec::new();
+                        fit(&signature.returns, &of, &mut filled);
+                        let found = self.fill(parts[2].parse().ok().and_then(|at: usize| signature.params.get(at)).unwrap_or(&Ty::Unknown), &filled)?;
+                        self.placed = true;
+                        return Ok(found);
+                    }
                 }
+                if matches!(parts[1], "Some" | "Ok" | "Err") {
+                    return Ok(Ty::Unknown);
+                }
+                let (of, projected) = projected(of);
                 let scope = self.scope(row)?;
                 let known = match &of {
                     // `Alone(x)` after `use Local::*`: a pattern names a variant of the type it is matched with.
@@ -1570,19 +2072,22 @@ impl<'a> Rules<'a> {
                     Ty::Named(known, args) if known == id => args,
                     _ => Rc::new([]),
                 };
-                self.held(&id, &args, &format!("{under}{}", parts[2]))?.unwrap_or(Ty::Unknown)
+                self.held(&id, &args, &format!("{under}{}", parts[2]), projected)?.unwrap_or(Ty::Unknown)
             }
             'i' => {
-                let of = self.value(inner, row)?;
-                self.element(&of)?
+                let of = self.value(parts[0], row)?;
+                self.element(&of, parts.get(1).unwrap_or(&""), row)?
             }
             'e' => {
                 let of = self.value(inner, row)?;
                 self.part(&of, "Item", None)?
             }
-            'd' => {
+            'd' | 'r' => {
                 // `*x` of a reference is x. References are not kept, so only what is written as a value goes on to what it dereferences to; for the others the method search does.
                 let of = self.value(inner, row)?;
+                if let Ty::Named(Id::Library("&"), args) = &of {
+                    return Ok(if letter == 'r' { of } else { args[0].clone() });
+                }
                 match inner == "s()" || inner.starts_with("t(") && !inner.starts_with("t(&") || inner.starts_with("f(") && self.placed {
                     true => match self.part(&of, "Target", Some("Deref"))? {
                         Ty::Unknown => of,
@@ -1599,31 +2104,50 @@ impl<'a> Rules<'a> {
                 let of = self.value(inner, row)?;
                 self.part(&of, "Output", Some("Future"))?
             }
+            'o' => {
+                let of = self.value(inner, row)?;
+                if let Ty::Fn(_, gives) = pointed(of) { (*gives).clone() } else { Ty::Unknown }
+            }
             'b' => {
+                let mut known = Ty::Unknown;
                 for part in parts {
-                    let of = self.value(part, row)?;
-                    if of != Ty::Unknown {
-                        return Ok(of);
+                    known = met(&known, &self.value(part, row)?);
+                    if !open(&known) {
+                        break;
                     }
                 }
-                Ty::Unknown
+                known
             }
             'l' => Ty::Fn(Rc::new([]), Rc::new(self.value(parts.get(1).unwrap_or(&""), row)?)),
+            'n' if parts.len() == 2 => self.asks(parts[0], parts[1].parse().unwrap_or(usize::MAX - 1), row)?,
+            'j' if parts.len() == 2 => {
+                let of = self.value(parts[0], row)?;
+                match pointed(of) {
+                    Ty::Fn(params, _) => parts[1].parse().ok().and_then(|at: usize| params.get(at).cloned()).unwrap_or(Ty::Unknown),
+                    _ => Ty::Unknown,
+                }
+            }
             'p' if parts.len() == 3 => self.handed(parts[0], parts[1].parse().unwrap_or(usize::MAX - 1), parts[2].parse().unwrap_or(usize::MAX), row)?,
             _ => Ty::Unknown,
         })
     }
 
-    fn element(&mut self, of: &Ty) -> Read<Ty> {
+    fn element(&mut self, of: &Ty, by: &str, row: &Row) -> Read<Ty> {
         let mut of = of.clone();
         for _ in 0..4 {
             match &of {
                 Ty::Named(Id::Library("[]" | "Vec" | "VecDeque"), args) => return Ok(args.first().cloned().unwrap_or(Ty::Unknown)),
                 Ty::Named(Id::Library("HashMap" | "BTreeMap"), args) => return Ok(args.get(1).cloned().unwrap_or(Ty::Unknown)),
-                Ty::Named(Id::Repo(..), _) => match self.part(&of, "Output", Some("Index"))? {
-                    Ty::Unknown => {}
-                    found => return Ok(found),
-                },
+                Ty::Named(Id::Repo(..), _) => {
+                    let mut found = self.part(&of, "Output", Some("Index"))?;
+                    if found == Ty::Unknown && !by.is_empty() {
+                        let by = self.value(by, row)?;
+                        found = self.part_of(&of, "Output", Some("Index"), Some(&by))?;
+                    }
+                    if found != Ty::Unknown {
+                        return Ok(found);
+                    }
+                }
                 _ => {}
             }
             of = self.part(&of, "Target", Some("Deref"))?;
@@ -1654,11 +2178,14 @@ impl<'a> Rules<'a> {
 
     /// Parameter `nth` of the closure that is argument `at` of a call.
     fn handed(&mut self, call: &str, at: usize, nth: usize, row: &Row) -> Read<Ty> {
-        let call = self.nth(row.file, call)?;
-        let (Some(row), Some(choice)) = (self.row(call)?, self.choose(call)?) else { return Ok(Ty::Unknown) };
+        let Some((row, choice)) = self.called(call, row)? else { return Ok(Ty::Unknown) };
+        let written = choice.as_ref().and_then(|choice| Some((choice, choice.signature.params.get(at.checked_sub(usize::from(choice.signature.method && row.expr.starts_with("P(")))?)?)));
+        let Some((choice, Ty::Fn(params, _))) = written else {
+            // `Box::new(|x| ..)` where a `Box<dyn Fn(X)>` is asked for, or `Kind::Call(|x| ..)`.
+            let of = self.asked(&row, choice.as_deref(), at)?;
+            return Ok(if let Ty::Fn(params, _) = pointed(of) { params.get(nth).cloned().unwrap_or(Ty::Unknown) } else { Ty::Unknown });
+        };
         let pieces = split(&row.expr, '|');
-        let skip = usize::from(choice.signature.method && row.expr.starts_with("P("));
-        let Some(Ty::Fn(params, _)) = at.checked_sub(skip).and_then(|at| choice.signature.params.get(at)) else { return Ok(Ty::Unknown) };
         let Some(param) = params.get(nth) else { return Ok(Ty::Unknown) };
         let mut filled = choice.filled.clone();
         fit(&choice.signature.this, &filled.iter().find(|(name, _)| **name == *"Self").map_or(Ty::Unknown, |(_, of)| of.clone()), &mut filled);
@@ -1667,6 +2194,122 @@ impl<'a> Rules<'a> {
             self.infer(&choice.signature, &given, &row, &mut filled, at)?;
         }
         self.fill(param, &filled)
+    }
+
+    /// The type of a local that its value leaves open (`Vec::new()`), filled by what the code after it says.
+    fn opened(&mut self, nth: &str, row: &Row) -> Read<Ty> {
+        let key = (row.file, nth.parse().unwrap_or(-1));
+        if let Some(known) = self.opens.get(&key) {
+            return Ok(known.clone());
+        }
+        let written: Option<String> = self.db.prepare_cached("SELECT type FROM typed WHERE file = ?1 AND holder = ?2 AND name = ?3")?.query_row(params![row.file, nth, LET], |row| row.get(0)).optional()?;
+        let Some(written) = written else { return Ok(Ty::Unknown) };
+        let parts = split(&written, '|');
+        let bare = self.value(parts[0], row)?;
+        let (found, whole) = self.once(('u', key.0, key.1), |rules| {
+            let mut of = bare.clone();
+            for says in &parts[1..] {
+                if !open(&of) {
+                    break;
+                }
+                let told = match says.strip_prefix('=') {
+                    Some(expr) => rules.value(expr, row)?,
+                    None => rules.told(says, row)?,
+                };
+                of = refined(&of, &told);
+                // `let (tx, rx) = channel();`: what one part says holds for the other.
+                if let Some(call) = parts[0].strip_prefix("c(").and_then(|of| of.strip_suffix(')')).filter(|_| matches!(of, Ty::Tuple(_))) {
+                    if let Some((_, Some(choice))) = rules.called(call, row)? {
+                        let mut filled = Vec::new();
+                        fit(&choice.signature.returns, &of, &mut filled);
+                        of = met(&of, &rules.fill(&choice.signature.returns, &filled)?);
+                    }
+                }
+            }
+            Ok(of)
+        })?;
+        let of = found.unwrap_or(bare);
+        if whole {
+            self.opens.insert(key, of.clone());
+        }
+        Ok(of)
+    }
+
+    /// What a call says about the open local it goes back to: `v.push(x)` that v holds what x is.
+    fn told(&mut self, call: &str, row: &Row) -> Read<Ty> {
+        let Some((made, Some(choice))) = self.called(call, row)? else { return Ok(Ty::Unknown) };
+        let pieces = split(&made.expr, '|');
+        let given: Vec<&str> = pieces[1 + usize::from(pieces.get(1).is_some_and(|piece| piece.starts_with('<')))..].to_vec();
+        let mut filled = Vec::new();
+        self.infer(&choice.signature, &given, &made, &mut filled, usize::MAX)?;
+        let mut of = self.fill(&on(&choice), &filled)?;
+        // From what the call is made on back to the local.
+        let mut expr = pieces[0].to_string();
+        for _ in 0..8 {
+            if let Some(call) = expr.strip_prefix("c(").and_then(|of| of.strip_suffix(')')) {
+                let Some((made, Some(choice))) = self.called(call, row)? else { break };
+                let mut filled = Vec::new();
+                fit(&choice.signature.returns, &of, &mut filled);
+                of = self.fill(&on(&choice), &filled)?;
+                expr = split(&made.expr, '|')[0].to_string();
+            } else if let Some((inner, at)) = expr.strip_prefix("f(").and_then(|of| of.strip_suffix(')')?.rsplit_once(';')) {
+                let Ok(at) = at.parse::<usize>() else { break };
+                of = Ty::Tuple((0..=at).map(|nth| if nth == at { of.clone() } else { Ty::Unknown }).collect());
+                expr = inner.to_string();
+            } else {
+                return Ok(if expr.starts_with("u(") { of } else { Ty::Unknown });
+            }
+        }
+        Ok(Ty::Unknown)
+    }
+
+    /// What a call asks for as argument `at`.
+    fn asks(&mut self, call: &str, at: usize, row: &Row) -> Read<Ty> {
+        match self.called(call, row)? {
+            Some((row, choice)) => self.asked(&row, choice.as_deref(), at),
+            None => Ok(Ty::Unknown),
+        }
+    }
+
+    fn asked(&mut self, row: &Row, choice: Option<&Choice>, at: usize) -> Read<Ty> {
+        let Some(choice) = choice else {
+            // A variant or a tuple struct has no function of its own.
+            let path = split(&row.expr, '|')[0].strip_prefix("P(").and_then(|path| path.strip_suffix(')'));
+            return path.map_or(Ok(Ty::Unknown), |path| self.value(&format!("v(;{path};{at})"), row));
+        };
+        let skip = usize::from(choice.signature.method && row.expr.starts_with("P("));
+        let Some(param) = at.checked_sub(skip).and_then(|at| choice.signature.params.get(at)) else { return Ok(Ty::Unknown) };
+        let mut filled = choice.filled.clone();
+        fit(&choice.signature.this, &filled.iter().find(|(name, _)| **name == *"Self").map_or(Ty::Unknown, |(_, of)| of.clone()), &mut filled);
+        let mut of = self.fill(param, &filled)?;
+        if has_param(param) && open(&of) {
+            let pieces = split(&row.expr, '|');
+            let given: Vec<&str> = pieces[1 + usize::from(pieces.get(1).is_some_and(|piece| piece.starts_with('<')))..].to_vec();
+            self.infer(&choice.signature, &given, row, &mut filled, at)?;
+            // What the place of the call asks for tells what it must be given.
+            if let Some(asked) = pieces.last().and_then(|piece| piece.strip_prefix('>')) {
+                let asked = self.value(asked, row)?;
+                fit(&choice.signature.returns, &asked, &mut filled);
+            }
+            of = self.fill(param, &filled)?;
+        }
+        Ok(of)
+    }
+
+    /// A call that an expression names, with the function it chose.
+    fn called(&mut self, call: &str, row: &Row) -> Read<Option<(Rc<Row>, Option<Rc<Choice>>)>> {
+        let (row, choice) = match call.strip_prefix("m(").and_then(|call| call.strip_suffix(')')) {
+            Some(inner) => {
+                let row = Self::ruled(row, inner);
+                let choice = self.chosen(&row)?;
+                (Some(Rc::new(row)), choice)
+            }
+            None => {
+                let call = self.nth(row.file, call)?;
+                (self.row(call)?, self.choose(call)?)
+            }
+        };
+        Ok(row.map(|row| (row, choice)))
     }
 }
 

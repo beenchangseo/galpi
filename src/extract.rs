@@ -851,17 +851,18 @@ impl Extractor {
             self.parsers.push((grammar, parser));
             self.parsers.len() - 1
         });
-        // Rust reads expression-position macro arguments as expressions (`rust::open_macros`).
         let parser = &mut self.parsers[at].1;
-        let (opened, tree, macro_names) = match lang.imports {
-            Imports::Rust => match crate::rust::open_macros(parser, source) {
-                Some((opened, tree, names)) => (opened, Some(tree), names),
-                None => (None, None, Vec::new()),
-            },
-            _ => (None, parser.parse(source, None), Vec::new()),
-        };
-        let (original, source) = (source, opened.as_deref().unwrap_or(source));
-        let Some(tree) = tree else {
+        if let Imports::Rust = lang.imports {
+            // Rust reads expression-position macro arguments as expressions (`rust::open_macros`).
+            let Some(opened) = crate::rust::open_macros(parser, source) else {
+                return Facts { unreadable: true, ..Facts::default() };
+            };
+            let mut read = structure(compiled(grammar), &opened.tree, &opened.text, lang.receiver_type, lang.implicit, false);
+            crate::rust::keep_calls(&mut read.calls, &mut read.called, &opened);
+            let facts = Facts { unreadable: read.broken, symbols: read.symbols, calls: read.calls, typed: read.typed, ..Facts::default() };
+            return crate::rust::enrich(facts, read.called, &read.named, &opened, source);
+        }
+        let Some(tree) = parser.parse(source, None) else {
             return Facts { unreadable: true, ..Facts::default() };
         };
         let mut read = structure(compiled(grammar), &tree, source, lang.receiver_type, lang.implicit, matches!(lang.imports, Imports::ModuleRecord));
@@ -893,19 +894,7 @@ impl Extractor {
                 read.unbound.extend(written.into_iter().filter(|name| name.starts_with(|c: char| c.is_ascii_uppercase()) && !name.contains('.') && !declared.contains(name.as_str())));
                 return type_facts(read);
             }
-            Imports::Rust => {
-                let (mut calls, mut called) = (read.calls, read.called);
-                crate::rust::drop_macro_names(&mut calls, &mut called, &macro_names);
-                let facts = Facts {
-                    unreadable: read.broken,
-                    symbols: read.symbols,
-                    calls,
-                    typed: read.typed,
-                    ..Facts::default()
-                };
-                return crate::rust::enrich(facts, &called, &tree, source, original);
-            }
-            Imports::ModuleRecord => read,
+            Imports::Rust | Imports::ModuleRecord => read,
         };
         let (unreadable, mut imports, mut exports) = modules(path, source);
         // Merge TypeScript `import x = require("./mod")` statements captured by rules/typescript.scm.
@@ -1055,6 +1044,8 @@ pub(crate) struct Structure {
     pub(crate) calls: Vec<Call>,
     /// Where the name of each call starts in the source.
     called: Vec<usize>,
+    /// Where the name of each definition starts in the source.
+    named: Vec<usize>,
     typed: Vec<Typed>,
     /// Import statements read by the rule file (Python, Go).
     imports: Vec<Imported>,
@@ -3714,6 +3705,7 @@ fn structure<'a>(rules: &'a Rules, tree: &tree_sitter::Tree, source: &'a str, re
     let ns_exports: Vec<(String, usize)> = ns_export_at.into_iter().filter_map(|(ns, at)| Some((ns.to_string(), *symbol_at.get(&at)?))).collect();
     Structure {
         called,
+        named: definitions.iter().map(|d| d.name_at).collect(),
         symbols,
         calls,
         typed,

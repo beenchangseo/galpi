@@ -8419,7 +8419,7 @@ fn rust_closure_parameters_take_the_type_the_called_function_writes() {
          }\n",
     );
     let index = bench.open();
-    assert_eq!(callers_of(&index, "radius", "src/shape.rs"), ["src/lib.rs:4 confirmed", "src/lib.rs:5 confirmed", "src/lib.rs:7 confirmed", "src/lib.rs:6 unconfirmed"]);
+    assert_eq!(callers_of(&index, "radius", "src/shape.rs"), ["src/lib.rs:4 confirmed", "src/lib.rs:5 confirmed", "src/lib.rs:6 confirmed", "src/lib.rs:7 confirmed"]);
 }
 
 /// The closure of `Option::map` gets the value itself, also where the type is read without `Option`. A type with its own `map` decides nothing.
@@ -9101,4 +9101,1253 @@ fn functions_a_namespace_exports_link_through_its_name() {
     let changed = bench.write("lib/event.ts", &event("first"));
     bench.check(&mut index, &[changed], "a namespace's function renamed");
     assert_eq!(callers_of(&index, "close", "lib/event.ts"), ["app/a.ts:2 unconfirmed"]);
+}
+
+/// Which method a trait of the repository gives a value: an `impl` for every type that has a trait writes it for them, a type of another crate has it too, and what a `Pin` holds keeps it.
+#[test]
+fn rust_trait_methods_of_other_crates_types_and_blanket_impls() {
+    let bench = Bench::new("rust-trait-values");
+    bench.write("Cargo.toml", "[package]\nname = \"p\"\nversion = \"0.1.0\"\nedition = \"2021\"\n");
+    bench.write(
+        "src/ext.rs",
+        "pub trait Shape {}\n\
+         pub trait Area { fn area(&self) -> u8; fn twice(&self) -> u8; }\n\
+         impl<T: Shape> Area for T {\n\
+         \x20   fn area(&self) -> u8 { 1 }\n\
+         \x20   fn twice(&self) -> u8 { 2 }\n\
+         }\n\
+         pub trait Mark { fn mark(self) -> u8; fn seen(&self) -> u8; }\n\
+         pub struct Circle;\n\
+         impl Shape for Circle {}\n\
+         impl Mark for Circle {\n\
+         \x20   fn mark(self) -> u8 { 1 }\n\
+         \x20   fn seen(&self) -> u8 { 1 }\n\
+         }\n\
+         impl<T: Shape> Mark for &T {\n\
+         \x20   fn mark(self) -> u8 { 2 }\n\
+         \x20   fn seen(&self) -> u8 { 2 }\n\
+         }\n\
+         pub trait Size { fn size(&self) -> u8; }\n\
+         impl Size for bytes::Bytes {\n\
+         \x20   fn size(&self) -> u8 { self.size() }\n\
+         }\n",
+    );
+    bench.write(
+        "src/lib.rs",
+        "pub mod ext;\n\
+         pub mod far;\n\
+         use ext::{Area, Circle, Mark, Size};\n\
+         pub fn run(circle: Circle, bytes: bytes::Bytes) {\n\
+         \x20   circle.area();\n\
+         \x20   circle.seen();\n\
+         \x20   circle.mark();\n\
+         \x20   bytes.size();\n\
+         \x20   check! { circle => circle.area() };\n\
+         }\n",
+    );
+    bench.write(
+        "src/far.rs",
+        "use crate::ext::Circle;\n\
+         pub struct Square;\n\
+         impl crate::ext::Shape for Square {}\n\
+         impl crate::ext::Mark for Square { fn mark(self) -> u8 { 3 } fn seen(&self) -> u8 { Circle.seen() } }\n\
+         pub fn run(circle: Circle) { circle.seen(); }\n",
+    );
+    let index = bench.open();
+    assert_eq!(callers_of(&index, "area", "src/ext.rs"), ["src/lib.rs:5 confirmed", "src/lib.rs:9 confirmed"]);
+    // `impl crate::ext::Mark for Square` brings `Mark` into scope in that `impl` only.
+    assert_eq!(callers_of(&index, "Circle.seen", "src/ext.rs"), ["src/far.rs:4 confirmed", "src/lib.rs:6 confirmed", "src/far.rs:5 unconfirmed"]);
+    // By value, `mark` is written for `&T` as well. The parameter's type says that `circle` is no reference.
+    assert_eq!(callers_of(&index, "Circle.mark", "src/ext.rs"), ["src/lib.rs:7 confirmed"]);
+    // `self.size()` in the `impl` is a method `Bytes` has of its own.
+    assert_eq!(callers_of(&index, "size", "src/ext.rs"), ["src/lib.rs:8 confirmed", "src/ext.rs:20 unconfirmed"]);
+}
+
+/// Names a module gives on: a private `use` counts for every module inside, `#[cfg]` alternatives lead to the one the repository defines, and a name from another crate is that crate's under any path.
+#[test]
+fn rust_names_other_modules_import_lead_to_their_types() {
+    let mut bench = Bench::new("rust-handed-names");
+    bench.write("Cargo.toml", "[package]\nname = \"p\"\nversion = \"0.1.0\"\nedition = \"2021\"\n");
+    let root = bench.write(
+        "src/lib.rs",
+        "mod held;\n\
+         mod outer;\n\
+         mod sync {\n\
+         \x20   #[cfg(feature = \"own\")]\n\
+         \x20   pub use crate::held::Guard;\n\
+         \x20   #[cfg(not(feature = \"own\"))]\n\
+         \x20   pub use std::sync::MutexGuard as Guard;\n\
+         }\n\
+         use crate::held::Held;\n\
+         pub use ropey::Rope;\n\
+         #[cfg(unix)]\n\
+         #[path = \"unix/mod.rs\"]\n\
+         mod imp;\n\
+         #[cfg(windows)]\n\
+         #[path = \"windows.rs\"]\n\
+         mod imp;\n",
+    );
+    bench.write("src/held.rs", "pub struct Held;\nimpl Held { pub fn hold(&self) {} }\npub struct Guard;\nimpl Guard { pub fn guard(&self) {} }\n");
+    bench.write("src/outer.rs", "mod inner;\npub trait Lines { fn lines_of(&self); }\nimpl Lines for crate::Rope { fn lines_of(&self) {} }\n");
+    bench.write(
+        "src/outer/inner.rs",
+        "use super::Lines;\n\
+         use crate::Held;\n\
+         use crate::sync::Guard;\n\
+         fn run(held: Held, guard: Guard, rope: ropey::Rope, other: other::Rope) {\n\
+         \x20   held.hold();\n\
+         \x20   guard.guard();\n\
+         \x20   rope.lines_of();\n\
+         \x20   other.lines_of();\n\
+         }\n",
+    );
+    bench.write("src/unix/mod.rs", "use crate::held::Held;\npub fn start(held: Held) { held.hold(); }\n");
+    bench.write("src/windows.rs", "use crate::held::Held;\npub fn start(held: Held) { held.hold(); }\n");
+    let mut index = bench.open();
+    settle(&mut index);
+    let hold = ["src/outer/inner.rs:5 confirmed", "src/unix/mod.rs:2 confirmed", "src/windows.rs:2 confirmed"];
+    let lines = ["src/outer/inner.rs:7 confirmed", "src/outer/inner.rs:8 unconfirmed"];
+    assert_eq!(callers_of(&index, "hold", "src/held.rs"), hold);
+    assert_eq!(callers_of(&index, "guard", "src/held.rs"), ["src/outer/inner.rs:6 confirmed"]);
+    assert_eq!(callers_of(&index, "lines_of", "src/outer.rs"), lines);
+    for (from, to) in [
+        ("pub use ropey::Rope;", "pub use other::Rope;"),
+        ("pub use other::Rope;", "pub use ropey::Rope;"),
+        ("use crate::held::Held;", "use crate::held::Guard as Held;"),
+        ("use crate::held::Guard as Held;", "use crate::held::Held;"),
+    ] {
+        let text = fs::read_to_string(&root).unwrap();
+        fs::write(&root, text.replacen(from, to, 1)).unwrap();
+        bench.check(&mut index, &[root.clone()], &format!("{from} -> {to}"));
+        if to.contains("other::Rope") {
+            assert_eq!(callers_of(&index, "lines_of", "src/outer.rs"), ["src/outer/inner.rs:8 confirmed", "src/outer/inner.rs:7 unconfirmed"]);
+        }
+    }
+    assert_eq!(callers_of(&index, "hold", "src/held.rs"), hold);
+    assert_eq!(callers_of(&index, "lines_of", "src/outer.rs"), lines);
+}
+
+/// A trait of the repository given to everything that has another crate's trait (`impl<S: Stream> StreamExt for S`).
+#[test]
+fn rust_traits_for_what_has_another_crates_trait() {
+    let mut bench = Bench::new("rust-outside-bounds");
+    bench.write("Cargo.toml", "[package]\nname = \"p\"\nversion = \"0.1.0\"\nedition = \"2021\"\n");
+    let ext = bench.write(
+        "src/ext.rs",
+        "use futures_core::Stream;\n\
+         pub trait StreamExt: Stream { fn next(&mut self) {} fn is_terminated(&self) {} }\n\
+         impl<S: ?Sized> StreamExt for S where S: Stream {}\n",
+    );
+    bench.write(
+        "src/lib.rs",
+        "pub mod ext;\n\
+         use ext::StreamExt;\n\
+         use futures::stream::{FusedStream, Stream};\n\
+         struct Ticks;\n\
+         impl Stream for Ticks { type Item = u8; }\n\
+         struct Plain;\n\
+         fn own(mut ticks: Ticks) { ticks.next(); }\n\
+         fn bound<S: Stream<Item = u8>>(mut s: S) { s.next(); }\n\
+         fn above(mut s: impl FusedStream) { s.next(); }\n\
+         fn pinned(s: Ticks) {\n\
+         \x20   tokio::pin!(s);\n\
+         \x20   s.next();\n\
+         }\n\
+         fn plain(mut p: Plain) { p.next(); }\n\
+         fn more<S: Stream + other::Buffered>(mut s: S) { s.next(); }\n\
+         fn theirs(s: impl FusedStream) { s.is_terminated(); }\n",
+    );
+    let mut index = bench.open();
+    settle(&mut index);
+    let next = [7, 8, 9, 12].map(|line| format!("src/lib.rs:{line} confirmed")).into_iter().chain([14, 15].map(|line| format!("src/lib.rs:{line} unconfirmed"))).collect::<Vec<_>>();
+    assert_eq!(callers_of(&index, "next", "src/ext.rs"), next);
+    // `other::Buffered` may have a `next` of its own, and `FusedStream` has an `is_terminated`: a bound's methods come first.
+    assert_eq!(callers_of(&index, "is_terminated", "src/ext.rs"), ["src/lib.rs:16 unconfirmed"]);
+    let text = fs::read_to_string(&ext).unwrap();
+    fs::write(&ext, text.replace("where S: Stream {}", "where S: other::Buffered {}")).unwrap();
+    bench.check(&mut index, &[ext.clone()], "the trait goes to what has another trait");
+    // Only the bound of line 15 has it now, and `Stream` is known to have no `next`.
+    let confirmed: Vec<String> = callers_of(&index, "next", "src/ext.rs").into_iter().filter(|line| line.ends_with(" confirmed")).collect();
+    assert_eq!(confirmed, ["src/lib.rs:15 confirmed"]);
+    fs::write(&ext, text).unwrap();
+    bench.check(&mut index, &[ext], "and back");
+    assert_eq!(callers_of(&index, "next", "src/ext.rs"), next);
+}
+
+/// `pub use ropey::{self, Rope}` gives on a crate under its own name, and an `impl` for a star-imported type does not define that type where it stands.
+#[test]
+fn rust_names_given_on_beside_their_own_crate_and_impls() {
+    let bench = Bench::new("rust-given-on");
+    bench.write("Cargo.toml", "[package]\nname = \"p\"\nversion = \"0.1.0\"\nedition = \"2021\"\n");
+    bench.write(
+        "src/lib.rs",
+        "mod user;\n\
+         mod leaf;\n\
+         pub use ropey::{self, Rope};\n\
+         pub use self::shown::*;\n\
+         pub use self::leaf::*;\n\
+         mod shown {\n\
+         \x20   use crate::leaf::*;\n\
+         \x20   impl Leaf { pub fn span(&self) {} }\n\
+         }\n",
+    );
+    bench.write("src/leaf.rs", "pub struct Leaf;\nimpl Leaf { pub fn text(&self) {} }\n");
+    bench.write(
+        "src/user.rs",
+        "use crate::Leaf;\n\
+         pub trait Lines { fn lines_of(&self); }\n\
+         impl Lines for crate::Rope { fn lines_of(&self) {} }\n\
+         fn run(rope: ropey::Rope, other: ropey::RopeSlice, leaf: Leaf) {\n\
+         \x20   rope.lines_of();\n\
+         \x20   other.lines_of();\n\
+         \x20   leaf.text();\n\
+         }\n",
+    );
+    let mut index = bench.open();
+    settle(&mut index);
+    assert_eq!(callers_of(&index, "lines_of", "src/user.rs"), ["src/user.rs:5 confirmed", "src/user.rs:6 unconfirmed"]);
+    assert_eq!(callers_of(&index, "text", "src/leaf.rs"), ["src/user.rs:7 confirmed"]);
+}
+
+/// A tuple variant built through any name of its enum: `Self`, an alias, an enum declared in the function.
+#[test]
+fn rust_variants_built_through_names_of_their_enum() {
+    let mut bench = Bench::new("rust-variants-built");
+    bench.write("Cargo.toml", "[package]\nname = \"p\"\nversion = \"0.1.0\"\nedition = \"2021\"\n");
+    bench.write("src/shape.rs", "pub enum Shape<T> {\n    Circle(T),\n    Square(T),\n}\n");
+    let lib = bench.write(
+        "src/lib.rs",
+        "mod shape;\n\
+         use shape::Shape;\n\
+         type Flat = Shape<u8>;\n\
+         impl From<u8> for Flat { fn from(r: u8) -> Self { Self::Circle(r) } }\n\
+         fn alias() { Flat::Square(1); }\n\
+         fn one() {\n\
+         \x20   enum Local { Held(u8) }\n\
+         \x20   Local::Held(1);\n\
+         }\n\
+         fn two() {\n\
+         \x20   enum Local { Held(u16) }\n\
+         \x20   Local::Held(2);\n\
+         \x20   let again = || Local::Held(3);\n\
+         }\n\
+         fn neither() { Local::Held(4); }\n",
+    );
+    let mut index = bench.open();
+    settle(&mut index);
+    assert_eq!(callers_of(&index, "Circle", "src/shape.rs"), ["src/lib.rs:4 confirmed"]);
+    assert_eq!(callers_of(&index, "Square", "src/shape.rs"), ["src/lib.rs:5 confirmed"]);
+    // (line of the call, line of the variant it builds)
+    let held = |index: &Index| -> Vec<(i64, usize)> {
+        confirmed_edges(index);
+        let mut found: Vec<(i64, usize)> = confirmed(index.db()).unwrap().into_iter().filter(|(_, _, name, ..)| name == "Held").map(|(_, line, _, _, _, _, at)| (line as i64, at.unwrap().0)).collect();
+        found.sort();
+        found
+    };
+    // Line 15 names no enum it can see.
+    assert_eq!(held(&index), [(8, 7), (12, 11), (13, 11)]);
+    let text = fs::read_to_string(&lib).unwrap();
+    fs::write(&lib, text.replace("fn neither() {", "enum Local { Held(u32) }\nfn neither() {")).unwrap();
+    bench.check(&mut index, &[lib], "an enum of the file has the name too");
+    assert_eq!(held(&index), [(8, 7), (12, 11), (13, 11), (16, 15)]);
+}
+
+/// A name that a `use` in an inline module binds, where the rest of the file means something else by it: the innermost `use` around counts.
+#[test]
+fn rust_names_an_inline_module_uses_for_itself() {
+    let mut bench = Bench::new("rust-inline-module-uses");
+    bench.write("Cargo.toml", "[package]\nname = \"p\"\nversion = \"0.1.0\"\nedition = \"2021\"\n");
+    for name in ["near", "far"] {
+        bench.write(&format!("src/{name}.rs"), "pub struct Circle;\nimpl Circle { pub fn make() -> Circle { Circle } pub fn area(&self) {} }\n");
+    }
+    let lib = bench.write(
+        "src/lib.rs",
+        "mod far;\n\
+         mod near;\n\
+         use near::Circle;\n\
+         fn outside() { Circle::make().area(); }\n\
+         mod inner {\n\
+         \x20   use crate::far::Circle;\n\
+         \x20   fn inside(given: Circle) { given.area(); }\n\
+         \x20   fn made() { Circle::make().area(); }\n\
+         \x20   fn deeper() { use crate::near::Circle; Circle::make().area(); }\n\
+         }\n\
+         mod other {\n\
+         \x20   use elsewhere::Circle;\n\
+         \x20   fn unknown(given: Circle) { given.area(); }\n\
+         }\n",
+    );
+    let mut index = bench.open();
+    settle(&mut index);
+    let linked = |index: &Index, file: &str| -> Vec<String> { callers_of(index, "area", file).into_iter().filter_map(|caller| Some(caller.strip_suffix(" confirmed")?.to_string())).collect() };
+    assert_eq!(linked(&index, "src/near.rs"), ["src/lib.rs:4", "src/lib.rs:9"]);
+    assert_eq!(linked(&index, "src/far.rs"), ["src/lib.rs:7", "src/lib.rs:8"]);
+    let text = fs::read_to_string(&lib).unwrap();
+    fs::write(&lib, text.replace("use elsewhere::Circle", "use crate::near::Circle")).unwrap();
+    bench.check(&mut index, &[lib], "the last module uses a type of the crate");
+    assert_eq!(linked(&index, "src/near.rs"), ["src/lib.rs:4", "src/lib.rs:9", "src/lib.rs:13"]);
+}
+
+/// What a macro of the same file makes is read as if it were written there. A name given to the macro keeps its line; what the macro itself writes has the lines of the call.
+#[test]
+fn rust_macros_of_the_same_file_are_written_out() {
+    let mut bench = Bench::new("rust-macros-written-out");
+    bench.write("Cargo.toml", "[package]\nname = \"p\"\nversion = \"0.1.0\"\nedition = \"2021\"\n");
+    let ids = bench.write(
+        "src/ids.rs",
+        "macro_rules! _ids {\n\
+         \x20   ($($(#[$meta:meta])* $name:ident($of:ty)),* $(,)?) => { $(\n\
+         \x20       $(#[$meta])*\n\
+         \x20       pub struct $name($of);\n\
+         \x20       raw!($name, $of);\n\
+         \x20   )* };\n\
+         }\n\
+         macro_rules! raw {\n\
+         \x20   ($name:ident, $of:ty) => { impl $name { pub fn raw(&self) -> &$of { self.seen(); &self.0 } fn seen(&self) {} } };\n\
+         }\n\
+         pub struct Name;\n\
+         impl Name { pub fn shout(&self) {} }\n\
+         #[rustfmt::skip]\n\
+         ids! {\n\
+         \x20   UserId(Name),\n\
+         \x20   #[derive(Clone)] PostId(Vec<Vec<Name>>),\n\
+         }\n\
+         mod far { ids!(FarId(super::Name)); }\n\
+         use _ids as ids;\n",
+    );
+    bench.write(
+        "src/lib.rs",
+        "mod ids;\n\
+         use ids::{PostId, UserId};\n\
+         fn user(id: UserId) { id.raw().shout(); }\n\
+         fn post(id: PostId) { id.raw(); }\n",
+    );
+    let mut index = bench.open();
+    settle(&mut index);
+    assert_eq!(callers_of(&index, "raw", "src/ids.rs"), ["src/lib.rs:3 confirmed", "src/lib.rs:4 confirmed"]);
+    assert_eq!(callers_of(&index, "shout", "src/ids.rs"), ["src/lib.rs:3 confirmed"]);
+    // Calls the macro writes are written in no place of their own. The module `far` does not see the name the `use` gives the file.
+    assert_eq!(callers_of(&index, "seen", "src/ids.rs"), [""; 0]);
+    let lines = |index: &Index| -> Vec<(String, usize, usize)> {
+        let mut rows = index.db().prepare("SELECT s.name, s.line, s.end_line FROM symbol s JOIN file f ON f.id = s.file WHERE f.path = 'src/ids.rs' AND s.name IN ('UserId', 'PostId', 'raw') ORDER BY s.line, s.id").unwrap();
+        rows.query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?))).unwrap().collect::<Result<_, _>>().unwrap()
+    };
+    let at = |name: &str, line, end_line| (name.to_string(), line, end_line);
+    assert_eq!(lines(&index), [at("raw", 13, 17), at("raw", 13, 17), at("UserId", 15, 15), at("PostId", 16, 16)]);
+
+    let text = fs::read_to_string(&ids).unwrap();
+    fs::write(&ids, text.replace("ids! {\n", "ids! {\n    NoteId(Name),\n").replace("pub fn raw(&self)", "pub fn raw(self: &Self)")).unwrap();
+    bench.check(&mut index, std::slice::from_ref(&ids), "one more is given");
+    assert_eq!(lines(&index), [at("raw", 13, 18), at("raw", 13, 18), at("raw", 13, 18), at("UserId", 16, 16), at("PostId", 17, 17)]);
+    fs::write(&ids, text.replace("macro_rules! raw {", "macro_rules! other {")).unwrap();
+    bench.check(&mut index, &[ids], "no macro here is named raw");
+    assert_eq!(lines(&index), [at("UserId", 15, 15), at("PostId", 16, 16)]);
+}
+
+/// Macros in the code of a function: an argument is used as the macro uses it, but the macro's own names stay its own. A macro of another file stays closed.
+#[test]
+fn rust_macros_written_out_keep_their_own_names() {
+    let mut bench = Bench::new("rust-macros-own-names");
+    bench.write("Cargo.toml", "[package]\nname = \"p\"\nversion = \"0.1.0\"\nedition = \"2021\"\n");
+    bench.write("src/elsewhere.rs", "macro_rules! grown { ($name:ident) => { impl $name { pub fn grown(&self) {} } }; }\n");
+    let lib = bench.write(
+        "src/lib.rs",
+        "#[macro_use] mod elsewhere;\n\
+         struct Circle;\n\
+         impl Circle { fn area(&self) {} fn edge(&self) {} }\n\
+         struct Square;\n\
+         impl Square { fn area(&self) {} fn edge(&self) {} }\n\
+         macro_rules! call { ($on:expr, $by:ident) => { let got = $on; got.$by(); }; }\n\
+         macro_rules! both { ($first:expr, $second:expr) => { let got = $first; $second; }; }\n\
+         macro_rules! twice {\n\
+         \x20   ($($test:tt)*) => {\n\
+         \x20       mod one { $($test)* fn made() -> crate::Circle { crate::Circle } }\n\
+         \x20       mod two { $($test)* fn made() -> crate::Square { crate::Square } }\n\
+         \x20   };\n\
+         }\n\
+         macro_rules! sizes { ($first:expr) => { fn small() -> u8 { $first } fn large() -> u8 { $first } }; }\n\
+         fn by_name(square: Square) { call!(square, area); }\n\
+         fn other_name(got: Square) { both!(Circle, got.area()); }\n\
+         twice! {\n\
+         \x20   fn uses() {\n\
+         \x20       made().edge();\n\
+         \x20   }\n\
+         }\n\
+         #[cfg(windows)]\n\
+         sizes!(1);\n\
+         #[cfg(unix)]\n\
+         sizes!(2);\n\
+         fn size() { large(); }\n\
+         grown!(Circle);\n\
+         fn unknown(circle: Circle) { circle.grown(); }\n\
+         fn after(got: Square) { call!(Circle, edge); got.area(); }\n",
+    );
+    let mut index = bench.open();
+    settle(&mut index);
+    // (line of the call, name, line of the definition)
+    let found = |index: &Index| -> Vec<(i64, String, usize)> {
+        let mut found: Vec<(i64, String, usize)> = confirmed(index.db()).unwrap().into_iter().filter(|(_, _, _, _, to, ..)| to == "src/lib.rs").map(|(_, line, name, _, _, _, at)| (line as i64, name, at.unwrap().0)).collect();
+        found.sort();
+        found
+    };
+    let link = |line, name: &str, to| (line, name.to_string(), to);
+    assert_eq!(found(&index), [link(15, "area", 5), link(16, "area", 5), link(19, "edge", 3), link(19, "made", 17), link(26, "large", 24), link(29, "area", 5)]);
+    let uses: i64 = index.db().query_row("SELECT count(*) FROM symbol WHERE name = 'uses'", [], |row| row.get(0)).unwrap();
+    assert_eq!(uses, 1);
+    let text = fs::read_to_string(&lib).unwrap();
+    fs::write(&lib, text.replace("grown!(Circle);", "macro_rules! grown { ($name:ident) => { impl $name { fn grown(&self) {} } }; }\ngrown!(Circle);")).unwrap();
+    bench.check(&mut index, &[lib], "the file has the macro itself");
+    assert!(found(&index).contains(&link(29, "grown", 28)));
+}
+
+#[test]
+fn rust_functions_held_by_locals_and_fields() {
+    let mut bench = Bench::new("rust-held-functions");
+    bench.write("Cargo.toml", "[package]\nname = \"p\"\nversion = \"0.1.0\"\nedition = \"2021\"\n");
+    let shapes = bench.write(
+        "src/shapes.rs",
+        "pub struct Circle;\n\
+         impl Circle { pub fn area(&self) {} }\n\
+         pub struct Square;\n\
+         impl Square { pub fn area(&self) {} }\n\
+         pub fn each(of: &Square, take: &mut dyn FnMut(&Circle)) {}\n\
+         pub fn maker(count: u8) -> impl Fn(u8) -> Circle { move |_| Circle }\n",
+    );
+    bench.write(
+        "src/lib.rs",
+        "mod shapes;\n\
+         use shapes::{Circle, Square, each, maker};\n\
+         fn build(count: u8) -> Square { Square }\n\
+         struct Shop { make: Box<dyn Fn(u8) -> Circle> }\n\
+         impl Shop { fn sell(&self) { (self.make)(1).area(); } }\n\
+         fn behind_a_reference(square: Square) { each(&square, &mut |one| one.area()); }\n\
+         fn given<F: Fn(u8) -> Circle>(make: F) { make(1).area(); }\n\
+         fn returned() { let make = maker(2); make(1).area(); }\n\
+         fn at_once() { maker(3)(1).area(); }\n\
+         fn own_name(build: &dyn Fn(u8) -> Circle) { build(1).area(); }\n\
+         fn unknown() { let build = elsewhere::maker(); build(1).area(); }\n\
+         fn no_function(build: Square) { build(1).area(); }\n",
+    );
+    let mut index = bench.open();
+    settle(&mut index);
+    // (line of the call, line of the definition)
+    let found = |index: &Index| -> Vec<(i64, usize)> {
+        let mut found: Vec<(i64, usize)> = confirmed(index.db()).unwrap().into_iter().filter(|(_, _, name, ..)| name == "area").map(|(_, line, _, _, _, _, at)| (line as i64, at.unwrap().0)).collect();
+        found.sort();
+        found
+    };
+    assert_eq!(found(&index), [(5, 2), (6, 2), (7, 2), (8, 2), (9, 2), (10, 2)]);
+    let text = fs::read_to_string(&shapes).unwrap();
+    fs::write(&shapes, text.replace("impl Fn(u8) -> Circle { move |_| Circle }", "impl Fn(u8) -> Square { move |_| Square }")).unwrap();
+    bench.check(&mut index, &[shapes], "what the returned function gives");
+    assert_eq!(found(&index), [(5, 2), (6, 2), (7, 2), (8, 4), (9, 4), (10, 2)]);
+}
+
+#[test]
+fn rust_names_beside_a_test_of_that_name_and_a_macros_type() {
+    let mut bench = Bench::new("rust-names-beside");
+    bench.write("Cargo.toml", "[package]\nname = \"p\"\nversion = \"0.1.0\"\nedition = \"2021\"\n");
+    bench.write("src/lib.rs", "pub mod task;\nmod file;\nmod mocks;\nmod other;\n");
+    bench.write("src/task.rs", "pub struct Task;\nimpl Task { pub fn poll(&self) {} }\npub fn spawn() -> Task { Task }\n");
+    bench.write("tests/task.rs", "use p::task;\nfn polls() { task::spawn().poll(); }\n");
+    bench.write("tests/task/main.rs", "use p::*;\nfn polls_through_a_star() { task::spawn().poll(); }\n");
+    let mocks = bench.write("src/mocks.rs", "mock! { pub File { pub fn make() -> Self; } }\n");
+    bench.write("src/other.rs", "pub struct Link;\nimpl Link { pub fn make() -> Link { Link } pub fn sync(&self) {} }\n");
+    bench.write(
+        "src/file.rs",
+        "pub struct File;\n\
+         impl File { pub fn make() -> File { File } pub fn sync(&self) {} }\n\
+         pub struct Link;\n\
+         impl Link { pub fn make() -> Link { Link } pub fn sync(&self) {} }\n\
+         mod tests;\n\
+         fn in_a_block() { use crate::task; task::spawn().poll(); }\n",
+    );
+    bench.write(
+        "src/file/tests.rs",
+        "use super::*;\n\
+         use crate::mocks::*;\n\
+         use crate::other::*;\n\
+         fn syncs() { File::make().sync(); }\n\
+         fn declared_twice() { Link::make().sync(); }\n",
+    );
+    let mut index = bench.open();
+    settle(&mut index);
+    // (file of the call, line, name)
+    let found = |index: &Index| -> Vec<(String, i64, String)> {
+        let mut found: Vec<(String, i64, String)> = confirmed(index.db()).unwrap().into_iter().map(|(from, line, name, ..)| (from, line as i64, name)).filter(|(.., name)| matches!(name.as_str(), "poll" | "sync")).collect();
+        found.sort();
+        found
+    };
+    let link = |from: &str, line, name: &str| (from.to_string(), line, name.to_string());
+    let mut polls = vec![link("src/file.rs", 6, "poll"), link("src/file/tests.rs", 4, "sync"), link("tests/task.rs", 2, "poll"), link("tests/task/main.rs", 2, "poll")];
+    assert_eq!(found(&index), polls);
+    fs::write(&mocks, "pub struct File;\n").unwrap();
+    bench.check(&mut index, &[mocks], "the other star import declares the type too");
+    polls.remove(1);
+    assert_eq!(found(&index), polls);
+}
+
+#[test]
+fn rust_a_use_that_writes_a_name_hides_star_imports() {
+    let mut bench = Bench::new("rust-use-hides-star");
+    bench.write("Cargo.toml", "[package]\nname = \"p\"\nversion = \"0.1.0\"\nedition = \"2021\"\n");
+    bench.write("src/shapes.rs", "pub struct Kind;\nimpl Kind { pub fn area(&self) {} }\npub struct Size;\nimpl Size { pub fn area(&self) {} }\n");
+    let given = bench.write("src/given.rs", "pub use outside::Kind;\npub use crate::shapes::*;\n");
+    bench.write("src/lib.rs", "mod shapes;\nmod given;\nuse crate::given::{Kind, Size};\nfn outside(kind: Kind) { kind.area(); }\nfn inside(size: Size) { size.area(); }\n");
+    let mut index = bench.open();
+    settle(&mut index);
+    let found = |index: &Index| -> Vec<(i64, usize)> {
+        let mut found: Vec<(i64, usize)> = confirmed(index.db()).unwrap().into_iter().filter(|(_, _, name, ..)| name == "area").map(|(_, line, _, _, _, _, at)| (line as i64, at.unwrap().0)).collect();
+        found.sort();
+        found
+    };
+    assert_eq!(found(&index), [(5, 4)]);
+    fs::write(&given, "pub use crate::shapes::*;\n").unwrap();
+    bench.check(&mut index, &[given], "the star import gives the name");
+    assert_eq!(found(&index), [(4, 2), (5, 4)]);
+}
+
+#[test]
+fn rust_self_is_what_its_type_says() {
+    let mut bench = Bench::new("rust-self-type");
+    bench.write("Cargo.toml", "[package]\nname = \"p\"\nversion = \"0.1.0\"\nedition = \"2021\"\n");
+    let lib = bench.write(
+        "src/lib.rs",
+        "use std::pin::Pin;\n\
+         use std::sync::Arc;\n\
+         struct Inner;\n\
+         impl Inner { fn area(&self) {} }\n\
+         struct Reader { inner: Inner }\n\
+         impl Reader {\n\
+         \x20   fn inner(self: Pin<&mut Self>) -> &mut Inner { &mut self.get_mut().inner }\n\
+         \x20   fn size(&self) {}\n\
+         \x20   fn pinned(mut self: Pin<&mut Self>) { self.as_mut().inner().area(); }\n\
+         \x20   fn field(self: Pin<&mut Self>) { self.inner.area(); }\n\
+         \x20   fn unpinned(self: Pin<&mut Self>) { self.get_mut().inner.area(); }\n\
+         \x20   fn shared(self: Arc<Self>) { self.clone().inner.area(); }\n\
+         }\n\
+         struct Own;\n\
+         impl Own {\n\
+         \x20   fn as_mut(&mut self) -> &mut Inner { todo!() }\n\
+         \x20   fn area(&self) {}\n\
+         \x20   fn the_pins_method(mut self: Pin<&mut Self>) { self.as_mut().area(); }\n\
+         \x20   fn its_method(&mut self) { self.as_mut().area(); }\n\
+         }\n",
+    );
+    let mut index = bench.open();
+    settle(&mut index);
+    // (line of the call, line of the definition)
+    let found = |index: &Index| -> Vec<(i64, usize)> {
+        let mut found: Vec<(i64, usize)> = confirmed(index.db()).unwrap().into_iter().filter(|(_, _, name, ..)| name == "area").map(|(_, line, _, _, _, _, at)| (line as i64, at.unwrap().0)).collect();
+        found.sort();
+        found
+    };
+    assert_eq!(found(&index), [(9, 4), (10, 4), (11, 4), (12, 4), (18, 17), (19, 4)]);
+    let text = fs::read_to_string(&lib).unwrap();
+    fs::write(&lib, text.replace("fn the_pins_method(mut self: Pin<&mut Self>)", "fn the_pins_method(&mut self)")).unwrap();
+    bench.check(&mut index, &[lib], "self is a reference");
+    assert!(found(&index).contains(&(18, 4)));
+}
+
+#[test]
+fn rust_values_of_calls_a_macros_rule_writes() {
+    let mut bench = Bench::new("rust-ruled-calls");
+    bench.write("Cargo.toml", "[package]\nname = \"p\"\nversion = \"0.1.0\"\nedition = \"2021\"\n");
+    let lib = bench.write(
+        "src/lib.rs",
+        "struct Maker;\n\
+         impl Maker { fn new() -> Maker { Maker } fn build(&self, of: u8) -> Reader { Reader } }\n\
+         struct Reader;\n\
+         impl Reader { fn size(&self) {} fn each(&self, of: u8, take: impl Fn(&Shape)) {} }\n\
+         struct Shape;\n\
+         impl Shape { fn size(&self) {} }\n\
+         fn open() -> Reader { Reader }\n\
+         fn shape(of: u8) -> Shape { Shape }\n\
+         macro_rules! made { ($name:ident, $call:ident) => { fn $name() { let maker = Maker::new(); let reader = maker.build(1); reader.$call(); } }; }\n\
+         made!(one, size);\n\
+         macro_rules! opened { ($name:ident, $call:ident) => { fn $name() { open().$call(); } }; }\n\
+         opened!(two, size);\n\
+         macro_rules! handed { ($name:ident, $call:ident) => { fn $name() { open().each(1, |shape| shape.$call()); } }; }\n\
+         handed!(three, size);\n\
+         macro_rules! unknown { ($name:ident, $call:ident) => { fn $name() { elsewhere().$call(); } }; }\n\
+         unknown!(four, size);\n\
+         fn passed(of: Option<u8>) { of.map(shape).unwrap().size(); }\n\
+         mod inside { use outside::shape; fn passed(of: Option<u8>) { of.map(shape).unwrap().size(); } }\n",
+    );
+    let mut index = bench.open();
+    settle(&mut index);
+    // (line of the call, line of the definition)
+    let found = |index: &Index| -> Vec<(i64, usize)> {
+        let mut found: Vec<(i64, usize)> = confirmed(index.db()).unwrap().into_iter().filter(|(_, _, name, ..)| name == "size").map(|(_, line, _, _, _, _, at)| (line as i64, at.unwrap().0)).collect();
+        found.sort();
+        found
+    };
+    assert_eq!(found(&index), [(10, 4), (12, 4), (14, 6), (17, 6)]);
+    let text = fs::read_to_string(&lib).unwrap();
+    fs::write(&lib, text.replace("fn open() -> Reader { Reader }", "fn open() -> Shape { Shape }")).unwrap();
+    bench.check(&mut index, &[lib], "the function a rule calls gives another type");
+    assert_eq!(found(&index), [(10, 4), (12, 6), (17, 6)]);
+}
+
+#[test]
+fn rust_a_macro_given_one_function_writes_it() {
+    let mut bench = Bench::new("rust-one-function");
+    bench.write("Cargo.toml", "[package]\nname = \"p\"\nversion = \"0.1.0\"\nedition = \"2021\"\n");
+    let lib = bench.write(
+        "src/lib.rs",
+        "macro_rules! with { ($($item:item)*) => { $(#[inline] $item)* }; }\n\
+         with! { pub fn one() {} }\n\
+         macro_rules! twice { ($($item:item)*) => { mod a { $($item)* } mod b { $($item)* } }; }\n\
+         twice! { pub fn two() {} }\n\
+         fn call() { one(); }\n",
+    );
+    let mut index = bench.open();
+    settle(&mut index);
+    let found = |index: &Index| -> Vec<(String, usize)> {
+        let mut rows = index.db().prepare("SELECT name, line FROM symbol WHERE kind = 'function' ORDER BY line, name").unwrap();
+        let found = rows.query_map([], |row| Ok((row.get(0)?, row.get(1)?))).unwrap().collect::<Result<_, _>>().unwrap();
+        found
+    };
+    // Written into two modules, `two` is still one function of the file.
+    assert_eq!(found(&index), [("one".to_string(), 2), ("two".to_string(), 4), ("call".to_string(), 5)]);
+    assert_eq!(confirmed(index.db()).unwrap().iter().map(|(_, line, name, ..)| (*line as i64, name.as_str())).collect::<Vec<_>>(), [(5, "one")]);
+    let text = fs::read_to_string(&lib).unwrap();
+    fs::write(&lib, text.replace("pub fn one() {}", "pub fn one() {} pub fn more() {}")).unwrap();
+    bench.check(&mut index, &[lib], "the macro is given a second function");
+    assert_eq!(found(&index).len(), 4);
+}
+
+#[test]
+fn rust_macros_of_well_known_crates_are_written_out() {
+    let mut bench = Bench::new("rust-listed-macros");
+    bench.write("Cargo.toml", "[package]\nname = \"p\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\nbitflags = \"2\"\npin-project-lite = \"0.2\"\n");
+    bench.write("src/lib.rs", "mod flags;\nmod other;\nmod own;\nmod pinned;\nmod read;\n");
+    let flags = bench.write(
+        "src/flags.rs",
+        "use bitflags::bitflags;\n\
+         \n\
+         bitflags! {\n\
+         \x20   /// What a key does.\n\
+         \x20   #[derive(Clone, Copy)]\n\
+         \x20   pub struct Keys: u8 {\n\
+         \x20       const UP = 1 << 0;\n\
+         \x20       const DOWN = 1 << 1;\n\
+         \x20   }\n\
+         }\n\
+         impl Keys { fn shown(self) {} }\n\
+         fn of(keys: Keys) {\n\
+         \x20   keys.contains(Keys::UP);\n\
+         \x20   Keys::from_bits(3).unwrap().shown();\n\
+         \x20   for key in keys.iter() { key.shown(); }\n\
+         }\n",
+    );
+    // The same words for macros of another crate, and for one the file defines.
+    bench.write("src/other.rs", "use elsewhere::bitflags;\nbitflags! { pub struct Keys: u8 { const UP = 1; } }\nfn of(keys: Keys) { keys.contains(Keys::UP); }\n");
+    bench.write(
+        "src/own.rs",
+        "macro_rules! bitflags { (struct $name:ident) => { struct $name; impl $name { fn contains(&self) {} } }; }\n\
+         bitflags! { struct Keys }\n\
+         fn of(keys: Keys) { keys.contains(); keys.is_empty(); }\n",
+    );
+    bench.write(
+        "src/read.rs",
+        "use std::pin::Pin;\n\
+         pub trait Reads { fn poll_it(self: Pin<&mut Self>); }\n\
+         impl<T: ?Sized + Reads + Unpin> Reads for &mut T {\n\
+         \x20   fn poll_it(self: Pin<&mut Self>) {}\n\
+         }\n",
+    );
+    bench.write(
+        "src/pinned.rs",
+        "use crate::read::Reads;\n\
+         use pin_project_lite::pin_project;\n\
+         use std::pin::Pin;\n\
+         pin_project! {\n\
+         \x20   struct Both<'a, A, B: ?Sized> { #[pin] held: A, lent: &'a mut B, own: Plain }\n\
+         }\n\
+         pin_project! {\n\
+         \x20   #[project = StepProj]\n\
+         \x20   enum Step<A> where A: Reads { First { #[pin] held: A }, Last { own: Plain } }\n\
+         }\n\
+         struct Plain;\n\
+         impl Plain { fn go(&self) {} }\n\
+         impl<A: Reads, B: Reads + Unpin + ?Sized> Both<'_, A, B> {\n\
+         \x20   fn run(mut self: Pin<&mut Self>) {\n\
+         \x20       self.as_mut().project().held.poll_it();\n\
+         \x20       let me = self.project();\n\
+         \x20       me.own.go();\n\
+         \x20       Pin::new(&mut *me.lent).poll_it();\n\
+         \x20       Pin::new(me.lent).poll_it();\n\
+         \x20   }\n\
+         }\n\
+         impl<A: Reads> Step<A> {\n\
+         \x20   fn run(self: Pin<&mut Self>) {\n\
+         \x20       match self.project() {\n\
+         \x20           StepProj::First { held } => held.poll_it(),\n\
+         \x20           StepProj::Last { own } => own.go(),\n\
+         \x20       }\n\
+         \x20   }\n\
+         }\n",
+    );
+    let mut index = bench.open();
+    settle(&mut index);
+    // (line of the call, name, file and line of the definition)
+    let found = |index: &Index, of: &str| -> Vec<(i64, String, String, usize)> {
+        let mut found: Vec<_> = confirmed(index.db()).unwrap().into_iter().filter(|(from, ..)| *from == format!("src/{of}.rs")).map(|(_, line, name, _, to, _, at)| (line as i64, name.to_string(), to.trim_start_matches("src/").to_string(), at.unwrap().0)).collect();
+        found.sort();
+        found
+    };
+    let row = |line: i64, name: &str, to: &str, at: usize| (line, name.to_string(), to.to_string(), at);
+    let of_flags = [row(13, "contains", "flags.rs", 3), row(14, "from_bits", "flags.rs", 3), row(14, "shown", "flags.rs", 11), row(15, "iter", "flags.rs", 3), row(15, "shown", "flags.rs", 11)];
+    assert_eq!(found(&index, "flags"), of_flags);
+    assert_eq!(found(&index, "other"), []);
+    assert_eq!(found(&index, "own"), [row(3, "contains", "own.rs", 2)]);
+    assert_eq!(
+        found(&index, "pinned"),
+        [
+            row(15, "poll_it", "read.rs", 2),
+            row(15, "project", "pinned.rs", 4),
+            row(16, "project", "pinned.rs", 4),
+            row(17, "go", "pinned.rs", 12),
+            row(18, "poll_it", "read.rs", 4),
+            row(19, "poll_it", "read.rs", 4),
+            row(24, "project", "pinned.rs", 7),
+            row(25, "poll_it", "read.rs", 2),
+            row(26, "go", "pinned.rs", 12),
+        ]
+    );
+    let text = fs::read_to_string(&flags).unwrap();
+    fs::write(&flags, text.replace("use bitflags::bitflags;", "use elsewhere::bitflags;")).unwrap();
+    bench.check(&mut index, &[flags.clone()], "the macro comes from another crate");
+    assert_eq!(found(&index, "flags"), []);
+    fs::write(&flags, text).unwrap();
+    bench.check(&mut index, &[flags], "and from its own again");
+    assert_eq!(found(&index, "flags"), of_flags);
+}
+
+#[test]
+fn rust_types_and_functions_of_well_known_crates() {
+    let mut bench = Bench::new("rust-listed-crates");
+    bench.write("Cargo.toml", "[package]\nname = \"p\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\neither = \"1\"\nitertools = \"0.14\"\nrustc-hash = \"2\"\nsmallvec = \"1\"\n");
+    bench.write("src/lib.rs", "mod iter;\nmod kinds;\nmod named;\nmod own;\nmod used;\n");
+    bench.write(
+        "src/kinds.rs",
+        "pub struct One;\n\
+         impl One { pub fn go(&self) {} pub fn next(&self) -> Option<One> { None } }\n\
+         pub struct Two;\n\
+         impl Two { pub fn go(&self) {} }\n",
+    );
+    let used = bench.write(
+        "src/used.rs",
+        "use crate::kinds::{One, Two};\n\
+         use either::Either;\n\
+         use itertools::Itertools;\n\
+         use rustc_hash::FxHashMap;\n\
+         use smallvec::SmallVec;\n\
+         use std::iter::successors;\n\
+         use std::{iter, mem};\n\
+         fn either(of: Either<One, Two>) { match of { Either::Left(it) => it.go(), Either::Right(it) => it.go() } }\n\
+         fn left(of: Either<One, Two>) { of.left().unwrap().go(); of.either(|it| it.go(), |it| it.go()); }\n\
+         fn made(of: One) { match Either::Left(of) { Either::Left(it) => it.go(), Either::Right(it) => it.go() } }\n\
+         fn map(of: FxHashMap<u8, One>) { of.get(&1).unwrap().go(); for it in of.values() { it.go(); } }\n\
+         fn small(mut of: SmallVec<[Two; 4]>) { of.pop().unwrap().go(); of[0].go(); for it in of.iter() { it.go(); } }\n\
+         fn after(of: One) { successors(Some(of), |it| it.next()).for_each(|it| it.go()); }\n\
+         fn both(a: Vec<One>, b: Vec<Two>) { for (x, y) in iter::zip(a, b) { x.go(); y.go(); } }\n\
+         fn taken(of: &mut Vec<One>) { for it in mem::take(of) { it.go(); } }\n\
+         fn when(of: bool) { of.then(|| Two).unwrap().go(); }\n\
+         fn every(of: Vec<One>) { of.into_iter().collect_vec()[0].go(); }\n",
+    );
+    // The repository's own names win: a trait with `collect_vec`, and a module `iter`.
+    bench.write(
+        "src/own.rs",
+        "use crate::kinds::{One, Two};\n\
+         use crate::iter;\n\
+         trait Collects { fn collect_vec(&self) -> Two; }\n\
+         impl<T: Iterator<Item = One>> Collects for T { fn collect_vec(&self) -> Two { Two } }\n\
+         fn every(of: Vec<One>) { of.into_iter().collect_vec().go(); }\n\
+         fn after(of: One) { iter::successors(Some(of), |it| it.next()).go(); }\n",
+    );
+    bench.write("src/iter.rs", "use crate::kinds::Two;\npub fn successors<T>(of: Option<T>, next: impl Fn(&T) -> Option<T>) -> Two { Two }\n");
+    // A trait's method for a type of another crate that calls the type's own, and one that calls itself.
+    bench.write(
+        "src/named.rs",
+        "use smallvec::SmallVec;\n\
+         trait Empty { fn is_empty(&self) -> bool; }\n\
+         impl<T> Empty for SmallVec<[T; 2]> { fn is_empty(&self) -> bool { self.is_empty() } }\n\
+         enum Fault { Inner(Box<Fault>), Last }\n\
+         impl Fault { fn last(&self) -> bool { match self { Fault::Inner(of) => of.last(), Fault::Last => true } } }\n",
+    );
+    let mut index = bench.open();
+    settle(&mut index);
+    // (line of the call, name, file and line of the definition)
+    let found = |index: &Index, of: &str| -> Vec<(i64, String, String, usize)> {
+        let mut found: Vec<_> = confirmed(index.db())
+            .unwrap()
+            .into_iter()
+            .filter(|(from, ..)| *from == format!("src/{of}.rs"))
+            .filter_map(|(_, line, name, _, to, _, at)| Some((line as i64, name.to_string(), to.trim_start_matches("src/").to_string(), at?.0)))
+            .collect();
+        found.sort();
+        found
+    };
+    let row = |line: i64, name: &str, to: &str, at: usize| (line, name.to_string(), to.to_string(), at);
+    let (one, two) = (|line| row(line, "go", "kinds.rs", 2), |line| row(line, "go", "kinds.rs", 4));
+    let next = |line| row(line, "next", "kinds.rs", 2);
+    let of_used = [one(8), two(8), one(9), one(9), two(9), one(10), one(11), one(11), two(12), two(12), two(12), one(13), next(13), one(14), two(14), one(15), two(16), one(17)];
+    assert_eq!(found(&index, "used"), of_used);
+    assert_eq!(found(&index, "own"), [row(5, "collect_vec", "own.rs", 4), two(5), two(6), next(6)]);
+    assert_eq!(found(&index, "named"), [row(5, "last", "named.rs", 5)]);
+    let text = fs::read_to_string(&used).unwrap();
+    fs::write(&used, text.replace("use std::iter::successors;", "use elsewhere::successors;")).unwrap();
+    bench.check(&mut index, &[used], "the function comes from another crate");
+    assert_eq!(found(&index, "used"), of_used.into_iter().filter(|(line, ..)| *line != 13).collect::<Vec<_>>());
+}
+
+#[test]
+fn rust_braces_of_a_macro_are_read_as_a_block() {
+    let mut bench = Bench::new("rust-brace-macros");
+    bench.write("Cargo.toml", "[package]\nname = \"p\"\nversion = \"0.1.0\"\nedition = \"2021\"\n");
+    let lib = bench.write(
+        "src/lib.rs",
+        "use elsewhere::{choose, quote, wait, Node};\n\
+         struct One;\n\
+         impl One { fn go(&self) {} fn two(&self) -> Two { Two } }\n\
+         struct Two;\n\
+         impl Two { fn go(&self) {} }\n\
+         fn arms(node: Node, of: One) { choose! { match node { Node::A(it) => of.go(), _ => of.two().go() } } }\n\
+         fn value(node: Node, of: One) { let got = choose! { match node { Node::A(it) => of.two(), _ => Two } }; got.go(); }\n\
+         fn shadowed(node: Node, it: One) { choose! { match node { Node::A(it) => it.go(), _ => {} } } }\n\
+         fn quoted(of: One) { quote! { of.two().go() }; }\n\
+         fn items(of: One) { wait! { struct Own; of.two().go() } }\n\
+         fn no_block(of: One) { wait! { left = of.two().go() => {} } }\n",
+    );
+    let mut index = bench.open();
+    settle(&mut index);
+    // (line of the call, name, line of the definition)
+    let found = |index: &Index| -> Vec<(i64, String, usize)> {
+        let mut found: Vec<_> = confirmed(index.db()).unwrap().into_iter().filter_map(|(_, line, name, .., at)| Some((line as i64, name.to_string(), at?.0))).collect();
+        found.sort();
+        found
+    };
+    let row = |line: i64, name: &str, at: usize| (line, name.to_string(), at);
+    // What an arm binds is up to the macro. Quoted code runs somewhere else. A call on a variable with a written type is linked in a closed macro as well.
+    let closed = [row(9, "two", 3), row(10, "two", 3), row(11, "two", 3)];
+    let read = [row(6, "go", 3), row(6, "go", 5), row(6, "two", 3), row(7, "go", 5), row(7, "two", 3)];
+    assert_eq!(found(&index), [&read[..], &closed[..]].concat());
+    let text = fs::read_to_string(&lib).unwrap();
+    fs::write(&lib, text.replace("quote! {", "choose! {")).unwrap();
+    bench.check(&mut index, &[lib], "the code is not quoted any more");
+    assert_eq!(found(&index), [&read[..], &[row(9, "go", 5)], &closed[..]].concat());
+}
+
+#[test]
+fn rust_a_matches_with_a_guard_binds_its_pattern() {
+    let mut bench = Bench::new("rust-matches-guard");
+    bench.write("Cargo.toml", "[package]\nname = \"p\"\nversion = \"0.1.0\"\nedition = \"2021\"\n");
+    bench.write("src/lib.rs", "mod own;\nmod used;\n");
+    let used = bench.write(
+        "src/used.rs",
+        "struct One;\n\
+         impl One { fn go(&self) -> bool { true } }\n\
+         struct Two;\n\
+         impl Two { fn go(&self) -> bool { true } }\n\
+         enum Kind { A(One), B { of: Two }, C }\n\
+         fn guards(of: Kind, one: Two) -> bool {\n\
+         \x20   matches!(of, Kind::A(one) if one.go())\n\
+         \x20       || matches!(&of, Kind::B { of } if of.go() && one.go())\n\
+         \x20       || matches!(of, Kind::C) && one.go()\n\
+         }\n",
+    );
+    bench.write(
+        "src/own.rs",
+        "struct One;\n\
+         impl One { fn go(&self) -> bool { true } }\n\
+         macro_rules! matches { ($value:expr, $name:ident if $guard:expr) => { false }; }\n\
+         fn guards(of: One) -> bool { matches!(1, of if of.go()) }\n",
+    );
+    let mut index = bench.open();
+    settle(&mut index);
+    let found = |index: &Index, of: &str| -> Vec<(i64, usize)> {
+        let mut found: Vec<_> = confirmed(index.db()).unwrap().into_iter().filter(|(from, _, name, ..)| *from == format!("src/{of}.rs") && name == "go").filter_map(|(_, line, .., at)| Some((line as i64, at?.0))).collect();
+        found.sort();
+        found
+    };
+    assert_eq!(found(&index, "used"), [(7, 2), (8, 4), (8, 4), (9, 4)]);
+    // Its own `matches!` drops the guard.
+    assert_eq!(found(&index, "own"), []);
+    let text = fs::read_to_string(&used).unwrap();
+    fs::write(&used, text.replace("Kind::A(one) if one.go()", "Kind::A(one)")).unwrap();
+    bench.check(&mut index, &[used], "the guard is gone");
+    assert_eq!(found(&index, "used"), [(8, 4), (8, 4), (9, 4)]);
+}
+
+#[test]
+fn rust_an_argument_says_which_impl_of_a_trait_is_meant() {
+    let mut bench = Bench::new("rust-impl-by-argument");
+    bench.write("Cargo.toml", "[package]\nname = \"p\"\nversion = \"0.1.0\"\nedition = \"2021\"\n");
+    let lib = bench.write(
+        "src/lib.rs",
+        "use std::fmt;\n\
+         pub struct Cat;\n\
+         pub struct Dog;\n\
+         pub struct Cow;\n\
+         pub struct Any;\n\
+         impl From<Cat> for Any { fn from(_: Cat) -> Any { Any } }\n\
+         impl From<Dog> for Any { fn from(_: Dog) -> Any { Any } }\n\
+         impl From<Vec<Cat>> for Any { fn from(_: Vec<Cat>) -> Any { Any } }\n\
+         impl core::fmt::Display for Cat { fn fmt(&self, _: &mut fmt::Formatter<'_>) -> fmt::Result { Ok(()) } }\n\
+         impl fmt::Display for Dog { fn fmt(&self, _: &mut fmt::Formatter<'_>) -> fmt::Result { Ok(()) } }\n\
+         impl fmt::Debug for Dog { fn fmt(&self, _: &mut fmt::Formatter<'_>) -> fmt::Result { Ok(()) } }\n\
+         impl Ord for Cat { fn cmp(&self, _: &Self) -> std::cmp::Ordering { todo!() } }\n\
+         struct Home<'a> { cat: Cat, dog: Dog, guest: &'a Cat }\n\
+         impl fmt::Display for Home<'_> {\n\
+         \x20   fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {\n\
+         \x20       fmt::Display::fmt(&self.cat, f)?;\n\
+         \x20       fmt::Display::fmt(&self.dog, f)?;\n\
+         \x20       fmt::Display::fmt(&self.guest, f)\n\
+         \x20   }\n\
+         }\n\
+         fn makes(cat: Cat, dog: Dog, cats: Vec<Cat>) { Any::from(cat); Any::from(dog); Any::from(cats); }\n\
+         fn others(cow: Cow, dogs: Vec<Dog>) { Any::from(cow); Any::from(dogs); Any::from(elsewhere::cat()); }\n\
+         fn pairs(mut pairs: Vec<(&Cat, u8)>) { pairs.sort_by(|(a, _), (b, _)| Ord::cmp(a, b)); }\n\
+         fn alone(a: &Cat, b: &Cat) { Ord::cmp(a, b); }\n",
+    );
+    let mut index = bench.open();
+    settle(&mut index);
+    // (line of the call, line of the definition)
+    let found = |index: &Index| -> Vec<(usize, usize)> {
+        let mut found: Vec<_> = confirmed(index.db()).unwrap().into_iter().filter(|(_, _, name, ..)| ["from", "fmt", "cmp"].contains(&name.as_str())).filter_map(|(_, line, .., at)| Some((line, at?.0))).collect();
+        found.sort();
+        found
+    };
+    // The guest is a reference, so its line shows by the `impl` for references. So does a reference in a pair behind another.
+    assert_eq!(found(&index), [(16, 9), (17, 10), (21, 6), (21, 7), (21, 8), (24, 12)]);
+    let text = fs::read_to_string(&lib).unwrap();
+    fs::write(&lib, text.replace("impl From<Dog> for Any { fn from(_: Dog)", "impl From<Cow> for Any { fn from(_: Cow)")).unwrap();
+    bench.check(&mut index, &[lib], "another type is taken");
+    assert_eq!(found(&index), [(16, 9), (17, 10), (21, 6), (21, 8), (22, 7), (24, 12)]);
+}
+
+#[test]
+fn rust_impls_for_a_reference_and_for_an_alias_of_another_crates_type() {
+    let mut bench = Bench::new("rust-reference-impls");
+    bench.write("Cargo.toml", "[package]\nname = \"p\"\nversion = \"0.1.0\"\nedition = \"2021\"\n");
+    let lib = bench.write(
+        "src/lib.rs",
+        "pub type Node = elsewhere::Node<u8>;\n\
+         pub trait Part { fn part(self) -> u8; }\n\
+         impl<P: Part + Clone> Part for &'_ P { fn part(self) -> u8 { 1 } }\n\
+         impl Part for Node { fn part(self) -> u8 { 2 } }\n\
+         pub struct Set;\n\
+         impl IntoIterator for Set { type Item = u8; type IntoIter = std::vec::IntoIter<u8>; fn into_iter(self) -> Self::IntoIter { todo!() } }\n\
+         impl<'a> IntoIterator for &'a Set { type Item = u8; type IntoIter = std::vec::IntoIter<u8>; fn into_iter(self) -> Self::IntoIter { todo!() } }\n\
+         impl Set {\n\
+         \x20   fn borrowed(&self) { self.into_iter(); }\n\
+         \x20   fn whole(self) { self.into_iter(); }\n\
+         \x20   fn same(&self) -> &Set { self }\n\
+         }\n\
+         struct Tree { node: Node }\n\
+         impl Tree {\n\
+         \x20   fn node(&self) -> &Node { &self.node }\n\
+         \x20   fn own(&self) -> Node { todo!() }\n\
+         \x20   fn maybe(&self) -> Option<Node> { todo!() }\n\
+         \x20   fn seen(&self) -> Option<&Node> { todo!() }\n\
+         \x20   fn any<T>(&self, of: T) -> T { of }\n\
+         }\n\
+         fn calls(tree: Tree, set: Set) -> Option<u8> {\n\
+         \x20   tree.node().part();\n\
+         \x20   tree.own().part();\n\
+         \x20   tree.maybe()?.part();\n\
+         \x20   tree.seen()?.part();\n\
+         \x20   set.same().into_iter();\n\
+         \x20   tree.any(&set).into_iter();\n\
+         \x20   for (_, set) in [(1, &set)] { set.into_iter(); }\n\
+         \x20   None\n\
+         }\n",
+    );
+    let mut index = bench.open();
+    settle(&mut index);
+    // (line of the call, line of the definition)
+    let found = |index: &Index| -> Vec<(usize, usize)> {
+        let mut found: Vec<_> = confirmed(index.db()).unwrap().into_iter().filter(|(_, _, name, ..)| name == "part" || name == "into_iter").filter_map(|(_, line, .., at)| Some((line, at?.0))).collect();
+        found.sort();
+        found
+    };
+    // What `any` gives is a reference that its type does not show, and so is what the loop binds.
+    assert_eq!(found(&index), [(9, 7), (10, 6), (22, 3), (23, 4), (24, 4), (25, 3), (26, 7)]);
+    let text = fs::read_to_string(&lib).unwrap();
+    fs::write(&lib, text.replace("fn own(&self) -> Node", "fn own(&self) -> &Node")).unwrap();
+    bench.check(&mut index, &[lib], "it gives a reference now");
+    assert_eq!(found(&index), [(9, 7), (10, 6), (22, 3), (23, 3), (24, 4), (25, 3), (26, 7)]);
+}
+
+#[test]
+fn rust_the_type_of_an_index_says_what_the_element_is() {
+    let mut bench = Bench::new("rust-index-types");
+    bench.write("Cargo.toml", "[package]\nname = \"p\"\nversion = \"0.1.0\"\nedition = \"2021\"\n");
+    let lib = bench.write(
+        "src/lib.rs",
+        "use std::ops::Index;\n\
+         pub struct Row;\n\
+         impl Row { fn show(&self) {} }\n\
+         pub struct Cell;\n\
+         impl Cell { fn show(&self) {} }\n\
+         #[derive(Clone, Copy)]\n\
+         pub struct RowId(u32);\n\
+         #[derive(Clone, Copy)]\n\
+         pub struct CellId(u32);\n\
+         pub struct Table { first: RowId }\n\
+         impl Index<RowId> for Table { type Output = Row; fn index(&self, _: RowId) -> &Row { todo!() } }\n\
+         impl Index<CellId> for Table { type Output = Cell; fn index(&self, _: CellId) -> &Cell { todo!() } }\n\
+         fn calls(table: &Table, row: RowId, cell: CellId) {\n\
+         \x20   table[row].show();\n\
+         \x20   table[cell].show();\n\
+         \x20   table[table.first].show();\n\
+         \x20   table[elsewhere::id()].show();\n\
+         }\n",
+    );
+    let mut index = bench.open();
+    settle(&mut index);
+    // (line of the call, line of the definition)
+    let found = |index: &Index| -> Vec<(usize, usize)> {
+        let mut found: Vec<_> = confirmed(index.db()).unwrap().into_iter().filter(|(_, _, name, ..)| name == "show").filter_map(|(_, line, .., at)| Some((line, at?.0))).collect();
+        found.sort();
+        found
+    };
+    assert_eq!(found(&index), [(14, 3), (15, 5), (16, 3)]);
+    let text = fs::read_to_string(&lib).unwrap();
+    fs::write(&lib, text.replace("first: RowId", "first: CellId")).unwrap();
+    bench.check(&mut index, &[lib], "the field has another type");
+    assert_eq!(found(&index), [(14, 3), (15, 5), (16, 5)]);
+}
+
+#[test]
+fn rust_collect_fills_what_a_type_leaves_open() {
+    let mut bench = Bench::new("rust-collect-open");
+    bench.write("Cargo.toml", "[package]\nname = \"p\"\nversion = \"0.1.0\"\nedition = \"2021\"\n");
+    let lib = bench.write(
+        "src/lib.rs",
+        "use std::collections::HashMap;\n\
+         use smallvec::SmallVec;\n\
+         pub struct Key;\n\
+         impl Key { fn show(&self) {} fn check(self) -> Result<Key, u8> { Ok(self) } }\n\
+         pub struct Leaf;\n\
+         impl Leaf { fn show(&self) {} fn is_empty(&self) -> bool { true } }\n\
+         pub struct Own<T>(T);\n\
+         impl<T> Own<T> { fn first(&self) -> &T { &self.0 } }\n\
+         fn calls(keys: Vec<Key>, leaves: Vec<Leaf>, pairs: Vec<(Key, Leaf)>) -> Result<(), u8> {\n\
+         \x20   let some: Vec<_> = leaves.iter().collect();\n\
+         \x20   some[0].show();\n\
+         \x20   let known: Result<Vec<_>, _> = keys.into_iter().map(|key| key.check()).collect();\n\
+         \x20   known?[0].show();\n\
+         \x20   let tried: Vec<_> = keys.into_iter().map(|key| key.check()).collect::<Result<_, _>>()?;\n\
+         \x20   tried[0].show();\n\
+         \x20   let by: HashMap<_, _> = pairs.iter().collect();\n\
+         \x20   for (key, leaf) in &by { key.show(); leaf.show(); }\n\
+         \x20   let few: SmallVec<_> = leaves.iter().collect();\n\
+         \x20   few.is_empty();\n\
+         \x20   for leaf in few { leaf.show(); }\n\
+         \x20   let (left, right): (Vec<_>, Vec<_>) = pairs.iter().unzip();\n\
+         \x20   left[0].show(); right[0].show();\n\
+         \x20   let (yes, no): (Vec<_>, Vec<_>) = leaves.iter().partition(|leaf| leaf.is_empty());\n\
+         \x20   yes[0].show(); no[0].show();\n\
+         \x20   let own: Own<_> = leaves.iter().collect();\n\
+         \x20   own.first().show();\n\
+         \x20   let far: Vec<_> = elsewhere::leaves().collect();\n\
+         \x20   far[0].show();\n\
+         \x20   Ok(())\n\
+         }\n",
+    );
+    let mut index = bench.open();
+    settle(&mut index);
+    // (line of the call, line of the definition)
+    let found = |index: &Index| -> Vec<(usize, usize)> {
+        let mut found: Vec<_> = confirmed(index.db()).unwrap().into_iter().filter(|(_, _, name, ..)| name == "show" || name == "is_empty").filter_map(|(_, line, .., at)| Some((line, at?.0))).collect();
+        found.sort();
+        found
+    };
+    // `few.is_empty()` is the vector's. What `Own` makes of the items is up to its `FromIterator`.
+    let mut wanted = [(11, 6), (13, 4), (15, 4), (17, 4), (17, 6), (20, 6), (22, 4), (22, 6), (23, 6), (24, 6), (24, 6)];
+    assert_eq!(found(&index), wanted);
+    let text = fs::read_to_string(&lib).unwrap();
+    fs::write(&lib, text.replace("leaves: Vec<Leaf>, pairs: Vec<(Key, Leaf)>", "leaves: Vec<Leaf>, pairs: Vec<(Leaf, Leaf)>")).unwrap();
+    bench.check(&mut index, &[lib], "the pairs hold something else");
+    (wanted[3], wanted[6]) = ((17, 6), (22, 6));
+    assert_eq!(found(&index), wanted);
+}
+
+#[test]
+fn rust_what_return_and_break_give_is_a_branch() {
+    let mut bench = Bench::new("rust-return-branches");
+    bench.write("Cargo.toml", "[package]\nname = \"p\"\nversion = \"0.1.0\"\nedition = \"2021\"\n");
+    let lib = bench.write(
+        "src/lib.rs",
+        "pub struct Leaf;\n\
+         impl Leaf { fn show(&self) {} }\n\
+         pub struct Twig;\n\
+         impl Twig { fn show(&self) {} }\n\
+         fn calls(leaves: Vec<Leaf>, twigs: Vec<Twig>, on: bool) -> Option<u8> {\n\
+         \x20   leaves.iter().find_map(|leaf| { if on { return Some(leaf); } None }).unwrap().show();\n\
+         \x20   let one = if on { None } else { Some(&twigs[0]) };\n\
+         \x20   one?.show();\n\
+         \x20   let two = match on { true => Err(1u8), false => Ok(&leaves[0]) };\n\
+         \x20   two.unwrap().show();\n\
+         \x20   let three = loop { if on { break twigs.pop()?; } };\n\
+         \x20   three.show();\n\
+         \x20   leaves.iter().map(|_| { fn inner(of: Twig) -> Twig { return of; } elsewhere::leaf() }).next()?.show();\n\
+         \x20   let four = 'out: loop { let five = loop { break 'out twigs.pop()?; }; five.show(); };\n\
+         \x20   let six = std::iter::once(1).map(|_| async { if on { return Leaf; } todo!() }).next()?;\n\
+         \x20   async { six.await.show(); };\n\
+         \x20   None\n\
+         }\n",
+    );
+    let mut index = bench.open();
+    settle(&mut index);
+    // (line of the call, line of the definition)
+    let found = |index: &Index| -> Vec<(usize, usize)> {
+        let mut found: Vec<_> = confirmed(index.db()).unwrap().into_iter().filter(|(_, _, name, ..)| name == "show").filter_map(|(_, line, .., at)| Some((line, at?.0))).collect();
+        found.sort();
+        found
+    };
+    // The `return` of `inner` is no branch of the closure around it, and `break 'out` none of the loop it stands in.
+    assert_eq!(found(&index), [(6, 2), (8, 4), (10, 2), (12, 4), (16, 2)]);
+    let text = fs::read_to_string(&lib).unwrap();
+    fs::write(&lib, text.replace("break twigs.pop()?; } };", "break leaves.pop()?; } };")).unwrap();
+    bench.check(&mut index, &[lib], "the loop gives something else");
+    assert_eq!(found(&index), [(6, 2), (8, 4), (10, 2), (12, 2), (16, 2)]);
+}
+
+#[test]
+fn rust_the_place_of_an_expression_says_what_is_asked_for() {
+    let mut bench = Bench::new("rust-asked-types");
+    bench.write("Cargo.toml", "[package]\nname = \"p\"\nversion = \"0.1.0\"\nedition = \"2021\"\n");
+    let lib = bench.write(
+        "src/lib.rs",
+        "pub struct Keys;\n\
+         impl Default for Keys { fn default() -> Self { Keys } }\n\
+         pub struct Home { keys: Keys, next: Option<Box<dyn Fn(&App)>>, size: u8 }\n\
+         impl Default for Home { fn default() -> Self { todo!() } }\n\
+         pub struct App;\n\
+         impl App { fn show(&self) {} }\n\
+         pub struct Far;\n\
+         pub struct Near;\n\
+         pub struct File;\n\
+         impl AsRef<Far> for File { fn as_ref(&self) -> &Far { todo!() } }\n\
+         impl AsRef<Near> for File { fn as_ref(&self) -> &Near { todo!() } }\n\
+         pub enum Job { Now(Box<dyn FnOnce(&App) -> u8>), Later { call: fn(&App) } }\n\
+         fn take(_: Keys, _: Option<&dyn Fn(&App)>, _: Vec<(u8, Option<&dyn Fn(&App)>)>) {}\n\
+         fn any<T>(of: T) -> T { of }\n\
+         fn places(mut home: Home, file: File, on: bool) {\n\
+         \x20   let made = Home { keys: Default::default(), ..Default::default() };\n\
+         \x20   take(Default::default(), Some(&|app| app.show()), vec![(1, Some(&|app| app.show()))]);\n\
+         \x20   let job = Job::Now(Box::new(|app| { app.show(); 1 }));\n\
+         \x20   let later = Job::Later { call: |app| app.show() };\n\
+         \x20   home.next = if on { Some(Box::new(|app| app.show())) } else { None };\n\
+         \x20   let near: &Near = file.as_ref();\n\
+         \x20   let call: &dyn Fn(&App) = &|app| app.show();\n\
+         }\n\
+         fn far(file: &File) -> &Far { file.as_ref() }\n\
+         fn open(file: File) {\n\
+         \x20   any(Default::default());\n\
+         \x20   any(|app| app.show());\n\
+         \x20   let near = file.as_ref();\n\
+         \x20   elsewhere::take(Default::default(), |app| app.show());\n\
+         }\n",
+    );
+    let mut index = bench.open();
+    settle(&mut index);
+    // (line of the call, line of the definition)
+    let found = |index: &Index| -> Vec<(usize, usize)> {
+        let mut found: Vec<_> = confirmed(index.db()).unwrap().into_iter().filter(|(_, _, name, ..)| ["default", "show", "as_ref"].contains(&name.as_str())).filter_map(|(_, line, .., at)| Some((line, at?.0))).collect();
+        found.sort();
+        found
+    };
+    // In `open`, no place says which type it is.
+    let mut wanted = [(16, 2), (16, 4), (17, 2), (17, 6), (17, 6), (18, 6), (19, 6), (20, 6), (21, 11), (22, 6), (24, 10)];
+    assert_eq!(found(&index), wanted);
+    let text = fs::read_to_string(&lib).unwrap();
+    fs::write(&lib, text.replace("let near: &Near", "let near: &Far")).unwrap();
+    bench.check(&mut index, &[lib], "another type is asked for");
+    wanted[8] = (21, 10);
+    assert_eq!(found(&index), wanted);
+}
+
+#[test]
+fn rust_what_is_done_with_a_local_later_says_its_type() {
+    let mut bench = Bench::new("rust-open-locals");
+    bench.write("Cargo.toml", "[package]\nname = \"p\"\nversion = \"0.1.0\"\nedition = \"2021\"\n");
+    let lib = bench.write(
+        "src/lib.rs",
+        "use std::collections::HashMap;\n\
+         pub struct Circle;\n\
+         impl Circle { fn area(&self) {} }\n\
+         pub struct Square;\n\
+         impl Square { fn area(&self) {} }\n\
+         fn circle() -> Circle { Circle }\n\
+         fn square() -> Square { Square }\n\
+         fn take(_: &mut Vec<Circle>) {}\n\
+         pub struct Sender<T>(T);\n\
+         pub struct Receiver<T>(T);\n\
+         impl<T> Sender<T> { fn send(&self, _: T) {} }\n\
+         impl<T> Receiver<T> { fn receive(&self) -> T { todo!() } }\n\
+         fn channel<T>() -> (Sender<T>, Receiver<T>) { todo!() }\n\
+         fn pushed() { let mut all = Vec::new(); all.push(circle()); all[0].area(); }\n\
+         fn keyed() { let mut map = HashMap::new(); map.entry(1).or_insert_with(Vec::new).push(square()); map[&1][0].area(); }\n\
+         fn given() { let mut all = Vec::with_capacity(2); all[0].area(); take(&mut all); }\n\
+         fn unset(on: bool) { let one; if on { one = circle(); } else { return; } one.area(); }\n\
+         fn unlike() { let mut last = None; if last.is_some() { last.unwrap().area(); } last = Some(square()); }\n\
+         fn paired() { let (tx, rx) = channel(); tx.send(circle()); rx.receive().area(); }\n\
+         fn given_back() -> Vec<Square> { let mut all = Vec::new(); all[0].area(); all }\n\
+         fn unsaid() { let mut all = Vec::new(); all.push(elsewhere::circle()); all[0].area(); }\n\
+         fn hidden() { let mut all = Vec::new(); { let mut all = Vec::new(); all.push(circle()); } all[0].area(); }\n\
+         fn round() { let mut one = Vec::new(); let mut other = Vec::new(); one.extend(other.iter()); other.extend(one.iter()); one[0].area(); }\n",
+    );
+    let mut index = bench.open();
+    settle(&mut index);
+    // (line of the call, line of the definition)
+    let found = |index: &Index| -> Vec<(usize, usize)> {
+        let mut found: Vec<_> = confirmed(index.db()).unwrap().into_iter().filter(|(_, _, name, ..)| name == "area").filter_map(|(_, line, .., at)| Some((line, at?.0))).collect();
+        found.sort();
+        found
+    };
+    // `unsaid`, `hidden` and `round` do not say it.
+    let mut wanted = [(14, 3), (15, 5), (16, 3), (17, 3), (18, 5), (19, 3), (20, 5)];
+    assert_eq!(found(&index), wanted);
+    let text = fs::read_to_string(&lib).unwrap();
+    fs::write(&lib, text.replace("all.push(circle()); all[0]", "all.push(square()); all[0]")).unwrap();
+    bench.check(&mut index, &[lib], "another type is pushed");
+    wanted[0] = (14, 5);
+    assert_eq!(found(&index), wanted);
+}
+
+#[test]
+fn rust_a_type_an_impl_gives_a_trait_is_no_type_of_the_file() {
+    let mut bench = Bench::new("rust-associated-types");
+    bench.write("Cargo.toml", "[package]\nname = \"p\"\nversion = \"0.1.0\"\nedition = \"2021\"\n");
+    bench.write("src/fault.rs", "pub struct Error;\nimpl Error { pub fn show(&self) {} }\npub struct Other;\nimpl Other { pub fn show(&self) {} }\n");
+    let lib = bench.write(
+        "src/lib.rs",
+        "mod fault;\n\
+         use fault::Error;\n\
+         pub trait Read { type Error; fn read(&self) -> Self::Error; }\n\
+         pub struct File;\n\
+         impl Read for File { type Error = Error; fn read(&self) -> Self::Error { todo!() } }\n\
+         fn fail() -> Error { Error }\n\
+         fn run(file: File) {\n\
+         \x20   fail().show();\n\
+         \x20   file.read().show();\n\
+         }\n",
+    );
+    let mut index = bench.open();
+    settle(&mut index);
+    let found = |index: &Index| -> Vec<(usize, usize)> {
+        let mut found: Vec<_> = confirmed(index.db()).unwrap().into_iter().filter(|(_, _, name, ..)| name == "show").filter_map(|(_, line, .., at)| Some((line, at?.0))).collect();
+        found.sort();
+        found
+    };
+    assert_eq!(found(&index), [(8, 2), (9, 2)]);
+    let text = fs::read_to_string(&lib).unwrap();
+    fs::write(&lib, text.replace("type Error = Error;", "type Error = fault::Other;")).unwrap();
+    bench.check(&mut index, &[lib], "the impl gives another type");
+    assert_eq!(found(&index), [(8, 2), (9, 4)]);
 }

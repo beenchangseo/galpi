@@ -14,6 +14,7 @@ use tree_sitter::{Node, Parser, Tree};
 use crate::{
     extract::{Binding, Call, Export, Facts, Import, Typed},
     lang::{RUST_BUILD, RUST_EXT, RUST_LIB, RUST_MAIN, RUST_MAIN_FILE, RUST_MOD},
+    rust_macros::Grown,
 };
 
 /// Drops a Rust raw identifier prefix (`r#match` -> `match`).
@@ -54,52 +55,79 @@ const CLOSURE_ELEM_METHODS: &[&str] = &["map", "filter", "filter_map", "flat_map
 /// Macros whose first argument is an expression and the rest a pattern. Only the expression is opened; the pattern is blanked out, since a pattern holds no call sites.
 const PATTERN_MACROS: &[&str] = &["matches", "assert_matches", "debug_assert_matches"];
 
-/// One macro call `open_macros` opens: where its path starts, its `!`, where it ends, whether it is bracketed, the line and name of the macro, and the bytes blanked out (a pattern).
+/// Macros whose argument is code to be written somewhere else, so what it calls is not known here.
+const QUOTE_MACROS: &[&str] = &["quote", "quote_spanned", "parse_quote", "parse_quote_spanned"];
+
+/// One macro call `open_macros` opens: where its path starts, its `!`, where it ends, its opening delimiter, the line and name of the macro, and the bytes blanked out (a pattern).
 #[derive(Clone)]
-struct Opened {
+struct Closed {
     start: usize,
     bang: usize,
     end: usize,
-    bracketed: bool,
+    open: u8,
     line: usize,
     name: String,
     blank: Option<(usize, usize)>,
 }
 
-/// The source with macro calls opened, so the rules read what they hold as ordinary code. Bytes are only replaced with spaces, so lines and byte positions stay.
+/// A file as the rules read it.
+pub(crate) struct Opened {
+    pub(crate) text: String,
+    pub(crate) tree: Tree,
+    /// The (line, name) of each opened `name!(..)`, whose own call `keep_calls` removes (a macro call is not a call site).
+    pub(crate) names: Vec<(usize, String)>,
+    /// The text after macros of this file were written out (`rust_macros.rs`). None if there were none.
+    pub(crate) grown: Option<Grown>,
+}
+
+/// The source with macro calls opened, so the rules read what they hold as ordinary code.
+/// - Calls of macros the file defines itself are written out (`rust_macros::write_out`). All else only replaces bytes with spaces, so lines and byte positions stay.
 /// - Item-level macros whose braced body is items (`cfg_rt! { pub fn spawn() {} }`) open first (`open_item_macros`): their items are read where the macro stands.
 /// - Expression-position macros (`assert_eq!(a.f(), 1)` becomes `assert_eq (a.f(), 1)`, `vec![x.g()]` becomes `     [x.g()]`). Macros inside macro arguments (`assert!(matches!(..))`) open with the outer one.
-///   A macro whose opened text does not parse as one call or array expression (a pattern, a DSL) is left as written, and `scan_token_tree` reads its arguments as before.
-/// Returns the text (None if nothing was opened), its tree, and the (line, name) of each opened `name!(..)`, whose own call `drop_macro_names` removes (a macro call is not a call site).
+///   `name! { x.f() }` becomes a block. A macro whose opened text does not parse as one call, array or block (a pattern, a DSL) is left as written, and `scan_token_tree` reads its arguments as before.
 /// None if the source does not parse.
-pub(crate) fn open_macros(parser: &mut Parser, source: &str) -> Option<(Option<String>, Tree, Vec<(usize, String)>)> {
-    let first = parser.parse(source, None)?;
-    let (items, original) = open_item_macros(parser, source, first);
-    let source = items.as_deref().unwrap_or(source);
-    let mut candidates = macros_to_open(&original, source);
-    let ranges = |m: &Opened| [Some((if m.bracketed { m.start } else { m.bang }, m.bang + 1)), m.blank].into_iter().flatten();
-    // Keep a macro only if the opened text is one call (`name (..)`) or array (`[..]`) node spanning it without errors.
-    let parsed = |tree: &Tree, m: &Opened| {
-        let from = if m.bracketed { m.bang + 1 + source[m.bang + 1..].find('[').unwrap_or(0) } else { m.start };
-        tree.root_node().descendant_for_byte_range(from, m.end).is_some_and(|node| {
-            node.start_byte() == from && node.end_byte() == m.end && !node.has_error() && node.kind() == if m.bracketed { "array_expression" } else { "call_expression" }
-        })
+pub(crate) fn open_macros(parser: &mut Parser, source: &str) -> Option<Opened> {
+    let own = crate::rust_macros::defined(source);
+    let tree = parser.parse(source, None)?;
+    let (mut text, mut original) = open_item_macros(parser, source.to_string(), tree, &own);
+    let mut grown = None;
+    if !own.is_empty() {
+        if let Some((written, tree)) = crate::rust_macros::write_out(parser, &text, &original) {
+            (text, original) = (written.text.clone(), tree);
+            grown = Some(written);
+        }
+        // Macros it holds, and those of its own that could not be written out.
+        (text, original) = open_item_macros(parser, text, original, &HashSet::new());
+    }
+    let mut candidates = macros_to_open(&original, &text);
+    let ranges = |m: &Closed| [Some((if m.open == b'(' { m.bang } else { m.start }, m.bang + 1)), m.blank].into_iter().flatten();
+    // Keep a macro only if the opened text is one call (`name (..)`), array (`[..]`) or block node spanning it without errors.
+    let parsed = |tree: &Tree, m: &Closed| {
+        let from = if m.open == b'(' { m.start } else { m.bang + 1 + text[m.bang + 1..].find(m.open as char).unwrap_or(0) };
+        let kind = match m.open {
+            b'(' => "call_expression",
+            b'[' => "array_expression",
+            _ => "block",
+        };
+        let node = tree.root_node().descendant_for_byte_range(from, m.end).filter(|node| node.start_byte() == from && node.end_byte() == m.end && !node.has_error() && node.kind() == kind);
+        // An item declared in the block would be taken for one of the whole function.
+        node.is_some_and(|node| kind != "block" || !node.named_children(&mut node.walk()).any(|child| child.kind().ends_with("_item")))
     };
     // Dropping a macro that did not parse can change how others parse, so this repeats until all left parse.
     for _ in 0..3 {
         if candidates.is_empty() {
             break;
         }
-        let (text, edited) = blanked(source, &original, candidates.iter().flat_map(ranges))?;
-        let tree = parser.parse(&text, Some(&edited))?;
+        let (opened, edited) = blanked(&text, &original, candidates.iter().flat_map(ranges))?;
+        let tree = parser.parse(&opened, Some(&edited))?;
         let before = candidates.len();
         candidates.retain(|m| parsed(&tree, m));
         if candidates.len() == before {
-            let names = candidates.into_iter().filter(|m| !m.bracketed).map(|m| (m.line, m.name)).collect();
-            return Some((Some(text), tree, names));
+            let names = candidates.into_iter().filter(|m| m.open == b'(').map(|m| (m.line, m.name)).collect();
+            return Some(Opened { text: opened, tree, names, grown });
         }
     }
-    Some((items, original, Vec::new()))
+    Some(Opened { text, tree: original, names: Vec::new(), grown })
 }
 
 /// `source` with the byte ranges replaced by spaces (line feeds kept), and `tree` told of each as an edit of equal length, so a parse given it reads again only around them.
@@ -121,12 +149,11 @@ fn blanked(source: &str, tree: &Tree, ranges: impl Iterator<Item = (usize, usize
 /// Opens item-level macro calls whose braced body is items (tokio's `cfg_rt! { .. }` and `feature! { .. }`, `pin_project! { struct .. }`): the path, `!` and the two braces become spaces,
 /// so the items stand where the macro stood, at the top of the file, a `mod` or an `impl`/`trait` body, and are read as definitions there.
 /// A macro is opened only if its items then parse there without errors (`bitflags!`, `lazy_static!` and DSL bodies stay as written; `handle_item_macro` reads them as before).
-/// Macros held in opened ones become item-level macros themselves and open in the next round.
-fn open_item_macros(parser: &mut Parser, source: &str, tree: Tree) -> (Option<String>, Tree) {
-    let (mut text, mut tree, mut opened) = (source.to_string(), tree, false);
+/// Macros held in opened ones become item-level macros themselves and open in the next round. Those named in `own` stay closed.
+fn open_item_macros(parser: &mut Parser, mut text: String, mut tree: Tree, own: &HashSet<&str>) -> (String, Tree) {
     // ponytail: four rounds of nesting; tokio nests two deep (`cfg_rt! { cfg_unstable! { .. } }`).
     for _ in 0..4 {
-        let mut found = item_macros(&tree, &text);
+        let mut found = item_macros(&tree, &text, own);
         let mut done = None;
         // Dropping a macro whose items did not parse can change how others parse, so this repeats until all left parse.
         for _ in 0..3 {
@@ -143,13 +170,13 @@ fn open_item_macros(parser: &mut Parser, source: &str, tree: Tree) -> (Option<St
             }
         }
         let Some((next, next_tree)) = done else { break };
-        (text, tree, opened) = (next, next_tree, true);
+        (text, tree) = (next, next_tree);
     }
-    (opened.then_some(text), tree)
+    (text, tree)
 }
 
-/// Item-level macro calls with a braced body, not in `SKIP_MACROS`: their span, and the ranges to blank (path and `!`, opening brace, closing brace).
-fn item_macros(tree: &Tree, source: &str) -> Vec<((usize, usize), [(usize, usize); 3])> {
+/// Item-level macro calls with a braced body, not in `SKIP_MACROS` or `own`: their span, and the ranges to blank (path and `!`, opening brace, closing brace).
+fn item_macros(tree: &Tree, source: &str, own: &HashSet<&str>) -> Vec<((usize, usize), [(usize, usize); 3])> {
     let mut found = Vec::new();
     let mut cursor = tree.walk();
     let mut down = true;
@@ -165,7 +192,7 @@ fn item_macros(tree: &Tree, source: &str) -> Vec<((usize, usize), [(usize, usize
                 let (Some(path), Some(name), Some(body)) = (path, name, body) else { continue };
                 let word = strip_raw(name.utf8_text(source.as_bytes()).unwrap_or(""));
                 let Some(bang) = source[..body.start_byte()].rfind('!').filter(|&at| at >= name.end_byte()) else { continue };
-                if SKIP_MACROS.contains(&word) || source.as_bytes()[body.start_byte()] != b'{' || body.named_child_count() == 0 || call.end_byte() != body.end_byte() {
+                if SKIP_MACROS.contains(&word) || own.contains(word) || source.as_bytes()[body.start_byte()] != b'{' || body.named_child_count() == 0 || call.end_byte() != body.end_byte() {
                     continue;
                 }
                 let (start, end) = (path.start_byte(), body.end_byte());
@@ -204,7 +231,7 @@ fn items_fit(tree: &Tree, (start, end): (usize, usize)) -> bool {
 
 /// The macro calls in expression position that `open_macros` may open: macro nodes, and inside the arguments of those that open the `path ! (..)` tokens of macros they hold.
 /// The walk keeps the kinds of the nodes above it and reads token lists in order, since asking a node for its parent or previous sibling walks the tree again.
-fn macros_to_open(tree: &Tree, source: &str) -> Vec<Opened> {
+fn macros_to_open(tree: &Tree, source: &str) -> Vec<Closed> {
     let mut found = Vec::new();
     let mut cursor = tree.walk();
     let mut above: Vec<&str> = Vec::new();
@@ -241,7 +268,7 @@ fn macros_to_open(tree: &Tree, source: &str) -> Vec<Opened> {
 }
 
 /// Macros written as `path ! (..)` among the tokens of an opened macro's arguments, through groups (`((matches!(..)))`), and those they hold.
-fn nested_macros(found: &mut Vec<Opened>, source: &str, tokens: Node) {
+fn nested_macros(found: &mut Vec<Closed>, source: &str, tokens: Node) {
     let tokens: Vec<Node> = tokens.children(&mut tokens.walk()).collect();
     for (at, group) in tokens.iter().enumerate().filter(|(_, token)| token.kind() == "token_tree") {
         let name = at.checked_sub(2).map(|before| (tokens[before], tokens[before + 1])).filter(|(name, bang)| name.kind() == "identifier" && bang.kind() == "!").map(|(name, _)| name);
@@ -260,7 +287,7 @@ fn nested_macros(found: &mut Vec<Opened>, source: &str, tokens: Node) {
 }
 
 /// Adds the macro named `name` with arguments `args` if it may open. A pattern macro opens only with a pattern after its first comma and no guard: calls in a guard are call sites.
-fn push_opened(found: &mut Vec<Opened>, source: &str, start: usize, name: Node, args: Node) -> bool {
+fn push_opened(found: &mut Vec<Closed>, source: &str, start: usize, name: Node, args: Node) -> bool {
     let word = strip_raw(name.utf8_text(source.as_bytes()).unwrap_or(""));
     let open = source.as_bytes()[args.start_byte()];
     let blank = PATTERN_MACROS.contains(&word).then(|| {
@@ -269,28 +296,30 @@ fn push_opened(found: &mut Vec<Opened>, source: &str, start: usize, name: Node, 
         let guarded = tokens[comma..].iter().any(|t| t.kind() == "if");
         (!guarded && comma + 2 < tokens.len()).then(|| (tokens[comma].start_byte(), tokens[tokens.len() - 1].start_byte()))
     });
-    if SKIP_MACROS.contains(&word) || blank == Some(None) || !matches!(open, b'(' | b'[') || args.named_child_count() == 0 {
+    if SKIP_MACROS.contains(&word) || QUOTE_MACROS.contains(&word) || blank == Some(None) || args.named_child_count() == 0 {
         return false;
     }
     let Some(bang) = source[..args.start_byte()].rfind('!').filter(|&at| at >= name.end_byte()) else {
         return false;
     };
-    let (end, bracketed, line, name) = (args.end_byte(), open == b'[', name.start_position().row + 1, word.to_string());
-    found.push(Opened { start, bang, end, bracketed, line, name, blank: blank.flatten() });
+    let (end, line, name) = (args.end_byte(), name.start_position().row + 1, word.to_string());
+    found.push(Closed { start, bang, end, open, line, name, blank: blank.flatten() });
     true
 }
 
-/// Removes the calls an opened `name!(..)` left for its own name (`open_macros`). A call holding one of them as its value loses that value.
-pub(crate) fn drop_macro_names(calls: &mut Vec<Call>, called: &mut Vec<usize>, names: &[(usize, String)]) {
-    if names.is_empty() {
+/// Removes calls that are no call sites: those an opened `name!(..)` left for its own name (`Opened::names`), those the rule of a macro writes, and those of an argument the rule writes again.
+/// A call holding one of them as its value loses that value.
+pub(crate) fn keep_calls(calls: &mut Vec<Call>, called: &mut Vec<usize>, opened: &Opened) {
+    if opened.names.is_empty() && opened.grown.is_none() {
         return;
     }
-    let names: HashSet<(usize, &str)> = names.iter().map(|(line, name)| (*line, name.as_str())).collect();
+    let names: HashSet<(usize, &str)> = opened.names.iter().map(|(line, name)| (*line, name.as_str())).collect();
+    let mut seen = HashSet::new();
     let mut kept_at: Vec<Option<usize>> = Vec::with_capacity(calls.len());
     let mut next = 0;
-    for call in calls.iter() {
-        let dropped = names.contains(&(call.line, strip_raw(&call.name)));
-        kept_at.push((!dropped).then(|| {
+    for (call, at) in calls.iter().zip(called.iter()) {
+        let kept = !names.contains(&(call.line, strip_raw(&call.name))) && opened.grown.as_ref().is_none_or(|grown| grown.written(*at).is_some_and(|from| seen.insert(from)));
+        kept_at.push(kept.then(|| {
             next += 1;
             next - 1
         }));
@@ -309,10 +338,13 @@ pub(crate) fn drop_macro_names(calls: &mut Vec<Call>, called: &mut Vec<usize>, n
 
 /// Enriches generic tree-sitter `Facts` with Rust-specific AST structure (`use`, `pub use`, `mod`, `#[path]`,
 /// `impl`/`trait`, `Self`, `<T as Tr>::f`, raw identifiers, macro-argument calls, and empty-spec scope rows).
-/// `called` is where the name of each call starts.
-pub(crate) fn enrich(mut facts: Facts, called: &[usize], tree: &Tree, source: &str, original: &str) -> Facts {
+/// `called` is where the name of each call starts, `named` that of each definition. `source` is the file itself.
+pub(crate) fn enrich(mut facts: Facts, called: Vec<usize>, named: &[usize], opened: &Opened, source: &str) -> Facts {
+    let grown = opened.grown.as_ref();
+    // The text before macros of other files were opened, of equal length.
+    let (source, original) = (opened.text.as_str(), grown.map_or(source, |grown| grown.text.as_str()));
     let text = source.as_bytes();
-    let root = tree.root_node();
+    let root = opened.tree.root_node();
 
     // 1. Normalize `r#` raw identifiers across symbols, calls, and typed rows.
     for s in &mut facts.symbols {
@@ -408,6 +440,9 @@ pub(crate) fn enrich(mut facts: Facts, called: &[usize], tree: &Tree, source: &s
         sym_by_span_name: &sym_by_span_name,
         calls_on: &mut calls_on,
         call_at: called.iter().enumerate().map(|(id, at)| (*at, id)).collect(),
+        sites: grown.map(|grown| called.iter().filter_map(|at| grown.written(*at)).collect()).unwrap_or_default(),
+        called,
+        grown,
         top_defs: &top_defs,
         top_types: &top_types,
         exports: &mut exports,
@@ -438,6 +473,7 @@ pub(crate) fn enrich(mut facts: Facts, called: &[usize], tree: &Tree, source: &s
         open_variants: HashMap::new(),
         macro_targets: HashSet::new(),
         block: Default::default(),
+        block_is_module: false,
         block_uses: Vec::new(),
         on_self: HashSet::new(),
         left_out: HashSet::new(),
@@ -447,7 +483,7 @@ pub(crate) fn enrich(mut facts: Facts, called: &[usize], tree: &Tree, source: &s
     ctx.record_generic_fields(root);
     ctx.walk(root, root.kind());
     ctx.record_left_out_uses();
-    let call_at = std::mem::take(&mut ctx.call_at);
+    let (call_at, called) = (std::mem::take(&mut ctx.call_at), std::mem::take(&mut ctx.called));
     let (closure_results, closures) = (std::mem::take(&mut ctx.closure_results), std::mem::take(&mut ctx.closures));
     let has_glob = ctx.has_glob;
     let external_holders = std::mem::take(&mut ctx.external_holders);
@@ -460,8 +496,8 @@ pub(crate) fn enrich(mut facts: Facts, called: &[usize], tree: &Tree, source: &s
     let left_out = std::mem::take(&mut ctx.left_out);
     let (macro_targets, block_uses, on_self) = (std::mem::take(&mut ctx.macro_targets), std::mem::take(&mut ctx.block_uses), std::mem::take(&mut ctx.on_self));
     let mut scoped_calls = scoped_calls;
-    let mut block_locals = std::mem::take(&mut ctx.block_locals);
-    follow_block_uses(&mut facts.calls, &block_uses, &on_self, &top_defs, &mut imports, &mut exports, &mut block_locals, &mut scoped_calls);
+    let (mut block_locals, mut block_uses) = (std::mem::take(&mut ctx.block_locals), block_uses);
+    follow_block_uses(&mut facts.calls, &mut block_uses, &on_self, &top_defs, &mut imports, &mut exports, &mut block_locals, &mut scoped_calls);
     for local in block_locals {
         exports.push(Export { name: format!("@block_use:{local}"), local: None, from: None });
     }
@@ -597,6 +633,14 @@ pub(crate) fn enrich(mut facts: Facts, called: &[usize], tree: &Tree, source: &s
     facts.typed.dedup();
     facts.imports = imports;
     facts.exports = exports;
+    if let Some(grown) = grown {
+        for (call, at) in facts.calls.iter_mut().zip(called) {
+            call.line = grown.line(at).unwrap_or(call.line);
+        }
+        for (symbol, name) in facts.symbols.iter_mut().zip(named) {
+            (symbol.line, symbol.end_line) = grown.lines(*name, symbol.line, symbol.end_line);
+        }
+    }
     facts
 }
 
@@ -654,6 +698,11 @@ struct WalkCtx<'a> {
     calls_on: &'a mut HashMap<usize, Vec<usize>>,
     /// Where the name of a call starts -> the call. A line may call two things of one name (`Bag::new(Item::new())`).
     call_at: HashMap<usize, usize>,
+    /// Where the name of each call starts.
+    called: Vec<usize>,
+    grown: Option<&'a Grown>,
+    /// Where the file writes the names of calls, if macros were written out: an argument may stand in the text several times.
+    sites: HashSet<usize>,
     top_defs: &'a HashMap<String, usize>,
     top_types: &'a HashMap<String, usize>,
     exports: &'a mut Vec<Export>,
@@ -703,13 +752,15 @@ struct WalkCtx<'a> {
     macro_targets: HashSet<String>,
     /// The lines of the block around the `use` being read, and the signatures of the functions around it.
     block: ((usize, usize), String),
+    /// That block is the body of an inline module.
+    block_is_module: bool,
     /// `use`s inside a block.
     block_uses: Vec<BlockUse>,
     /// Calls on `self` or a part of it.
     on_self: HashSet<usize>,
 }
 
-/// A `use` inside a block: the name it binds, the path, and the lines of the block.
+/// A `use` inside a block or an inline module: the name it binds, the path, and the lines of the block.
 pub(crate) struct BlockUse {
     pub(crate) local: String,
     pub(crate) spec: String,
@@ -718,6 +769,8 @@ pub(crate) struct BlockUse {
     pub(crate) clear: bool,
     /// The name of its export row.
     row: String,
+    /// An inline module's own `use`, which other modules can reach. It counts here only where the name means something else in the rest of the file.
+    module: bool,
 }
 
 /// A name that a `use` in a block binds and that means something else in the rest of the file gets its path written out in the calls of the block, and is bound nowhere else.
@@ -725,7 +778,7 @@ pub(crate) struct BlockUse {
 #[allow(clippy::too_many_arguments)]
 fn follow_block_uses(
     calls: &mut [Call],
-    uses: &[BlockUse],
+    uses: &mut Vec<BlockUse>,
     on_self: &HashSet<usize>,
     top_defs: &HashMap<String, usize>,
     imports: &mut [Import],
@@ -733,17 +786,20 @@ fn follow_block_uses(
     block_locals: &mut BTreeSet<String>,
     scoped: &mut BTreeSet<(String, String)>,
 ) {
-    let clashing: HashSet<&str> = uses.iter().filter(|one| top_defs.contains_key(&one.local) || imports.iter().any(|import| import.local == one.local && import.spec != one.spec)).map(|one| one.local.as_str()).collect();
-    for local in clashing {
-        let here: Vec<&BlockUse> = uses.iter().filter(|one| one.local == local).collect();
+    let clashing: HashSet<String> = uses.iter().filter(|one| top_defs.contains_key(&one.local) || imports.iter().any(|import| import.local == one.local && import.spec != one.spec)).map(|one| one.local.clone()).collect();
+    uses.retain(|one| !one.module || clashing.contains(&one.local));
+    // The innermost block counts first.
+    uses.sort_by_key(|one| one.lines.1 - one.lines.0);
+    for local in &clashing {
+        let here: Vec<&BlockUse> = uses.iter().filter(|one| one.local == *local).collect();
         // A bare call has no place for a path.
-        if here.iter().any(|one| !one.clear) || calls.iter().any(|call| call.lexical && call.name == local) {
+        if here.iter().any(|one| !one.clear) || calls.iter().any(|call| call.lexical && call.name == *local) {
             continue;
         }
         for one in here {
             for (_, call) in calls.iter_mut().enumerate().filter(|(id, call)| (one.lines.0..=one.lines.1).contains(&call.line) && !on_self.contains(id)) {
                 for name in [&mut call.receiver, &mut call.via, &mut call.arg].into_iter().flatten() {
-                    if let Some(rest) = name.strip_prefix(local).filter(|rest| rest.is_empty() || rest.starts_with("::")) {
+                    if let Some(rest) = name.strip_prefix(local.as_str()).filter(|rest| rest.is_empty() || rest.starts_with("::")) {
                         *name = format!("{}{rest}", one.spec);
                     }
                 }
@@ -753,8 +809,11 @@ fn follow_block_uses(
                 }
             }
             // The file still names the item, but binds nothing.
-            if let Some(import) = imports.iter_mut().find(|import| import.local == local && import.spec == one.spec) {
+            if let Some(import) = imports.iter_mut().find(|import| import.local == *local && import.spec == one.spec) {
                 import.local = String::new();
+            }
+            if one.module {
+                continue;
             }
             if let Some(at) = exports.iter().position(|row| row.name == one.row && row.local.as_ref() == Some(&one.spec)) {
                 exports.remove(at);
@@ -765,7 +824,7 @@ fn follow_block_uses(
 }
 
 /// Whether a `cfg` predicate holds in the one build that is read (linux, no `--cfg` flags of its own, like the build Go files are read in). None if that depends on features, tests or the machine.
-fn cfg_holds(cfg: &str) -> Option<bool> {
+pub(crate) fn cfg_holds(cfg: &str) -> Option<bool> {
     let cfg = cfg.trim();
     if let Some((op, inner)) = cfg.strip_suffix(')').and_then(|cfg| cfg.split_once('(')) {
         let (mut parts, mut depth, mut from) = (Vec::new(), 0, 0);
@@ -1090,7 +1149,8 @@ impl<'a> WalkCtx<'a> {
                 return;
             }
             "use_declaration" => {
-                self.block = node.parent().filter(|up| up.kind() == "block").map_or_else(Default::default, |block| {
+                self.block_is_module = node.parent().is_some_and(|up| up.kind() == "declaration_list");
+                self.block = node.parent().filter(|up| up.kind() == "block" || up.kind() == "declaration_list" && !self.mod_stack.is_empty()).map_or_else(Default::default, |block| {
                     let around = std::iter::successors(block.parent(), |up| up.parent()).filter(|up| up.kind() == "function_item").map(|up| self.text(up).split('{').next().unwrap_or("")).collect::<Vec<_>>();
                     ((block.start_position().row + 1, block.end_position().row + 1), around.join(" "))
                 });
@@ -1651,7 +1711,8 @@ impl<'a> WalkCtx<'a> {
             let scoped_local = if self.mod_stack.is_empty() { name.clone() } else { format!("{}::{name}", self.mod_stack.join("::")) };
             self.imports.push(Import { spec: spec.clone(), name: "*".to_string(), local: scoped_local.clone() });
             if let Some(override_path) = self.path_attr(node) {
-                self.exports.push(Export { name: format!("@path:{scoped_local}"), local: Some(override_path), from: None });
+                let kind = if self.cfg_off() { "@other_path" } else { "@path" };
+                self.exports.push(Export { name: format!("{kind}:{scoped_local}"), local: Some(override_path), from: None });
             }
             self.exports.push(Export { name: format!("@mod:{scoped_local}"), local: Some(spec.clone()), from: None });
             if is_pub {
@@ -1763,7 +1824,7 @@ impl<'a> WalkCtx<'a> {
                     let (lines, around) = &self.block;
                     let row = format!("@use:{}", mod_prefix.as_ref().map_or_else(|| local.clone(), |p| format!("{p}::{local}")));
                     let clear = (mod_prefix.is_none() || !matches!(segments[0].as_str(), "self" | "super")) && !is_pub && lines.1 > 0 && !around.split(|c: char| !c.is_alphanumeric() && c != '_').any(|word| word == local);
-                    self.block_uses.push(BlockUse { local: local.clone(), spec: spec.clone(), lines: *lines, clear, row });
+                    self.block_uses.push(BlockUse { local: local.clone(), spec: spec.clone(), lines: *lines, clear, row, module: self.block_is_module });
                 }
                 self.imports.push(Import { spec: spec.clone(), name: item.clone(), local: local.clone() });
                 if !local.is_empty() {
@@ -3082,7 +3143,7 @@ impl<'a> WalkCtx<'a> {
                                 free: false,
                                 outer: None,
                                 expr: None,
-                            });
+                            }, cur.start_byte());
                         } else if prev_text == Some("::") {
                             // Path call `A::B::name(...)` inside macro args
                             let mut segs: Vec<String> = Vec::new();
@@ -3139,7 +3200,7 @@ impl<'a> WalkCtx<'a> {
                                 free: false,
                                 outer: None,
                                 expr: None,
-                            });
+                            }, cur.start_byte());
                         } else {
                             // Bare call `name(...)` inside macro args (`Meters(m)`, `to_cm(...)`, `render(...)`, `b(...)`, `lost(1)`)
                             let target = if name == "Self" {
@@ -3167,7 +3228,7 @@ impl<'a> WalkCtx<'a> {
                                 free: false,
                                 outer: None,
                                 expr: None,
-                            });
+                            }, cur.start_byte());
                         }
                     }
                 }
@@ -3208,13 +3269,17 @@ impl<'a> WalkCtx<'a> {
         self.call_at.get(&name.start_byte()).copied()
     }
 
-    fn push_macro_call(&mut self, call: Call) {
+    fn push_macro_call(&mut self, call: Call, at: usize) {
+        if self.grown.is_some_and(|grown| !grown.written(at).is_some_and(|from| self.sites.insert(from))) {
+            return;
+        }
         let on_line = self.calls_on.entry(call.line).or_default();
         if on_line.iter().any(|&idx| self.facts.calls[idx].name == call.name && self.facts.calls[idx].lexical == call.lexical) {
             return;
         }
         on_line.push(self.facts.calls.len());
         self.facts.calls.push(call);
+        self.called.push(at);
     }
 }
 
@@ -3304,7 +3369,7 @@ fn flatten_use_bytes(node: Node, bytes: &[u8], mut prefix: Vec<String>, out: &mu
 /// One Cargo crate target (lib, bin, test, bench, example, or build script).
 #[derive(Debug, Clone)]
 struct CrateInfo {
-    /// Normalized crate name (`-` replaced with `_`).
+    /// Normalized crate name (`-` replaced with `_`). Empty for a target no path can name: in `tests/task.rs`, `task::f()` is not the test itself.
     name: String,
     /// Extern crate name (normalized) -> lib root path of the dependency crate inside the repository.
     deps: HashMap<String, String>,
@@ -3330,8 +3395,8 @@ struct FileExports {
     direct: HashMap<String, String>,
     /// Macro-generated types inferred from top-level inherent `impl Type { ... }` blocks.
     impl_types: HashSet<String>,
-    /// Re-exports (`pub use` / `pub mod` / `pub extern crate`): exported name -> (from_spec, from_name).
-    reexports: HashMap<String, (String, String)>,
+    /// Re-exports (`pub use` / `pub mod` / `pub extern crate`): exported name -> from_spec. `#[cfg]` alternatives give a name several.
+    reexports: HashMap<String, Vec<String>>,
     /// Non-pub `use` / `extern crate` bindings in this file (`@use:<local>` -> spec).
     private_uses: HashMap<String, String>,
     /// Relative `use super::...` / `use self::...` written inside an inline module (`@inline_use:<spec>` -> inline mod prefix).
@@ -3344,6 +3409,8 @@ struct FileExports {
     private_globs: HashMap<String, Vec<String>>,
     /// File-level `#[path = "..."]` overrides recorded as `@path:<mod>`.
     path_overrides: HashMap<String, String>,
+    /// The files of modules `#[cfg]` leaves out of the build that is read (`@other_path:<mod>`). They have a place in the module tree, but a path leads there only where the build has no module of that name.
+    other_paths: Vec<(String, String)>,
     /// `mod <name>;` declarations recorded as `@mod:<name>` -> `"mod <name>"`.
     mod_decls: Vec<(String, String)>,
     /// `#[macro_export] macro_rules! name` names defined in this file.
@@ -3376,6 +3443,8 @@ pub(crate) struct RustWorkspace {
     /// Names already looked up from a crate root (`resolve_scope`), by crate root and name. Most names no `use` brings in repeat across the files of a crate.
     /// The workspace does not change once built, so an answer stays right.
     from_root: RefCell<HashMap<String, HashMap<String, Option<(i64, Option<String>)>>>>,
+    /// Where the last path looked up left the repository through a `use` or re-export in it (`crate::Rope` is `ropey::Rope`), and whether that names the path's last part itself.
+    outside: RefCell<Option<(String, bool)>>,
     /// Modules looked up through the star imports of a file (`star_module`), by file and name.
     from_stars: RefCell<HashMap<String, HashMap<String, Option<String>>>>,
 }
@@ -3537,7 +3606,7 @@ impl RustWorkspace {
             }
 
             // Explicit targets (`[[bin]]`, `[[test]]`, `[[bench]]`, `[[example]]`) + auto-discovery honoring `auto* = false`.
-            let mut target_roots: Vec<(String, String)> = Vec::new();
+            let mut target_roots: Vec<String> = Vec::new();
             for (kind, default_dir, auto_key) in [
                 ("bin", "src/bin", "autobins"),
                 ("test", "tests", "autotests"),
@@ -3552,7 +3621,7 @@ impl RustWorkspace {
                             .or_else(|| join_rel(dir, &format!("{default_dir}/{tname}{RUST_EXT}")))
                             .or_else(|| join_rel(dir, &format!("{default_dir}/{tname}/{RUST_MAIN_FILE}")));
                         if let Some(p) = candidate.filter(|p| rs_files.contains_key(p)) {
-                            target_roots.push((p, tname));
+                            target_roots.push(p);
                         }
                     }
                 }
@@ -3562,23 +3631,21 @@ impl RustWorkspace {
                     let main_suffix = format!("/{RUST_MAIN_FILE}");
                     for path in rs_files.keys() {
                         if let Some(rest) = path.strip_prefix(&prefix) {
-                            if let Some(stem) = rest.strip_suffix(RUST_EXT).filter(|s| !s.contains('/')) {
-                                target_roots.push((path.clone(), stem.replace('-', "_")));
-                            } else if let Some(stem) = rest.strip_suffix(&main_suffix).filter(|s| !s.contains('/')) {
-                                target_roots.push((path.clone(), stem.replace('-', "_")));
+                            if [RUST_EXT, &main_suffix].iter().any(|end| rest.strip_suffix(*end).is_some_and(|stem| !stem.contains('/'))) {
+                                target_roots.push(path.clone());
                             }
                         }
                     }
                 }
             }
             if let Some(main_rs) = join_rel(dir, RUST_MAIN).filter(|p| rs_files.contains_key(p)) {
-                target_roots.push((main_rs, norm_pkg.clone()));
+                target_roots.push(main_rs);
             }
             if let Some(build_rs) = join_rel(dir, RUST_BUILD).filter(|p| rs_files.contains_key(p)) {
-                target_roots.push((build_rs, "build_script_build".to_string()));
+                target_roots.push(build_rs);
             }
-            for (troot, tname) in target_roots {
-                ws.crates.entry(troot).or_insert_with(|| CrateInfo { name: tname, deps: target_deps.clone() });
+            for troot in target_roots {
+                ws.crates.entry(troot).or_insert_with(|| CrateInfo { name: String::new(), deps: target_deps.clone() });
             }
         }
 
@@ -3590,6 +3657,8 @@ impl RustWorkspace {
                     if let Some(p) = local {
                         entry.path_overrides.insert(m.to_string(), p.clone());
                     }
+                } else if let Some(m) = name.strip_prefix("@other_path:") {
+                    entry.other_paths.extend(local.clone().map(|path| (m.to_string(), path)));
                 } else if let Some(m) = name.strip_prefix("@mod:") {
                     if let Some(spec) = local {
                         entry.mod_decls.push((m.to_string(), spec.clone()));
@@ -3613,7 +3682,7 @@ impl RustWorkspace {
                     entry.impl_types.insert(ty.to_string());
                 } else if let Some(ext_local) = name.strip_prefix("@pub_extern:") {
                     if let Some(crate_name) = local {
-                        entry.reexports.insert(ext_local.to_string(), (crate_name.clone(), "*".to_string()));
+                        entry.reexports.entry(ext_local.to_string()).or_default().push(crate_name.clone());
                     }
                 } else if let Some(mname) = name.strip_prefix("@macro_export:") {
                     entry.macro_exports.push(mname.to_string());
@@ -3631,12 +3700,12 @@ impl RustWorkspace {
                     }
                 } else if let Some(mac) = name.strip_prefix("@m_call:") {
                     entry.macro_calls.push(mac.to_string());
-                } else if let (Some(spec), Some(fname)) = (from_spec, from_name) {
+                } else if let (Some(spec), Some(_)) = (from_spec, from_name) {
                     if name == "*" || name.ends_with("::*") {
                         let prefix = name.strip_suffix("::*").unwrap_or("").to_string();
                         entry.globs.entry(prefix).or_default().push(spec.clone());
                     } else {
-                        entry.reexports.insert(name.clone(), (spec.clone(), fname.clone()));
+                        entry.reexports.entry(name.clone()).or_default().push(spec.clone());
                     }
                 } else if let Some(loc) = local {
                     entry.direct.insert(name.clone(), loc.clone());
@@ -3696,7 +3765,7 @@ impl RustWorkspace {
                         entry.mod_decls.push((mname.clone(), spec.clone()));
                     }
                     if is_pub {
-                        entry.reexports.entry(mname).or_insert((spec, "*".to_string()));
+                        entry.reexports.entry(mname).or_insert_with(|| vec![spec]);
                     }
                 }
                 for iname in add_inlines {
@@ -3709,8 +3778,7 @@ impl RustWorkspace {
                             list.push(spec);
                         }
                     } else {
-                        let item = spec.rsplit("::").next().unwrap_or(&loc).to_string();
-                        entry.reexports.entry(loc).or_insert((spec, item));
+                        entry.reexports.entry(loc).or_insert_with(|| vec![spec]);
                     }
                 }
             }
@@ -3761,6 +3829,13 @@ impl RustWorkspace {
                 to_visit.push((child_path, inline_parent));
             }
         }
+        for (mod_key, path) in self.exports.get(file).map(|e| e.other_paths.clone()).unwrap_or_default() {
+            if let Some(child_path) = resolve_mod_file(file, is_root_style, &mod_key, Some(&path), &self.path_to_id) {
+                // Without a module of that name in the build, this one is as good.
+                children.entry(mod_key.clone()).or_insert_with(|| child_path.clone());
+                to_visit.push((child_path, mod_key.rsplit_once("::").map(|(p, _)| p.to_string())));
+            }
+        }
         self.files.insert(
             file.to_string(),
             FileNode {
@@ -3808,8 +3883,30 @@ impl RustWorkspace {
     }
 
     pub(crate) fn resolve_full(&self, from: &str, spec: &str) -> Option<(i64, Option<String>)> {
-        let mut visited = HashSet::new();
-        self.resolve_inner_opt(from, spec, &[], None, false, 0, &mut visited)
+        self.outside.take();
+        self.resolve_inner_opt(from, spec, &[], None, false, 0, &mut HashSet::new())
+    }
+
+    /// The columns `def_file` and `def_name` of an import: a definition of the repository, or only the path that a name re-exported here has outside.
+    pub(crate) fn columns(&self, found: Option<(i64, String)>) -> (Option<i64>, Option<String>) {
+        match found {
+            Some((file, name)) => (Some(file), Some(name)),
+            None => (None, self.outside.take().map(|(path, _)| path)),
+        }
+    }
+
+    /// Looks a name up through a star import. A star of something outside (`use Kind::*`) may bring the name in or not: only a `use` that writes the name says where it is.
+    fn starred<T>(&self, look: impl FnOnce() -> Option<T>) -> Option<T> {
+        let left = self.outside.take();
+        let found = look();
+        let mut outside = self.outside.borrow_mut();
+        *outside = left.or_else(|| outside.take().filter(|(_, itself)| *itself));
+        found
+    }
+
+    /// Whether `file` is `module` or one of the modules in it.
+    fn lies_in(&self, file: &str, module: &str) -> bool {
+        std::iter::successors(Some(file), |file| self.files.get(*file)?.parent.as_deref()).any(|file| file == module)
     }
 
     fn resolve_inner(&self, from: &str, spec: &str, from_uses: &[(String, String, String)], visited: &mut HashSet<u64>) -> Option<(i64, Option<String>)> {
@@ -3853,7 +3950,6 @@ impl RustWorkspace {
 
         // Determine starting file, segment index, and any initial inline/enum prefix.
         let (mut cur_file, mut idx, mut inline_prefix) = self.start_file(from, spec, &segs, from_uses, origin_override)?;
-        let from_parent = self.files.get(from).and_then(|n| n.parent.as_deref());
 
         while idx < segs.len() {
             let seg = segs[idx];
@@ -3896,16 +3992,16 @@ impl RustWorkspace {
                 continue;
             }
             // 4. Check `pub use` / `pub mod` / `pub extern crate` re-exports in `cur_file`,
-            //    plus private `use` bindings when resolving in `from` or in `from`'s parent module (child modules see parent private `use`s).
-            let can_see_private = cur_file == from || from_parent == Some(cur_file.as_str()) || allow_parent_private;
-            let re_spec = exports.and_then(|e| {
-                e.reexports
-                    .get(&mod_key)
-                    .map(|(s, _)| s.clone())
-                    .or_else(|| can_see_private.then(|| e.private_uses.get(&mod_key).cloned()).flatten())
+            //    plus private `use` bindings when `from` is that module or lies inside it.
+            let can_see_private = allow_parent_private || self.lies_in(from, &cur_file);
+            let re_specs = exports.map_or(&[][..], |e| match e.reexports.get(&mod_key) {
+                Some(specs) => specs,
+                None => e.private_uses.get(&mod_key).filter(|_| can_see_private).map_or(&[], std::slice::from_ref),
             });
-            if let Some(re_spec) = re_spec {
-                if let Some((target_id, target_exp)) = self.resolve_inner_opt(&cur_file, &re_spec, &[], None, false, depth + 1, visited) {
+            if !re_specs.is_empty() {
+                let left = self.outside.borrow().is_some();
+                // Of `#[cfg]` alternatives, one the repository defines comes first.
+                if let Some((target_id, target_exp)) = re_specs.iter().rev().find_map(|re_spec| self.resolve_inner_opt(&cur_file, re_spec, &[], None, false, depth + 1, visited)) {
                     if is_last && !is_glob {
                         return Some((target_id, target_exp));
                     }
@@ -3915,10 +4011,31 @@ impl RustWorkspace {
                     idx += 1;
                     continue;
                 }
+                if let ([re_spec], false, false) = (re_specs, left, is_glob) {
+                    let mut outside = self.outside.borrow_mut();
+                    if outside.is_none() {
+                        let re_spec = re_spec.trim_start_matches("::");
+                        let starts_here = self.start_file(&cur_file, re_spec, &re_spec.split("::").collect::<Vec<_>>(), &[], None).is_some();
+                        *outside = (!starts_here).then(|| (re_spec.to_string(), true));
+                    }
+                    if let Some((path, itself)) = outside.as_mut() {
+                        segs[idx + 1..].iter().for_each(|seg| path.extend(["::", seg]));
+                        *itself = is_last;
+                    }
+                }
             }
             // 5. Check direct items (functions, structs, enums, traits, inline mods, enum variants, macro-generated types) in `cur_file`.
             if let Some(exps) = exports {
-                if exps.direct.contains_key(&mod_key) || exps.impl_types.contains(&mod_key) {
+                // A type known only by its `impl` is one a macro makes, unless a star import of the module brings it in (`use leaf_types::*; impl Leaf { .. }`).
+                let is_made = || {
+                    let gkey = inline_prefix.as_deref().unwrap_or("");
+                    let mut globs = [exps.globs.get(gkey), exps.private_globs.get(gkey)].into_iter().flatten().flatten();
+                    !globs.any(|star| {
+                        let candidate = format!("{}::{seg}", star.strip_suffix("::*").unwrap_or(star));
+                        self.starred(|| self.resolve_inner_opt(&cur_file, &candidate, &[], inline_prefix.as_deref(), true, depth + 1, &mut visited.clone())).is_some()
+                    })
+                };
+                if exps.direct.contains_key(&mod_key) || exps.impl_types.contains(&mod_key) && is_made() {
                     if is_last {
                         let id = *self.path_to_id.get(&cur_file)?;
                         return Some((id, Some(if is_glob { "*".to_string() } else { mod_key })));
@@ -3927,6 +4044,10 @@ impl RustWorkspace {
                     idx += 1;
                     continue;
                 }
+                // A name that a `use` writes comes through no star import. Following one all the same goes round where the star is of that name (`use outside::Kind; use Kind::*;`).
+                if !re_specs.is_empty() {
+                    return None;
+                }
                 // 6. Check glob re-exports (`pub use sub::*;`) and (when visible) private globs (`use sub::*;`) in `cur_file`.
                 let gkey = inline_prefix.as_deref().unwrap_or("");
                 if let Some(globs) = exps.globs.get(gkey) {
@@ -3934,7 +4055,7 @@ impl RustWorkspace {
                         let g_prefix = g_spec.strip_suffix("::*").unwrap_or(g_spec);
                         let rest = segs[idx..].join("::");
                         let candidate = if is_glob { format!("{g_prefix}::{rest}::*") } else { format!("{g_prefix}::{rest}") };
-                        if let Some(found) = self.resolve_inner_opt(&cur_file, &candidate, &[], inline_prefix.as_deref(), false, depth + 1, visited) {
+                        if let Some(found) = self.starred(|| self.resolve_inner_opt(&cur_file, &candidate, &[], inline_prefix.as_deref(), false, depth + 1, visited)) {
                             return Some(found);
                         }
                     }
@@ -3945,7 +4066,7 @@ impl RustWorkspace {
                             let g_prefix = g_spec.strip_suffix("::*").unwrap_or(g_spec);
                             let rest = segs[idx..].join("::");
                             let candidate = if is_glob { format!("{g_prefix}::{rest}::*") } else { format!("{g_prefix}::{rest}") };
-                            if let Some(found) = self.resolve_inner_opt(&cur_file, &candidate, &[], inline_prefix.as_deref(), true, depth + 1, visited) {
+                            if let Some(found) = self.starred(|| self.resolve_inner_opt(&cur_file, &candidate, &[], inline_prefix.as_deref(), true, depth + 1, visited)) {
                                 return Some(found);
                             }
                         }
@@ -4021,12 +4142,14 @@ impl RustWorkspace {
                     return Some((child.clone(), 1, None));
                 }
                 // 5. Check direct inline mod, enum, re-export, or private `use` in `from` (e.g. `use Kind::*`, `use CharCategory::Eol`).
-                if self.exports.get(from).is_some_and(|e| e.direct.contains_key(head) || e.reexports.contains_key(head) || e.private_uses.contains_key(head)) {
+                //    `pub use ropey::{self}` gives on the crate `ropey`, not something of `from`.
+                let leads = |spec: &String| spec.trim_start_matches("::") != head;
+                if self.exports.get(from).is_some_and(|e| e.direct.contains_key(head) || e.reexports.get(head).is_some_and(|specs| specs.iter().any(leads)) || e.private_uses.get(head).is_some_and(leads)) {
                     return Some((from.to_string(), 0, None));
                 }
                 // 6. Check if `head` was imported by another `use` in `from` (e.g. `use shape::solid; solid::Cube::new()`).
                 if let Some((u_spec, _, _)) = from_uses.iter().find(|(_, _, local)| local == head) {
-                    if let Some((target_id, target_exp)) = self.resolve_full(from, u_spec) {
+                    if let Some((target_id, target_exp)) = self.resolve_inner_opt(from, u_spec, &[], None, false, 0, &mut HashSet::new()) {
                         if let Some(target_path) = self.id_to_path(target_id) {
                             return Some((target_path.to_string(), 1, target_exp.filter(|e| e != "*")));
                         }
@@ -4070,6 +4193,7 @@ impl RustWorkspace {
     /// - `local = "shape::solid::Cube"` -> path `shape::solid::Cube`
     /// - `local = "Round"` / `"Cube"` -> looks up `name` across the file's glob imports (`use shape::Kind::*`, `use shape::solid::*`) and crate scope!
     pub(crate) fn resolve_scope(&self, from: &str, name: &str, local: &str, from_uses: &[(String, String, String)]) -> Option<(i64, String)> {
+        self.outside.take();
         // A path through a name that `use`s in blocks bind to different items (`clashing`, left out of `from_uses`) means neither (`mpsc::channel`, `mpsc::Sender`).
         let head = local.split(['.', ':']).next().unwrap_or(local);
         if head != local && self.exports.get(from).is_some_and(|e| e.block_uses.contains(head)) && !from_uses.iter().any(|(_, _, bound)| bound == head) {
@@ -4105,24 +4229,31 @@ impl RustWorkspace {
                 let candidate = format!("{prefix}::{name}");
                 let origin = self.exports.get(from).and_then(|e| e.inline_uses.get(g_spec)).map(String::as_str);
                 let mut visited = HashSet::new();
-                if let Some((file_id, Some(exp))) = self.resolve_inner_opt(from, &candidate, from_uses, origin, true, 0, &mut visited) {
+                if let Some((file_id, Some(exp))) = self.starred(|| self.resolve_inner_opt(from, &candidate, from_uses, origin, true, 0, &mut visited)) {
                     if exp != "*" && !found.contains(&(file_id, exp.clone())) {
                         found.push((file_id, exp));
                     }
                 }
             }
         }
+        // Two star imports that both bring the name in do not compile, so a type only seen given to a macro is not there beside a declared one.
+        if found.len() > 1 {
+            found.retain(|(file, name)| !self.id_to_path(*file).and_then(|path| self.exports.get(path)).is_some_and(|e| e.impl_types.contains(name)));
+        }
         if let [only] = found.as_slice() {
             return Some(only.clone());
         }
         // 4. Fallback for cross-file `impl Type`: check crate root exports if unique.
         if let Some(node) = self.files.get(from) {
+            let outside = self.outside.take();
             let known = self.from_root.borrow().get(&node.crate_root).and_then(|names| names.get(name)).cloned();
             let found = known.unwrap_or_else(|| {
                 let found = self.resolve_full(&node.crate_root, &format!("crate::{name}"));
                 self.from_root.borrow_mut().entry(node.crate_root.clone()).or_default().insert(name.to_string(), found.clone());
                 found
             });
+            // The memo keeps no outside path, so one found here would depend on who asked first.
+            *self.outside.borrow_mut() = outside;
             if let Some((file_id, Some(exp))) = found {
                 if exp != "*" {
                     return Some((file_id, exp));
@@ -4320,7 +4451,6 @@ macro_rules! crate_root {
         pub use crate::hidden_mod::Exported;
     };
 }
-crate_root!();
 
 pub struct Circle;
 impl Circle {
@@ -4338,13 +4468,17 @@ pub fn run(opt: Option<Circle>) {
         assert!(!facts.calls.iter().any(|c| c.name == "should_not_appear" || c.name == "not_a_call"));
         assert!(facts.calls.iter().any(|c| c.name == "unit"));
         assert!(facts.calls.iter().any(|c| c.name == "radius" && c.via.as_deref() == Some("Circle")));
-        // Zero-arg macro invocation records `@m_call:` without emitting macro-expanded `pub use` as source edges.
-        assert!(facts.exports.iter().any(|e| e.name == "@m_call:crate_root"));
+        // What a zero-arg macro of another file writes is recorded where the macro is defined, without emitting its `pub use` as a source edge there.
+        assert!(extract_rs("crate_root!();\n").exports.iter().any(|e| e.name == "@m_call:crate_root"));
         assert!(facts.exports.iter().any(|e| e.name == "@m_mod:crate_root:hidden_mod" && e.local.as_deref() == Some("pub:mod hidden_mod")));
         assert!(facts.exports.iter().any(|e| e.name == "@m_inline:crate_root:lib"));
         assert!(facts.exports.iter().any(|e| e.name == "@m_re:crate_root:Exported"));
         assert!(facts.exports.iter().any(|e| e.name == "@macro_export:crate_root"));
-        assert!(!facts.exports.iter().any(|e| e.from.is_some()), "zero-arg macro expansion must not emit source pub use edges");
+        assert!(!facts.exports.iter().any(|e| e.from.is_some()), "a macro definition must not emit source pub use edges");
+        // Called in its own file, it is written out there: these are the file's own.
+        let written = extract_rs(&format!("{src}crate_root!();\n")).exports;
+        assert!(written.iter().any(|e| e.name == "Exported" && e.from.is_some()));
+        assert!(!written.iter().any(|e| e.name == "@m_call:crate_root"));
     }
 
     #[test]
