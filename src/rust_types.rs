@@ -68,7 +68,7 @@ fn library() -> &'static HashMap<&'static str, LibraryType> {
     READ.get_or_init(|| {
         let mut types = HashMap::new();
         let mut of = "";
-        for line in LIBRARY.lines().filter(|line| !line.is_empty() && !line.starts_with("//")) {
+        for line in LIBRARY.lines().filter(|line| !line.is_empty() && !line.starts_with(['/', '=', '^'])) {
             if let Some(head) = line.strip_prefix('#') {
                 let written = head.split([' ']).next().unwrap_or("");
                 let at = written.find('<').unwrap_or(written.len());
@@ -85,6 +85,30 @@ fn library() -> &'static HashMap<&'static str, LibraryType> {
             }
         }
         types
+    })
+}
+
+/// A trait of another crate that `LIBRARY` lists: the trait it builds on and its own methods.
+struct OtherTrait {
+    above: &'static str,
+    methods: Vec<&'static str>,
+}
+
+/// What `LIBRARY` says of other crates' names: other paths to one name, and traits.
+fn others() -> &'static (HashMap<&'static str, &'static str>, HashMap<&'static str, OtherTrait>) {
+    static READ: OnceLock<(HashMap<&'static str, &'static str>, HashMap<&'static str, OtherTrait>)> = OnceLock::new();
+    READ.get_or_init(|| {
+        let (mut paths, mut traits) = (HashMap::new(), HashMap::new());
+        for line in LIBRARY.lines() {
+            if let Some((name, same)) = line.strip_prefix('=').and_then(|line| line.split_once(' ')) {
+                paths.extend(same.split(' ').map(|other| (other, name)));
+            } else if let Some(line) = line.strip_prefix('^') {
+                let mut words = line.split(' ');
+                let (name, above) = words.next().and_then(|head| head.split_once('<')).unwrap_or_default();
+                traits.insert(name, OtherTrait { above, methods: words.collect() });
+            }
+        }
+        (paths, traits)
     })
 }
 
@@ -269,6 +293,11 @@ fn named(name: &'static str, args: Vec<Ty>) -> Ty {
     Ty::Named(Id::Library(name), args.into())
 }
 
+/// Whether a value has one of these standard traits is not stored: the code compiles, so it is taken to.
+fn every_value_has(of: &Id) -> bool {
+    matches!(of, Id::Other(name) if matches!(last(name), "Sized" | "Clone" | "Send" | "Sync" | "Unpin" | "Debug" | "Default" | "Into" | "Display" | "Copy" | "Eq" | "PartialEq" | "Hash" | "Ord"))
+}
+
 fn has_param(of: &Ty) -> bool {
     match of {
         Ty::Param(_) => true,
@@ -387,6 +416,7 @@ impl<'a> Rules<'a> {
             }
         }
         let outside = rows.iter().map(|(_, def, spec, name)| def.as_deref().unwrap_or(if spec.is_empty() { name } else { spec })).find(|of| of.contains("::")).unwrap_or(path);
+        let outside = others().0.get(outside).copied().unwrap_or(outside);
         let of = last(outside);
         let known = !outside.contains("::") || ["std::", "core::", "alloc::"].iter().any(|of| outside.starts_with(of)) || ALIKE.contains(&of);
         Ok(Some(listed(of).filter(|_| known).unwrap_or_else(|| Id::Other(outside.into()))))
@@ -546,7 +576,11 @@ impl<'a> Rules<'a> {
                     found.extend(self.bounds(at, scope)?);
                     at.close();
                 }
-                c if c.is_ascii_alphabetic() || c == b':' => found.push(self.ty(at, scope)?),
+                c if c.is_ascii_alphabetic() || c == b':' => found.push(match self.ty(at, scope)? {
+                    // What bounds a type is a trait, so one of another crate is too.
+                    Ty::Named(id @ Id::Other(_), args) => Ty::Bound(Rc::new([Trait { id, args, parts: Vec::new() }])),
+                    of => of,
+                }),
                 _ => break,
             }
             if at.peek() != b'+' {
@@ -613,6 +647,8 @@ impl<'a> Rules<'a> {
                     _ => Ok(Ty::Named(id, args.into())),
                 }
             }
+            // Only a trait is written with its associated types.
+            Id::Other(_) if !parts.is_empty() => Ok(Ty::Bound(Rc::new([Trait { id, args: args.into(), parts }]))),
             _ => Ok(Ty::Named(id, args.into())),
         }
     }
@@ -725,6 +761,13 @@ impl<'a> Rules<'a> {
         while at < found.len() && found.len() < 30 {
             let one = found[at].clone();
             at += 1;
+            if let Id::Other(name) = &one.id {
+                let above = others().1.get(&**name).map_or("", |of| of.above);
+                if !above.is_empty() && !found.iter().any(|known| known.id == Id::Other(above.into())) {
+                    found.push(Trait { id: Id::Other(above.into()), ..one });
+                }
+                continue;
+            }
             let Id::Repo(file, _) = one.id else { continue };
             let Some(info) = self.info(&one.id)?.filter(|info| info.kind == 'T') else { continue };
             let vars = info.vars.iter().enumerate().map(|(at, (name, _))| (name.clone(), one.args.get(at).cloned().unwrap_or(Ty::Unknown))).collect();
@@ -858,18 +901,24 @@ impl<'a> Rules<'a> {
             let scope = Scope { file: one.file, vars: Vec::new(), this: Some(of.clone()) };
             let bounds = one.vars.iter().find(|(of, _)| of == name).map_or("", |(_, bounds)| bounds).to_string();
             let bounds = self.bounds(&mut Cursor { text: &bounds, at: 0 }, &scope)?;
+            let mut asked = Vec::new();
             let mut every = !bounds.is_empty();
             for bound in bounds {
                 let id = match bound {
                     Ty::Bound(of) if !of.is_empty() => of[0].id.clone(),
-                    // Whether a value has a standard trait is not stored: the code compiles, so it is taken to.
-                    Ty::Named(Id::Other(name), _) if matches!(last(&name), "Sized" | "Clone" | "Send" | "Sync" | "Unpin" | "Debug" | "Default" | "Into" | "Display" | "Copy" | "Eq" | "PartialEq" | "Hash" | "Ord") => continue,
                     _ => {
                         every = false;
                         break;
                     }
                 };
-                every = every && self.has(of, &id)?;
+                if !every_value_has(&id) {
+                    every = every && self.has(of, &id)?;
+                    asked.push(id);
+                }
+            }
+            // A bound's own methods come before those of a trait in scope, and what another crate's trait has is not known.
+            if let (true, Ty::Bound(traits)) = (every, of) {
+                every = self.above(traits)?.iter().all(|of| !matches!(&of.id, Id::Other(name) if !others().1.contains_key(&**name)) || every_value_has(&of.id) || asked.contains(&of.id));
             }
             if every {
                 return Ok(true);
@@ -1074,12 +1123,12 @@ impl<'a> Rules<'a> {
                     if methods.of_types.contains_key(own) {
                         return Ok(Look::Unsure);
                     }
-                    return Ok(self.of_traits(of, &methods, from)?.unwrap_or(Look::Unsure));
+                    return Ok(self.of_traits(of, name, &methods, from)?.unwrap_or(Look::Unsure));
                 }
                 if !matches!(id, Id::Repo(..)) {
                     return Ok(if pinned || library()[own_name(id)].deref.is_empty() { Look::Unsure } else { Look::Missing });
                 }
-                if let Some(found) = self.of_traits(of, &methods, from)? {
+                if let Some(found) = self.of_traits(of, name, &methods, from)? {
                     return Ok(found);
                 }
                 for one in self.impls(id, false)?.iter() {
@@ -1120,7 +1169,7 @@ impl<'a> Rules<'a> {
                         return Ok(found);
                     }
                 }
-                if let Some(found) = self.of_traits(of, &methods, from)? {
+                if let Some(found) = self.of_traits(of, name, &methods, from)? {
                     return Ok(found);
                 }
                 Ok(match name {
@@ -1140,7 +1189,12 @@ impl<'a> Rules<'a> {
     }
 
     /// A method a trait of the repository gives a type.
-    fn of_traits(&mut self, of: &Ty, methods: &Methods, from: &Row) -> Read<Option<Look>> {
+    fn of_traits(&mut self, of: &Ty, name: &str, methods: &Methods, from: &Row) -> Read<Option<Look>> {
+        if let Ty::Bound(traits) = of {
+            if self.above(traits)?.iter().any(|of| matches!(&of.id, Id::Other(of) if others().1.get(&**of).is_some_and(|of| of.methods.contains(&name)))) {
+                return Ok(Some(Look::Unsure));
+            }
+        }
         let mut fits = Vec::new();
         for method in &methods.of_traits {
             let id = Id::Repo(method.file, method.parts[2].as_str().into());
@@ -1186,12 +1240,16 @@ impl<'a> Rules<'a> {
     /// Method `name` of a value of type `of`, through what it dereferences to.
     fn find(&mut self, of: &Ty, name: &str, from: &Row) -> Read<Option<Choice>> {
         let (mut of, mut pinned) = (of.clone(), false);
+        let mut pointed = false;
         for _ in 0..8 {
             match self.look(&of, name, from, pinned)? {
+                // Those traits are written for pointers to what has them as well, and the pointer's method comes first.
+                Look::Found(choice) if pointed && !choice.signature.pinned && matches!(&choice.signature.of, Some(Trait { id: Id::Other(of), .. }) if others().1.contains_key(&**of)) => return Ok(None),
                 Look::Found(choice) => return Ok(Some(choice)),
                 Look::Unsure => return Ok(None),
                 Look::Missing => {
                     pinned = matches!(of, Ty::Named(Id::Library("Pin"), _));
+                    pointed |= pinned || matches!(of, Ty::Named(Id::Library("Box"), _));
                     of = self.part(&of, "Target", Some("Deref"))?;
                 }
             }

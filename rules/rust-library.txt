@@ -1,6 +1,12 @@
 // The types of Rust's standard library that carry another type through, and the methods that hand it on. Written by hand from the public documentation; references and lifetimes are left out.
 // `#Name<T> deref=X item=Y`: `*value` is X, a for loop over it takes Y. A trait of the library is listed the same way; `Self` is the type a method is called on.
 // `name name<U>(Param,Param)->Return`: methods with one signature. A function called by path is listed with its parameters as well. `_` is a type nobody reads.
+// `=path path path`: paths other crates give one name; it is known by the first.
+// `^path<path name name`: a trait of another crate, the trait it builds on, and the methods it has itself. Its crate gives it to a `Box` or `Pin` of what has it, too.
+=futures_core::Stream futures_core::stream::Stream futures::Stream futures::stream::Stream futures_util::Stream futures_util::stream::Stream
+=futures_core::FusedStream futures_core::stream::FusedStream futures::stream::FusedStream futures_util::stream::FusedStream
+^futures_core::Stream< poll_next size_hint
+^futures_core::FusedStream<futures_core::Stream is_terminated
 #Option<T> item=T
 unwrap expect unwrap_unchecked unwrap_or_default()->T
 unwrap_or(T)->T

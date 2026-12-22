@@ -631,7 +631,7 @@ impl<'t> Reader<'_, 't> {
         }
         let Some(id) = id else {
             // `Some(x)` and the like are no calls of the graph.
-            if matches!(self.text(func), "pin" | "pin_mut") && node.parent().is_some_and(|around| around.kind() == "expression_statement") {
+            if matches!(last(self.text(func)), "pin" | "pin_mut") && node.parent().is_some_and(|around| around.kind() == "expression_statement") {
                 self.pin(node.child_by_field_id(FIELDS.arguments).map_or("", |given| self.text(given)));
             }
             return match on.strip_prefix("P(").and_then(|path| path.strip_suffix(')')) {

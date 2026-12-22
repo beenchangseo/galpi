@@ -8079,3 +8079,50 @@ fn rust_names_other_modules_import_lead_to_their_types() {
     assert_eq!(callers_of(&index, "hold", "src/held.rs"), hold);
     assert_eq!(callers_of(&index, "lines_of", "src/outer.rs"), lines);
 }
+
+/// A trait of the repository given to everything that has another crate's trait (`impl<S: Stream> StreamExt for S`).
+#[test]
+fn rust_traits_for_what_has_another_crates_trait() {
+    let mut bench = Bench::new("rust-outside-bounds");
+    bench.write("Cargo.toml", "[package]\nname = \"p\"\nversion = \"0.1.0\"\nedition = \"2021\"\n");
+    let ext = bench.write(
+        "src/ext.rs",
+        "use futures_core::Stream;\n\
+         pub trait StreamExt: Stream { fn next(&mut self) {} fn is_terminated(&self) {} }\n\
+         impl<S: ?Sized> StreamExt for S where S: Stream {}\n",
+    );
+    bench.write(
+        "src/lib.rs",
+        "pub mod ext;\n\
+         use ext::StreamExt;\n\
+         use futures::stream::{FusedStream, Stream};\n\
+         struct Ticks;\n\
+         impl Stream for Ticks { type Item = u8; }\n\
+         struct Plain;\n\
+         fn own(mut ticks: Ticks) { ticks.next(); }\n\
+         fn bound<S: Stream<Item = u8>>(mut s: S) { s.next(); }\n\
+         fn above(mut s: impl FusedStream) { s.next(); }\n\
+         fn pinned(s: Ticks) {\n\
+         \x20   tokio::pin!(s);\n\
+         \x20   s.next();\n\
+         }\n\
+         fn plain(mut p: Plain) { p.next(); }\n\
+         fn more<S: Stream + other::Buffered>(mut s: S) { s.next(); }\n\
+         fn theirs(s: impl FusedStream) { s.is_terminated(); }\n",
+    );
+    let mut index = bench.open();
+    settle(&mut index);
+    let next = [7, 8, 9, 12].map(|line| format!("src/lib.rs:{line} confirmed")).into_iter().chain([14, 15].map(|line| format!("src/lib.rs:{line} unconfirmed"))).collect::<Vec<_>>();
+    assert_eq!(callers_of(&index, "next", "src/ext.rs"), next);
+    // `other::Buffered` may have a `next` of its own, and `FusedStream` has an `is_terminated`: a bound's methods come first.
+    assert_eq!(callers_of(&index, "is_terminated", "src/ext.rs"), ["src/lib.rs:16 unconfirmed"]);
+    let text = fs::read_to_string(&ext).unwrap();
+    fs::write(&ext, text.replace("where S: Stream {}", "where S: other::Buffered {}")).unwrap();
+    bench.check(&mut index, &[ext.clone()], "the trait goes to what has another trait");
+    // Only the bound of line 15 has it now, and `Stream` is known to have no `next`.
+    let confirmed: Vec<String> = callers_of(&index, "next", "src/ext.rs").into_iter().filter(|line| line.ends_with(" confirmed")).collect();
+    assert_eq!(confirmed, ["src/lib.rs:15 confirmed"]);
+    fs::write(&ext, text).unwrap();
+    bench.check(&mut index, &[ext], "and back");
+    assert_eq!(callers_of(&index, "next", "src/ext.rs"), next);
+}
