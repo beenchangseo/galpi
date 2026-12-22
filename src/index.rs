@@ -1858,6 +1858,14 @@ fn narrow_moved(tx: &Connection, file: i64, before: &Read, exports_changed: bool
         }
     }
 
+    // A member is also read by a path step (`m()` in `T.m()`, the row of a top-level variable made by a call; METHOD_STEP in query.rs), where no call is named m: widen fully.
+    if !members.is_empty() {
+        let mut paths = tx.prepare_cached("SELECT type FROM typed WHERE holder = '' AND type LIKE '%()'")?;
+        let stepped = paths.query_map([], |row| row.get::<_, String>(0))?.collect::<Result<Vec<_>, _>>()?;
+        if stepped.iter().any(|path| path.split('.').filter_map(|step| step.strip_suffix("()")).any(|step| members.contains(step))) {
+            return Ok(None);
+        }
+    }
     Ok(Some(Narrowed { members, exports }))
 }
 
@@ -2232,7 +2240,9 @@ impl Work<'_> {
                 let returns = facts.symbols.iter().filter_map(|symbol| symbol.returns.clone());
                 // Java: choosing overloads by argument type also reads parameter types (`Symbol::accepts`) through this file's imports (`overload.rs`).
                 let accepts = facts.symbols.iter().filter_map(|symbol| symbol.accepts.as_deref()).flat_map(|list| list.split(|c: char| !(c.is_alphanumeric() || c == '_' || c == '$')));
-                let names: HashSet<String> = facts.typed.iter().map(|typed| typed.of.clone()).chain(returns).chain(accepts.filter(|name| !name.is_empty()).map(str::to_string)).collect();
+                // A path a top-level variable's value was made by (`T.m()`, `.x.m()`) starts at a type or name resolved the same way.
+                let paths = facts.typed.iter().filter_map(|typed| typed.of.strip_suffix("()")?.trim_start_matches('.').split('.').next().map(str::to_string));
+                let names: HashSet<String> = facts.typed.iter().map(|typed| typed.of.clone()).chain(paths).chain(returns).chain(accepts.filter(|name| !name.is_empty()).map(str::to_string)).collect();
                 let links = self.links(id, &names)?;
                 Some((names, links))
             }

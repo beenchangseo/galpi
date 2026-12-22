@@ -5612,6 +5612,39 @@ fn a_type_parameter_returned_by_an_ancestor_is_filled_from_the_extends_clauses_c
     assert_eq!(at(&index, "save", "lib/model.ts"), ["app/docs.ts:8 confirmed"]);
 }
 
+/// An imported top-level variable holding a call's value is followed through that call: the type it was called on, its properties, and what the method returns.
+#[test]
+fn an_imported_variable_made_by_a_call_is_followed_through_that_call() {
+    let mut bench = Bench::new("held");
+    bench.write("lib/model.ts", "export class Model { save() {} }\nexport class Doc extends Model { publish() {} }\n");
+    let maker = |returns: &str| {
+        format!(
+            "import {{ Doc, Model }} from './model';\n\
+             export class Maker {{ make(): {returns} {{ return new Doc(); }} get inner(): Maker {{ return this; }} }}\n"
+        )
+    };
+    bench.write("lib/maker.ts", &maker("Doc"));
+    // One variable made in the file declaring the class, two made from an imported one.
+    bench.write(
+        "lib/held.ts",
+        "import { Maker } from './maker';\nconst maker = new Maker();\nexport const made = maker.make();\nexport const deep = maker.inner.make();\n",
+    );
+    bench.write("app/use.ts", "import { made, deep } from '../lib/held';\nexport function use() { made.publish(); deep.save(); }\n");
+    let mut index = bench.open();
+    let at = |index: &Index, name: &str| callers_of(index, name, "lib/model.ts");
+    assert_eq!(at(&index, "publish"), ["app/use.ts:2 confirmed"]);
+    assert_eq!(at(&index, "save"), ["app/use.ts:2 confirmed"]);
+    // The method now returns Model, which has save and no publish. No call is named make, so widening goes by the path through make().
+    let edited = bench.write("lib/maker.ts", &maker("Model"));
+    bench.check(&mut index, &[edited], "the return type of the method that made the variable's value changed");
+    assert_eq!(at(&index, "publish"), ["app/use.ts:2 unconfirmed"]);
+    assert_eq!(at(&index, "save"), ["app/use.ts:2 confirmed"]);
+    // The returned type itself loses save.
+    let model = bench.write("lib/model.ts", "export class Model {}\nexport class Doc extends Model { publish() {} save() {} }\n");
+    bench.check(&mut index, &[model], "the returned type lost the member");
+    assert_eq!(callers_of(&index, "save", "lib/model.ts"), ["app/use.ts:2 unconfirmed"]);
+}
+
 /// When the receiver is a value a function returned, the member is looked up in the return type of the definition the producing call linked to, and confirmed.
 #[test]
 fn python_imports_and_types_are_followed_through_to_members() {

@@ -111,6 +111,9 @@
 ; Variables holding a value without a written type. The name equals the value it holds ("operand chain" in javascript.scm).
 ; If the value is a function's result, the type is the called function's return type ("returned values" in javascript.scm).
 (variable_declarator name: (identifier) @valued !type value: (_) @value)
+; Other files reach a top-level one through the call that made its value (export const serializer = manager.serializer()).
+(program (lexical_declaration (variable_declarator name: (identifier) @valued.held !type value: [(call_expression) (await_expression)])))
+(program (export_statement declaration: (lexical_declaration (variable_declarator name: (identifier) @valued.held !type value: [(call_expression) (await_expression)]))))
 ; Properties holding a value without a written type. this.x.f() in the same class goes through that value.
 (public_field_definition name: (property_identifier) @valued !type value: (_) @value)
 (public_field_definition value: (identifier) @base.name)

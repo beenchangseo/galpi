@@ -15,6 +15,9 @@
 (variable_declarator name: (identifier) @typed value: (new_expression constructor: (identifier) @type))
 ; Variables holding a function's result. The type is the called function's return type ("returned values" in javascript.scm).
 (variable_declarator name: (identifier) @valued value: (_) @value)
+; Other files reach a top-level one through the call that made its value (export const serializer = manager.serializer()).
+(program (lexical_declaration (variable_declarator name: (identifier) @valued.held value: [(call_expression) (await_expression)])))
+(program (export_statement declaration: (lexical_declaration (variable_declarator name: (identifier) @valued.held value: [(call_expression) (await_expression)]))))
 ; Properties record their name even when the type cannot be read, so members of that name are not looked up in ancestors.
 (field_definition property: (property_identifier) @field)
 (field_definition property: (property_identifier) @field value: (new_expression constructor: (identifier) @type))

@@ -190,6 +190,10 @@ enum Role {
     KeepOf,
     /// Name of a variable holding a value a function returned.
     Valued,
+    /// A top-level variable (also `Valued`) whose value other files read through the call that made it (`export const s = manager.serializer()`).
+    /// Its row is (holder '', the name, the path of that call): `T.p.m()` when the call's object is an instance of T (with property path p), `.x.p.m()` when it is the top-level or imported name x.
+    /// The walk follows the path, calling method m where `()` ends a segment (query.rs). A call settled in the same file writes the type its definition returns instead.
+    ValuedHeld,
     /// A name that is an element of a held value (x in `for (const x of xs)`).
     ValuedElement,
     /// A name that is the value of calling a member of the held value. The rule file writes it as `valued.via.<member>` (Python's `with f() as x` is `f().__enter__()`).
@@ -461,6 +465,7 @@ impl Rules {
                 "keep" => Role::Keep,
                 "keep.of" => Role::KeepOf,
                 "valued" => Role::Valued,
+                "valued.held" => Role::ValuedHeld,
                 "valued.element" => Role::ValuedElement,
                 "valued.each" => Role::ValuedVia(EACH.to_string()),
                 "valued.sent" => Role::ValuedVia(SENT.to_string()),
@@ -975,6 +980,8 @@ fn structure<'a>(rules: &'a Rules, tree: &tree_sitter::Tree, source: &'a str, re
     };
     // Type parameter name -> nodes that declare it
     let mut generics: HashMap<&str, Vec<Span>> = HashMap::new();
+    // Names of top-level variables whose value's call other files follow (`Role::ValuedHeld`).
+    let mut held_values: HashSet<usize> = HashSet::new();
     // Type parameters per declaring node, with where each is written: their order is their position.
     let mut generic_order: HashMap<Span, Vec<(usize, &str)>> = HashMap::new();
     // Type arguments written in extends clauses: (the argument list, the argument's name).
@@ -1063,6 +1070,7 @@ fn structure<'a>(rules: &'a Rules, tree: &tree_sitter::Tree, source: &'a str, re
                 Role::Keep => keep = Some(span(node)),
                 Role::KeepOf => keep_of = Some(span(node)),
                 Role::Valued => valued = Some((node, false)),
+                Role::ValuedHeld => drop(held_values.insert(node.start_byte())),
                 Role::ValuedElement => valued = Some((node, true)),
                 Role::ValuedVia(member) => {
                     valued = Some((node, false));
@@ -3075,6 +3083,22 @@ fn structure<'a>(rules: &'a Rules, tree: &tree_sitter::Tree, source: &'a str, re
             row.of = of;
         }
     }
+    // Top-level variables holding a call's value (`Role::ValuedHeld`), written only one way and without a written type.
+    for d in definitions.iter().filter(|d| held_values.contains(&d.name_at) && !typed_at.contains_key(&d.name_at) && !multi_bound.contains_key(&(None, d.name))) {
+        let Some(&(value, false)) = valued_at.get(&d.name_at) else { continue };
+        let Some(call) = source(value).and_then(|name| call_index.get(&name)).map(|&call| &calls[call]) else { continue };
+        let path = |start: &str| format!("{start}.{}{}()", call.field.as_deref().map_or(String::new(), |field| format!("{field}.")), call.name);
+        let of = match (call.target, call.value, call.via.as_deref(), call.receiver.as_deref()) {
+            (Some(target), ..) => symbols[target].returns.clone().filter(|of| !of.starts_with(['<', '@'])),
+            (None, None, Some(""), None) => call.field.as_ref().map(|field| format!(".{field}.{}()", call.name)),
+            (None, None, Some(via), None) => Some(path(via)),
+            (None, None, None, Some(receiver)) if !call.lexical && call.field.is_none() => Some(format!(".{receiver}.{}()", call.name)),
+            _ => None,
+        };
+        if let Some(of) = of {
+            typed.push(Typed { holder: String::new(), name: d.name.to_string(), of, rank: 0 });
+        }
+    }
     // For each container written in rows other files read (properties, ancestors, top-level variables, return types), write a row that takes out its element. The holder is the container's text and the name is the step.
     // Containers used only inside functions are not written. Their elements were resolved when calls were read, and writing them would make a body-only edit change rows other files read.
     let mut open: Vec<&str> = typed.iter().map(|row| row.of.as_str()).chain(symbols.iter().filter_map(|symbol| symbol.returns.as_deref())).filter_map(|of| Some(*inside.get_key_value(of)?.0)).collect();
@@ -3877,6 +3901,26 @@ mod tests {
         let found: Vec<_> = facts.calls.iter().map(|call| (call.line, call.name.as_str(), call.via.as_deref())).collect();
         // A name matches the property of the same key; one with no such property (x) or with a type not written as a name (z) is not read.
         assert_eq!(found, vec![(1, "save", Some("Doc")), (2, "save", Some("Doc")), (2, "save", None), (2, "save", None)]);
+    }
+
+    #[test]
+    fn top_level_variables_made_by_a_call_record_that_calls_path() {
+        let facts = read(
+            "a.ts",
+            "import { client, Api } from './api';\n\
+             class Maker { make(): Doc { return new Doc(); } }\nfunction build(): Doc { return new Doc(); }\n\
+             const maker = new Maker();\nconst api: Api = client;\n\
+             export const made = maker.make();\nexport const deep = api.inner.list();\nexport const remote = client.fetch();\n\
+             export const built = build();\nexport const awaited = await client.fetch();\nexport const typed: Doc = maker.make();\n\
+             export const chained = maker.make().copy();\nexport const plain = 1;\nfunction f() { const local = maker.make(); }\n",
+        );
+        let typed: Vec<_> = facts.typed.iter().filter(|t| t.holder.is_empty()).map(|t| (t.name.as_str(), t.of.as_str())).collect();
+        // The type the call was made on with its property path, an imported or top-level name, or the type a call settled in the file returns.
+        // A variable with a written type keeps it. A call on another call's value, a value not made by a call and a variable inside a function are not written.
+        assert_eq!(
+            typed,
+            vec![("api", "Api"), ("awaited", ".client.fetch()"), ("built", "Doc"), ("deep", "Api.inner.list()"), ("made", "Maker.make()"), ("maker", "Maker"), ("remote", ".client.fetch()"), ("typed", "Doc")]
+        );
     }
 
     #[test]
