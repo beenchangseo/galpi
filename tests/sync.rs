@@ -2770,19 +2770,20 @@ fn content(dice: &mut Dice) -> String {
     lines.push(format!("from {} import H as H9, pair as pair9", module(dice)));
     let held = ["mk9()", "k9", "H9().first()", "C9()", "maker()", "self.left"];
     lines.push(format!(
-        "class H({}):\n    def __init__(self):\n        self.left, self.right = self.both()\n        self.kept = {}\n    def both(self): return {}, {}\n    def first(self):\n        v = {}\n        return v\n    @contextmanager\n    def held(self): yield {}",
+        "class H({}):\n    def __init__(self):\n        self.left, self.right = self.both()\n        self.kept = {}\n    def both(self): return {}, {}\n    def first(self):\n        v = {}\n        return v\n    @contextmanager\n    def held(self): yield {}\n    def __getattr__(self, name) -> C9: ...\n    def __call__(self) -> {}: ...",
         ["", "H9"][dice.roll(2)],
         dice.pick(&held),
         dice.pick(&held),
         dice.pick(&held),
         dice.pick(&held),
-        dice.pick(&held)
+        dice.pick(&held),
+        ["C9", "K9", "H9"][dice.roll(3)]
     ));
     lines.push(format!("def pair(): return {}, {}", dice.pick(&held[..5]), dice.pick(&held[..5])));
     lines.push("g9 = None".to_string());
     lines.push(format!(
-        "def taken():\n    global g9\n    g9 = mk9()\n    one, two = pair9(); one.{}(); two.{}()\n    h = H9(); h.left.{}(); h.right.{}(); h.kept.{}(); h.first().{}()\n    with h.held() as v: v.{}()\n    g9.{}()",
-        name(dice), name(dice), name(dice), name(dice), name(dice), name(dice), name(dice), name(dice)
+        "def taken():\n    global g9\n    g9 = mk9()\n    one, two = pair9(); one.{}(); two.{}()\n    h = H9(); h.left.{}(); h.right.{}(); h.kept.{}(); h.first().{}()\n    with h.held() as v: v.{}()\n    g9.{}()\n    h.other.{}(); h.asked(1).{}(); h().{}()",
+        name(dice), name(dice), name(dice), name(dice), name(dice), name(dice), name(dice), name(dice), name(dice), name(dice), name(dice)
     ));
     lines.join("\n") + "\n"
 }
@@ -6039,6 +6040,37 @@ fn python_types_named_through_other_modules_aliases_and_type_variables_are_follo
     fs::write(&registry, "from pkg import dml as _dml\nother = _dml\n").unwrap();
     bench.check(&mut index, &[registry], "name between a type and its module renamed");
     assert_eq!(members(&index), rest);
+}
+
+#[test]
+fn python_attributes_a_class_lacks_and_calls_of_its_values_are_followed() {
+    let mut bench = Bench::new("python-lacking");
+    bench.write("lib/__init__.py", "");
+    let base = bench.write("lib/base.py", "class Root:\n    def shared(self): ...\n");
+    bench.write(
+        "lib/gen.py",
+        "from typing import Generic, Type, TypeVar\nfrom .base import Root\nK = TypeVar(\"K\")\n\
+         class Function:\n    def label(self): ...\nclass Known:\n    def over(self): ...\n\
+         class Generator:\n    @property\n    def known(self) -> Type[Known]: ...\n    def __getattr__(self, name: str) -> \"Generator\": ...\n    def __call__(self, *c) -> Function: ...\n\
+         func = Generator()\n\
+         class Columns(Generic[K], Root):\n    def __getattr__(self, name: str) -> Function: ...\n    def keys(self): ...\n\
+         class Wider(Columns[int]):\n    def label(self): ...\n\
+         class Outside(dict):\n    def __getattr__(self, name: str) -> Function: ...\n",
+    );
+    bench.write(
+        "app/use.py",
+        "from lib.gen import Columns, Generator, Outside, Wider, func\ndef use(c: Columns, w: Wider, o: Outside):\n    func.anything(1).label()\n    func.deep.er(1).label()\n    func.known(1).over()\n    c.id.label()\n    w.id.label()\n\
+         \x20   c.keys.label()\n    c.shared.label()\n    o.id.label()\n    make = Generator()\n    make().label()\n",
+    );
+    let mut index = bench.open();
+    let lines = |index: &Index, name: &str| -> Vec<u64> { confirmed_edges(index).into_iter().filter(|found| found.0 == "app/use.py" && found.3 == name).map(|found| found.1).collect() };
+    // Not linked: keys is the class's own (line 8), shared an ancestor's (9), and what dict has is not read (10).
+    assert_eq!(lines(&index, "label"), [3, 4, 6, 7, 12]);
+    assert_eq!(lines(&index, "over"), [5]);
+    // An ancestor in another file gains the attribute.
+    fs::write(&base, "class Root:\n    def shared(self): ...\n    def id(self): ...\n").unwrap();
+    bench.check(&mut index, &[base], "an ancestor gains the attribute");
+    assert_eq!(lines(&index, "label"), [3, 4, 12]);
 }
 
 #[test]

@@ -204,6 +204,24 @@
   body: (block . (expression_statement (string))? (return_statement (identifier) @_self) .))
   (#any-of? @field.call.self "__enter__" "__aenter__") (#eq? @_self "self"))
 
+; What calling a value of the class gives, and what an attribute the class does not have gives.
+((function_definition name: (identifier) @field.called return_type: (type [
+  (identifier) @type
+  (attribute) @type
+  (string (string_content) @type.quoted)
+  (generic_type . (identifier) @type)
+  (subscript value: (attribute) @type)
+])) (#eq? @field.called "__call__") (#not-match? @type "(^|[.])(Self|Any|Optional|Union|None)$"))
+((function_definition name: (identifier) @field.other return_type: (type [
+  (identifier) @type
+  (attribute) @type
+  (string (string_content) @type.quoted)
+  (generic_type . (identifier) @type)
+  (subscript value: (attribute) @type)
+])) (#eq? @field.other "__getattr__") (#not-match? @type "(^|[.])(Self|Any|Optional|Union|None)$"))
+; A call of a name bound to a value (maker = sessionmaker(); maker()) is that value called.
+(call function: (identifier) @hop.of) @hop.called
+
 ; Attributes: those written in the class body (x: T) and those assigned to self or cls inside methods (self.x = v).
 ; The name is recorded even when the type cannot be read, so members of that name are not looked up in ancestors.
 (class_definition body: (block (expression_statement (assignment left: (identifier) @field))))

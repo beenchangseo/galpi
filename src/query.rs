@@ -281,7 +281,7 @@ const PY_SUPER: &str = "\n        UNION
           LEFT JOIN symbol sd ON sd.file = c.file AND sd.name = c.via AND sd.kind = 'class'
           LEFT JOIN import i ON sd.id IS NULL AND i.file = c.file AND i.local = c.via
           LEFT JOIN export e ON e.file = i.def_file AND e.name = i.def_name AND e.from_name IS NULL AND e.local IS NOT NULL
-          CROSS JOIN typed t ON t.file = CASE WHEN sd.id IS NOT NULL THEN c.file ELSE COALESCE(e.file, c.file) END AND t.holder = CASE WHEN sd.id IS NOT NULL THEN c.via ELSE COALESCE(e.local, c.via) END AND t.name = '' AND t.type <> ''
+          CROSS JOIN typed t ON t.file = CASE WHEN sd.id IS NOT NULL THEN c.file ELSE COALESCE(e.file, c.file) END AND t.holder = CASE WHEN sd.id IS NOT NULL THEN c.via ELSE COALESCE(e.local, c.via) END AND t.name = '' AND t.type <> '' AND instr(t.type, '/') = 0
           LEFT JOIN import ti ON ti.file = t.file AND ti.local = t.type
           LEFT JOIN export te ON te.file = ti.def_file AND te.name = ti.def_name AND te.from_name IS NULL AND te.local IS NOT NULL
          WHERE c.via IS NOT NULL AND c.target IS NULL AND c.lexical = 0 AND c.outer = 'super' AND ({apart_of_super_via} OR {agreed_of_super_via})";
@@ -377,6 +377,8 @@ const HELD_PATH: &str = "\n        UNION
 /// - `m()` on a type goes on at what its member m returns. The type holding m stops the climb (METHOD_STEP).
 /// - `f()` at a file's top level goes on at what the function f returns, or at the class f. An imported f is looked up in its file.
 /// - Values made from each other (`self.a = self.b.c`, `self.b = self.a.c`) make the path longer at every turn, so a path past a length no source writes is not opened.
+/// - `C/*` is climbed to when class C lacks the member and has a method answering for properties it lacks. It gives that method's type if no class on the way up from where the climb started has the member either,
+///   and each of them is read here or known to have none of its own (`PYTHON_PLAIN_BASES`). A method called there is the property's value called: the step `()` from that type.
 /// Omitted on chunks without Python files.
 const HELD_VALUE: &str = "\n        UNION
         SELECT w.call, w.member, CASE WHEN substr(w.name, 1, 6) = '@this/' THEN COALESCE(w.ofile, w.file) ELSE COALESCE(e.file, w.file) END,
@@ -385,7 +387,7 @@ const HELD_VALUE: &str = "\n        UNION
           FROM walk w
           LEFT JOIN import i ON i.file = w.file AND i.local = {start} AND substr(w.name, 1, 1) <> '/'
           LEFT JOIN export e ON e.file = i.def_file AND e.name = i.def_name AND e.from_name IS NULL AND e.local IS NOT NULL
-         WHERE instr(w.name, '/') > 0 AND substr(w.name, -1) <> '/' AND length(w.name) + COALESCE(length(w.field), 0) < 240
+         WHERE instr(w.name, '/') > 0 AND substr(w.name, -1) NOT IN ('/', '*') AND length(w.name) + COALESCE(length(w.field), 0) < 240
         UNION
         SELECT w.call, w.member, CASE WHEN s.returns = '@this' THEN COALESCE(w.ofile, w.file) ELSE COALESCE(e.file, s.file) END, CASE WHEN s.returns = '@this' THEN COALESCE(w.oname, w.name) ELSE COALESCE(e.local, s.returns) END,
                CASE instr(w.field, '.') WHEN 0 THEN NULL ELSE substr(w.field, instr(w.field, '.') + 1) END, {held_from_walk}, (w.far & 5) | {multi_ret}, w.trail, CASE WHEN s.returns = '@this' THEN 1 ELSE {apart_of_returns} END
@@ -406,7 +408,30 @@ const HELD_VALUE: &str = "\n        UNION
           FROM walk w
           CROSS JOIN import i ON i.file = w.file AND i.local = substr({first}, 1, length({first}) - 2)
           CROSS JOIN export e ON e.file = i.def_file AND e.name = i.def_name AND e.from_name IS NULL AND e.local IS NOT NULL
-         WHERE w.name = '' AND {first} LIKE '%()'";
+         WHERE w.name = '' AND {first} LIKE '%()'
+        UNION
+        SELECT COALESCE(c.id, w.call), COALESCE(c.name, w.member), COALESCE(e.file, t.file), COALESCE(e.local, t.type),
+               CASE WHEN c.id IS NOT NULL THEN '()' || COALESCE('.' || c.field, '') WHEN {first} LIKE '%()' THEN '()' || substr(w.field, length({first}) + 1) WHEN instr(w.field, '.') > 0 THEN substr(w.field, instr(w.field, '.') + 1) END,
+               NULL, NULL, w.far & 5, w.trail, {apart_of_type}
+          FROM walk w
+          CROSS JOIN typed t ON t.file = w.file AND t.holder = substr(w.name, 1, length(w.name) - 2) AND t.name = '*'
+          LEFT JOIN call c ON w.field IS NULL AND c.value = w.call AND c.target IS NULL
+          LEFT JOIN import i ON i.file = t.file AND i.local = t.type
+          LEFT JOIN export e ON e.file = i.def_file AND e.name = i.def_name AND e.from_name IS NULL AND e.local IS NOT NULL
+         WHERE substr(w.name, -2) = '/*' AND (w.field IS NOT NULL OR c.id IS NOT NULL) AND {lacking} GLOB '[A-Za-z_]*' AND substr({lacking}, 1, 2) <> '__' AND substr({lacking}, -1) <> ']' AND NOT EXISTS (
+               WITH RECURSIVE up(file, name) AS (
+                 SELECT w.ofile, w.oname
+                 UNION
+                 SELECT COALESCE(ue.file, ut.file), COALESCE(ue.local, ut.type)
+                   FROM up
+                   CROSS JOIN typed ut ON ut.file = up.file AND ut.holder = up.name AND ut.name = ''
+                   LEFT JOIN import ui ON ui.file = ut.file AND ui.local = ut.type
+                   LEFT JOIN export ue ON ue.file = ui.def_file AND ue.name = ui.def_name AND ue.from_name IS NULL AND ue.local IS NOT NULL
+               )
+               SELECT 1 FROM up WHERE instr(up.name, '/') = 0
+                  AND (EXISTS (SELECT 1 FROM symbol us WHERE us.file = up.file AND us.container = up.name AND us.name = {lacking})
+                    OR EXISTS (SELECT 1 FROM typed ux WHERE ux.file = up.file AND ux.holder = up.name AND ux.name IN ({lacking}, {lacking} || '()'))
+                    OR up.name NOT IN ({plain}) AND NOT EXISTS (SELECT 1 FROM symbol ud WHERE ud.file = up.file AND ud.name = up.name AND ud.kind = 'class') AND NOT EXISTS (SELECT 1 FROM typed uv WHERE uv.file = up.file AND uv.holder = up.name AND uv.name = '')))";
 
 /// TypeScript first-argument-type pass-through (`passes = 1`) seed and walk branches (omitted on non-TS chunks).
 const PASSING_SEED: &str = "\n        UNION
@@ -813,7 +838,9 @@ fn through_type(db: &Connection, scope: Scope) -> rusqlite::Result<Vec<Typed>> {
     const START: &str = "substr(w.name, 1, instr(w.name, '/') - 1)";
     let (held_value, held_type, held_from_walk, held_from_seed) = if py_files {
         (
-            HELD_VALUE.replace("{apart_of_start}", &apart_of("COALESCE(e.file, w.file)", &format!("COALESCE(e.local, {START})"))).replace("{start}", START),
+            HELD_VALUE.replace("{apart_of_start}", &apart_of("COALESCE(e.file, w.file)", &format!("COALESCE(e.local, {START})"))).replace("{start}", START)
+                .replace("{plain}", &lang::PYTHON_PLAIN_BASES.iter().map(|base| format!("'{base}'")).collect::<Vec<_>>().join(", "))
+                .replace("{lacking}", "COALESCE(CASE WHEN {first} LIKE '%()' THEN substr({first}, 1, length({first}) - 2) ELSE {first} END, w.member)"),
             " OR instr(t.type, '/') > 0",
             "CASE WHEN instr(s.returns, '/') > 0 THEN COALESCE(w.ofile, w.file) END, CASE WHEN instr(s.returns, '/') > 0 THEN COALESCE(w.oname, w.name) END",
             "CASE WHEN instr(s.returns, '/') > 0 THEN s.file END, CASE WHEN instr(s.returns, '/') > 0 THEN s.container END",

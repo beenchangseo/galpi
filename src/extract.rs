@@ -5,7 +5,7 @@
 //! - Imports and exports: for JavaScript and TypeScript, the module record `oxc_parser` gives; for Python and Go, import statements read by the rule files. For Go the package clause is read too.
 // ponytail: JavaScript and TypeScript are parsed twice per file. If the first index is slow, read definitions and calls from oxc's syntax tree too.
 use std::{
-    collections::{BTreeSet, HashMap, HashSet},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     path::Path,
 };
 
@@ -137,6 +137,9 @@ pub const MADE: u32 = u32::MAX - 3;
 /// Rank of each type a type alias names as alternatives (`type A = B | C`, `Role::ExtendsEither`). The holder is one of them, not all: a member called on it is that definition only
 /// if each of them finds that same one definition (`either` in query.rs).
 pub const EITHER: u32 = u32::MAX - 4;
+
+/// Rank of the row a class with a method answering for properties it lacks (`Role::FieldOther`) climbs last. Its type is the class's own name with "/*" after it.
+pub const UNKNOWN: u32 = u32::MAX - 5;
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Import {
@@ -322,6 +325,10 @@ enum Role {
     ElementTyped,
     /// A property written with a function type. The type that function returns is `Type`.
     FieldCall,
+    /// The method that answers a call on a value of the class itself (Python's `__call__`). What it returns is `Type`, written as the call step from the class (`CALLED`). Not written if several of them (overloads) return different types.
+    FieldCalled,
+    /// The method that answers for every property the class does not have (Python's `__getattr__`). What it returns is `Type`. Written as the property '*', with an ancestor row `C/*` a walk climbs only when C lacks the member (`UNKNOWN`).
+    FieldOther,
     /// A `__enter__`/`__aenter__` method returning the receiver's concrete type (`@this`).
     FieldCallSelf,
     /// Name of a call that did not link inside this file and is recorded as a member of the enclosing type that names ancestors (Java f(), this.f()), or of the superclass (super.f()).
@@ -631,6 +638,8 @@ impl Rules {
                 "element" => Role::Element,
                 "field.call" => Role::FieldCall,
                 "field.call.self" => Role::FieldCallSelf,
+                "field.called" => Role::FieldCalled,
+                "field.other" => Role::FieldOther,
                 "element.typed" => Role::ElementTyped,
                 "extends" => Role::Extends,
                 "extends.ordered" => Role::ExtendsOrdered,
@@ -1035,6 +1044,8 @@ fn structure<'a>(rules: &'a Rules, tree: &tree_sitter::Tree, source: &'a str, re
     let mut spread_in: HashMap<Span, Vec<usize>> = HashMap::new();
     // Properties written with function types: name position -> (name node, the type that function returns)
     let mut call_fields: HashMap<usize, (Node, &str)> = HashMap::new();
+    // Methods answering for the value itself (`Role::FieldCalled`) or for properties the class lacks (`Role::FieldOther`): name node, the step they answer, written return type.
+    let mut answering: Vec<(Node, &str, &str)> = Vec::new();
     let mut element_at: HashMap<usize, &str> = HashMap::new();
     // Types written as containers: written text -> (step that takes out an element, element type). The container text written whole in the type name slot.
     // Anonymous structs written as container elements are the same. The step is the field name, one per field.
@@ -1154,6 +1165,7 @@ fn structure<'a>(rules: &'a Rules, tree: &tree_sitter::Tree, source: &'a str, re
         let mut receiver: Option<Span> = None;
         let (mut hop, mut hop_of, mut hop_key, mut base, mut base_at) = (None, None, None, None, None);
         let mut base_from: Option<(&str, &str)> = None;
+        let mut answers: Option<(Node, &str)> = None;
         let (mut keep, mut keep_of) = (None, None);
         let mut written: Option<&str> = None;
         let (mut typed, mut constructed, mut field, mut extends, mut ordered, mut fixed) = (None, None, None, None, false, 0);
@@ -1302,6 +1314,8 @@ fn structure<'a>(rules: &'a Rules, tree: &tree_sitter::Tree, source: &'a str, re
                 Role::Element => element = Some(node),
                 Role::FieldCall => field_call = Some(node),
                 Role::FieldCallSelf => field_call_self = Some(node),
+                Role::FieldCalled => answers = Some((node, CALLED)),
+                Role::FieldOther => answers = Some((node, "*")),
                 Role::ElementTyped => element_typed = Some(node),
                 Role::Extends => extends = Some(node),
                 Role::ExtendsOrdered => (extends, ordered) = (Some(node), true),
@@ -1402,6 +1416,7 @@ fn structure<'a>(rules: &'a Rules, tree: &tree_sitter::Tree, source: &'a str, re
             call_fields_self.insert(node.start_byte());
             call_fields.insert(node.start_byte(), (node, "@this"));
         }
+        answering.extend(answers.zip(written).map(|((node, step), of)| (node, step, of)));
         if let (Some(node), Some(of)) = (field_call, written) {
             if !call_fields_self.contains(&node.start_byte()) {
                 call_fields.insert(node.start_byte(), (node, of));
@@ -2170,6 +2185,19 @@ fn structure<'a>(rules: &'a Rules, tree: &tree_sitter::Tree, source: &'a str, re
             at = parent;
         }
     };
+    let mut answers: BTreeMap<(usize, &str), BTreeSet<&str>> = BTreeMap::new();
+    for (node, step, of) in answering {
+        if let Some(&holder) = held(node) {
+            answers.entry((holder, step)).or_default().insert(of);
+        }
+    }
+    for ((holder, step), of) in answers {
+        let (name, Some(only)) = (definitions[holder].name, of.first().filter(|_| of.len() == 1)) else { continue };
+        write(name, step, only, 0);
+        if step == "*" {
+            write(name, "", &format!("{name}/*"), UNKNOWN);
+        }
+    }
     for (node, of, part) in found {
         match (held(node), node.utf8_text(text), part) {
             (Some(&holder), Ok(name), "") if guessed.contains(&node.start_byte()) && declared.contains(&(holder, name)) => {}
