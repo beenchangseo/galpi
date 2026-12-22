@@ -10,7 +10,7 @@
 //! `Call::expr` is what the call is made on, then `|` and one piece per argument (after a `<A,B>` piece when type arguments are written). What it is made on is an expression, `b(LEVELS)` for a bare call,
 //! or `k(Type)` for a constructor. LEVELS are the classes around the place, innermost first, that may have the name: `C:Name`, `A:Type` for an anonymous class of Type, `R:Type` when an anonymous class
 //! declares a method of that name returning Type. An expression is one of:
-//! - `t(Type)` a value, `s(Type)` a type name, `c(N)` the value of the file's Nth call, `f(E;name)` a field, `a(E)` an array's element, `e(E)` what a for loop takes from E, `x(E)` E's superclass (super), `x(E;I)` E's interface I (I.super)
+//! - `t(Type)` a value, `s(Type)` a type name, `c(N)` the value of the file's Nth call, `f(E;name)` a field, `a(E)` an array's element, `e(E)` what a for loop takes from E, `x(E)` E's superclass (super), `x(E;I)` E's interface I (I.super), `i(E;Type)` an instance of the member type of E's type (outer.new Inner())
 //! - `n(name;LEVELS;E)` a name no scope around declares, looked up in LEVELS first and then E if there is one
 //! - `l(KIND;COUNT;i|x;E...)` a lambda: v returns nothing, r returns a value, b fits both; its parameter count; parameters without types (i) or with; the values it returns
 //! - `m(E;name)` a method reference, `q(E;E)` a conditional, `o(+|-;E;E)` an operator, `p(N;I;J)` parameter J of the lambda that is argument I of call N, `z(E;J)` parameter J of a lambda made for type E, `u()` not read
@@ -796,9 +796,10 @@ impl<'t> Reader<'_, 't> {
 
     fn creation(&mut self, node: Node<'t>) -> String {
         let Some(of) = node.child_by_field_name("type") else { return NONE.to_string() };
-        // outer.new T()
-        children(node).into_iter().take_while(|part| part.id() != of.id()).filter(|part| !part.kind().ends_with("annotation") && part.kind() != "type_arguments").for_each(|part| self.visit(part));
+        // outer.new T(): T is a member type of outer's type.
+        let outer = children(node).into_iter().take_while(|part| part.id() != of.id()).find(|part| !part.kind().ends_with("annotation") && part.kind() != "type_arguments").map(|part| self.expr(part, None));
         let written = self.ty(of, true);
+        let value = outer.as_ref().map_or_else(|| format!("t({written})"), |outer| format!("i({outer};{written})"));
         let mut last = of;
         while !matches!(last.kind(), "type_identifier" | "identifier") {
             let parts = children(last);
@@ -806,7 +807,7 @@ impl<'t> Reader<'_, 't> {
             last = *next;
         }
         let call = self.call_index.get(&last.start_byte()).copied();
-        let mut out = format!("k({written})");
+        let mut out = format!("k({})", if outer.is_some() { &value } else { &written });
         self.arguments(node.child_by_field_name("arguments"), call, &mut out);
         if let Some(call) = call {
             self.exprs.push((call, out));
@@ -820,7 +821,7 @@ impl<'t> Reader<'_, 't> {
                 return NONE.to_string();
             }
         }
-        format!("t({written})")
+        value
     }
 
     fn lambda(&mut self, node: Node<'t>, target: Option<Target>) -> String {

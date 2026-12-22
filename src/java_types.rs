@@ -245,6 +245,14 @@ struct Row {
     within: Option<Rc<str>>,
 }
 
+/// The written type a call makes.
+fn made(row: &Row) -> Option<&str> {
+    match opened(split(row.expr.as_deref()?, '|')[0]) {
+        ('k', of) => Some(of),
+        _ => None,
+    }
+}
+
 enum Argument<'e> {
     Value(Ty),
     Lambda { kind: char, count: usize, typed: bool, values: Vec<&'e str> },
@@ -391,9 +399,21 @@ impl<'a> Rules<'a> {
         }
     }
 
-    /// The definition call `call` refers to, when these rules decide it.
+    /// The definition call `call` refers to, when these rules decide it. `new T()` refers to T, whichever constructor it is.
     pub(crate) fn link(&mut self, call: i64) -> Read<Option<i64>> {
+        let row = self.row(call)?;
+        if let Some((row, of)) = row.as_ref().and_then(|row| Some((row, made(row)?))) {
+            let Ty::Class(Id::Repo(file, name), _) = self.created(row, of)? else { return Ok(None) };
+            let mut types = self.db.prepare_cached(&format!("SELECT id FROM symbol WHERE file = ?1 AND name = ?2 AND kind IN {KINDS}"))?;
+            let types: Vec<i64> = types.query_map(params![file, &*name], |row| row.get(0))?.collect::<Result<_, _>>()?;
+            return Ok(if let [only] = types[..] { Some(only) } else { None });
+        }
         Ok(self.choose(call)?.and_then(|choice| choice.link))
+    }
+
+    /// Whether the repository has a type of this name: no other `new T()` can link.
+    pub(crate) fn has_type(&mut self, name: &str) -> Read<bool> {
+        self.anywhere(name)
     }
 
     /// Whether the repository has a method of this name: no other call can link.
@@ -1329,6 +1349,7 @@ impl<'a> Rules<'a> {
                     }
                 }
             }),
+            'i' => value(self.created(row, expr)?),
             'x' if parts.len() == 2 => value(match (self.value(row, parts[0], true)?, self.value(row, parts[1], true)?) {
                 (Ty::Class(id, args), Ty::Class(to, _)) => self.seen_as(&id, &args, &to)?.0.map_or(Ty::Unknown, |args| Ty::Class(to, args)),
                 _ => Ty::Unknown,
@@ -1802,8 +1823,7 @@ impl<'a> Rules<'a> {
         match letter {
             'b' => self.choose_bare(&row, inner, &arguments),
             'k' => {
-                let of = self.parse(&Scope::File(row.file, row.within.clone()), inner, false)?;
-                let Ty::Class(id @ Id::Repo(..), args) = of else { return Ok(None) };
+                let Ty::Class(id @ Id::Repo(..), args) = self.created(&row, inner)? else { return Ok(None) };
                 let methods = self.of_type(&id, "new")?;
                 let vars = self.info(&id)?.map(|info| info.vars.clone()).unwrap_or_default();
                 let args = if args.is_empty() && !vars.is_empty() { Rc::new([Ty::Unknown]) as Args } else { args };
@@ -1910,7 +1930,8 @@ impl<'a> Rules<'a> {
 
     /// JLS 15.12.2.
     fn pick(&mut self, row: &Row, mut candidates: Vec<Candidate>, arguments: &[&str]) -> Read<Option<Candidate>> {
-        if let Some(target) = row.target {
+        // The target of `new T()` is T, not a constructor.
+        if let Some(target) = row.target.filter(|_| made(row).is_none()) {
             return Ok(candidates.into_iter().find(|one| one.method.id == Some(target)));
         }
         candidates.retain(|one| !one.method.read || fits(one, arguments.len()));
@@ -1989,6 +2010,17 @@ impl<'a> Rules<'a> {
         let possible = if possible.is_empty() { (0..candidates.len()).collect() } else { possible };
         self.alike = self.shared(possible.iter().map(|&at| &candidates[at]))?;
         Ok(None)
+    }
+
+    /// The type `new` makes: the one written, or for `outer.new T()` (`i(E;T)`) the member type T of outer's type (JLS 15.9.1).
+    fn created(&mut self, row: &Row, of: &str) -> Read<Ty> {
+        let Some(inner) = of.strip_prefix("i(").and_then(|of| of.strip_suffix(')')) else { return self.parse(&Scope::File(row.file, row.within.clone()), of, false) };
+        let [outer, name] = split(inner, ';')[..] else { return Ok(Ty::Unknown) };
+        let outer = self.value(row, outer, true)?;
+        let Some((outer, _)) = self.instance(&outer) else { return Ok(Ty::Unknown) };
+        let Some(id) = self.nested(&outer, name.split('<').next().unwrap_or(name))? else { return Ok(Ty::Unknown) };
+        let generic = self.info(&id)?.is_some_and(|info| !info.vars.is_empty());
+        Ok(Ty::Class(id, if generic { Rc::new([Ty::Unknown]) as Args } else { Rc::new([]) }))
     }
 
     /// The class every one of these methods returns: the call's value is one, whichever is chosen. Its type arguments may differ.
@@ -2260,10 +2292,12 @@ class Chain<U extends Chain<U>> { static <V extends Chain<V>> V start() { return
 class Link extends Chain<Link> {}
 interface Built { void b(); }
 class Near { void lone() {} void pair() {} void pair(int x) {} }
+class Nest { static class In { In() {} In(int x) {} } class Held { void h() {} } static class Own { Own(Function<R, Q> by) {} } interface Face {} }
+class Kid extends Nest {}
 class Rest { static R rest(@Deprecated Object x, final R @p.Mark ... all) { return all[0]; } static Q rest(Object x) { return null; } }
 ";
 
-    /// Each case is a statement, a method it calls, and the line of `TYPES` that call must link to (its start), or "" for no link.
+    /// Each case is a statement, a method it calls, and the line of `TYPES` that call must link to (its start), or "" for no link. An import's link has no line: the definition's name.
     fn check(what: &str, cases: &[(&str, &str, &str)]) {
         check_with("", what, cases);
     }
@@ -2286,7 +2320,7 @@ class Rest { static R rest(@Deprecated Object x, final R @p.Mark ... all) { retu
         let types: Vec<&str> = TYPES.lines().map(str::trim).collect();
         for (at, (statement, name, want)) in cases.iter().enumerate() {
             let line = head.lines().count() + 1 + at;
-            let got: Vec<&str> = links.iter().filter(|link| link.0 == "p/Use.java" && link.1 == line && link.2 == *name).filter_map(|link| link.6).map(|(from, _)| types[from - 1]).collect();
+            let got: Vec<&str> = links.iter().filter(|link| link.0 == "p/Use.java" && link.1 == line && link.2 == *name).map(|link| link.6.map_or(link.5.as_str(), |(from, _)| types[from - 1])).collect();
             match want.is_empty() {
                 true => assert!(got.is_empty(), "{what}: {statement}: {name} must not link, got {got:?}"),
                 false => assert!(got.len() == 1 && got[0].starts_with(want), "{what}: {statement}: {name} must link to {want}, got {got:?}"),
@@ -2481,6 +2515,28 @@ class Rest { static R rest(@Deprecated Object x, final R @p.Mark ... all) { retu
     #[test]
     fn variable_arity_with_an_annotation_before_the_dots_is_read() {
         check("rest", &[("Rest.rest(o, r, r).r();", "r", "class R "), ("Rest.rest(o).q();", "q", "class Q ")]);
+    }
+
+    /// `check` wants one link per call, so a type two queries find (an import's, a holder's) must not be linked twice.
+    #[test]
+    fn a_constructor_call_links_to_its_type_once_however_the_type_is_named() {
+        check_with(
+            "import p.Nest.Own;",
+            "made",
+            &[
+                ("new R();", "R", "R"),
+                ("new Nest.In(1);", "In", "class Nest "),
+                ("new Nest.Face() {};", "Face", "class Nest "),
+                ("new Own(null);", "Own", "class Nest "),
+                ("new Kid.In();", "In", "class Nest "),
+                ("new Kid.Face() {};", "Face", "class Nest "),
+                ("new Kid().new Held();", "Held", "class Nest "),
+                ("Kid kid = null; kid.new Held().h();", "h", "class Nest "),
+                ("class Held {} new Kid().new Held();", "Held", "class Nest "),
+                ("new Own(x -> x.toQ()).hashCode();", "toQ", "class R "),
+                ("new Kid.Gone();", "Gone", ""),
+            ],
+        );
     }
 
     #[test]

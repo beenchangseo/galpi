@@ -92,10 +92,10 @@
 (explicit_constructor_invocation object: (_) constructor: (_) @name arguments: (argument_list) @reference.call)
 ; new T(...). The name is the last name of the type. Type arguments (T<A>, T<>) and annotations (new @A T()) are stripped. Creating an anonymous class is a call site too.
 ; A type written as one name is a bare call. With type arguments the name's parent is generic_type, so that node is captured as @reference.call.
-; Creation through an enclosing object (outer.new T()) is a node that does not start with new. It is not a bare call.
-((object_creation_expression type: (type_identifier) @name) @reference.call (#match? @reference.call "^new"))
-((object_creation_expression type: (generic_type . (type_identifier) @name) @reference.call) @_new (#match? @_new "^new"))
-((object_creation_expression type: [(type_identifier) @name (generic_type . (type_identifier) @name)] arguments: (argument_list) @reference.call) @_new (#not-match? @_new "^new"))
+; Creation through an enclosing object (outer.new T()) is a node whose first child is not new. It is not a bare call.
+(object_creation_expression . "new" type: (type_identifier) @name) @reference.call
+(object_creation_expression . "new" type: (generic_type . (type_identifier) @name) @reference.call)
+(object_creation_expression "." "new" type: [(type_identifier) @name (generic_type . (type_identifier) @name)] arguments: (argument_list) @reference.call)
 ; A type written with dots (new a.b.T(), new Outer.Inner<A>()) is not a bare call.
 (object_creation_expression type: [
   (scoped_type_identifier (type_identifier) @name .)
@@ -253,7 +253,7 @@
   (annotation_type_element_declaration type: [(integral_type) (floating_point_type) (boolean_type)] @type !dimensions)] @returns)
 (method_invocation name: (identifier) @chain.name) @chain.call
 ; new T(...) is a T. An anonymous class (new T() { }) is a T too unless its body declares the called method (`extract.rs` filters overrides).
-((object_creation_expression type: [(type_identifier) @base.new (generic_type . (type_identifier) @base.new)] arguments: (argument_list)) @base.at (#match? @base.at "^new"))
+(object_creation_expression . "new" type: [(type_identifier) @base.new (generic_type . (type_identifier) @base.new)] arguments: (argument_list)) @base.at
 ; var x = <call> is what that call returns.
 ((local_variable_declaration type: (type_identifier) @_var declarator: (variable_declarator name: (identifier) @valued !dimensions value: (method_invocation) @value))
   (#eq? @_var "var"))

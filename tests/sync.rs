@@ -1359,6 +1359,32 @@ fn java_calls_in_a_class_extending_an_inner_type_inherited_by_the_outer_class_ar
     assert_eq!(confirmed_edges(&index), linked);
 }
 
+/// `new Mid.In()` where Mid inherits the member type In from A links to In, in a file that names neither A nor its file.
+#[test]
+fn java_a_constructor_call_of_an_inherited_member_type_is_judged_again_when_the_files_giving_it_change() {
+    const BASE: &str = "package p;\n\npublic class A {\n    public static class In {}\n}\n";
+    const MID: &str = "package p;\n\npublic class Mid extends A {}\n";
+    let mut bench = Bench::new("java-new-inherited");
+    let base = bench.write("lib/src/p/A.java", BASE);
+    let mid = bench.write("lib/src/p/Mid.java", MID);
+    bench.write("app/src/q/B.java", "package q;\n\nimport p.Mid;\n\nclass B {\n    void go() {\n        new Mid.In();\n    }\n}\n");
+    let mut index = bench.open();
+    let to = |file: &'static str| vec![edge("app/src/q/B.java", 7, file, "In")];
+    assert_eq!(confirmed_edges(&index), to("lib/src/p/A.java"));
+    for (file, before, after, want, what) in [
+        (&base, BASE, BASE.replace("class In", "class Out"), vec![], "rename the member type"),
+        (&mid, MID, MID.replace(" extends A", ""), vec![], "drop the superclass"),
+        (&mid, MID, MID.replace("{}", "{ public static class In {} }"), to("lib/src/p/Mid.java"), "declare the member type nearer"),
+    ] {
+        fs::write(file, after).unwrap();
+        bench.check(&mut index, &[file.clone()], what);
+        assert_eq!(confirmed_edges(&index), want, "{what}");
+        fs::write(file, before).unwrap();
+        bench.check(&mut index, &[file.clone()], "restore it");
+        assert_eq!(confirmed_edges(&index), to("lib/src/p/A.java"), "{what}, restored");
+    }
+}
+
 /// A Java class may name its superclass package-qualified (`extends p.A`) with no import row, so widening from A.java never reaches B.java.
 /// The walk reaches I.m through the import of I; `inherited` reads A too. A method m added to A.java, which changes no type name, takes the call from I.m
 /// (`java_types.rs` links it when the walk cannot climb to it), and removing it gives the call back to I.m.

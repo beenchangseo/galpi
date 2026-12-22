@@ -1243,27 +1243,31 @@ fn java_typed(db: &Connection, scope: Scope, linked: &HashSet<i64>) -> rusqlite:
         Scope::Everything => ("call c", "", None),
         Scope::Chunk => (CHUNK, "", None),
     };
-    /// The columns of a call that `settled_sql` below reads.
-    type Asked = (i64, String, Option<String>, Option<i64>, Option<i64>);
+    /// The columns of a call that `settled_sql` and `made_sql` below read, and whether it is `new T()`.
+    type Asked = (i64, String, Option<String>, Option<i64>, Option<i64>, bool);
     let rows: Vec<(i64, Asked)> = db
-        .prepare_cached(&format!("SELECT c.id, c.file, c.name, c.receiver, c.arity, c.free FROM {calls} WHERE c.target IS NULL AND c.expr IS NOT NULL{asked}{ours}"))?
-        .query_map(rusqlite::params_from_iter(name), |row| Ok((row.get(0)?, (row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?))))?
+        .prepare_cached(&format!("SELECT c.id, c.file, c.name, c.receiver, c.arity, c.free, substr(c.expr, 1, 2) = 'k(' FROM {calls} WHERE c.target IS NULL AND c.expr IS NOT NULL{asked}{ours}"))?
+        .query_map(rusqlite::params_from_iter(name), |row| Ok((row.get(0)?, (row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?, row.get(6)?))))?
         .collect::<Result<_, _>>()?;
-    // Calls other queries link (THROUGH_HOLDER, STATIC_IMPORTED) are theirs.
+    // Calls other queries link (THROUGH_HOLDER, STATIC_IMPORTED, and for `new T()` IMPORTED and MEMBER_TYPE) are theirs.
     let settled_sql = format!("SELECT {} OR EXISTS (SELECT 1 FROM import i JOIN symbol s ON s.file = i.target AND s.name = c.name AND substr(i.spec, -length('.' || s.container || '.' || i.name)) = '.' || s.container || '.' || i.name
            WHERE i.file = c.file AND (c.name = i.name OR i.name = '*') AND {STATIC_IMPORTED_ONLY}) FROM call c WHERE c.id = ?1", receiver_settled());
+    // A plain JOIN: the call is known here, and those two start from the definition.
+    let made_sql = format!("SELECT {} OR EXISTS (SELECT 1 FROM {} WHERE c.id = ?1 AND {IMPORTED_ONLY}) OR EXISTS (SELECT 1 FROM {} WHERE c.id = ?1 AND {MEMBER_TYPE_ONLY}) FROM call c WHERE c.id = ?1",
+        receiver_settled(), IMPORTED.replace("CROSS ", ""), MEMBER_TYPE.replace("CROSS ", ""));
     let mut rules = java_types::Rules::new(db);
     let mut settled: HashMap<Asked, bool> = HashMap::new();
     let mut out = Vec::new();
     for (call, asked) in rows {
-        if linked.contains(&call) || !rules.has_method(&asked.1)? {
+        let made = asked.5;
+        if linked.contains(&call) || !(if made { rules.has_type(&asked.1)? } else { rules.has_method(&asked.1)? }) {
             continue;
         }
         let Some(def) = rules.link(call)? else { continue };
         let theirs = match settled.get(&asked) {
             Some(&known) => known,
             None => {
-                let found = db.prepare_cached(&settled_sql)?.query_row([call], |row| row.get(0))?;
+                let found = db.prepare_cached(if made { &made_sql } else { &settled_sql })?.query_row([call], |row| row.get(0))?;
                 settled.insert(asked, found);
                 found
             }
