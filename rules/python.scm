@@ -95,6 +95,8 @@
 (call function: [(identifier) @chain.name (attribute attribute: (identifier) @chain.name)]) @chain.call
 (await (_) @chain.of) @chain.same
 (parenthesized_expression (_) @chain.of) @chain.same
+; x = y = f() gives x the value y is given.
+(assignment right: (assignment right: (_) @chain.of) @chain.same)
 
 ; Methods. Definitions directly under a class body are members, called both on instances (self.f()) and on the class name (C.f()).
 (class_definition body: (block) @members.shared)
@@ -298,6 +300,41 @@
 ((return_statement (call function: (identifier) @type)) @return (#match? @type "^_*[A-Z]"))
 ((return_statement (call function: (attribute) @type)) @return (#match? @type "^[A-Za-z_][A-Za-z0-9_]*([.][A-Za-z_][A-Za-z0-9_]*)*[.]_*[A-Z][A-Za-z0-9_]*$") (#not-match? @type "^(self|cls)[.]"))
 (return_statement [(call) (await)] @returned.call) @return
+; The value of each return. Functions with several returns of one value, or returning a value that other files make, are followed through that value.
+(return_statement (_) @return.value) @return
+[(return_statement (identifier) @base.name) (yield (identifier) @base.name) (expression_list (identifier) @base.name) (tuple (identifier) @base.name)]
+(return_statement (none)) @return.none
+; A function that yields gives an iterator, not what it returns. Decorated with contextmanager, with f() as x gives x the value it yields (written Iterator[T], Generator[T, ...]).
+(yield) @yields
+(yield (_) @yielded)
+((decorated_definition
+  (decorator [(identifier) @_cm (attribute attribute: (identifier) @_cm)])
+  definition: (function_definition) @returns.entered.__enter__) (#eq? @_cm "contextmanager"))
+((decorated_definition
+  (decorator [(identifier) @_cm (attribute attribute: (identifier) @_cm)])
+  definition: (function_definition) @returns.entered.__aenter__) (#eq? @_cm "asynccontextmanager"))
+((decorated_definition
+  (decorator [(identifier) @_cm (attribute attribute: (identifier) @_cm)])
+  definition: (function_definition return_type: (type (generic_type (identifier) @_it (type_parameter . (type [(identifier) (attribute)] @type))))) @returns.entered.__enter__)
+  (#eq? @_cm "contextmanager") (#any-of? @_it "Iterator" "Generator" "Iterable"))
+((decorated_definition
+  (decorator [(identifier) @_cm (attribute attribute: (identifier) @_cm)])
+  definition: (function_definition return_type: (type (generic_type (identifier) @_it (type_parameter . (type [(identifier) (attribute)] @type))))) @returns.entered.__aenter__)
+  (#eq? @_cm "asynccontextmanager") (#any-of? @_it "AsyncIterator" "AsyncGenerator" "AsyncIterable"))
+; Values that are nothing, and values written in a row: a, b = x, y and return x, y.
+(assignment right: (none) @value.none)
+(return_statement (none) @value.none)
+(expression_list (none) @value.none)
+(assignment right: [(expression_list) (tuple)] @value.list)
+(return_statement [(expression_list) (tuple)] @value.list)
+; a, b = f() takes the values f returns by position.
+(assignment left: [(pattern_list (identifier) @split @split.nth) (tuple_pattern (identifier) @split @split.nth)] right: (_) @split.from)
+((assignment left: [
+  (pattern_list (attribute object: (identifier) @_self attribute: (identifier) @split @field) @split.nth)
+  (tuple_pattern (attribute object: (identifier) @_self attribute: (identifier) @split @field) @split.nth)
+] right: (_) @split.from) (#any-of? @_self "self" "cls"))
+; global x: assignments to x in the function are to the file's top-level x.
+(global_statement (identifier) @local.outermost)
 
 ; Imports. The engine builds imported and exported names from these. Names imported at top level are also names of that module.
 (import_statement name: (dotted_name) @import.module)

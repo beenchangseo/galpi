@@ -2766,6 +2766,24 @@ fn content(dice: &mut Dice) -> String {
         "export async function chain() {{ k9.{}(); mk9().{}(); const v = mk9(); v.{}(); same9(new C9()).{}(); (await mk9()).{}().{}(); maker().{}(); }}",
         name(dice), name(dice), name(dice), name(dice), name(dice), name(dice), name(dice)
     ));
+    // Values followed as paths: functions without written return types, names taking values by position, and what a contextmanager function yields. H9 and pair9 may be another file's.
+    lines.push(format!("from {} import H as H9, pair as pair9", module(dice)));
+    let held = ["mk9()", "k9", "H9().first()", "C9()", "maker()", "self.left"];
+    lines.push(format!(
+        "class H({}):\n    def __init__(self):\n        self.left, self.right = self.both()\n        self.kept = {}\n    def both(self): return {}, {}\n    def first(self):\n        v = {}\n        return v\n    @contextmanager\n    def held(self): yield {}",
+        ["", "H9"][dice.roll(2)],
+        dice.pick(&held),
+        dice.pick(&held),
+        dice.pick(&held),
+        dice.pick(&held),
+        dice.pick(&held)
+    ));
+    lines.push(format!("def pair(): return {}, {}", dice.pick(&held[..5]), dice.pick(&held[..5])));
+    lines.push("g9 = None".to_string());
+    lines.push(format!(
+        "def taken():\n    global g9\n    g9 = mk9()\n    one, two = pair9(); one.{}(); two.{}()\n    h = H9(); h.left.{}(); h.right.{}(); h.kept.{}(); h.first().{}()\n    with h.held() as v: v.{}()\n    g9.{}()",
+        name(dice), name(dice), name(dice), name(dice), name(dice), name(dice), name(dice), name(dice)
+    ));
     lines.join("\n") + "\n"
 }
 
@@ -5945,6 +5963,50 @@ fn python_imports_and_types_are_followed_through_to_members() {
             // A name imported inside a function.
             edge("app/util.py", 3, "pkg/core.py", "Engine"),
             edge("app/util.py", 3, "pkg/core.py", "connect"),
+        ]
+    );
+}
+
+#[test]
+fn python_values_without_written_types_are_followed_through_what_gives_them() {
+    let bench = Bench::new("python-held");
+    bench.write("lib/__init__.py", "");
+    bench.write(
+        "lib/base.py",
+        "class registry:\n    def map(self): ...\nclass Session:\n    def query(self): ...\n    def close(self): ...\n\
+         def open_session(flag=None):\n    if flag:\n        return None\n    s = Session()\n    return s\n",
+    );
+    bench.write(
+        "lib/fixtures.py",
+        "from contextlib import contextmanager\nfrom typing import Iterator\nfrom .base import registry, open_session, Session\nclass Fixture:\n\
+         \x20   def setup(self):\n        self.mappers, self.other = self._make()\n        self.again = self.again\n\
+         \x20   def _make(self):\n        made = registry()\n        return made, 1\n\
+         \x20   def pair(self):\n        return open_session(), self.own()\n\
+         \x20   def own(self): return self.mappers\n\
+         \x20   @contextmanager\n    def opened(self):\n        with_it = open_session()\n        yield with_it\n\
+         \x20   @contextmanager\n    def written(self) -> Iterator[Session]: ...\n",
+    );
+    bench.write(
+        "app/test_it.py",
+        "from lib.fixtures import Fixture\nfrom lib.base import open_session\nsess = None\nclass TestIt(Fixture):\n    def test(self):\n        self.mappers.map()\n        a, b = self.pair()\n        a.query()\n        b.map()\n\
+         \x20       with self.opened() as c:\n            c.query()\n        with self.written() as d:\n            d.close()\n        self.again.map()\n\
+         def start():\n    global sess\n    sess = open_session()\ndef use():\n    sess.close()\n    x, y = open_session(), 1\n    x.close()\n    y.close()\n",
+    );
+    let index = bench.open();
+    let through: Vec<_> = confirmed_edges(&index).into_iter().filter(|found| found.0 == "app/test_it.py" && ["map", "query", "close"].contains(&found.3.as_str())).collect();
+    assert_eq!(
+        through,
+        [
+            // self.mappers is the first of the values _make returns, read through the ancestor that assigns it.
+            edge("app/test_it.py", 6, "lib/base.py", "map"),
+            edge("app/test_it.py", 8, "lib/base.py", "query"),
+            edge("app/test_it.py", 9, "lib/base.py", "map"),
+            // What a contextmanager function yields, read or written.
+            edge("app/test_it.py", 11, "lib/base.py", "query"),
+            edge("app/test_it.py", 13, "lib/base.py", "close"),
+            // A name first bound to None and assigned through `global`. y (line 22) holds a number and self.again (line 14) only itself.
+            edge("app/test_it.py", 19, "lib/base.py", "close"),
+            edge("app/test_it.py", 21, "lib/base.py", "close"),
         ]
     );
 }

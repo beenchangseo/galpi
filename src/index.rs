@@ -1865,11 +1865,15 @@ fn narrow_moved(tx: &Connection, file: i64, before: &Read, exports_changed: bool
         }
     }
 
-    // A member is also read by a path step (`m()` in `T.m()`, the row of a top-level variable made by a call; METHOD_STEP in query.rs), where no call is named m: widen fully.
-    if !members.is_empty() {
-        let mut paths = tx.prepare_cached("SELECT type FROM typed WHERE holder = '' AND type LIKE '%()'")?;
+    // A member or function is also read by a path step (`m()` in `T.m()`, the row of a top-level variable made by a call, METHOD_STEP; `m()` in the path of a value, HELD_VALUE in query.rs), where no call is
+    // named m: widen fully. A name with two leading underscores (Python's `__enter__`) is read where only the language names it.
+    if !members.is_empty() || !changed_funcs.is_empty() {
+        if members.iter().any(|name| name.starts_with("__")) {
+            return Ok(None);
+        }
+        let mut paths = tx.prepare_cached("SELECT type FROM typed WHERE holder = '' AND type LIKE '%()' OR instr(type, '/') > 0 UNION SELECT returns FROM symbol WHERE instr(returns, '/') > 0")?;
         let stepped = paths.query_map([], |row| row.get::<_, String>(0))?.collect::<Result<Vec<_>, _>>()?;
-        if stepped.iter().any(|path| path.split('.').filter_map(|step| step.strip_suffix("()")).any(|step| members.contains(step))) {
+        if stepped.iter().flat_map(|path| path.split(['.', '/'])).filter_map(|step| step.trim_end_matches("[]").strip_suffix("()")).any(|step| members.contains(step) || changed_funcs.contains(step)) {
             return Ok(None);
         }
     }
