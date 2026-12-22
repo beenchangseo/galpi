@@ -253,7 +253,8 @@ fn print_status(root: Option<&std::path::Path>, db: Option<&std::path::Path>, as
         }
         other => println!("index: {other}"),
     }
-    println!("agents:");
+    // Only the user-level config each agent reads is checked. A plugin or a project `.mcp.json` can still serve galpi when this says not registered.
+    println!("agents (user-level config only; plugins and project .mcp.json are not checked):");
     for a in &agents {
         match a.status {
             "registered" => {
