@@ -55,6 +55,8 @@ pub struct Symbol {
     /// A private method starts with `-`, a protected one with `#`, one of package access with `~`.
     /// None when the parameter list could not be read, and for every other definition.
     pub accepts: Option<String>,
+    /// What a Rust type or function writes, with type parameters and type arguments (`rust_read.rs`). None for other languages.
+    pub written: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -107,6 +109,8 @@ pub struct Call {
     /// A Java bare call whose `via` is the T of the anonymous class (new T() { }) around it: the name of the class whose body holds that anonymous class.
     /// When T and its ancestors lack the name, Java looks there next (`outward` in query.rs).
     pub outer: Option<String>,
+    /// What a Rust call is made on and its arguments, as an expression (`rust_read.rs`). None for other languages.
+    pub expr: Option<String>,
 }
 
 /// One type written in the source: the type name written on property `name` of class `holder` (fields, constructor parameter properties).
@@ -736,7 +740,7 @@ impl Extractor {
             },
             _ => (None, parser.parse(source, None), Vec::new()),
         };
-        let source = opened.as_deref().unwrap_or(source);
+        let (original, source) = (source, opened.as_deref().unwrap_or(source));
         let Some(tree) = tree else {
             return Facts { unreadable: true, ..Facts::default() };
         };
@@ -760,7 +764,7 @@ impl Extractor {
                     imports: Vec::new(),
                     exports: Vec::new(),
                 };
-                return crate::rust::enrich(facts, &called, &tree, source);
+                return crate::rust::enrich(facts, &called, &tree, source, original);
             }
             Imports::ModuleRecord => read,
         };
@@ -1672,6 +1676,7 @@ fn structure<'a>(rules: &'a Rules, tree: &tree_sitter::Tree, source: &'a str, re
             passes: false,
             arity,
             accepts: None,
+            written: None,
             // Join each parameter's type pieces in written order (array dimensions written after the name make two pieces). Unknown when the list has a syntax error.
             params: param_lists.get(&d.whole).filter(|broken| !**broken).map(|_| {
                 let mut pieces = params_of.get(&d.whole).cloned().unwrap_or_default();
@@ -3092,6 +3097,7 @@ fn structure<'a>(rules: &'a Rules, tree: &tree_sitter::Tree, source: &'a str, re
             args,
             free,
             outer: outer.filter(|_| via.is_some() && target.is_none()),
+            expr: None,
         });
     }
     for (call, value) in calls.iter_mut().zip(values) {
