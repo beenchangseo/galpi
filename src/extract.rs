@@ -855,7 +855,9 @@ impl Extractor {
             Imports::Packages => {
                 let file = path.file_name().and_then(|file| file.to_str()).unwrap_or_default();
                 let aside = lang.build.as_ref().is_some_and(|build| build.excludes(file, source, read.imports.iter().map(|import| import.module.as_str())));
-                return package_facts(read, aside);
+                let named = package_names(&read.imports);
+                let found = crate::go_read::read(tree.root_node(), source, &named, &read.named_at.0, &read.named_at.1, &mut read.symbols, &mut read.calls);
+                return package_facts(read, aside, found);
             }
             Imports::Types => {
                 let written = crate::java::read(tree.root_node(), source, &read.named_at.0, &read.named_at.1, &mut read.symbols, &mut read.calls);
@@ -3743,6 +3745,20 @@ fn outermost(symbols: &[Symbol]) -> impl Iterator<Item = Export> + '_ {
     symbols.iter().filter(|symbol| symbol.binding == Some(Binding::Module)).map(|symbol| Export { name: symbol.name.clone(), local: Some(symbol.name.clone()), from: None })
 }
 
+/// Names that look like names of packages a file imports, with their paths: the alias, or without one, the last path segment. If the last segment is a version (v2), the segment before it.
+/// ponytail: the name of an import without an alias is a guess. If the imported package's `package` clause names something else (yaml for `go-yaml`), one more row under that name is written (`package_facts`), and that row does not resolve.
+fn package_names(imports: &[Imported]) -> HashMap<String, String> {
+    imports
+        .iter()
+        .map(|import| {
+            let mut parts = import.module.rsplit('/');
+            let last = parts.next().unwrap_or_default();
+            let version = last.len() > 1 && last.starts_with('v') && last[1..].bytes().all(|digit| digit.is_ascii_digit());
+            (import.alias.clone().unwrap_or_else(|| if version { parts.next().unwrap_or(last) } else { last }.to_string()), import.module.clone())
+        })
+        .collect()
+}
+
 /// Turns what was read from one file of a language where one import brings in a whole package (Go) into the form that goes into the graph.
 /// - The imported name is always "*". The name used inside this file is recorded as written only when written (an alias, `.`, `_`).
 ///   When not written, it is the name the imported package chose for itself, which this file alone cannot tell.
@@ -3752,54 +3768,23 @@ fn outermost(symbols: &[Symbol]) -> impl Iterator<Item = Export> + '_ {
 ///   That name was defined by another file of the same package, brought in by a dot import, or is predeclared. The index tells which by looking at the package's files (`scope` in `index.rs`).
 /// - A call through a single name not bound in this file (`p.X()`) is also recorded as an empty-path import. The imported name is X and the name used inside this file is `p.X`.
 ///   Which import's package p is cannot be told from this file alone. An import without an alias needs the `package` clause of the imported folder. The index sorts that out too.
-/// - Written type names (`T`, `p.T`) and the holders of methods attached to types this file does not define are recorded in the same kind of row. Walks that follow types find the defining file through that row.
-/// - The name x of a call through a name not bound in this file (`x.M()`, `x.f.M()`) is recorded in the same kind of row. If it is a variable another file of the same package declares, walks find the declaring file through that row.
-///   Names that look like the names of packages this file imports are not recorded. Code that also declares such a name at the package top level does not compile.
-///   97% of unbound object names were such names (16,292 of 16,846 across six repositories). Recording them would only add rows that never resolve.
-///   ponytail: the name of an import without an alias is guessed from the last path segment. If the imported package's `package` clause names something else (yaml for `go-yaml`), one more row under that name is written, and that row does not resolve.
+/// - The names that what a call is made on and what a definition is written with depend on (`Found::wanted` in go_read.rs: `T`, `p.T`, `x`), and the holders of methods attached to types this file does not define, are recorded in the same kind of row.
+///   `go_types.rs` finds the defining file through that row.
+///   Names that look like the names of packages this file imports are not recorded on their own. Code that also declares such a name at the package top level does not compile.
+///   97% of the names of unbound receivers were such names (16,292 of 16,846 across six repositories). Recording them would only add rows that never resolve.
 /// - A file the build the index reads leaves out (`aside`) writes only its package row and does not export its top-level definitions. In that build other files do not see those names.
 ///   If files defining the same name are split by build constraints (`x_linux`, `x_windows`), links go to the one file left in that build.
 ///   Empty-path imports are not written either. In the build that includes that file (windows), the name may belong to another file (`x_windows`), but writing it would link to the file left in the build the index reads (`x_linux`).
 ///   Definitions and calls, whole-package rows, and links to definitions in the same file are written as is.
-fn package_facts(read: Structure, aside: bool) -> Facts {
-    let Structure { mut symbols, mut calls, typed, imports: read, package, broken, .. } = read;
-    // The type written on a variable is not the type of the value of calling that variable. The value of calling a variable of a named function type (type F func() *T) is T, not F.
-    // What is left on variables without written types was read separately by the rules as the type of the called value, so it stays (@returns.imported in rules).
-    // A row of rank MADE is not a written type: the value of calling a variable declared from a call is still read (sync.OnceValue).
-    let annotated: HashSet<&str> = typed.iter().filter(|row| row.holder.is_empty() && row.rank != MADE).map(|row| row.name.as_str()).collect();
-    symbols.iter_mut().filter(|symbol| symbol.kind == "variable" && annotated.contains(symbol.name.as_str())).for_each(|symbol| symbol.returns = None);
-    // Names that look like names of packages this file imports: the alias, or without one, the last path segment. If the last segment is a version (v2), the segment before it.
-    let named: HashSet<String> = read
-        .iter()
-        .map(|import| {
-            let mut parts = import.module.rsplit('/');
-            let last = parts.next().unwrap_or_default();
-            let version = last.len() > 1 && last.starts_with('v') && last[1..].bytes().all(|digit| digit.is_ascii_digit());
-            import.alias.clone().unwrap_or_else(|| if version { parts.next().unwrap_or(last) } else { last }.to_string())
-        })
-        .collect();
-    // A call through a variable of another package (`p.X.M()`) has an empty holder and a path starting with `p.X`. If p looks like an imported package's name, `p.X` is moved to via like another package's type name.
-    // Walks find that name through the same row as type names and climb to the variable's type, recorded as the variable's ancestor (@extends in rules).
-    for call in calls.iter_mut().filter(|call| call.via.as_deref() == Some("")) {
-        let Some(path) = call.field.take() else { continue };
-        let mut parts = path.splitn(3, '.');
-        match (parts.next(), parts.next(), parts.next()) {
-            // Indexing right after an imported name (p.X[i]) has the same text as a type with type arguments (p.F[T]). Which it is cannot be told here, so it is not read.
-            (Some(package), Some(_), Some(rest)) if named.contains(package) && rest.split('.').next() == Some(EACH) => call.via = None,
-            (Some(package), Some(name), rest) if named.contains(package) => (call.via, call.field) = (Some(format!("{package}.{name}")), rest.map(str::to_string)),
-            _ => call.field = Some(path),
-        }
-    }
+/// - A constant of a named type is no definition a call can name. It is recorded as an exported name with a type written on it.
+fn package_facts(read: Structure, aside: bool, found: crate::go_read::Found) -> Facts {
+    let Structure { symbols, calls, imports: read, package, broken, .. } = read;
+    let typed = found.constants.iter().map(|(name, of)| Typed { holder: String::new(), name: name.clone(), of: of.clone(), rank: 0 }).collect();
     let mut imports: Vec<Import> = read.into_iter().map(|import| Import { spec: import.module, name: "*".to_string(), local: import.alias.unwrap_or_default() }).collect();
     imports.sort();
     imports.dedup();
     let mut asked: BTreeSet<Import> = BTreeSet::new();
     for call in calls.iter().filter(|_| !aside) {
-        // That name of a call through an unbound name. Through a field, the first segment of the path (via with an empty holder).
-        let through = call.receiver.as_deref().or_else(|| call.field.as_deref().filter(|_| call.via.as_deref() == Some("")).and_then(|field| field.split('.').next()));
-        if let Some(name) = through.filter(|name| !named.contains(*name)) {
-            asked.insert(Import { spec: String::new(), name: name.to_string(), local: name.to_string() });
-        }
         let local = match &call.receiver {
             Some(receiver) => format!("{receiver}.{}", call.name),
             None if call.lexical && call.target.is_none() => call.name.clone(),
@@ -3807,22 +3792,28 @@ fn package_facts(read: Structure, aside: bool) -> Facts {
         };
         asked.insert(Import { spec: String::new(), name: call.name.clone(), local });
     }
-    // Written type names and holders of methods attached to types this file does not define are also looked up in the package. For another package's type (p.T) the imported name is T.
-    // The holder's row is the path from the file defining that type back to this file's methods (SIBLING in `query.rs`). So it is written even for files that use the type name nowhere else.
+    // The names in what `go_read` wrote down, and the holders of methods attached to types this file does not define. For another package's type (p.T) the imported name is T.
+    // The holder's row is the path from the file defining that type back to this file's methods (`methods` in go_types.rs). So it is written even for files that use the type name nowhere else.
     // ponytail: holders of methods attached to a type with the same name as one defined inside a function are not written. This is to filter out methods written on interfaces inside functions. Such methods are not linked from other files.
-    let defined = |name: &str, inner: bool| symbols.iter().any(|symbol| symbol.name == name && (symbol.binding == Some(Binding::Module) || (inner && symbol.binding == Some(Binding::Local))));
-    let written = calls.iter().flat_map(|call| call.via.iter().chain(&call.arg)).chain(typed.iter().map(|typed| &typed.of)).chain(symbols.iter().filter_map(|symbol| symbol.returns.as_ref()));
-    let held = symbols.iter().filter(|symbol| symbol.binding == Some(Binding::Member)).filter_map(|symbol| symbol.container.as_ref());
-    for name in written.filter(|name| !defined(name, false)).chain(held.filter(|name| !defined(name, true))).filter(|name| !aside && !name.is_empty()) {
+    let defined = |name: &str| symbols.iter().any(|symbol| symbol.name == name && matches!(symbol.binding, Some(Binding::Module | Binding::Local)));
+    let held = symbols.iter().filter(|symbol| symbol.binding == Some(Binding::Member)).filter_map(|symbol| symbol.container.as_ref()).filter(|name| !defined(name));
+    let own: HashSet<&str> = symbols.iter().filter(|symbol| symbol.binding == Some(Binding::Module)).map(|symbol| symbol.name.as_str()).chain(found.constants.iter().map(|(name, _)| name.as_str())).collect();
+    // `x.f` of a name of this file is a field, not a name of a package.
+    let read = found.wanted.iter().filter(|name| !own.contains(name.split('.').next().unwrap_or_default()));
+    for name in held.chain(read).filter(|_| !aside) {
         asked.insert(Import { spec: String::new(), name: name.rsplit('.').next().unwrap_or(name).to_string(), local: name.clone() });
     }
-    // Types written as containers, anonymous structs or lists of results are not names to look up in the package. The row recording the element type gives that name.
-    // Another name given to a type of the same package (`type A = T`) is also written as a row importing T under the name A. It is the path from the file defining T back to methods written on A (SIBLING, RENAMED in `query.rs`).
-    // Types written as A inside this file also resolve to T through that row. Names given to another package's type (`= p.T`) cannot have methods, so they are not written.
-    asked.extend(typed.iter().filter(|typed| typed.rank == SAME && !aside && !typed.of.contains('.')).map(|typed| Import { spec: String::new(), name: typed.of.clone(), local: typed.holder.clone() }));
-    asked.retain(|import| !import.local.contains(['[', '{', '(', ' ']));
+    // Another name given to a type of the same package (`type A = T`) is also written as a row importing T under the name A. It is the path from the file defining T back to methods written on A (`methods` in go_types.rs).
+    // Names given to another package's type (`= p.T`) and names taking type parameters cannot have methods, so they are not written.
+    let named_again = symbols.iter().filter(|symbol| symbol.binding == Some(Binding::Module) && !aside).filter_map(|symbol| {
+        let of = symbol.written.as_deref()?.strip_prefix(':')?.trim_start_matches('*');
+        let of = if of.starts_with("map[") { "" } else { of.split('[').next()? };
+        (!of.is_empty() && of.chars().all(|c| c.is_alphanumeric() || c == '_')).then(|| Import { spec: String::new(), name: of.to_string(), local: symbol.name.clone() })
+    });
+    asked.extend(named_again);
     imports.extend(asked);
-    let mut exports: Vec<Export> = package.map(|package| Export { name: String::new(), local: Some(package), from: None }).into_iter().chain(outermost(&symbols).filter(|_| !aside)).collect();
+    let constants = found.constants.iter().map(|(name, _)| Export { name: name.clone(), local: Some(name.clone()), from: None });
+    let mut exports: Vec<Export> = package.map(|package| Export { name: String::new(), local: Some(package), from: None }).into_iter().chain(outermost(&symbols).chain(constants).filter(|_| !aside)).collect();
     exports.sort();
     exports.dedup();
     Facts { unreadable: broken, symbols, calls, typed, imports, exports }
@@ -5345,8 +5336,6 @@ func more(c *Box[int], i int) {
                 ("more", "function", None, module, 54, 58),
             ]
         );
-        // The return types are predeclared names (int, string) and type parameters (T of Get), so none are read. Only package top-level types return their own name. Aliases and types inside functions do not.
-        assert_eq!(facts.symbols.iter().filter_map(|s| Some((s.name.as_str(), s.returns.as_deref()?))).collect::<Vec<_>>(), [("Box", "Box"), ("Reader", "Reader")]);
         // The key of a call site is (line of the last name, name, whether bare). Calls after defer, parenthesized selector expressions and calls with type arguments are call sites.
         // Calls of elements (fs[0](), handlers[c.index](c), c.handlers[i]()), function literals called on the spot, calls of values a call returned, and conversions to unnamed types are not call sites.
         // The two calls of the parameter f (go f() on line 29, (f)() on line 30) cannot be tied to a definition, so they are not kept.
@@ -5368,10 +5357,7 @@ func more(c *Box[int], i int) {
         ];
         assert_eq!(sites, BTreeSet::from(want));
         // Nothing calls this file's definitions by bare name, so no calls are linked. If the object is a single name not bound in this file, it is recorded as written. Whether it is a package is not decided.
-        // If the object is a call (Close on line 43 through the value sh.Open(2) on line 42 returned), that call is recorded as the producing call.
-        assert!(facts.calls.iter().all(|c| c.target.is_none() && c.via.is_none()));
-        let valued: Vec<_> = facts.calls.iter().filter_map(|c| Some((c.line, c.name.as_str(), facts.calls[c.value?].line, facts.calls[c.value?].name.as_str()))).collect();
-        assert_eq!(valued, [(43, "Close", 42, "Open")]);
+        assert!(facts.calls.iter().all(|c| c.target.is_none()));
         let receiver = |line: usize, name: &str| facts.calls.iter().find(|c| c.line == line && c.name == name).unwrap().receiver.as_deref();
         assert_eq!((receiver(28, "Close"), receiver(31, "Open"), receiver(37, "Map"), receiver(42, "Open"), receiver(43, "Close")), (Some("sh"), None, Some("sh"), Some("sh"), None));
         let caller = |line: usize, name: &str| facts.calls.iter().find(|c| c.line == line && c.name == name).unwrap().caller.map(|at| facts.symbols[at].name.as_str());
@@ -5392,8 +5378,6 @@ func more(c *Box[int], i int) {
         let exports: Vec<_> = facts.exports.iter().map(|e| (e.name.as_str(), e.local.as_deref(), e.from.is_some())).collect();
         let named = ["Alias", "Box", "Reader", "kept", "more", "run", "stop", "table", "walk", "work"];
         assert_eq!(exports, [("", Some("p"), false)].into_iter().chain(named.map(|name| (name, Some(name), false))).collect::<Vec<_>>());
-        // Written types are one row, field v of Box. It is written with a type parameter, so its type is empty. Alias Alias has one row for an ancestor whose name was not read, and one row naming the type it points to, Box.
-        assert_eq!(go_typed(GO), [("Alias".to_string(), String::new(), String::new(), 0), ("Alias".to_string(), String::new(), "Box".to_string(), SAME), ("Box".to_string(), "v".to_string(), String::new(), 0)]);
 
         // new(expression), which the grammar does not know, reads as an error, but calls inside it are read.
         let facts = read("a.go", "package p\n\nvar a = &E{A: new(uint64(1)), B: new(x.Get()), C: new(uint64(i)), D: new(pkg.T(1))}\n");
@@ -5503,672 +5487,6 @@ func more(c *Box[int], i int) {
         let facts = read("a.go", "package p\n\ntype R interface{ Read() }\ntype S struct{ r interface{ Skip() } }\nfunc a(w interface{ Write() }) {\n\ttype L interface{ Len() }\n}\n");
         let methods: Vec<_> = facts.symbols.iter().filter(|s| s.kind == "method").map(|s| (s.name.as_str(), s.container.as_deref(), s.binding)).collect();
         assert_eq!(methods, [("Read", Some("R"), Some(Binding::Member)), ("Skip", Some("S"), None), ("Write", Some("a"), None), ("Len", Some("L"), Some(Binding::Member))]);
-    }
-
-    /// Types written on receivers and parameters are the via of calls through those names. Type names this file does not define are written as empty-path imports to be looked up in the package.
-    #[test]
-    fn go_reads_types_written_on_receivers_and_parameters() {
-        // (call name, via), and (imported name, in-file name) of empty-path imports.
-        let seen = |name: &str, source: &str| {
-            let facts = read(name, source);
-            assert!(!facts.unreadable, "{source}");
-            let vias: Vec<(String, Option<String>)> = facts.calls.iter().map(|call| (call.name.clone(), call.via.clone())).collect();
-            let asked: Vec<(String, String)> = facts.imports.iter().filter(|import| import.spec.is_empty()).map(|import| (import.name.clone(), import.local.clone())).collect();
-            (vias, asked)
-        };
-        let pair = |name: &str, local: &str| (name.to_string(), local.to_string());
-        let via = |name: &str, of: Option<&str>| (name.to_string(), of.map(str::to_string));
-        // Each form once on a receiver and once on a parameter. One pointer level and type arguments are stripped, and another package's type stays as written.
-        // Slices, arrays, maps, channels, function types, pointers to pointers and variadic parameter values do not have T's methods.
-        let forms = [
-            ("T", Some("T")),
-            ("*T", Some("T")),
-            ("q.T", Some("q.T")),
-            ("*q.T", Some("q.T")),
-            ("T[int]", Some("T")),
-            ("*T[int]", Some("T")),
-            ("q.T[int]", Some("q.T")),
-            ("[]T", None),
-            ("[2]T", None),
-            ("map[string]T", None),
-            ("chan T", None),
-            ("func() T", None),
-            ("**T", None),
-            ("*[]T", None),
-        ];
-        for (written, read_as) in forms {
-            let want = read_as.map(|of| pair(of.rsplit('.').next().unwrap(), of));
-            for source in [format!("package p\n\nfunc f(x {written}) {{ x.Do() }}\n"), format!("package p\n\nfunc (x {written}) m() {{ x.Do() }}\n")] {
-                assert_eq!(seen("a.go", &source), (vec![via("Do", read_as)], want.clone().into_iter().collect()), "{source}");
-            }
-            // Types this file defines are not looked up in the package. Another package's type is looked up even if this file has the same name.
-            let source = format!("package p\n\ntype T struct{{}}\n\nfunc (x {written}) m(y {written}) {{ x.Do(); y.Do() }}\n");
-            assert_eq!(seen("a.go", &source), (vec![via("Do", read_as); 2], want.into_iter().filter(|(_, local)| local.contains('.')).collect()), "{source}");
-        }
-        assert_eq!(seen("a.go", "package p\n\nfunc f(i int, xs ...T) { xs.Do() }\n"), (vec![via("Do", None)], vec![]));
-
-        // Names written together (a, b T) each have that type. Named results are the same node as parameters. Function literal parameters are read too.
-        // A type name row is written only when there is a call through that name (V has none). A method's holder is written even without calls (W).
-        let (vias, asked) = seen(
-            "a.go",
-            "package p\n\nfunc f(a, b T, c *U, d V) (r q.R) {\n\ta.A()\n\tb.B()\n\tc.C()\n\tr.D()\n\tg := func(e T) { e.E() }\n\tg(a)\n\treturn\n}\nfunc (w *W) m() {}\n",
-        );
-        assert_eq!(vias, [via("A", Some("T")), via("B", Some("T")), via("C", Some("U")), via("D", Some("q.R")), via("E", Some("T")), via("g", None)]);
-        assert_eq!(asked, [pair("R", "q.R"), pair("T", "T"), pair("U", "U"), pair("W", "W")]);
-
-        // Type parameters and types declared inside functions hide the same package names. Types written with those names are not read.
-        // Type arguments written on the receiver's type (T of Box[T]) are type parameters of that method too. Where nothing hides them (h's parameters) they are read.
-        for defined in ["", "type T struct{}\nfunc (T) String() string { return \"\" }\n"] {
-            let (vias, asked) = seen(
-                "a.go",
-                &format!(
-                    "package p\n\n{defined}type Box[K any] struct{{}}\n\nfunc f[T Stringer](x T) {{ x.String() }}\nfunc (b *Box[T]) m(x T) {{ x.String(); b.Len() }}\n\
-                     func g() {{\n\ttype T struct{{}}\n\tk := func(x T) {{ x.String() }}\n\tk(T{{}})\n}}\nfunc h(x T) {{ x.String() }}\n"
-                ),
-            );
-            let read_at_h = [via("String", None), via("String", None), via("Len", Some("Box")), via("String", None), via("k", None), via("String", Some("T"))];
-            assert_eq!(vias, read_at_h, "{defined}");
-            // T{} inside a function is not a call. If this file does not define T, only the T written on h's parameter is looked up in the package.
-            assert_eq!(asked, if defined.is_empty() { vec![pair("T", "T")] } else { vec![] }, "{defined}");
-        }
-
-        // Even if a parameter or receiver name equals a type name, the type is read. That name in a type position is the package's type, not the value.
-        let (vias, asked) = seen("a.go", "package p\n\ntype kv struct{}\n\nfunc (kv *kv) put(client client) {\n\tkv.Do()\n\tclient.Get()\n}\n");
-        assert_eq!(vias, [via("Do", Some("kv")), via("Get", Some("client"))]);
-        assert_eq!(asked, [pair("client", "client")]);
-
-        // A parameter written again on the left of := at the body's top level is that parameter, not a new variable. Its type stays as written on the parameter.
-        // One declared with the same name in an inner block or if is a new variable, and after that scope ends it is the parameter again.
-        let (vias, _) = seen("a.go", "package p\n\nfunc f(x T) {\n\tx.A()\n\tx, err := x.B()\n\tx.C()\n\t{\n\t\tvar x = 1\n\t\tx.D()\n\t}\n\tif x := 1; x > 0 {\n\t\tx.E()\n\t}\n\tx.F()\n}\n");
-        assert_eq!(vias, [via("A", Some("T")), via("B", Some("T")), via("C", Some("T")), via("D", None), via("E", None), via("F", Some("T"))]);
-
-        // A method's holder is looked up in the package only when this file does not define that type. Holders of methods written on interfaces declared inside functions are not looked up.
-        let methods = "package p\n\ntype Here struct{}\n\nfunc (h Here) A() {}\nfunc (t *There) B() {}\nfunc (t There) C() {}\nfunc (g Gen[K]) D() {}\nfunc f() {\n\ttype L interface{ Len() }\n}\n";
-        assert_eq!(seen("pkg/x.go", methods).1, [pair("Gen", "Gen"), pair("There", "There")]);
-        // A file the build the index reads leaves out looks up neither type names nor method holders. There is no path back to that file's methods, so other files' calls do not link to them.
-        let used = "package p\n\nfunc (t *There) B(u U) { u.Do(); t.B(u) }\n";
-        assert_eq!(seen("pkg/x_linux.go", used), (vec![via("Do", Some("U")), via("B", Some("There"))], vec![pair("There", "There"), pair("U", "U")]));
-        assert_eq!(seen("pkg/x_windows.go", used), (vec![via("Do", Some("U")), via("B", Some("There"))], vec![]));
-    }
-
-    /// Reads, from one Go file, (name, via, name of the producing call) per call, and the in-file names of empty-path imports.
-    #[allow(clippy::type_complexity)]
-    fn go_calls(source: &str) -> (Vec<(String, Option<String>, Option<String>)>, Vec<String>) {
-        let facts = read("a.go", source);
-        assert!(!facts.unreadable, "{source}");
-        let calls = facts.calls.iter().map(|call| (call.name.clone(), call.via.clone(), call.value.map(|value| facts.calls[value].name.clone()))).collect();
-        (calls, facts.imports.iter().filter(|import| import.spec.is_empty()).map(|import| import.local.clone()).collect())
-    }
-
-    /// Types written on variables declared inside functions are the via of calls through those names. Reads the types written in `var x T`, literals assigned with :=, literals with their address taken, new, and type assertions.
-    #[test]
-    fn go_reads_types_written_on_variables_declared_in_functions() {
-        // (name, via) per call.
-        let vias = |source: &str| go_calls(source).0.into_iter().filter(|call| call.0 != "new").map(|(name, via, _)| (name, via)).collect::<Vec<_>>();
-        let via = |name: &str, of: Option<&str>| (name.to_string(), of.map(str::to_string));
-        let body = |written: &str| format!("package p\n\nfunc f(y any) {{\n\t{written}\n\tx.Do()\n}}\n");
-        // The name read per form that writes a type. One pointer level and type arguments are stripped, and another package's type stays as written.
-        let named = [("T", "T"), ("q.T", "q.T"), ("T[int]", "T"), ("q.T[int]", "q.T")];
-        let pointed = [("*T", "T"), ("*q.T", "q.T"), ("*T[int]", "T")];
-        for (written, of) in named.into_iter().chain(pointed) {
-            // For var, it is the written type even with a value, in parentheses, or with several names on a line. For a type assertion, the first name has that type even if there is a second.
-            let forms = [format!("var x {written}"), format!("var x {written} = make()"), format!("var (\n\t\tw int\n\t\tx {written}\n\t)"), format!("var w, x {written}"), format!("x := y.({written})"), format!("x, ok := y.({written})")];
-            for form in forms {
-                assert_eq!(vias(&body(&form)).last(), Some(&via("Do", Some(of))), "{form}");
-                // Type names this file does not define are written to be looked up in the package.
-                assert!(go_calls(&body(&form)).1.contains(&of.to_string()), "{form}");
-            }
-        }
-        for (written, of) in named {
-            // Values assigned while declaring with var are the same, in parentheses too.
-            let declared = [format!("var x = {written}{{}}"), format!("var x = &{written}{{A: 1}}"), format!("var x = new({written})"), format!("var (\n\t\tw = 1\n\t\tx = &{written}{{}}\n\t)")];
-            for form in [format!("x := {written}{{}}"), format!("x := {written}{{A: 1}}"), format!("x := &{written}{{}}"), format!("x := new({written})")].into_iter().chain(declared) {
-                assert_eq!(vias(&body(&form)).last(), Some(&via("Do", Some(of))), "{form}");
-                assert!(go_calls(&body(&form)).1.contains(&of.to_string()), "{form}");
-            }
-        }
-        // Forms not read: literals of slices, arrays, maps and anonymous structs, make, conversions, new(*T), pointers to pointers, two values on one line, cases with several types, and var without a written type.
-        let unread = [
-            "x := []T{}", "x := [2]T{}", "x := [...]T{}", "x := map[string]T{}", "x := struct{}{}", "x := &[]T{}", "x := make([]T, 1)", "x := T(y)", "x := new(*T)", "x := new([]T)",
-            "var x **T", "var x []T", "var x func() T", "x := y.([]T)", "x := y.(**T)", "x, w := T{}, T{}", "w, x := T{}, T{}", "var x = 1", "x := *y.(*T)",
-            "var x = []T{}", "var x = &[]T{}", "var x = new(*T)", "var x, w = T{}, T{}", "var w, x = T{}, T{}", "var x = y.(T)",
-        ];
-        for form in unread {
-            assert_eq!(vias(&body(form)).last(), Some(&via("Do", None)), "{form}");
-        }
-        // A copy of a name (x := y) is that name, with the type written on it.
-        assert_eq!(vias(&body("x := y")).last(), Some(&via("Do", Some("any"))));
-        assert_eq!(vias("package p\n\nfunc f(y any) {\n\tswitch x := y.(type) {\n\tcase T, U:\n\t\tx.Do()\n\t}\n}\n"), [via("Do", None)]);
-        // A case with a comment between types also has several types. Forms with a colon after a comment are left unread.
-        for written in ["case T /* c */, U:", "case T, /* c */ U:", "case T /* c */ :", "case /* c */ T, U:", "case interface{ Do() } /* c */, U:"] {
-            assert_eq!(vias(&format!("package p\n\nfunc f(y any) {{\n\tswitch x := y.(type) {{\n\t{written}\n\t\tx.Do()\n\t}}\n}}\n")), [via("Do", None)], "{written}");
-            assert_eq!(read("a.go", &format!("package p\n\nfunc f(y any) {{\n\tswitch x := y.(type) {{\n\t{written}\n\t\tx.Do()\n\t}}\n}}\n")).calls.pop().and_then(|call| call.target), None, "{written}");
-        }
-
-        // The type is set only by the declaration. Assigning another value later leaves it. A name written again on the left of := in the same scope is not a new variable either.
-        assert_eq!(vias(&body("var x I\n\tx = T{}\n\tx = new(T)")), [via("Do", Some("I"))]);
-        assert_eq!(vias(&body("x := T{}\n\tx, ok := y.(*U)")), [via("Do", Some("T"))]);
-        // A name declared again in an inner scope is the inner one from that declaration to the end of the scope. Before it and outside the scope it is the outer one.
-        let nested = "package p\n\nfunc f(y any) {\n\tx := T{}\n\tx.A()\n\t{\n\t\tx.B()\n\t\tx := &U{}\n\t\tx.C()\n\t}\n\tx.D()\n\tif x, ok := y.(*V); ok {\n\t\tx.E()\n\t} else {\n\t\tx.F()\n\t}\n\tx.G()\n\tgo func() {\n\t\tx.H()\n\t\tvar x W\n\t\tx.I()\n\t}()\n}\n";
-        let want = [("A", "T"), ("B", "T"), ("C", "U"), ("D", "T"), ("E", "V"), ("F", "V"), ("G", "T"), ("H", "T"), ("I", "W")];
-        assert_eq!(vias(nested), want.map(|(name, of)| via(name, Some(of))));
-        // Type parameters and types declared inside functions hide the same package names. Types written with those names are neither read nor looked up in the package.
-        for hidden in ["func f[T any](y any) {", "func (b *Box[T]) f(y any) {", "func f(y any) {\n\ttype T struct{}"] {
-            for form in ["var x T", "var x *T", "x := T{}", "x := &T{}", "x := new(T)", "x := y.(T)", "x, ok := y.(*T)"] {
-                let (calls, asked) = go_calls(&format!("package p\n\n{hidden}\n\t{form}\n\tx.Do()\n}}\n"));
-                assert_eq!(calls.last().map(|call| call.1.as_deref()), Some(None), "{hidden} {form}");
-                assert!(!asked.contains(&"T".to_string()), "{hidden} {form}");
-            }
-        }
-        // Even if a variable name equals a type name, the type is read. A name written on the right side of the declaration is not that variable yet. Afterwards it is (x := &client).
-        assert_eq!(vias(&body("client := client{}\n\tclient.Get()\n\tx := &client")), [via("Get", Some("client")), via("Do", Some("client"))]);
-    }
-
-    /// Records on definitions the type of the value functions, methods and methods written on interfaces return. Several results return the list's text, and rows take each result out by position.
-    /// Type names this file does not define are written to be looked up in the package.
-    #[test]
-    fn go_reads_result_types_of_functions_and_methods() {
-        // (name, return type) per definition, and the in-file names of empty-path imports.
-        let seen = |name: &str, source: &str| {
-            let facts = read(name, source);
-            assert!(!facts.unreadable, "{source}");
-            let returns: Vec<(String, Option<String>)> = facts.symbols.iter().filter(|symbol| symbol.kind != "type" && symbol.kind != "interface").map(|symbol| (symbol.name.clone(), symbol.returns.clone())).collect();
-            (returns, facts.imports.iter().filter(|import| import.spec.is_empty()).map(|import| import.local.clone()).collect::<Vec<_>>())
-        };
-        let gives = |name: &str, of: Option<&str>| (name.to_string(), of.map(str::to_string));
-        // The name read per form that writes results. One pointer level and type arguments are stripped, and another package's type stays as written. Forms not read are the same as for parameters.
-        // Predeclared type names are not read.
-        let forms = [
-            ("T", Some("T")), ("*T", Some("T")), ("q.T", Some("q.T")), ("*q.T", Some("q.T")), ("T[int]", Some("T")), ("*T[int]", Some("T")), ("q.T[int]", Some("q.T")),
-            ("func() T", None), ("**T", None), ("*[]T", None), ("error", None), ("string", None), ("*int", None), ("any", None),
-            // Containers are their written text as is. What is looked up in the package is the element's name.
-            ("[]T", Some("[]T")), ("[2]T", Some("[2]T")), ("map[string]T", Some("map[string]T")), ("chan T", Some("chan T")),
-        ];
-        for (written, read_as) in forms {
-            // A single result, alone or in parentheses, then several results: first, named, written with grouped names, and second. Once each on a function, a method, and a method written on an interface.
-            // Several results return the list's text when one of them is read. A function type is read as a result in a list: the row of its text gives the value of calling it.
-            let in_list = read_as.or(Some(written).filter(|written| written.starts_with("func")));
-            // The first result's row has an empty name: the list is its first value.
-            let lists = [(format!("({written}, error)"), vec![""]), (format!("(x {written}, err error)"), vec![""]), (format!("(a, b {written})"), vec!["", "#1"]), (format!("(error, {written})"), vec!["#1"])];
-            let results = [(written.to_string(), read_as, vec![]), (format!("({written})"), read_as, vec![])].into_iter().chain(lists.into_iter().map(|(list, at)| (list, in_list, at)));
-            for (result, of, at) in results {
-                let source = format!("package p\n\nfunc f() {result} {{ return }}\nfunc (r R) m(i int) {result} {{ return }}\ntype I interface {{\n\tn() {result}\n}}\n");
-                let returned = of.map(|of| if at.is_empty() { of } else { result.as_str() });
-                let (returns, asked) = seen("a.go", &source);
-                assert_eq!(returns, [gives("f", returned), gives("m", returned), gives("n", returned)], "{result}");
-                let rows: Vec<_> = go_typed(&source).into_iter().filter(|row| row.0 == result && (row.1.is_empty() || row.1.starts_with('#'))).map(|row| (row.1, row.2)).collect();
-                assert_eq!(rows, at.iter().map(|at| (at.to_string(), of.unwrap_or_default().to_string())).filter(|_| of.is_some()).collect::<Vec<_>>(), "{result}");
-                // The return type name and the method's holder are looked up in the package, never the list's text. Files dropped from the build do not look them up.
-                assert_eq!(asked, [Some("R"), of.and_then(|of| of.rsplit([']', ' ']).next())].into_iter().flatten().collect::<Vec<_>>(), "{result}");
-                assert_eq!(seen("a_windows.go", &source), (returns, vec![]), "{result}");
-            }
-        }
-        // Functions without results and results of function types written on parameters are not the definition's return type. A function literal held in one name reads its first written result. Types this file defines are not looked up in the package.
-        let source = "package p\n\ntype T struct{}\ntype F func() *T\n\nfunc f() {}\nfunc g() *T { return nil }\nvar h = func() *T { return nil }\nfunc k(cb func() *T) {\n\tl := func() *T { return nil }\n\tl()\n}\n";
-        assert_eq!(seen("a.go", source), (vec![gives("f", None), gives("g", Some("T")), gives("h", Some("T")), gives("k", None), gives("l", Some("T"))], vec![]));
-        // Type parameters and types declared inside functions hide the same package names. Return types written with those names are neither read nor looked up in the package.
-        // The same goes for type arguments written on the receiver's type and type parameters of type declarations. Where nothing hides them (plain) they are read.
-        let hidden = "package p\n\ntype Box[K any] struct{}\ntype Seq[T any] interface {\n\tAt() T\n\tSelf() Seq[T]\n}\n\
-            func a[T any]() (z T) { return }\nfunc b[T any]() (*T, error) { return nil, nil }\nfunc (x *Box[T]) Get() (z T) { return }\nfunc (x *Box[T]) Own() *Box[T] { return x }\n\
-            func local() T {\n\ttype T struct{}\n\treturn T{}\n}\nfunc plain() T { return T{} }\n";
-        let want = [("At", None), ("Self", Some("Seq")), ("a", None), ("b", None), ("Get", None), ("Own", Some("Box")), ("local", None), ("plain", Some("T"))];
-        assert_eq!(seen("a.go", hidden), (want.map(|(name, of)| gives(name, of)).to_vec(), vec!["T".to_string()]));
-    }
-
-    /// A variable declared from one call, and a call directly through the value a call returned, record the producing call. The type comes at query time from the return type of the definition that call links to.
-    /// With several names on the left, each later name is the result at its position (`#1`, `#2`), the step that takes it out of the definition's list of results. The first name is the list, which is its first result.
-    #[test]
-    fn go_variables_declared_from_a_call_are_its_results() {
-        // (name, via, name of the producing call) of the last call.
-        let last = |written: &str| go_calls(&format!("package p\n\nfunc h(y T, cb func() *T, s struct{{ f func() *T }}) {{\n\t{written}\n}}\n")).0.pop().unwrap();
-        let call = |name: &str, via: Option<&str>, value: Option<&str>| (name.to_string(), via.map(str::to_string), value.map(str::to_string));
-        // A name on the left is the value the call returned at its position. Bare calls, calls through a package name, calls of a value's method and calls with type arguments produce values.
-        let valued = [
-            ("x := f()\n\tx.Do()", "f"), ("x, err := f()\n\tx.Do()", "f"), ("var x = f()\n\tx.Do()", "f"), ("var x, err = f()\n\tx.Do()", "f"), ("var (\n\t\tx = f()\n\t)\n\tx.Do()", "f"),
-            ("x := q.F()\n\tx.Do()", "F"), ("x, _ := y.M(1)\n\tx.Do()", "M"), ("x := f[int, string]()\n\tx.Do()", "f"), ("if x, err := f(); err == nil {\n\t\tx.Do()\n\t}", "f"),
-            ("_, x := f()\n\tx.Do()", "f"), ("a, x := f()\n\tx.Do()", "f"), ("var a, x = f()\n\tx.Do()", "f"), ("a, x := f[int, string](1)\n\tx.Do()", "f"),
-            // A call directly through the value a call returned. In a chain each call produces a value in turn, from the first.
-            ("f().Do()", "f"), ("q.F().Do()", "F"), ("y.M().Do()", "M"), ("f().M().Do()", "M"), ("x := f().M()\n\tx.Do()", "M"), ("x := s.f()\n\tx.Do()", "f"),
-        ];
-        for (written, from) in valued {
-            assert_eq!(last(written), call("Do", None, Some(from)), "{written}");
-        }
-        // If the producing call is a method of a value, the object's type is recorded on that call. A middle call of a chain records the previous call as its value.
-        let (calls, asked) = go_calls("package p\n\nfunc h(y T) {\n\tx := y.M()\n\tx.N().Do()\n\tq.F().Do()\n\tg().Do()\n}\n");
-        assert_eq!(calls, [call("M", Some("T"), None), call("N", None, Some("M")), call("Do", None, Some("N")), call("F", None, None), call("Do", None, Some("F")), call("g", None, None), call("Do", None, Some("g"))]);
-        // Calls through values do not write rows to look up in the package. There are only rows for the producing calls (q.F, g), the type name (T), and the object name not imported (q).
-        assert_eq!(asked, ["q.F", "T", "g", "q"]);
-        // The step after the producing call is the name's position. A single name and the first name take the value as is.
-        let field = |written: &str| read("a.go", &format!("package p\n\nfunc h() {{\n\t{written}\n\tx.Do()\n}}\n")).calls.pop().and_then(|call| call.field);
-        let at = |step: &str| Some(step.to_string());
-        assert_eq!([field("x := f()"), field("x, err := f()"), field("a, x := f()"), field("var a, b, x = f()"), field("a, x := f[K, V](1)")], [None, None, at("#1"), at("#2"), at("#1")]);
-        // A parenthesized call, what a returned pointer points to, and the address of a field of the value are that value.
-        for written in ["x := (f())", "x := *f()", "x := &f().v"] {
-            assert_eq!(last(&format!("{written}\n\tx.Do()")), call("Do", None, Some("f")), "{written}");
-        }
-        // Forms not read: a declaration with two values and the value of calling a function a call returned.
-        let unread = ["x, a := f(), g()", "x := f()()"];
-        for written in unread {
-            assert_eq!(last(&format!("{written}\n\tx.Do()")), call("Do", None, None), "{written}");
-        }
-        assert_eq!((last("(f()).Do()"), last("(*f()).Do()"), last("f()().Do()")), (call("Do", None, None), call("Do", None, None), call("Do", None, None)));
-        // The type is set only by the declaration. A declaration with a written type has that type even with a value, and assigning a call's value later leaves it.
-        for written in ["var x I = f()", "var x I\n\tx = f()", "var x I\n\tx, err = f()", "x := I{}\n\tx = f()"] {
-            assert_eq!(last(&format!("{written}\n\tx.Do()")), call("Do", Some("I"), None), "{written}");
-        }
-        assert_eq!(last("var x []T = f()\n\tx.Do()"), call("Do", None, None), "a declaration with an unread written type does not take the call's value either");
-        // Assigning a value in an inner scope is not a declaration either. Inside that scope it is still the variable declared outside.
-        let inner = go_calls("package p\n\nfunc h() {\n\tvar x I\n\ty := g()\n\tif true {\n\t\tx = f()\n\t\ty = f()\n\t\tx.A()\n\t\ty.B()\n\t}\n}\n").0;
-        assert_eq!(inner[inner.len() - 2..], [call("A", Some("I"), None), call("B", None, Some("g"))]);
-        assert_eq!(last("var x any\n\tx = f()\n\tx.Do()"), call("Do", Some("any"), None));
-        // The value of calling a function held in a parameter, local variable or function-typed field is not the value the same-named package function produces.
-        // Calls of parameters and local variables are not kept, so there is no producing call. Calls of fields are kept but are not bare calls, so they do not link to package functions.
-        // The value of calling a parameter with a written function type is the first result written on that type. Values of calling variables holding fields or methods are not read.
-        for (param, written, via) in [("cb", "x := cb()", Some("T")), ("fn", "cb := y.Get\n\tx := cb()", None), ("fn", "var cb = y.Get\n\tx, err := cb()", None)] {
-            let (calls, asked) = go_calls(&format!("package p\n\nfunc cb() *U {{ return nil }}\nfunc h(y T, {param} func() *T) {{\n\t{written}\n\tx.Do()\n}}\n"));
-            assert_eq!((calls.last(), asked.contains(&"cb".to_string())), (Some(&call("Do", via, None)), false), "{written}");
-        }
-        let (calls, asked) = go_calls("package p\n\nfunc f() *T { return nil }\nfunc h(s struct{ f func() *U }) {\n\tx := s.f()\n\tx.Do()\n}\n");
-        assert_eq!((calls, asked), (vec![call("f", None, None), call("Do", None, Some("f"))], vec!["T".to_string()]));
-        let field = read("a.go", "package p\n\nfunc f() *T { return nil }\nfunc h(s struct{ f func() *U }) {\n\tx := s.f()\n\tx.Do()\n}\n");
-        assert!(field.calls.iter().all(|c| !c.lexical && c.target.is_none() && c.receiver.is_none()), "a call of a field is neither a bare call nor a call through an unbound name");
-        // The value of calling a local variable holding a function literal links to that definition and has the type of the first result written on that literal. The same if the variable has a named function type written on it. The called value is not that function type.
-        let named = read("a.go", "package p\n\ntype Handler func() *U\n\nfunc (h Handler) M() {}\n\nfunc h() {\n\tvar cb Handler = func() *U { return nil }\n\tx := cb()\n\tx.M()\n}\n");
-        assert_eq!(named.symbols.iter().filter_map(|symbol| Some((symbol.name.as_str(), symbol.returns.as_deref()?))).collect::<Vec<_>>(), [("Handler", "Handler"), ("cb", "U")]);
-        assert_eq!(named.calls.iter().map(|c| (c.name.as_str(), c.via.as_deref(), c.target.map(|at| named.symbols[at].name.as_str()))).collect::<Vec<_>>(), [("cb", None, Some("cb")), ("M", None, None)]);
-        let literal = read("a.go", "package p\n\nfunc h() {\n\tmk := func() *T { return nil }\n\tx := mk()\n\tx.Do()\n}\n");
-        assert_eq!(literal.calls.iter().map(|c| (c.name.as_str(), c.target.map(|at| (literal.symbols[at].name.as_str(), literal.symbols[at].returns.clone())))).collect::<Vec<_>>(), [("mk", Some(("mk", Some("T".to_string())))), ("Do", None)]);
-
-        // A name declared again in an inner scope is the inner one from that declaration to the end of the scope. Before it and outside the scope it is the outer one.
-        // A name written again on the left of := in the same scope is not a new variable. It keeps the value first declared.
-        let nested = "package p\n\nfunc h() {\n\tx, a := f()\n\tx.A()\n\t{\n\t\tx.B()\n\t\tx := g()\n\t\tx.C()\n\t}\n\tx.D()\n\tx, b := g()\n\tx.E()\n\tfor x := k(); ; {\n\t\tx.F()\n\t}\n\tx.G()\n}\n";
-        let values: Vec<_> = go_calls(nested).0.into_iter().filter(|c| c.0.len() == 1 && c.0 <= "G".to_string() && c.0 >= "A".to_string()).map(|c| (c.0, c.2)).collect();
-        let want = [("A", "f"), ("B", "f"), ("C", "g"), ("D", "f"), ("E", "f"), ("F", "k"), ("G", "f")];
-        assert_eq!(values, want.map(|(name, from)| (name.to_string(), Some(from.to_string()))));
-        // Parameters and named results written again on the left of := at the body's top level are not new variables. They keep their written types.
-        let (calls, _) = go_calls("package p\n\nfunc h(x I) (r *R) {\n\tx, err := f()\n\tx.A()\n\tr, ok := g()\n\tr.B()\n\tgo func(r I) {\n\t\tr, err := f()\n\t\tr.C()\n\t}(x)\n}\n");
-        assert_eq!(calls.into_iter().filter(|c| c.0.len() == 1 && c.0 != "f" && c.0 != "g").collect::<Vec<_>>(), [call("A", Some("I"), None), call("B", Some("R"), None), call("C", Some("I"), None)]);
-    }
-
-    /// Reads forms where the object's type is written at or next to the call: calls directly through type assertions and literals, type switch cases, unnamed interfaces, calls with type arguments, and conversions to named types.
-    #[test]
-    fn go_reads_types_written_at_the_call() {
-        // (name, via, field passed through) of the last call.
-        let last = |source: &str| read("a.go", source).calls.pop().map(|call| (call.name, call.via, call.field)).unwrap();
-        let via = |of: Option<&str>| ("Do".to_string(), of.map(str::to_string), None);
-        let body = |written: &str| format!("package p\n\nfunc f(y any) {{\n\t{written}\n}}\n");
-        // Calls directly through type assertions and literals. The forms read are the same as those assigned with :=. One pointer level and type arguments are stripped, and one level of parentheses and & are skipped.
-        let read_as = [
-            ("y.(T).Do()", "T"), ("y.(*T).Do()", "T"), ("y.(q.T).Do()", "q.T"), ("y.(*q.T).Do()", "q.T"), ("y.(T[int]).Do()", "T"), ("y.(*T[int]).Do()", "T"),
-            ("T{}.Do()", "T"), ("T{A: 1}.Do()", "T"), ("(T{}).Do()", "T"), ("(&T{}).Do()", "T"), ("q.T{}.Do()", "q.T"), ("(&q.T{}).Do()", "q.T"), ("T[int]{}.Do()", "T"),
-        ];
-        for (written, of) in read_as {
-            assert_eq!(last(&body(written)), via(Some(of)), "{written}");
-            assert!(go_calls(&body(written)).1.contains(&of.to_string()), "{written}");
-        }
-        assert_eq!(last(&body("y.(*T).f.g.Do()")), ("Do".to_string(), Some("T".to_string()), Some("f.g".to_string())));
-        // Forms not read. Those values do not have T's methods. Parenthesized type assertions and dereferenced ones are not read either.
-        for written in ["y.([]T).Do()", "y.(**T).Do()", "y.(map[string]T).Do()", "y.(func() T).Do()", "(y.(T)).Do()", "(*y.(*T)).Do()", "[]T{}.Do()", "map[string]T{}.Do()", "struct{}{}.Do()", "(&[]T{}).Do()", "(*T{}).Do()"] {
-            assert_eq!(last(&body(written)), via(None), "{written}");
-        }
-        // The name a type switch binds has that type inside a case with a single type. In a case with several types, default, and case nil, it keeps y's type, so it is not read.
-        let switched = "package p\n\nfunc f(y any) {\n\tswitch x := y.(type) {\n\tcase T:\n\t\tx.A()\n\tcase *q.U:\n\t\t// 주석\n\t\tx.B()\n\t\tx, err := g()\n\t\tx.C()\n\t\tif x := h(); x != nil {\n\t\t\tx.D()\n\t\t}\n\t\tfunc() { x.E() }()\n\
-            \tcase V, W:\n\t\tx.F()\n\tcase nil:\n\t\tx.G()\n\tcase []T:\n\t\tx.H()\n\tdefault:\n\t\tx.I()\n\t}\n\tswitch y.(type) {\n\tcase T:\n\t\tx.J()\n\t}\n}\n";
-        let seen: Vec<_> = go_calls(switched).0.into_iter().filter(|call| call.0.len() == 1 && call.0 != "g" && call.0 != "h").map(|(name, via, value)| (name, via.or(value))).collect();
-        // A name written again on the left of := in the same case is not a new variable, and a name declared in an inner block belongs to that block.
-        let want = [("A", Some("T")), ("B", Some("q.U")), ("C", Some("q.U")), ("D", Some("h")), ("E", Some("q.U")), ("F", None), ("G", None), ("H", None), ("I", None), ("J", None)];
-        assert_eq!(seen, want.map(|(name, of)| (name.to_string(), of.map(str::to_string))));
-        // Type parameters and types declared inside functions hide the same package names. Types written with those names are neither read nor looked up in the package.
-        for hidden in ["func f[T any](y any) {", "func (b *Box[T]) f(y any) {", "func f(y any) {\n\ttype T struct{ U }"] {
-            for written in ["y.(T).Do()", "y.(*T).Do()", "T{}.Do()", "(&T{}).Do()", "switch x := y.(type) {\n\tcase T:\n\t\tx.Do()\n\t}", "x := T(y)\n\tx.Do()", "T(y).Do()"] {
-                let (calls, asked) = go_calls(&format!("package p\n\ntype T struct{{}}\nfunc (T) Do() {{}}\n\n{hidden}\n\t{written}\n}}\n"));
-                let read = read("a.go", &format!("package p\n\ntype T struct{{}}\nfunc (T) Do() {{}}\n\n{hidden}\n\t{written}\n}}\n"));
-                assert_eq!(calls.last().map(|call| (call.0.as_str(), call.1.as_deref())), Some(("Do", None)), "{hidden} {written}");
-                // The call T(y) read as a conversion calls the hidden name. It links to the type inside the function, and that type is not recorded as returning its own name.
-                assert!(read.calls.iter().all(|call| call.value.and_then(|value| read.calls[value].target).is_none_or(|target| read.symbols[target].returns.is_none())), "{hidden} {written}");
-                assert!(!asked.contains(&"T".to_string()), "{hidden} {written}");
-            }
-        }
-
-        // A call through a name typed with an unnamed interface links to the method written directly on that interface. (call name, line of the linked definition).
-        let targets = |source: &str| {
-            let facts = read("a.go", source);
-            assert!(!facts.unreadable, "{source}");
-            facts.calls.iter().map(|call| (call.name.clone(), call.target.map(|at| facts.symbols[at].line))).collect::<Vec<_>>()
-        };
-        let line = |name: &str, at: Option<usize>| (name.to_string(), at);
-        let inline = "package p\n\ntype I interface{ Close() }\n\nfunc f(y any, z interface {\n\tDo()\n}) {\n\tz.Do()\n\tif x, ok := y.(interface{ Do(); Len() int }); ok {\n\t\tx.Do()\n\t\tx.Len()\n\t\tx.Close()\n\t}\n\
-            \tw := y.(interface {\n\t\tI\n\t\tDo()\n\t})\n\tw.Do()\n\tw.Close()\n\tvar v interface{ Do() }\n\tv.Do()\n\tswitch u := y.(type) {\n\tcase interface{ Do() }:\n\t\tu.Do()\n\tcase interface{ Len() int }, I:\n\t\tu.Len()\n\t}\n}\n";
-        // Methods not on that interface (ones of embedded interfaces) and cases with several types are not linked.
-        let want = [("Do", Some(6)), ("Do", Some(9)), ("Len", Some(9)), ("Close", None), ("Do", Some(16)), ("Close", None), ("Do", Some(20)), ("Do", Some(23)), ("Len", None)];
-        assert_eq!(targets(inline), want.map(|(name, at)| line(name, at)));
-        // A name declared earlier in the same scope and written again on the left of := is not a new variable. It keeps the type declared first.
-        assert_eq!(targets("package p\n\nfunc f(y any) {\n\tx := T{}\n\tx, ok := y.(interface{ Do() })\n\tx.Do()\n}\n"), [line("Do", None)]);
-
-        // Calls with type arguments produce values too. These are forms the grammar reads as index expressions or conversions. (name, via, name of the producing call) of the last call.
-        let valued = |written: &str| go_calls(&body(written)).0.pop().unwrap();
-        let from = |name: &str| ("Do".to_string(), None, Some(name.to_string()));
-        for (written, name) in [
-            ("x := g[int]()\n\tx.Do()", "g"), ("x := g[int](y)\n\tx.Do()", "g"), ("x, err := g[int, string](y)\n\tx.Do()", "g"), ("var x = g[int](y)\n\tx.Do()", "g"), ("x := q.G[int](y)\n\tx.Do()", "G"),
-            ("x := q.G[int](y, y)\n\tx.Do()", "G"), ("g[int]().Do()", "g"), ("g[int](y).Do()", "g"), ("q.G[int](y).Do()", "G"),
-            // Conversions have the same form. If the called name links to a type definition, that type returns its own name.
-            ("x := T(y)\n\tx.Do()", "T"), ("T(y).Do()", "T"), ("q.T(y).Do()", "T"), ("x := T[int](y)\n\tx.Do()", "T"),
-        ] {
-            assert_eq!(valued(written), from(name), "{written}");
-        }
-        // Conversions to unnamed types and to pointer types are not read. (*T)(y) has the same syntax as calling a function through a pointer.
-        for written in ["x := (*T)(y)\n\tx.Do()", "(*q.T)(y).Do()", "x := []T(y)\n\tx.Do()", "x := (T)(y)\n\tx.Do()"] {
-            assert_eq!(valued(written), ("Do".to_string(), None, None), "{written}");
-        }
-        // Package top-level types are recorded as returning their own name. Aliases and types declared inside functions are not. Variables do not record the type of their called value.
-        let kinds = read("a.go", "package p\n\ntype T struct{}\ntype (\n\tI interface{ M() }\n\tF func() *T\n)\ntype A = T\ntype G[K any] struct{}\n\nvar fs = map[string]F{}\n\nfunc f() {\n\ttype L struct{}\n}\n");
-        let returns: Vec<_> = kinds.symbols.iter().map(|symbol| (symbol.name.as_str(), symbol.returns.as_deref())).collect();
-        assert_eq!(returns, [("T", Some("T")), ("I", Some("I")), ("M", None), ("F", Some("F")), ("A", None), ("G", Some("G")), ("fs", None), ("f", None), ("L", None)]);
-    }
-
-    /// Written-type rows (holder, name, type, order).
-    fn go_typed(source: &str) -> Vec<(String, String, String, u32)> {
-        let facts = read("a.go", source);
-        assert!(!facts.unreadable, "{source}");
-        facts.typed.iter().map(|typed| (typed.holder.clone(), typed.name.clone(), typed.of.clone(), typed.rank)).collect()
-    }
-
-    /// Records holder, name and written type for each field of a named struct. Calls through fields record the type of the first name and the path of fields passed through.
-    #[test]
-    fn go_reads_struct_field_types_and_calls_through_fields() {
-        let row = |holder: &str, name: &str, of: &str| (holder.to_string(), name.to_string(), of.to_string(), 0);
-        let asked = |source: &str| read("a.go", source).imports.into_iter().filter(|import| import.spec.is_empty()).map(|import| import.local).collect::<Vec<_>>();
-        // The names read per form that writes a type are the same as for parameters. Unread forms and predeclared type names give rows with an empty type. There is one row per field regardless of form.
-        let forms = [
-            ("T", "T"), ("*T", "T"), ("q.T", "q.T"), ("*q.T", "q.T"), ("T[int]", "T"), ("*T[int]", "T"), ("q.T[int]", "q.T"),
-            ("**T", ""), ("*[]T", ""), ("struct{ t T }", ""), ("interface{ Do() }", ""),
-            ("string", ""), ("error", ""), ("*int", ""), ("any", ""),
-        ];
-        for (written, of) in forms {
-            // Unparenthesized and parenthesized declarations, and fields with tags.
-            for source in [format!("package p\n\ntype S struct {{\n\tf {written}\n}}\n"), format!("package p\n\ntype (\n\tS struct {{\n\t\tf {written} `json:\"f\"`\n\t}}\n)\n")] {
-                assert_eq!(go_typed(&source), [row("S", "f", of)], "{source}");
-                // Type names this file does not define are written to be looked up in the package. Unread fields are not written.
-                assert_eq!(asked(&source), if of.is_empty() { vec![] } else { vec![of.to_string()] }, "{source}");
-            }
-        }
-        // For a field written as a container, the container's text is the type, and a row with that text as holder records the step that takes out an element and the element type. What is looked up in the package is the element's name.
-        for (written, step) in [("[]T", "[]"), ("[2]T", "[]"), ("map[string]T", "[]"), ("chan T", "<-")] {
-            let source = format!("package p\n\ntype S struct {{\n\tf {written}\n}}\n");
-            assert_eq!(go_typed(&source), [row("S", "f", written), row(written, step, "T")], "{source}");
-            assert_eq!(asked(&source), ["T"], "{source}");
-        }
-        // Names written together (a, b T) get one row each. A field written with a type parameter is not that package name, so its row has an empty type.
-        // Fields inside an anonymous struct used as a field type (deep) and fields of structs declared inside functions (t) are not recorded.
-        let source = "package p\n\ntype T struct{}\n\ntype S struct {\n\ta, b T\n\tin   struct{ deep T }\n\tM    func()\n}\n\ntype Box[T any] struct {\n\tv T\n\tw *S\n}\n\nfunc f() {\n\ttype L struct{ t T }\n}\n";
-        assert_eq!(go_typed(source), [row("Box", "v", ""), row("Box", "w", "S"), row("S", "M", ""), row("S", "a", "T"), row("S", "b", "T"), row("S", "in", "")]);
-        assert_eq!(asked(source), Vec::<String>::new());
-
-        // (name, via, path of fields passed through, name of the producing call) per call.
-        let last = |written: &str| {
-            let facts = read("a.go", &format!("package p\n\nfunc h(s *S, xs []S) {{\n\t{written}\n}}\n"));
-            assert!(!facts.unreadable, "{written}");
-            let call = facts.calls.last().unwrap();
-            (call.name.clone(), call.via.clone(), call.field.clone(), call.value.map(|value| facts.calls[value].name.clone()), call.receiver.clone())
-        };
-        let call = |via: Option<&str>, field: Option<&str>, value: Option<&str>| ("Do".to_string(), via.map(str::to_string), field.map(str::to_string), value.map(str::to_string), None);
-        // The type written on the first name is via and the fields passed through are the path. A variable declared holding one field is that field.
-        let through = [
-            ("s.a.Do()", "a"), ("s.a.b.Do()", "a.b"), ("x := s.a\n\tx.Do()", "a"), ("var x = s.a\n\tx.Do()", "a"), ("var (\n\t\tx = s.a.b\n\t)\n\tx.Do()", "a.b"),
-            ("x := s.a\n\ty := x.b\n\ty.Do()", "a.b"), ("x := s.a\n\tx.b.Do()", "a.b"),
-            // A copy, an address, what a pointer points to and a parenthesized value are the value itself.
-            ("x := &s.a\n\tx.Do()", "a"), ("x := *s.a\n\tx.Do()", "a"), ("x := (s.a)\n\tx.Do()", "a"), ("y := s\n\tx := &y.a\n\tx.Do()", "a"), ("var y = *s\n\ty.a.Do()", "a"),
-        ];
-        for (written, path) in through {
-            assert_eq!(last(written), call(Some("S"), Some(path), None), "{written}");
-        }
-        // A field of the value a call returned records that call as the value and the field as the path.
-        for written in ["f().a.Do()", "x := f().a\n\tx.Do()", "x := f()\n\tx.a.Do()"] {
-            assert_eq!(last(written), call(None, Some("a"), Some("f")), "{written}");
-        }
-        // A path starting with a name not bound in this file is recorded from that name. The holder name is empty. It may be a package name or a variable another file of the same package declares.
-        assert_eq!(last("q.V.Do()"), call(Some(""), Some("q.V"), None));
-        assert_eq!(last("q.V.a.Do()"), call(Some(""), Some("q.V.a"), None));
-        // An element taken from a field has the taking step as one segment of the path. Elements of parameters written as containers are resolved here, and the element type is via.
-        assert_eq!((last("s.fs[0].Do()"), last("s.fs[0].a.Do()")), (call(Some("S"), Some("fs.[]"), None), call(Some("S"), Some("fs.[].a"), None)));
-        assert_eq!((last("xs[0].Do()"), last("xs[0].a.Do()")), (call(Some("S"), None, None), call(Some("S"), Some("a"), None)));
-        // A copy of a container keeps its elements, and so does a slice of it.
-        for written in ["ys := xs\n\tys[0].Do()", "ys := xs[1:]\n\tys[0].Do()", "y := &xs[0]\n\ty.Do()"] {
-            assert_eq!(last(written), call(Some("S"), None, None), "{written}");
-        }
-        // Forms not read: calls written directly on a parenthesized value, paths starting directly from a container, and two values on one line.
-        for written in ["(s.a).Do()", "xs.a.Do()", "x, y := s.a, s.b\n\tx.Do()"] {
-            assert_eq!(last(written), call(None, None, None), "{written}");
-        }
-        // Calls through fields do not write rows under field names to look up in the package. Only the first name's type (S) is looked up.
-        assert_eq!(asked("package p\n\nfunc h(s *S) {\n\ts.a.b.Do()\n}\n"), ["S"]);
-    }
-
-    /// Calls through elements taken out of containers (slices, arrays, maps, channels) are read by the element type. Elements of containers written inside functions are resolved when read,
-    /// and containers in places other files read (fields, return types, named containers, top-level variables) record the taking step as one path segment. `[]` is by position, `<-` by receiving.
-    #[test]
-    fn go_reads_calls_through_container_elements() {
-        let row = |holder: &str, name: &str, of: &str| (holder.to_string(), name.to_string(), of.to_string(), 0);
-        // (via, path passed through, name of the producing call) of the last Do call.
-        let last = |written: &str| {
-            let facts = read("a.go", &format!("package p\n\nimport \"example.com/q\"\n\nfunc h[K any](s *S, xs []*T, m map[string]T, ch chan T, n int, ts Ts, ks []K, vs ...*T) {{\n\t{written}\n}}\n"));
-            assert!(!facts.unreadable, "{written}");
-            let call = facts.calls.iter().rfind(|call| call.name == "Do").unwrap();
-            (call.via.clone(), call.field.clone(), call.value.map(|value| facts.calls[value].name.clone()))
-        };
-        let call = |via: Option<&str>, field: Option<&str>, value: Option<&str>| (via.map(str::to_string), field.map(str::to_string), value.map(str::to_string));
-        // Containers written inside functions: taken by position, the second name of range, a name declared holding one element, a value received from a channel, and the name of a single-name range over a channel.
-        // The same goes for literals and make, variadic parameters, nested containers, sliced containers, a range directly over a container literal, and fields of anonymous structs written as elements.
-        let local = [
-            "xs[0].Do()", "for _, x := range xs {\n\t\tx.Do()\n\t}", "x := xs[0]\n\tx.Do()", "m[\"k\"].Do()", "x, ok := m[\"k\"]\n\tx.Do()", "for _, x := range m {\n\t\tx.Do()\n\t}",
-            "x := <-ch\n\tx.Do()", "x, ok := <-ch\n\tx.Do()", "for x := range ch {\n\t\tx.Do()\n\t}", "select {\n\tcase x := <-ch:\n\t\tx.Do()\n\t}",
-            "var ys [2]T\n\tys[0].Do()", "ys := []*T{}\n\tys[0].Do()", "ys := map[int]T{}\n\tys[0].Do()", "ys := make([]T, 2)\n\tys[0].Do()", "ys := make(chan *T)\n\ty := <-ys\n\ty.Do()", "vs[0].Do()",
-            "var g [][]T\n\tg[0][1].Do()", "var g map[string][]T\n\tfor _, row := range g {\n\t\tfor _, x := range row {\n\t\t\tx.Do()\n\t\t}\n\t}",
-            "xs[1:][0].Do()", "for _, x := range xs[1:] {\n\t\tx.Do()\n\t}", "for _, x := range []T{} {\n\t\tx.Do()\n\t}",
-            "tests := []struct{ in T }{}\n\tfor _, tc := range tests {\n\t\ttc.in.Do()\n\t}", "for _, tc := range []struct {\n\t\tname string\n\t\tin   *T\n\t}{} {\n\t\ttc.in.Do()\n\t}",
-        ];
-        for written in local {
-            assert_eq!(last(written), call(Some("T"), None, None), "{written}");
-        }
-        // Containers in places other files read. The walk goes from the container text written there to the element type.
-        let far = [
-            ("s.fs[0].Do()", call(Some("S"), Some("fs.[]"), None)),
-            ("for _, x := range s.fs {\n\t\tx.a.Do()\n\t}", call(Some("S"), Some("fs.[].a"), None)),
-            ("x := <-s.ch\n\tx.Do()", call(Some("S"), Some("ch.<-"), None)),
-            ("for x := range s.ch {\n\t\tx.Do()\n\t}", call(Some("S"), Some("ch.<-"), None)),
-            ("ts[0].Do()", call(Some("Ts"), Some("[]"), None)),
-            ("f()[0].Do()", call(None, Some("[]"), Some("f"))),
-            ("for _, x := range s.All() {\n\t\tx.Do()\n\t}", call(None, Some("[]"), Some("All"))),
-            ("x := <-f()\n\tx.Do()", call(None, Some("<-"), Some("f"))),
-            ("all[0].Do()", call(Some(""), Some("all.[]"), None)),
-        ];
-        for (written, read_as) in far {
-            assert_eq!(last(written), read_as, "{written}");
-        }
-        // Forms not read. Single-name ranges over slices, maps and integers (index, key, count) are receiving steps, so they do not continue in containers without that row.
-        assert_eq!((last("for x := range s.fs {\n\t\tx.Do()\n\t}"), last("for x, _ := range s.fs {\n\t\tx.Do()\n\t}")), (call(Some("S"), Some("fs.<-"), None), call(None, None, None)));
-        // The container itself, sliced containers, mismatched steps, ranges that do not declare (=), parenthesized receives, containers whose elements cannot be read, containers whose element is a type parameter, and unread fields of element structs.
-        // Indexing right after an imported name (q.All[0]) has the same text as a type with type arguments (q.F[T]), so it is not read. A range over that name takes the same path and drops out too.
-        let unread = [
-            "for x := range xs {\n\t\tx.Do()\n\t}", "for x := range m {\n\t\tx.Do()\n\t}", "for x, _ := range m {\n\t\tx.Do()\n\t}", "xs.Do()", "xs[1:].Do()", "ch[0].Do()", "x := <-xs\n\tx.Do()",
-            "var x U\n\tfor _, x = range xs {\n\t}\n\tx.Do()", "(<-ch).Do()", "var bs []byte\n\tbs[0].Do()", "var fs []func() T\n\tfs[0].Do()", "ks[0].Do()", "for _, x := range []K{} {\n\t\tx.Do()\n\t}",
-            "tests := []struct{ name string; f func() T; T }{}\n\ttests[0].name.Do()\n\ttests[0].f.Do()\n\ttests[0].Do()", "tests := []struct{ in K }{}\n\ttests[0].in.Do()", "q.All[0].Do()", "q.F[int].Do()", "for _, x := range q.All {\n\t\tx.Do()\n\t}",
-        ];
-        for written in unread {
-            let read_as = if written.starts_with("var x U") { call(Some("U"), None, None) } else { call(None, None, None) };
-            assert_eq!(last(written), read_as, "{written}");
-        }
-        // One row per container level. The holder is the container's text and the name is the taking step. For named containers and top-level variables, the container is the ancestor. Types taking type parameters are not recorded.
-        // Containers used only inside functions ([]*U) write no rows. What is looked up in the package is the element's name.
-        let source = "package p\n\ntype Ts []*T\ntype Gs[K any] []*T\n\ntype S struct {\n\tg  map[string][]T\n\tch <-chan T\n\tbs []byte\n\trs []struct {\n\t\tin *R\n\t\tn  int\n\t}\n}\n\nvar all = []T{}\n\nfunc f() [2]T { return [2]T{} }\n\nfunc h(us []*U) {\n\tus[0].Do()\n}\n";
-        let rs = "struct {\n\t\tin *R\n\t\tn  int\n\t}";
-        let want = [
-            row("", "all", "[]T"), row("<-chan T", "<-", "T"), row("S", "bs", ""), row("S", "ch", "<-chan T"), row("S", "g", "map[string][]T"), row("S", "rs", &format!("[]{rs}")), row("Ts", "", "[]*T"),
-            row("[2]T", "[]", "T"), row("[]*T", "[]", "T"), row("[]T", "[]", "T"), row(&format!("[]{rs}"), "[]", rs), row("all", "", "[]T"), row("map[string][]T", "[]", "[]T"), row(rs, "in", "R"),
-        ];
-        assert_eq!(go_typed(source), want);
-        let facts = read("a.go", source);
-        assert_eq!(facts.symbols.iter().find(|symbol| symbol.name == "f").and_then(|symbol| symbol.returns.as_deref()), Some("[2]T"));
-        assert_eq!(facts.imports.iter().filter(|import| import.spec.is_empty()).map(|import| import.local.as_str()).collect::<Vec<_>>(), ["R", "T", "U"]);
-    }
-
-    /// An embedded type is a field called by the type's last name, and an ancestor one level deeper than the struct (rank `NESTED`). With several embedded, all are ancestors.
-    /// An interface embedded in an interface is an ancestor at the same depth (rank 0). Names given to types that are neither struct nor interface, and aliases, write one row for an ancestor whose name was not read.
-    /// The extra rows an alias pointing to a single name writes are checked by `go_aliases_are_the_same_type_as_their_target`.
-    #[test]
-    fn go_embedded_types_are_fields_and_ancestors() {
-        let row = |holder: &str, name: &str, of: &str| (holder.to_string(), name.to_string(), of.to_string(), 0);
-        let nested = |holder: &str, of: &str| (holder.to_string(), String::new(), of.to_string(), NESTED);
-        let asked = |source: &str| read("a.go", source).imports.into_iter().filter(|import| import.spec.is_empty()).map(|import| import.local).collect::<Vec<_>>();
-        // (field name, type) per embedding form. Pointers and type arguments are stripped, and for another package's type the field name is the last name. Predeclared names are recorded too.
-        let forms = [("T", "T", "T"), ("*T", "T", "T"), ("q.T", "T", "q.T"), ("*q.T", "T", "q.T"), ("T[int]", "T", "T"), ("*T[int]", "T", "T"), ("q.T[int]", "T", "q.T"), ("error", "error", "error")];
-        for (written, name, of) in forms {
-            // Unparenthesized and parenthesized declarations, and ones with tags. Named fields alongside do not change the ancestors.
-            for source in [format!("package p\n\ntype S struct {{\n\t{written}\n\tn []int\n}}\n"), format!("package p\n\ntype (\n\tS struct {{\n\t\tn []int\n\t\t{written} `json:\"-\"`\n\t}}\n)\n")] {
-                assert_eq!(go_typed(&source), [nested("S", of), row("S", name, of), row("S", "n", "")], "{source}");
-                // Type names this file does not define are written to be looked up in the package.
-                assert_eq!(asked(&source), [of], "{source}");
-            }
-            // Even with two or more embedded, each is recorded as a field and an ancestor. Types outside the repository and predeclared names that are embedded are recorded too.
-            for (other, other_of) in [("Other", "Other"), ("*q.Other", "q.Other"), ("error", "error")].into_iter().filter(|other| other.0 != written) {
-                let source = format!("package p\n\ntype S struct {{\n\t{written}\n\t{other}\n}}\n");
-                let mut rows = vec![nested("S", of), nested("S", other_of), row("S", name, of), row("S", other_of.rsplit('.').next().unwrap(), other_of)];
-                rows.sort();
-                assert_eq!(go_typed(&source), rows, "{source}");
-            }
-        }
-        // An embedded type parameter is not that package name. It is recorded only as a field with an empty type. Structs declared inside functions are not recorded.
-        assert_eq!(go_typed("package p\n\ntype T struct{}\n\ntype Box[T any] struct {\n\tT\n\tv T\n}\n\nfunc f() {\n\ttype L struct{ T }\n}\n"), [row("Box", "T", ""), row("Box", "v", "")]);
-
-        // For interfaces, every embedded one is an ancestor, not a field. Predeclared names (error) are recorded too. Unions of several types and ~T are not.
-        let source = "package p\n\ntype I interface {\n\tJ\n\tq.K\n\tGen[int]\n\terror\n\tcomparable\n\t~int | ~string\n\tA | B\n\tM()\n}\n\ntype (\n\tJ interface {\n\t\tL\n\t}\n)\n";
-        assert_eq!(go_typed(source), [row("I", "", "Gen"), row("I", "", "J"), row("I", "", "comparable"), row("I", "", "error"), row("I", "", "q.K"), row("J", "", "L")]);
-        assert_eq!(asked(source), ["Gen", "q.K", "L", "comparable", "error"]);
-        // Interfaces declared inside functions and interfaces written directly as parameter types are not recorded.
-        assert_eq!(go_typed("package p\n\nfunc f(x interface{ J }) {\n\ttype I interface{ J }\n}\n"), []);
-
-        // Names given to types that are neither struct nor interface, and aliases, keep the underlying type's fields and embedded types. Those are not read, so an ancestor whose name was not read (a row with an empty type) is written.
-        // Predeclared names are recorded too, since a package may declare them again. No row to look up in the package is written.
-        for written in ["Y", "q.Y", "Y[int]", "(Y)", "int", "= struct{ Y }", "= []Y"] {
-            for source in [format!("package p\n\ntype X {written}\n"), format!("package p\n\ntype (\n\tX {written}\n)\n")] {
-                assert_eq!(go_typed(&source), [row("X", "", "")], "{source}");
-                assert_eq!(asked(&source), Vec::<String>::new(), "{source}");
-            }
-        }
-        // Forms that can only have methods, and structs and interfaces whose bodies are read, do not write that row. Names given inside functions are not written either.
-        // Names given to containers and function types record that text as the ancestor. They are not ancestors whose name was not read.
-        for written in ["*Y", "[]Y", "[2]Y", "map[string]Y", "chan Y", "<-chan Y", "func() Y", "struct{}", "interface{}", "interface{ M() }"] {
-            for source in [format!("package p\n\ntype X {written}\n"), format!("package p\n\ntype (\n\tX {written}\n)\n")] {
-                let held = matches!(written.as_bytes()[0], b'[' | b'm' | b'c' | b'<' | b'f');
-                let rows = go_typed(&source);
-                assert_eq!(rows.iter().filter(|row| row.0 == "X").cloned().collect::<Vec<_>>(), if held { vec![row("X", "", written)] } else { vec![] }, "{source}");
-                assert!(held || rows.is_empty(), "{source}");
-            }
-        }
-        assert_eq!(go_typed("package p\n\nfunc f() {\n\ttype X Y\n\ttype Z = Y\n}\n"), []);
-    }
-
-    /// An alias pointing to a single name (`type X = Y`) is the same type as that type. Besides the unread-ancestor row, it writes a row naming that type (rank `SAME`).
-    /// If the type is in the same package, it also writes a row importing that type under the alias name. That is the path to find, from that type, methods written under the alias name (`func (X) M()`).
-    #[test]
-    fn go_aliases_are_the_same_type_as_their_target() {
-        let rows = |of: &str| vec![("X".to_string(), String::new(), String::new(), 0), ("X".to_string(), String::new(), of.to_string(), SAME)];
-        let asked = |name: &str, source: &str| read(name, source).imports.into_iter().filter(|import| import.spec.is_empty()).map(|import| (import.name, import.local)).collect::<Vec<_>>();
-        let pair = |name: &str, local: &str| (name.to_string(), local.to_string());
-        // Pointers, parentheses and type arguments are stripped. Values of a name given to a pointer also call that type's methods.
-        for (written, of) in [("Y", "Y"), ("*Y", "Y"), ("(Y)", "Y"), ("(*Y)", "Y"), ("Y[int]", "Y"), ("*Y[int]", "Y"), ("q.Y", "q.Y"), ("*q.Y", "q.Y"), ("q.Y[int]", "q.Y")] {
-            for source in [format!("package p\n\ntype X = {written}\n"), format!("package p\n\ntype (\n\tX = {written}\n)\n")] {
-                assert_eq!(go_typed(&source), rows(of), "{source}");
-                // The row whose imported name is that type and whose in-file name is the alias is the path back. Another package's type cannot have methods, so there is no such row.
-                assert_eq!(asked("a.go", &source), if of == "Y" { vec![pair("Y", "X"), pair("Y", "Y")] } else { vec![pair("Y", "q.Y")] }, "{source}");
-                // A file left out of the build writes no rows.
-                assert_eq!(asked("a_windows.go", &source), [], "{source}");
-            }
-        }
-        // An alias of a type this file defines also writes the path back. So does an alias of an alias.
-        assert_eq!(asked("a.go", "package p\n\ntype Y struct{}\n\ntype X = Y\n\ntype Z = X\n\nfunc (X) M() {}\n"), [pair("X", "Z"), pair("Y", "X")]);
-        // Aliases taking type parameters, aliases of types that are not a single name, and declarations that are not aliases write only the unread-ancestor row. Aliases inside functions are not recorded.
-        for written in ["X[K any] = Y", "X[K any] = Y[K]", "X = struct{ Y }", "X = []Y", "X = func() Y", "X = **Y", "X = *(Y)", "X = ((Y))", "X Y", "X *q.Y"] {
-            for source in [format!("package p\n\ntype {written}\n"), format!("package p\n\ntype (\n\t{written}\n)\n")] {
-                assert!(go_typed(&source).iter().all(|row| row.3 != SAME), "{source}");
-                assert!(asked("a.go", &source).iter().all(|(name, local)| name == local), "{source}");
-            }
-        }
-        assert_eq!(go_typed("package p\n\nfunc f() {\n\ttype X = Y\n}\n"), []);
-    }
-
-    /// The type written on a package top-level variable is the via of calls through that name in the same file. Two rows are written so other files can follow.
-    /// The row with an empty holder is read by other files of the same package, and the ancestor row with the variable name as holder by other packages.
-    #[test]
-    fn go_reads_package_variable_types_and_calls_through_them() {
-        let row = |holder: &str, name: &str, of: &str| (holder.to_string(), name.to_string(), of.to_string(), 0);
-        let asked = |name: &str, source: &str| read(name, source).imports.into_iter().filter(|import| import.spec.is_empty()).map(|import| import.local).collect::<Vec<_>>();
-        let via = |source: &str| read("a.go", source).calls.iter().find(|call| call.name == "Do").map(|call| (call.via.clone(), call.field.clone(), call.receiver.clone())).unwrap();
-        let named = [("T", "T"), ("q.T", "q.T"), ("T[int]", "T"), ("q.T[int]", "q.T")];
-        let pointed = [("*T", "T"), ("*q.T", "q.T"), ("*T[int]", "T")];
-        let user = "\n\nfunc f() {\n\tx.Do()\n}\n";
-        // Declarations with a written type, and declarations whose value has a written type (a literal, a literal with its address taken, new). The same in parentheses.
-        let mut forms: Vec<(String, &str)> = Vec::new();
-        for (written, of) in named.into_iter().chain(pointed) {
-            forms.extend([(format!("var x {written}"), of), (format!("var x {written} = make()"), of), (format!("var (\n\tw int\n\tx {written}\n)"), of)]);
-        }
-        for (written, of) in named {
-            forms.extend([(format!("var x = {written}{{}}"), of), (format!("var x = &{written}{{A: 1}}"), of), (format!("var x = new({written})"), of), (format!("var (\n\tx = &{written}{{}}\n)"), of)]);
-        }
-        for (form, of) in forms {
-            let source = format!("package p\n\n{form}{user}");
-            assert_eq!(go_typed(&source), [row("", "x", of), row("x", "", of)], "{form}");
-            assert_eq!(via(&source), (Some(of.to_string()), None, None), "{form}");
-            assert!(asked("a.go", &source).contains(&of.to_string()), "{form}");
-        }
-        // With several names on one line, the type is recorded per name, and the ancestor row only for the first name.
-        assert_eq!(go_typed("package p\n\nvar w, x T\n"), [row("", "w", "T"), row("", "x", "T"), row("w", "", "T")]);
-        // Forms not read: predeclared types, function types, pointers to pointers, values without a written type, two values on one line, and constants.
-        let unread = ["var x int", "var x error", "var x func() T", "var x **T", "var x = new(*T)", "var x = 1", "var x, y = T{}, T{}", "var y, x = T{}, T{}", "var x = y", "const x = 1"];
-        for form in unread {
-            let source = format!("package p\n\n{form}{user}");
-            assert_eq!((go_typed(&source), via(&source)), (vec![], (None, None, None)), "{form}");
-        }
-        // A variable declared from one call is, in the same file, the value that call returned. For other files, a row of rank MADE records the name the call was written with.
-        // Only for a single name and a call of a name or a package's name without type arguments.
-        let made = |of: &str| vec![("".to_string(), "x".to_string(), of.to_string(), MADE)];
-        for (form, rows) in [("var x = mk()", made("mk")), ("var (\n\tx = q.Mk()\n)", made("q.Mk")), ("var x = mk(y.f())", made("mk")), ("var x, err = mk()", vec![]), ("var x = mk[int]()", vec![]), ("var x = a.b.Mk()", vec![])] {
-            let (calls, _) = go_calls(&format!("package p\n\n{form}{user}"));
-            assert_eq!(calls.last().map(|call| (call.1.clone(), call.2.is_some())), Some((None, true)), "{form}");
-            assert_eq!(go_typed(&format!("package p\n\n{form}{user}")), rows, "{form}");
-        }
-        // Not in functions, and not for new and make, whose argument is a type.
-        assert_eq!(go_typed(&format!("package p\n\nfunc g() {{\n\tvar x = mk()\n\tx.Do()\n}}\n")), []);
-        assert_eq!(go_typed("package p\n\nvar x = make(T)\n"), []);
-        // The type written on a variable is not the type of the value of calling that variable. Values of calling variables of named function types are not followed.
-        let called = read("a.go", "package p\n\ntype F func() *T\n\nfunc (F) Do() {}\n\nvar cb F\nvar mk = F(nil)\n\nfunc f() {\n\tcb().Do()\n\tx := cb()\n\tx.Do()\n}\n");
-        assert!(called.symbols.iter().all(|symbol| symbol.returns.is_none() || symbol.name == "F"));
-        // A path through fields starts at the type written on the variable.
-        assert_eq!(via("package p\n\nvar x *T\n\nfunc f() {\n\tx.a.b.Do()\n}\n"), (Some("T".to_string()), Some("a.b".to_string()), None));
-        // If the same name is declared again inside a function, after that declaration it is the inner one.
-        assert_eq!(via("package p\n\nvar x T\n\nfunc f() {\n\tx := 1\n\tx.Do()\n}\n"), (None, None, None));
-
-        // Calls through a name not bound in this file write a row to look up that name in the package. It may be a variable another file of the same package declares.
-        // Through fields, it is the first name of the path. The pair of object and name (x.Do) is recorded as before.
-        assert_eq!(asked("a.go", "package p\n\nfunc f() {\n\tx.Do()\n\ty.a.b.Do()\n}\n"), ["x.Do", "x", "y"]);
-        assert_eq!(via("package p\n\nfunc f() {\n\ty.a.b.Do()\n}\n"), (Some(String::new()), Some("y.a.b".to_string()), None));
-        // Names this file binds are not looked up in the package: parameters, local variables, and names that look like imported package names.
-        // An imported package's name is its alias or the last path segment. If the last segment is a version, the segment before it.
-        assert_eq!(asked("a.go", "package p\n\nfunc f(x T) {\n\ty := T{}\n\tx.Do()\n\ty.Do()\n}\n"), ["T"]);
-        for (import, name) in [("\"example.com/q\"", "q"), ("r \"example.com/q\"", "r"), ("\"example.com/q/v2\"", "q"), ("\"q\"", "q")] {
-            let source = format!("package p\n\nimport {import}\n\nfunc f() {{\n\t{name}.Open()\n\t{name}.V.Do()\n\t{name}.V.a.b.Do()\n}}\n");
-            assert_eq!(asked("a.go", &source), [format!("{name}.Open"), format!("{name}.V")], "{import}");
-            // A call through another package's variable records `p.X` as via like another package's type name. The rest of the path is fields.
-            let facts = read("a.go", &source);
-            let calls: Vec<_> = facts.calls.iter().map(|call| (call.name.as_str(), call.via.as_deref(), call.field.as_deref(), call.receiver.as_deref())).collect();
-            let through = format!("{name}.V");
-            assert_eq!(calls, [("Open", None, None, Some(name)), ("Do", Some(through.as_str()), None, None), ("Do", Some(through.as_str()), Some("a.b"), None)], "{import}");
-        }
-        // A name different from the last path segment cannot be told to be a package from this file alone. A row to look it up in the package is written and the path is left as is.
-        let source = "package p\n\nimport \"gopkg.in/yaml.v3\"\n\nfunc f() {\n\tyaml.V.Do()\n}\n";
-        assert_eq!((asked("a.go", source), via(source)), (vec!["yaml".to_string()], (Some(String::new()), Some("yaml.V".to_string()), None)));
-        // A file the build the index reads leaves out does not write that row either.
-        assert_eq!(asked("a_windows.go", "package p\n\nfunc f() {\n\tx.Do()\n\ty.a.Do()\n}\n"), Vec::<String>::new());
     }
 
     /// Whether the build the index reads (linux/amd64, cgo off) leaves this file out. To cover files with no top-level definitions too, one function is appended and read, and whether its name is exported is checked.
@@ -6340,71 +5658,6 @@ func more(c *Box[int], i int) {
             }
         }
     }
-    /// The value of calling a function value is the first result written on that function type. Parameters and local variables with written function types are resolved in this file by the call step,
-    /// fields with written function types are recorded as the holder's `name()` row, and named function types as ancestor rows, to be followed at query time.
-    #[test]
-    fn go_calling_a_function_value_gives_its_types_first_result() {
-        const HEAD: &str = "package p\n\nimport \"sync\"\n\ntype F func() *K\ntype S struct {\n\tf func() *T\n\tn F\n\tg func() (q.T, error)\n\th func() []T\n}\n";
-        // (via, field, name of the producing call, return type of the definition that call links to) of the last call.
-        let last = |body: &str| {
-            let facts = read("a.go", &format!("{HEAD}{body}\n"));
-            assert!(!facts.unreadable, "{body}");
-            let call = facts.calls.last().unwrap();
-            let value = call.value.map(|value| &facts.calls[value]);
-            (call.via.clone(), call.field.clone(), value.map(|value| value.name.clone()), value.and_then(|value| value.target).and_then(|target| facts.symbols[target].returns.clone()))
-        };
-        let got = |via: Option<&str>, field: Option<&str>, from: Option<&str>, returns: Option<&str>| (via.map(str::to_string), field.map(str::to_string), from.map(str::to_string), returns.map(str::to_string));
-        // Values of calling parameters and local variables with written function types. With several results, the one at the name's position.
-        let called = [
-            ("func a(f func() *T) {\n\tf().Do()\n}", "T"), ("func a(f func() (*T, error)) {\n\tx, _ := f()\n\tx.Do()\n}", "T"), ("func a(f func(int) q.T) {\n\tf(1).Do()\n}", "q.T"),
-            ("func a() {\n\tvar f func() *T\n\tf().Do()\n}", "T"), ("func a(f func() *T) {\n\tx := f()\n\tx.Do()\n}", "T"), ("func a(f func() (error, T)) {\n\t_, x := f()\n\tx.Do()\n}", "T"),
-        ];
-        for (body, of) in called {
-            assert_eq!(last(body), got(Some(of), None, None, None), "{body}");
-        }
-        // A value of a named function type has that type (n.Do), and the called value goes through the call step from that type (n().Do). Calling the type name (F(n)) is a conversion and keeps that type.
-        assert_eq!(last("func a(n F) {\n\tn.Do()\n}"), got(Some("F"), None, None, None));
-        assert_eq!(last("func a(n F) {\n\tn().Do()\n}"), got(Some("F"), Some("()"), None, None));
-        assert_eq!(last("func a(n F) {\n\tF(n).Do()\n}"), got(None, None, Some("F"), Some("F")));
-        // The value of calling a field records the producing call, and its type comes from the holder's `name()` row. A named function type records its text as the ancestor, and the row with that text as holder records the call step and the result.
-        assert_eq!(last("func a(s S) {\n\ts.f().Do()\n}"), got(None, None, Some("f"), None));
-        let row = |holder: &str, name: &str, of: &str| (holder.to_string(), name.to_string(), of.to_string(), 0);
-        let rows = [row("(q.T, error)", "", "q.T"), row("F", "", "func() *K"), row("S", "f", ""), row("S", "f()", "T"), row("S", "g", ""), row("S", "g()", "(q.T, error)"), row("S", "h", ""), row("S", "n", "F"), row("func() *K", "()", "K")];
-        assert_eq!(go_typed(HEAD), rows);
-        // Fields whose result is a type parameter do not write a row for the called value.
-        assert_eq!(go_typed("package p\n\ntype B[T any] struct {\n\tf func() T\n}\n"), [row("B", "f", "")]);
-        // Forms not read: function types returning containers or functions, results that are type parameters or types declared inside functions, predeclared types, functions taken from containers,
-        // names declared again as something else inside, literals called on the spot, and fields written with named function types.
-        let unread = [
-            "func a(f func() []T) {\n\tf().Do()\n}", "func a(f func() func() *T) {\n\tf()().Do()\n}", "func a[T any](f func() T) {\n\tf().Do()\n}",
-            "func a(f func() *T) {\n\ttype T struct{}\n\tf().Do()\n}", "func a(f func() string) {\n\tf().Do()\n}", "func a(fs []func() *T) {\n\tfs[0]().Do()\n}",
-            "func a(f func() *T) {\n\t{\n\t\tf := 1\n\t\tf().Do()\n\t}\n}", "func a() {\n\tfunc() *T { return nil }().Do()\n}",
-        ];
-        for body in unread {
-            assert_eq!(last(body), got(None, None, None, None), "{body}");
-        }
-        assert_eq!(last("func a(s S) {\n\ts.n().Do()\n}"), got(None, None, Some("n"), None));
-        // Values of calling variables holding fields or methods are not read either. Reading a method value (m.Get) as a field would go to the value of calling a same-named field of an embedded type.
-        assert_eq!(last("func a(s S) {\n\tg := s.f\n\tg().Do()\n}"), got(None, None, None, None));
-        assert_eq!(last("type EV struct{ Get F }\ntype MV struct{ EV }\n\nfunc (MV) Get() *U { return nil }\n\nfunc a(m MV) {\n\tg := m.Get\n\tg().Do()\n}"), got(None, None, None, None));
-        // Names holding two function literals at once and literals whose result is a type parameter do not read return types.
-        let literals = read("a.go", "package p\n\nfunc a[E any]() {\n\tx, y := func() *T { return nil }, func() *U { return nil }\n\tz := func() E { return *new(E) }\n\tw := func() *T { return nil }\n}\n");
-        assert_eq!(literals.symbols.iter().filter_map(|symbol| Some((symbol.name.as_str(), symbol.returns.as_deref()?))).collect::<Vec<_>>(), [("w", "T")]);
-
-        // For a single package top-level variable declared by passing a literal to sync.OnceValue or sync.OnceValues, the called value is that literal's result, a list of results for OnceValues. Other variables have no called-value type.
-        let once = "package p\n\nimport (\n\t\"sync\"\n\ts \"sync\"\n\tx \"example.com/sync\"\n)\n\nvar a T\nvar b F\nvar c = T{}\nvar d = &T{}\nvar e = g()\nvar i, j T\nvar k []T\nvar l func() *T\n\
-            var m = sync.OnceValue(func() *T { return nil })\nvar (\n\tn = sync.OnceValues(func() (*U, error) { return nil, nil })\n\to = sync.OnceValue(g)\n\tp = sync.OnceFunc(func() {})\n\
-            \tq = s.OnceValue(func() *T { return nil })\n\tr = x.OnceValue(func() *T { return nil })\n\tt F = sync.OnceValue(func() *T { return nil })\n\tu = sync.OnceValue(func() []T { return nil })\n\
-            \tv, w = sync.OnceValue(func() *T { return nil }), 1\n\ty = sync.Once(func() *T { return nil })\n)\n\nfunc g() *T {\n\tz := sync.OnceValue(func() *T { return nil })\n\tz()\n\treturn nil\n}\n";
-        let facts = read("a.go", once);
-        assert_eq!(facts.symbols.iter().filter(|symbol| symbol.kind == "variable").filter_map(|symbol| Some((symbol.name.as_str(), symbol.returns.as_deref()?))).collect::<Vec<_>>(), [("m", "T"), ("n", "(*U, error)")]);
-        // sync must be this file's import of the "sync" path under that name. With another alias, another path, or a dot import, it is not read.
-        for (imports, read_as) in [("\"sync\"", Some("T")), ("sync \"sync\"", Some("T")), ("s \"sync\"", None), ("\"example.com/sync\"", None), ("sync \"example.com/x\"", None), (". \"sync\"", None), ("\"sync/atomic\"", None)] {
-            let facts = read("a.go", &format!("package p\n\nimport {imports}\n\nvar m = sync.OnceValue(func() *T {{ return nil }})\n"));
-            assert_eq!(facts.symbols.iter().map(|symbol| symbol.returns.as_deref()).collect::<Vec<_>>(), [read_as], "{imports}");
-        }
-    }
-
     const JAVA: &str = "\
 package p;
 
