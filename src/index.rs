@@ -1898,16 +1898,31 @@ const JUDGE_CACHE: &str = "PRAGMA cache_size = -16384;";
 
 fn judge_some<'a>(db: &Connection, files: impl Iterator<Item = &'a i64>) -> rusqlite::Result<Vec<(String, i64, i64, Option<i64>)>> {
     db.execute_batch(
-        "CREATE TEMP TABLE IF NOT EXISTS chunk (file INTEGER PRIMARY KEY); DELETE FROM chunk;
+        "CREATE TEMP TABLE IF NOT EXISTS chunk (file INTEGER PRIMARY KEY);
          CREATE TEMP TABLE IF NOT EXISTS started (call INTEGER, member TEXT, file INTEGER, name TEXT, field TEXT, ofile INTEGER, oname TEXT, far INTEGER, trail TEXT, apart INTEGER);",
     )?;
+    // Each language's files are judged apart: a step of the walk pays for the branches of every language in its chunk (immich: Python scripts among TypeScript files), and no answer depends on which files share one.
+    let mut groups: Vec<(Option<lang::Resolver>, Vec<i64>)> = Vec::new();
     {
+        let mut path = db.prepare_cached("SELECT path FROM file WHERE id = ?1")?;
+        for &file in files {
+            let resolver = lang::of(&path.query_row([file], |row| row.get::<_, String>(0))?).map(|lang| lang.resolver);
+            match groups.iter_mut().find(|group| group.0 == resolver) {
+                Some(group) => group.1.push(file),
+                None => groups.push((resolver, vec![file])),
+            }
+        }
+    }
+    let mut judged = Vec::new();
+    for (_, files) in groups {
+        db.execute_batch("DELETE FROM chunk")?;
         let mut put = db.prepare_cached("INSERT INTO chunk (file) VALUES (?1)")?;
         for file in files {
             put.execute([file])?;
         }
+        judged.extend(judge(db)?);
     }
-    judge(db)
+    Ok(judged)
 }
 
 /// Deletes the sorted rows of one file's calls. Called before that file's calls are deleted. Rows recorded as unconfirmed are found by the names that file called.
