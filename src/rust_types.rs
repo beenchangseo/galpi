@@ -376,6 +376,15 @@ fn fit(pattern: &Ty, of: &Ty, filled: &mut Filled) -> bool {
     }
 }
 
+/// What a value is without the pointers around it: `Box<dyn Fn(A) -> B>` is called like what it holds.
+fn pointed(of: Ty) -> Ty {
+    let mut of = referred(of);
+    while let Ty::Named(Id::Library("Box" | "Rc" | "Arc"), args) = &of {
+        of = args.first().cloned().unwrap_or(Ty::Unknown);
+    }
+    of
+}
+
 /// Whether a part of a type is not known.
 fn open(of: &Ty) -> bool {
     match of {
@@ -1315,7 +1324,19 @@ impl<'a> Rules<'a> {
                         let (method, filled, _) = fits.remove(0);
                         return self.found(&method, of, filled);
                     }
-                    _ => return Ok(Look::Unsure),
+                    _ => {
+                        // `let path: &Path = file.as_ref();` is the one of `AsRef<Path>`.
+                        let Some(asked) = split(&from.expr, '|').last().and_then(|piece| piece.strip_prefix('>')) else { return Ok(Look::Unsure) };
+                        let asked = self.value(asked, from)?;
+                        let mut meant = Vec::new();
+                        for (method, filled, _) in fits {
+                            if self.signature(&method)?.of.as_ref().and_then(|of| of.args.first()).is_some_and(|arg| exact(arg, &asked)) {
+                                meant.push((method, filled));
+                            }
+                        }
+                        let (Some((method, filled)), true) = (meant.pop(), meant.is_empty()) else { return Ok(Look::Unsure) };
+                        return self.found(&method, of, filled);
+                    }
                 }
                 if foreign(id) {
                     // An `impl` for a type of this name, read by another path, may be for this one.
@@ -1630,7 +1651,11 @@ impl<'a> Rules<'a> {
         // `use std::iter::successors;`
         let used = match rows.iter().find_map(|(.., spec)| spec.rsplit_once("::")) {
             Some((of, last)) if prefix.is_empty() && last == name && defined.is_empty() => of,
-            _ if prefix.is_empty() => return Ok(None),
+            // `Some(x)`. The other names listed there are macros.
+            _ if prefix.is_empty() => {
+                let made = if name.starts_with(|c: char| c.is_uppercase()) && rows.iter().all(|(of, spec)| of.is_none() && spec.is_empty()) { self.listed("+prelude", name)? } else { None };
+                return Ok(made.map(|signature| Choice { id: None, signature, filled: Vec::new() }));
+            }
             _ => prefix,
         };
         let of = self.parse(used, &scope)?;
@@ -1640,7 +1665,16 @@ impl<'a> Rules<'a> {
         match self.look(&of, name, row, true, "")? {
             // Which `impl From<..>` is meant depends on the argument, and macros and derives write more of them.
             Look::Found(choice) if choice.id.is_none() || !listed && !choice.signature.of.as_ref().is_some_and(|of| matches!(of.id, Id::Other(_)) && !of.args.is_empty()) => Ok(Some(choice)),
-            _ => given.first().map_or(Ok(None), |piece| self.by_argument(&of, name, piece, row)),
+            _ => match given.first().map(|piece| piece.strip_prefix('>').ok_or(piece)) {
+                // `Default::default()` is that of the type asked for.
+                Some(Ok(asked)) => {
+                    let this = self.value(asked, row)?;
+                    let choice = if let Look::Found(choice) = self.look(&this, name, row, true, "")? { Some(choice) } else { None };
+                    Ok(choice.filter(|choice| matches!(&of, Ty::Named(id @ Id::Other(_), _) if choice.signature.of.as_ref().is_some_and(|of| of.id == *id))))
+                }
+                Some(Err(piece)) => self.by_argument(&of, name, piece, row),
+                None => Ok(None),
+            },
         }
     }
 
@@ -2031,12 +2065,8 @@ impl<'a> Rules<'a> {
                 self.part(&of, "Output", Some("Future"))?
             }
             'o' => {
-                let mut of = referred(self.value(inner, row)?);
-                // `Box<dyn Fn(A) -> B>` is called like what it holds.
-                while let Ty::Named(Id::Library("Box" | "Rc" | "Arc"), args) = &of {
-                    of = args.first().cloned().unwrap_or(Ty::Unknown);
-                }
-                if let Ty::Fn(_, gives) = of { (*gives).clone() } else { Ty::Unknown }
+                let of = self.value(inner, row)?;
+                if let Ty::Fn(_, gives) = pointed(of) { (*gives).clone() } else { Ty::Unknown }
             }
             'b' => {
                 let mut known = Ty::Unknown;
@@ -2049,6 +2079,14 @@ impl<'a> Rules<'a> {
                 known
             }
             'l' => Ty::Fn(Rc::new([]), Rc::new(self.value(parts.get(1).unwrap_or(&""), row)?)),
+            'n' if parts.len() == 2 => self.asks(parts[0], parts[1].parse().unwrap_or(usize::MAX - 1), row)?,
+            'j' if parts.len() == 2 => {
+                let of = self.value(parts[0], row)?;
+                match pointed(of) {
+                    Ty::Fn(params, _) => parts[1].parse().ok().and_then(|at: usize| params.get(at).cloned()).unwrap_or(Ty::Unknown),
+                    _ => Ty::Unknown,
+                }
+            }
             'p' if parts.len() == 3 => self.handed(parts[0], parts[1].parse().unwrap_or(usize::MAX - 1), parts[2].parse().unwrap_or(usize::MAX), row)?,
             _ => Ty::Unknown,
         })
@@ -2100,6 +2138,59 @@ impl<'a> Rules<'a> {
 
     /// Parameter `nth` of the closure that is argument `at` of a call.
     fn handed(&mut self, call: &str, at: usize, nth: usize, row: &Row) -> Read<Ty> {
+        let Some((row, choice)) = self.called(call, row)? else { return Ok(Ty::Unknown) };
+        let written = choice.as_ref().and_then(|choice| Some((choice, choice.signature.params.get(at.checked_sub(usize::from(choice.signature.method && row.expr.starts_with("P(")))?)?)));
+        let Some((choice, Ty::Fn(params, _))) = written else {
+            // `Box::new(|x| ..)` where a `Box<dyn Fn(X)>` is asked for, or `Kind::Call(|x| ..)`.
+            let of = self.asked(&row, choice.as_deref(), at)?;
+            return Ok(if let Ty::Fn(params, _) = pointed(of) { params.get(nth).cloned().unwrap_or(Ty::Unknown) } else { Ty::Unknown });
+        };
+        let pieces = split(&row.expr, '|');
+        let Some(param) = params.get(nth) else { return Ok(Ty::Unknown) };
+        let mut filled = choice.filled.clone();
+        fit(&choice.signature.this, &filled.iter().find(|(name, _)| **name == *"Self").map_or(Ty::Unknown, |(_, of)| of.clone()), &mut filled);
+        if has_param(param) {
+            let given: Vec<&str> = pieces[1 + usize::from(pieces.get(1).is_some_and(|piece| piece.starts_with('<')))..].to_vec();
+            self.infer(&choice.signature, &given, &row, &mut filled, at)?;
+        }
+        self.fill(param, &filled)
+    }
+
+    /// What a call asks for as argument `at`.
+    fn asks(&mut self, call: &str, at: usize, row: &Row) -> Read<Ty> {
+        match self.called(call, row)? {
+            Some((row, choice)) => self.asked(&row, choice.as_deref(), at),
+            None => Ok(Ty::Unknown),
+        }
+    }
+
+    fn asked(&mut self, row: &Row, choice: Option<&Choice>, at: usize) -> Read<Ty> {
+        let Some(choice) = choice else {
+            // A variant or a tuple struct has no function of its own.
+            let path = split(&row.expr, '|')[0].strip_prefix("P(").and_then(|path| path.strip_suffix(')'));
+            return path.map_or(Ok(Ty::Unknown), |path| self.value(&format!("v(;{path};{at})"), row));
+        };
+        let skip = usize::from(choice.signature.method && row.expr.starts_with("P("));
+        let Some(param) = at.checked_sub(skip).and_then(|at| choice.signature.params.get(at)) else { return Ok(Ty::Unknown) };
+        let mut filled = choice.filled.clone();
+        fit(&choice.signature.this, &filled.iter().find(|(name, _)| **name == *"Self").map_or(Ty::Unknown, |(_, of)| of.clone()), &mut filled);
+        let mut of = self.fill(param, &filled)?;
+        if has_param(param) && open(&of) {
+            let pieces = split(&row.expr, '|');
+            let given: Vec<&str> = pieces[1 + usize::from(pieces.get(1).is_some_and(|piece| piece.starts_with('<')))..].to_vec();
+            self.infer(&choice.signature, &given, row, &mut filled, at)?;
+            // What the place of the call asks for tells what it must be given.
+            if let Some(asked) = pieces.last().and_then(|piece| piece.strip_prefix('>')) {
+                let asked = self.value(asked, row)?;
+                fit(&choice.signature.returns, &asked, &mut filled);
+            }
+            of = self.fill(param, &filled)?;
+        }
+        Ok(of)
+    }
+
+    /// A call that an expression names, with the function it chose.
+    fn called(&mut self, call: &str, row: &Row) -> Read<Option<(Rc<Row>, Option<Rc<Choice>>)>> {
         let (row, choice) = match call.strip_prefix("m(").and_then(|call| call.strip_suffix(')')) {
             Some(inner) => {
                 let row = Self::ruled(row, inner);
@@ -2111,18 +2202,7 @@ impl<'a> Rules<'a> {
                 (self.row(call)?, self.choose(call)?)
             }
         };
-        let (Some(row), Some(choice)) = (row, choice) else { return Ok(Ty::Unknown) };
-        let pieces = split(&row.expr, '|');
-        let skip = usize::from(choice.signature.method && row.expr.starts_with("P("));
-        let Some(Ty::Fn(params, _)) = at.checked_sub(skip).and_then(|at| choice.signature.params.get(at)) else { return Ok(Ty::Unknown) };
-        let Some(param) = params.get(nth) else { return Ok(Ty::Unknown) };
-        let mut filled = choice.filled.clone();
-        fit(&choice.signature.this, &filled.iter().find(|(name, _)| **name == *"Self").map_or(Ty::Unknown, |(_, of)| of.clone()), &mut filled);
-        if has_param(param) {
-            let given: Vec<&str> = pieces[1 + usize::from(pieces.get(1).is_some_and(|piece| piece.starts_with('<')))..].to_vec();
-            self.infer(&choice.signature, &given, &row, &mut filled, at)?;
-        }
-        self.fill(param, &filled)
+        Ok(row.map(|row| (row, choice)))
     }
 }
 

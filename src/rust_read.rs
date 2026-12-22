@@ -12,7 +12,9 @@
 //! - `t(Type)` a value of a type, `s()` self, `g(path)` a constant, `c(N)` the value of the file's Nth call, `k(path;E...)` a value made by `Some(E)` and the like, `T(E;E)` a tuple, `A(E)` an array
 //! - `f(E;name)` a field, `v(E;path;name)` a field of a variant or struct a pattern names, `i(E;INDEX)` an element, `e(E)` what a for loop takes from E
 //! - `m(ON;NAME;PIECE...)` the value of a call of NAME that has no row: the rule of a macro writes it. N below may be one, too
-//! - `d(E)` `*E` (`*self` of a `&self` is `s()`), `r(E)` `&*E`, `q(E)` `E?`, `w(E)` `E.await`, `o(E)` what calling E gives, `a(Type;E)` E where a type with open parts (`Vec<_>`) is asked for, `b(E;E)` branches of one type, `l(COUNT;E)` a closure and its value, `p(N;I;J)` parameter J of the closure that is argument I of call N, and nothing for what is not read
+//! - `d(E)` `*E` (`*self` of a `&self` is `s()`), `r(E)` `&*E`, `q(E)` `E?`, `w(E)` `E.await`, `o(E)` what calling E gives, `a(Type;E)` E where a type with open parts (`Vec<_>`) is asked for, `b(E;E)` branches of one type, `l(COUNT;E)` a closure and its value, `p(N;I;J)` parameter J of the closure that is argument I of call N, `n(N;I)` what call N asks for as argument I, `j(E;J)` parameter J of the function E, and nothing for what is not read
+//!
+//! A last piece `>E` is the type asked for where the call stands.
 use std::collections::{BTreeSet, HashMap};
 use std::rc::Rc;
 use std::sync::LazyLock;
@@ -105,6 +107,12 @@ struct Reader<'a, 't> {
     /// What `return` gives in the closure around, and `break` in the loop around.
     returned: Vec<String>,
     broken: Vec<String>,
+    /// An expression of the type that the place of the expression read next asks for.
+    asked: String,
+    /// The same for what the function or closure around gives.
+    gives: String,
+    /// The calls whose arguments were read by what the call asks for.
+    asking: BTreeSet<usize>,
     written: Vec<(usize, String)>,
     exprs: Vec<(usize, String)>,
     impls: Vec<Typed>,
@@ -124,7 +132,7 @@ pub(crate) fn read(
     calls: &mut [Call],
     block_uses: &[BlockUse],
 ) -> (Vec<Typed>, BTreeSet<String>) {
-    let mut reader = Reader { text, original, call_at, symbol_at, block_uses, locals: Vec::new(), header: None, borrowed: false, this: "s()".to_string(), returned: Vec::new(), broken: Vec::new(), written: Vec::new(), exprs: Vec::new(), impls: Vec::new(), wanted: BTreeSet::new(), depth: 0, cursor: root.walk() };
+    let mut reader = Reader { text, original, call_at, symbol_at, block_uses, locals: Vec::new(), header: None, borrowed: false, this: "s()".to_string(), returned: Vec::new(), broken: Vec::new(), asked: String::new(), gives: String::new(), asking: BTreeSet::new(), written: Vec::new(), exprs: Vec::new(), impls: Vec::new(), wanted: BTreeSet::new(), depth: 0, cursor: root.walk() };
     reader.all(root);
     for (at, written) in reader.written {
         symbols[at].written = Some(written);
@@ -330,9 +338,10 @@ impl<'t> Reader<'_, 't> {
         let hidden = kind == "i" && !part("visibility_modifier").is_some_and(|word| matches!(self.text(word), "pub" | "pub(crate)"));
         self.note(node, format!("{kind}{}{}{rest}|{generics}|{}|{returns}|{bounds}", if hidden { "p" } else { "" }, if is_async { "a" } else { "" }, params.join(";")));
         if let Some(body) = node.child_by_field_id(FIELDS.body) {
-            let around = std::mem::take(&mut self.returned);
-            self.value(body);
-            self.returned = around;
+            let of = if returns.is_empty() { String::new() } else { format!("t({returns})") };
+            let around = (std::mem::take(&mut self.returned), std::mem::replace(&mut self.gives, of.clone()));
+            self.asking(body, of);
+            (self.returned, self.gives) = around;
         }
         (self.header, self.locals, self.borrowed, self.this) = (around, locals, borrowed, this);
     }
@@ -404,14 +413,26 @@ impl<'t> Reader<'_, 't> {
         true
     }
 
+    /// `value` where the place asks for a type.
+    fn asking(&mut self, node: Node<'t>, asked: String) -> String {
+        self.asked = if asked.len() > LONGEST / 2 { String::new() } else { asked };
+        self.value(node)
+    }
+
+    /// Notes the call whose argument is read by what it asks for (`n(CALL;AT)`).
+    fn uses(&mut self, asked: &str) {
+        self.asking.extend(asked.split("n(").nth(1).and_then(|rest| rest.split(';').next()?.parse::<usize>().ok()));
+    }
+
     /// Reads an expression or statement and everything in it, and says what its value is.
     fn value(&mut self, node: Node<'t>) -> String {
         let kind = node.kind();
+        let asked = std::mem::take(&mut self.asked);
         if self.depth >= DEEPEST || self.item(node, kind) {
             return NONE.to_string();
         }
         self.depth += 1;
-        let of = self.valued(node, kind);
+        let of = self.valued(node, kind, asked);
         self.depth -= 1;
         if of.len() > LONGEST { NONE.to_string() } else { of }
     }
@@ -438,7 +459,7 @@ impl<'t> Reader<'_, 't> {
         }
     }
 
-    fn valued(&mut self, node: Node<'t>, kind: &str) -> String {
+    fn valued(&mut self, node: Node<'t>, kind: &str, asked: String) -> String {
         let field = |id: u16| node.child_by_field_id(id);
         let mark = self.locals.len();
         match kind {
@@ -454,23 +475,27 @@ impl<'t> Reader<'_, 't> {
             "string_literal" | "raw_string_literal" => "t(str)".to_string(),
             "boolean_literal" => "t(bool)".to_string(),
             "char_literal" => "t(char)".to_string(),
-            "call_expression" => self.call(node),
+            "call_expression" => self.call(node, asked),
             "field_expression" => {
                 let of = field(FIELDS.value).map_or(NONE.to_string(), |value| self.value(value));
                 let name = field(FIELDS.field).map_or("", |name| self.text(name));
                 if of == NONE { of } else { format!("f({of};{name})") }
             }
-            "parenthesized_expression" => self.children(node).first().map_or(NONE.to_string(), |inner| self.value(*inner)),
-            "tuple_expression" => format!("T({})", self.children(node).into_iter().map(|child| self.value(child)).collect::<Vec<_>>().join(";")),
+            "parenthesized_expression" => self.children(node).first().map_or(NONE.to_string(), |inner| self.asking(*inner, asked)),
+            "tuple_expression" => {
+                let part = |at: usize| if asked.is_empty() { String::new() } else { format!("f({asked};{at})") };
+                format!("T({})", self.children(node).into_iter().enumerate().map(|(at, child)| self.asking(child, part(at))).collect::<Vec<_>>().join(";"))
+            }
             "array_expression" => {
-                let of: Vec<String> = self.children(node).into_iter().map(|child| self.value(child)).collect();
+                let part = if asked.is_empty() { asked } else { format!("i({asked})") };
+                let of: Vec<String> = self.children(node).into_iter().map(|child| self.asking(child, part.clone())).collect();
                 let of = of.first().map_or(NONE, |first| first);
                 // Opened, `vec![x]` is `[x]`.
                 let is_vec = self.original[..node.start_byte()].trim_end().strip_suffix('!').is_some_and(|before| before.trim_end().ends_with("vec"));
                 if is_vec { format!("k(vec;{of})") } else { format!("A({of})") }
             }
             "reference_expression" => {
-                let of = field(FIELDS.value).map_or(NONE.to_string(), |value| self.value(value));
+                let of = field(FIELDS.value).map_or(NONE.to_string(), |value| self.asking(value, asked));
                 if let Some(of) = of.strip_prefix("d(") { format!("r({of}") } else { of }
             }
             "unary_expression" => match self.text(node).starts_with('*') {
@@ -505,14 +530,29 @@ impl<'t> Reader<'_, 't> {
                 format!("t({})", self.part(field(FIELDS.of_type)))
             }
             "struct_expression" => {
-                field(FIELDS.body).map(|body| self.all(body));
-                format!("t({})", self.part(field(FIELDS.name)))
+                let of = self.part(field(FIELDS.name));
+                for part in field(FIELDS.body).map(|body| self.children(body)).unwrap_or_default() {
+                    let asked = match part.child_by_field_id(FIELDS.field) {
+                        Some(name) => format!("v(;{of};{})", self.text(name)),
+                        None => format!("t({of})"),
+                    };
+                    self.asking(part, asked);
+                }
+                format!("t({of})")
             }
-            "field_initializer" => field(FIELDS.value).or(field(FIELDS.field)).map_or(NONE.to_string(), |value| self.value(value)),
-            "closure_expression" => self.closure(node, None),
+            "field_initializer" => field(FIELDS.value).or(field(FIELDS.field)).map_or(NONE.to_string(), |value| self.asking(value, asked)),
+            "base_field_initializer" => self.children(node).first().map_or(NONE.to_string(), |value| self.asking(*value, asked)),
+            "closure_expression" => self.closure(node, None, asked),
+            "assignment_expression" => {
+                let parts = self.children(node);
+                let of = parts.first().map_or(NONE.to_string(), |of| self.value(*of));
+                parts.get(1).map(|value| self.asking(*value, of));
+                NONE.to_string()
+            }
             "let_declaration" => {
                 let written = self.part(field(FIELDS.of_type));
-                let of = field(FIELDS.value).map_or(NONE.to_string(), |value| self.value(value));
+                let asked = if written.is_empty() { String::new() } else { format!("t({written})") };
+                let of = field(FIELDS.value).map_or(NONE.to_string(), |value| self.asking(value, asked));
                 field(FIELDS.alternative).map(|other| self.value(other));
                 // `Vec<_>` leaves the rest to the value.
                 let of = match written.is_empty() {
@@ -534,9 +574,9 @@ impl<'t> Reader<'_, 't> {
             }
             "if_expression" => {
                 field(FIELDS.condition).map(|condition| self.value(condition));
-                let first = field(FIELDS.consequence).map_or(NONE.to_string(), |then| self.value(then));
+                let first = field(FIELDS.consequence).map_or(NONE.to_string(), |then| self.asking(then, asked.clone()));
                 self.locals.truncate(mark);
-                let other = field(FIELDS.alternative).map_or(NONE.to_string(), |other| self.children(other).first().map_or(NONE.to_string(), |other| self.value(*other)));
+                let other = field(FIELDS.alternative).map_or(NONE.to_string(), |other| self.children(other).first().map_or(NONE.to_string(), |other| self.asking(*other, asked)));
                 branches(vec![first, other])
             }
             "while_expression" => {
@@ -565,7 +605,7 @@ impl<'t> Reader<'_, 't> {
                         pattern.child_by_field_id(FIELDS.condition).map(|guard| self.value(guard));
                     }
                     if let Some(value) = arm.child_by_field_id(FIELDS.value) {
-                        arms.push(self.value(value));
+                        arms.push(self.asking(value, asked.clone()));
                     }
                     self.locals.truncate(mark);
                 }
@@ -573,28 +613,30 @@ impl<'t> Reader<'_, 't> {
             }
             "block" => {
                 let parts = self.children(node);
+                let ends = parts.last().is_some_and(|last| last.kind() == "expression_statement" && self.text(*last).ends_with(';'));
                 let mut last = NONE.to_string();
-                for part in &parts {
-                    last = self.value(*part);
+                for (at, part) in parts.iter().enumerate() {
+                    last = self.asking(*part, if at + 1 == parts.len() && !ends { asked.clone() } else { String::new() });
                 }
                 self.locals.truncate(mark);
-                if parts.last().is_some_and(|last| last.kind() == "expression_statement" && self.text(*last).ends_with(';')) { NONE.to_string() } else { last }
+                if ends { NONE.to_string() } else { last }
             }
             "expression_statement" | "unsafe_block" | "const_block" => {
                 let mut last = NONE.to_string();
                 for part in self.children(node) {
-                    last = self.value(part);
+                    last = self.asking(part, asked.clone());
                 }
                 last
             }
             "async_block" => {
-                let around = std::mem::take(&mut self.returned);
+                let around = (std::mem::take(&mut self.returned), std::mem::take(&mut self.gives));
                 let of = self.child(node, "block").map_or(NONE.to_string(), |body| self.value(body));
-                let of = branches(std::iter::once(of).chain(std::mem::replace(&mut self.returned, around)).collect());
+                let of = branches(std::iter::once(of).chain(std::mem::replace(&mut self.returned, around.0)).collect());
+                self.gives = around.1;
                 if of == NONE { of } else { format!("k(async;{of})") }
             }
             "return_expression" => {
-                let of = self.children(node).first().map_or(NONE.to_string(), |of| self.value(*of));
+                let of = self.children(node).first().map_or(NONE.to_string(), |of| self.asking(*of, self.gives.clone()));
                 self.returned.push(of);
                 NONE.to_string()
             }
@@ -631,7 +673,7 @@ impl<'t> Reader<'_, 't> {
     }
 
     /// A closure. `made` is the call and the position it is an argument of.
-    fn closure(&mut self, node: Node<'t>, made: Option<(&str, usize)>) -> String {
+    fn closure(&mut self, node: Node<'t>, made: Option<(&str, usize)>, asked: String) -> String {
         let mark = self.locals.len();
         let params = node.child_by_field_id(FIELDS.parameters).map(|node| self.listed(node)).unwrap_or_default();
         for (nth, param) in &params {
@@ -641,21 +683,30 @@ impl<'t> Reader<'_, 't> {
             };
             let of = match (written.is_empty() || partial(&written), made) {
                 (false, _) => format!("t({written})"),
-                (true, Some((call, at))) => format!("p({call};{at};{nth})"),
-                _ => NONE.to_string(),
+                (true, Some((call, at))) => {
+                    self.asking.extend(call.parse::<usize>());
+                    format!("p({call};{at};{nth})")
+                }
+                _ if asked.is_empty() => NONE.to_string(),
+                _ => {
+                    self.uses(&asked);
+                    format!("j({asked};{nth})")
+                }
             };
             self.bind(pattern, &of);
         }
         let returns = self.part(node.child_by_field_id(FIELDS.return_type));
-        let around = std::mem::take(&mut self.returned);
-        let of = node.child_by_field_id(FIELDS.body).map_or(NONE.to_string(), |body| self.value(body));
-        let of = branches(std::iter::once(of).chain(std::mem::replace(&mut self.returned, around)).collect());
+        let gives = if returns.is_empty() { String::new() } else { format!("t({returns})") };
+        let around = (std::mem::take(&mut self.returned), std::mem::replace(&mut self.gives, gives.clone()));
+        let of = node.child_by_field_id(FIELDS.body).map_or(NONE.to_string(), |body| self.asking(body, gives));
+        let of = branches(std::iter::once(of).chain(std::mem::replace(&mut self.returned, around.0)).collect());
+        self.gives = around.1;
         self.locals.truncate(mark);
         let of = if returns.is_empty() { of } else { format!("t({returns})") };
         format!("l({};{of})", params.len())
     }
 
-    fn call(&mut self, node: Node<'t>) -> String {
+    fn call(&mut self, node: Node<'t>, asked: String) -> String {
         let (Some(mut func), arguments) = (node.child_by_field_id(FIELDS.function), node.child_by_field_id(FIELDS.arguments).map(|node| self.children(node)).unwrap_or_default()) else { return NONE.to_string() };
         let mut given = String::new();
         if func.kind() == "generic_function" {
@@ -687,13 +738,19 @@ impl<'t> Reader<'_, 't> {
         // What is given to a call after what it is made on: type arguments, then one piece per argument.
         let whole = |by: char, pieces: &[String]| Some(&given).filter(|given| !given.is_empty()).into_iter().chain(pieces).fold(head.clone(), |out, piece| format!("{out}{by}{piece}"));
         let mut pieces = Vec::new();
+        let opened = id.is_none() && self.original[func.end_byte()..].trim_start().starts_with('!');
         for (at, argument) in arguments.into_iter().enumerate() {
             // `&|x| ..` is given where `&dyn Fn(X)` is asked for.
             let argument = argument.child_by_field_id(FIELDS.value).filter(|value| argument.kind() == "reference_expression" && value.kind() == "closure_expression").unwrap_or(argument);
             pieces.push(match argument.kind() {
                 "closure_expression" => {
                     let call = if ruled { Some(whole(';', &pieces) + ")") } else { id.map(|id| id.to_string()) };
-                    self.closure(argument, call.as_deref().map(|call| (call, at)))
+                    let of = if call.is_none() && !opened { self.place(&head, None, at, &asked) } else { String::new() };
+                    self.closure(argument, call.as_deref().map(|call| (call, at)), of)
+                }
+                "call_expression" | "reference_expression" | "if_expression" | "match_expression" | "block" | "tuple_expression" | "array_expression" if !ruled && !opened => {
+                    let of = self.place(&head, id, at, &asked);
+                    self.asking(argument, of)
                 }
                 _ => self.value(argument),
             });
@@ -715,10 +772,26 @@ impl<'t> Reader<'_, 't> {
         }
         match id {
             Some(id) => {
-                self.exprs.push((id, whole('|', &pieces)));
+                let mut expr = whole('|', &pieces);
+                // What is asked for picks an `impl`, or tells a type parameter that an argument was read by.
+                if !asked.is_empty() && (self.asking.contains(&id) || pieces.is_empty() && matches!(name.map(|name| self.text(name)), Some("default" | "as_ref"))) {
+                    self.uses(&asked);
+                    expr = format!("{expr}|>{asked}");
+                }
+                self.exprs.push((id, expr));
                 format!("c({id})")
             }
             None => whole(';', &pieces) + ")",
+        }
+    }
+
+    /// The type asked for as argument `at` of a call, or of a variant or tuple struct when the call has no row.
+    fn place(&self, head: &str, id: Option<usize>, at: usize, asked: &str) -> String {
+        match (id, head.strip_prefix("P(").and_then(|path| path.strip_suffix(')'))) {
+            (Some(id), _) => format!("n({id};{at})"),
+            (None, Some("Some" | "Ok" | "Err")) if asked.is_empty() => String::new(),
+            (None, Some(path)) => format!("v({};{path};{at})", if matches!(path, "Some" | "Ok" | "Err") { asked } else { "" }),
+            _ => String::new(),
         }
     }
 

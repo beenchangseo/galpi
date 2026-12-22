@@ -7312,7 +7312,7 @@ fn rust_closure_parameters_take_the_type_the_called_function_writes() {
          }\n",
     );
     let index = bench.open();
-    assert_eq!(callers_of(&index, "radius", "src/shape.rs"), ["src/lib.rs:4 confirmed", "src/lib.rs:5 confirmed", "src/lib.rs:7 confirmed", "src/lib.rs:6 unconfirmed"]);
+    assert_eq!(callers_of(&index, "radius", "src/shape.rs"), ["src/lib.rs:4 confirmed", "src/lib.rs:5 confirmed", "src/lib.rs:6 confirmed", "src/lib.rs:7 confirmed"]);
 }
 
 /// The closure of `Option::map` gets the value itself, also where the type is read without `Option`. A type with its own `map` decides nothing.
@@ -9068,4 +9068,59 @@ fn rust_what_return_and_break_give_is_a_branch() {
     fs::write(&lib, text.replace("break twigs.pop()?; } };", "break leaves.pop()?; } };")).unwrap();
     bench.check(&mut index, &[lib], "the loop gives something else");
     assert_eq!(found(&index), [(6, 2), (8, 4), (10, 2), (12, 2), (16, 2)]);
+}
+
+#[test]
+fn rust_the_place_of_an_expression_says_what_is_asked_for() {
+    let mut bench = Bench::new("rust-asked-types");
+    bench.write("Cargo.toml", "[package]\nname = \"p\"\nversion = \"0.1.0\"\nedition = \"2021\"\n");
+    let lib = bench.write(
+        "src/lib.rs",
+        "pub struct Keys;\n\
+         impl Default for Keys { fn default() -> Self { Keys } }\n\
+         pub struct Home { keys: Keys, next: Option<Box<dyn Fn(&App)>>, size: u8 }\n\
+         impl Default for Home { fn default() -> Self { todo!() } }\n\
+         pub struct App;\n\
+         impl App { fn show(&self) {} }\n\
+         pub struct Far;\n\
+         pub struct Near;\n\
+         pub struct File;\n\
+         impl AsRef<Far> for File { fn as_ref(&self) -> &Far { todo!() } }\n\
+         impl AsRef<Near> for File { fn as_ref(&self) -> &Near { todo!() } }\n\
+         pub enum Job { Now(Box<dyn FnOnce(&App) -> u8>), Later { call: fn(&App) } }\n\
+         fn take(_: Keys, _: Option<&dyn Fn(&App)>, _: Vec<(u8, Option<&dyn Fn(&App)>)>) {}\n\
+         fn any<T>(of: T) -> T { of }\n\
+         fn places(mut home: Home, file: File, on: bool) {\n\
+         \x20   let made = Home { keys: Default::default(), ..Default::default() };\n\
+         \x20   take(Default::default(), Some(&|app| app.show()), vec![(1, Some(&|app| app.show()))]);\n\
+         \x20   let job = Job::Now(Box::new(|app| { app.show(); 1 }));\n\
+         \x20   let later = Job::Later { call: |app| app.show() };\n\
+         \x20   home.next = if on { Some(Box::new(|app| app.show())) } else { None };\n\
+         \x20   let near: &Near = file.as_ref();\n\
+         \x20   let call: &dyn Fn(&App) = &|app| app.show();\n\
+         }\n\
+         fn far(file: &File) -> &Far { file.as_ref() }\n\
+         fn open(file: File) {\n\
+         \x20   any(Default::default());\n\
+         \x20   any(|app| app.show());\n\
+         \x20   let near = file.as_ref();\n\
+         \x20   elsewhere::take(Default::default(), |app| app.show());\n\
+         }\n",
+    );
+    let mut index = bench.open();
+    settle(&mut index);
+    // (line of the call, line of the definition)
+    let found = |index: &Index| -> Vec<(usize, usize)> {
+        let mut found: Vec<_> = confirmed(index.db()).unwrap().into_iter().filter(|(_, _, name, ..)| ["default", "show", "as_ref"].contains(&name.as_str())).filter_map(|(_, line, .., at)| Some((line, at?.0))).collect();
+        found.sort();
+        found
+    };
+    // In `open`, no place says which type it is.
+    let mut wanted = [(16, 2), (16, 4), (17, 2), (17, 6), (17, 6), (18, 6), (19, 6), (20, 6), (21, 11), (22, 6), (24, 10)];
+    assert_eq!(found(&index), wanted);
+    let text = fs::read_to_string(&lib).unwrap();
+    fs::write(&lib, text.replace("let near: &Near", "let near: &Far")).unwrap();
+    bench.check(&mut index, &[lib], "another type is asked for");
+    wanted[8] = (21, 10);
+    assert_eq!(found(&index), wanted);
 }
