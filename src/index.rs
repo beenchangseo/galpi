@@ -26,7 +26,7 @@ use crate::{
 };
 
 /// Raise this when the storage format changes. If it differs, the index is discarded and rebuilt.
-pub const FORMAT: &str = "26";
+pub const FORMAT: &str = "27";
 /// Number of calls the server tries to sort out in one `settle`. It cuts at file boundaries, so one file with many calls can exceed it. A long run delays applying edits that arrive meanwhile.
 pub const SETTLE: usize = 4000;
 /// Number of calls one worker takes when sorting in parallel. Workers open new connections and drop what they read after each write, so with little work not splitting is faster.
@@ -158,6 +158,9 @@ CREATE TABLE loose_file (name TEXT NOT NULL, path TEXT NOT NULL, file INTEGER NO
 -- Files whose calls must be sorted again. If there is any row, the query does not use the sorted results and sorts on the spot.
 -- seed 1 means rows other files read from that file, or its imports, changed, and the widening to files that follow types through that file has not happened yet.
 CREATE TABLE stale (file INTEGER PRIMARY KEY, seed INTEGER NOT NULL);
+-- Names of TypeScript files that came to mean something else, or with export 1 names those files export, for as long as the files that read them are not all in stale (`follow`). done 1: followed already.
+CREATE TABLE moved (file INTEGER NOT NULL, export INTEGER NOT NULL, name TEXT NOT NULL, done INTEGER NOT NULL, PRIMARY KEY (file, export, name)) WITHOUT ROWID;
+CREATE INDEX moved_waiting ON moved (file) WHERE done = 0;
 ";
 
 /// What to look at again.
@@ -832,7 +835,9 @@ impl Index {
                 tx.prepare_cached(MARK)?.execute(params![host, true])?;
             }
             forget(&tx, *id)?;
-            tx.execute("DELETE FROM stale WHERE file = ?1", [id])?;
+            for table in ["stale", "moved"] {
+                tx.execute(&format!("DELETE FROM {table} WHERE file = ?1"), [id])?;
+            }
             for table in ["symbol", "call", "typed", "typing", "export", "import"] {
                 tx.execute(&format!("DELETE FROM {table} WHERE file = ?1"), [id])?;
             }
@@ -1031,8 +1036,13 @@ impl Index {
                     moved.entry(id).or_default().names.extend(names);
                 }
             }
-            for id in readers(&tx, moved)? {
-                mark.execute(params![id, false])?;
+            let mut put = tx.prepare_cached("INSERT INTO moved (file, export, name, done) VALUES (?1, ?2, ?3, 0) ON CONFLICT DO UPDATE SET done = 0")?;
+            for (id, Moved { names, exports }) in moved {
+                for (export, names) in [(false, names), (true, exports)] {
+                    for name in names {
+                        put.execute(params![id, export, name])?;
+                    }
+                }
             }
             // Java's walk looks up ancestor names that no import resolves (outside the repository when no repo type has that name) and package-qualified ancestor names across all types and packages of the repository (`inherited` in query.rs).
             // That path has no import row, so widening (`settle_some`) never reaches it. When a Java file appears, disappears or changes the rows other files read, widen from every file naming such an ancestor.
@@ -1123,8 +1133,9 @@ impl Index {
         // 7. If only this edit's files need sorting again and they are few, sort them here. Edits to bodies only are like that.
         // Then no file is left to sort when applying ends, and the very next query reads the sorted results too.
         // If there are files to widen to or earlier deferred work remains, leave it to `settle`. That work must not count toward the time to apply.
+        let followed = follow(&tx, NEAR)?;
         let (waiting, widening): (usize, usize) = tx.query_row("SELECT COUNT(*), COALESCE(SUM(seed), 0) FROM stale", [], |row| Ok((row.get(0)?, row.get(1)?)))?;
-        if waiting > 0 && widening == 0 && waiting == rewritten.len() && rewritten.iter().map(|file| file.calls).sum::<usize>() <= SETTLE {
+        if followed && waiting > 0 && widening == 0 && waiting == rewritten.len() && rewritten.iter().map(|file| file.calls).sum::<usize>() <= SETTLE {
             settle_some(&tx, usize::MAX, usize::MAX)?;
         }
 
@@ -1708,6 +1719,9 @@ fn settle_some(tx: &Connection, calls: usize, share: usize) -> rusqlite::Result<
              UPDATE stale SET seed = 0 WHERE seed = 1;",
         ))?;
     }
+    if !follow(tx, FAR)? {
+        return Ok(false);
+    }
     // Files to sort this time. Picked until the call count exceeds calls.
     let (mut files, mut picked): (Vec<i64>, usize) = (Vec::new(), 0);
     {
@@ -1864,19 +1878,31 @@ fn names(text: &str, name: &str) -> bool {
     })
 }
 
-/// The files that read, through any number of others, names that moved. A type leads on only to what its text names: names of its own file, and through that file's imports names of others.
-fn readers(tx: &Connection, moved: BTreeMap<i64, Moved>) -> rusqlite::Result<BTreeSet<i64>> {
+/// How many files `follow` looks into while an edit is applied, and in one step of the deferred work.
+const NEAR: usize = 30;
+const FAR: usize = 1000;
+
+/// Marks the TypeScript files that read, through any number of others, names that moved (`moved`), looking into at most `files` of them. True when nothing is left to follow.
+/// A type leads on only to what its text names: names of its own file, and through that file's imports names of others.
+fn follow(tx: &Connection, files: usize) -> rusqlite::Result<bool> {
+    let mut next = tx.prepare_cached("SELECT file FROM moved WHERE done = 0 LIMIT 1")?;
+    let mut here = tx.prepare_cached("SELECT name, export, done FROM moved WHERE file = ?1")?;
     let mut texts = tx.prepare_cached("SELECT name, text FROM typing WHERE file = ?1 AND name <> ''")?;
     let mut exported = tx.prepare_cached("SELECT name, local FROM export WHERE file = ?1 AND from_name IS NULL AND local IS NOT NULL")?;
     let mut importing = tx.prepare_cached("SELECT file, local, spec, NULLIF(def_name, '*') FROM import WHERE def_file = ?1 UNION SELECT file, local, spec, NULL FROM import WHERE target = ?1 AND name = '*'")?;
-    let (mut found, mut followed) = (BTreeSet::new(), HashMap::<i64, HashSet<String>>::new());
-    let mut waiting = moved;
-    while let Some((file, moved)) = waiting.pop_first() {
-        let followed = followed.entry(file).or_default();
-        let mut fresh: Vec<String> = moved.names.into_iter().filter(|name| followed.insert(name.clone())).collect();
-        if fresh.is_empty() && moved.exports.is_empty() {
-            continue;
-        }
+    let mut reach = tx.prepare_cached("INSERT OR IGNORE INTO moved (file, export, name, done) VALUES (?1, 0, ?2, 0)")?;
+    let mut finish = tx.prepare_cached("UPDATE moved SET done = 1 WHERE file = ?1 AND done = 0")?;
+    let mut done = tx.prepare_cached("INSERT OR IGNORE INTO moved (file, export, name, done) VALUES (?1, 0, ?2, 1)")?;
+    let mut mark = tx.prepare_cached(MARK)?;
+    for _ in 0..files {
+        let Some(file) = next.query_row([], |row| row.get::<_, i64>(0)).optional()? else {
+            tx.prepare_cached("DELETE FROM moved")?.execute([])?;
+            return Ok(true);
+        };
+        let rows: Vec<(String, bool, bool)> = here.query_map([file], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?.collect::<Result<_, _>>()?;
+        let waiting = |exports: bool| rows.iter().filter(move |(_, export, done)| *export == exports && !done).map(|(name, ..)| name.clone());
+        let (mut fresh, mut exports): (Vec<String>, HashSet<String>) = (waiting(false).collect(), waiting(true).collect());
+        let mut followed: HashSet<String> = rows.iter().filter(|(_, export, _)| !export).map(|(name, ..)| name.clone()).collect();
         let mut left: Vec<(String, String)> = texts.query_map([file], |row| Ok((row.get(0)?, row.get(1)?)))?.collect::<Result<_, _>>()?;
         let mut at = 0;
         while at < fresh.len() {
@@ -1890,21 +1916,24 @@ fn readers(tx: &Connection, moved: BTreeMap<i64, Moved>) -> rusqlite::Result<BTr
             });
             at += 1;
         }
-        let exports: Vec<(String, String)> = exported.query_map([file], |row| Ok((row.get(0)?, row.get(1)?)))?.collect::<Result<_, _>>()?;
-        let mut moved_exports = moved.exports;
-        moved_exports.extend(exports.iter().filter(|(_, local)| fresh.iter().any(|name| name == outer_name(local))).map(|(name, _)| name.clone()));
+        let known: Vec<(String, String)> = exported.query_map([file], |row| Ok((row.get(0)?, row.get(1)?)))?.collect::<Result<_, _>>()?;
+        finish.execute([file])?;
+        for name in &fresh {
+            done.execute(params![file, name])?;
+        }
+        exports.extend(known.iter().filter(|(_, local)| fresh.iter().any(|name| name == outer_name(local))).map(|(name, _)| name.clone()));
         let mut rows = importing.query([file])?;
         while let Some(row) = rows.next()? {
             let name: Option<String> = row.get(3)?;
             // A name that is not among the exports is one of a namespace the file exports whole (`export = x`). A row without a name imports the whole file.
-            if name.map_or(!moved_exports.is_empty(), |name| moved_exports.contains(&name) || !exports.iter().any(|(export, _)| *export == name)) {
+            if name.map_or(!exports.is_empty(), |name| exports.contains(&name) || !known.iter().any(|(export, _)| *export == name)) {
                 let importer: i64 = row.get(0)?;
-                found.insert(importer);
-                waiting.entry(importer).or_default().names.insert(local_name(&row.get::<_, String>(1)?, &row.get::<_, String>(2)?).to_string());
+                mark.execute(params![importer, false])?;
+                reach.execute(params![importer, local_name(&row.get::<_, String>(1)?, &row.get::<_, String>(2)?)])?;
             }
         }
     }
-    Ok(found)
+    Ok(false)
 }
 
 /// What other files' calls can read from a file, apart from `hosts`: its definitions without lines, its written types, its import rows, and its export rows. Each sorted.
