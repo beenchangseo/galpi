@@ -8459,3 +8459,45 @@ fn rust_a_use_that_writes_a_name_hides_star_imports() {
     bench.check(&mut index, &[given], "the star import gives the name");
     assert_eq!(found(&index), [(4, 2), (5, 4)]);
 }
+
+#[test]
+fn rust_self_is_what_its_type_says() {
+    let mut bench = Bench::new("rust-self-type");
+    bench.write("Cargo.toml", "[package]\nname = \"p\"\nversion = \"0.1.0\"\nedition = \"2021\"\n");
+    let lib = bench.write(
+        "src/lib.rs",
+        "use std::pin::Pin;\n\
+         use std::sync::Arc;\n\
+         struct Inner;\n\
+         impl Inner { fn area(&self) {} }\n\
+         struct Reader { inner: Inner }\n\
+         impl Reader {\n\
+         \x20   fn inner(self: Pin<&mut Self>) -> &mut Inner { &mut self.get_mut().inner }\n\
+         \x20   fn size(&self) {}\n\
+         \x20   fn pinned(mut self: Pin<&mut Self>) { self.as_mut().inner().area(); }\n\
+         \x20   fn field(self: Pin<&mut Self>) { self.inner.area(); }\n\
+         \x20   fn unpinned(self: Pin<&mut Self>) { self.get_mut().inner.area(); }\n\
+         \x20   fn shared(self: Arc<Self>) { self.clone().inner.area(); }\n\
+         }\n\
+         struct Own;\n\
+         impl Own {\n\
+         \x20   fn as_mut(&mut self) -> &mut Inner { todo!() }\n\
+         \x20   fn area(&self) {}\n\
+         \x20   fn the_pins_method(mut self: Pin<&mut Self>) { self.as_mut().area(); }\n\
+         \x20   fn its_method(&mut self) { self.as_mut().area(); }\n\
+         }\n",
+    );
+    let mut index = bench.open();
+    settle(&mut index);
+    // (line of the call, line of the definition)
+    let found = |index: &Index| -> Vec<(i64, usize)> {
+        let mut found: Vec<(i64, usize)> = confirmed(index.db()).unwrap().into_iter().filter(|(_, _, name, ..)| name == "area").map(|(_, line, _, _, _, _, at)| (line as i64, at.unwrap().0)).collect();
+        found.sort();
+        found
+    };
+    assert_eq!(found(&index), [(9, 4), (10, 4), (11, 4), (12, 4), (18, 17), (19, 4)]);
+    let text = fs::read_to_string(&lib).unwrap();
+    fs::write(&lib, text.replace("fn the_pins_method(mut self: Pin<&mut Self>)", "fn the_pins_method(&mut self)")).unwrap();
+    bench.check(&mut index, &[lib], "self is a reference");
+    assert!(found(&index).contains(&(18, 4)));
+}

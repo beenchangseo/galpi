@@ -99,6 +99,8 @@ struct Reader<'a, 't> {
     header: Option<String>,
     /// The function around takes `self` by reference.
     borrowed: bool,
+    /// What `self` is there: `s()`, or the type written for it (`self: Pin<&mut Self>`).
+    this: String,
     written: Vec<(usize, String)>,
     exprs: Vec<(usize, String)>,
     impls: Vec<Typed>,
@@ -118,7 +120,7 @@ pub(crate) fn read(
     calls: &mut [Call],
     block_uses: &[BlockUse],
 ) -> (Vec<Typed>, BTreeSet<String>) {
-    let mut reader = Reader { text, original, call_at, symbol_at, block_uses, locals: Vec::new(), header: None, borrowed: false, written: Vec::new(), exprs: Vec::new(), impls: Vec::new(), wanted: BTreeSet::new(), depth: 0, cursor: root.walk() };
+    let mut reader = Reader { text, original, call_at, symbol_at, block_uses, locals: Vec::new(), header: None, borrowed: false, this: "s()".to_string(), written: Vec::new(), exprs: Vec::new(), impls: Vec::new(), wanted: BTreeSet::new(), depth: 0, cursor: root.walk() };
     reader.all(root);
     for (at, written) in reader.written {
         symbols[at].written = Some(written);
@@ -272,7 +274,7 @@ impl<'t> Reader<'_, 't> {
     }
 
     fn function(&mut self, node: Node<'t>) {
-        let (around, locals, borrowed) = (self.header.take(), std::mem::take(&mut self.locals), self.borrowed);
+        let (around, locals, borrowed, this) = (self.header.take(), std::mem::take(&mut self.locals), self.borrowed, std::mem::replace(&mut self.this, "s()".to_string()));
         let head = around.clone().unwrap_or_else(|| "f||||".to_string());
         let generics = self.part(node.child_by_field_id(FIELDS.type_parameters));
         let mut params = Vec::new();
@@ -287,6 +289,9 @@ impl<'t> Reader<'_, 't> {
                     let pattern = param.child_by_field_id(FIELDS.pattern);
                     if pattern.is_some_and(|pattern| pattern.kind() == "self") {
                         self.borrowed = of.starts_with('&');
+                        if of.contains('<') {
+                            self.this = format!("t({of})");
+                        }
                         params.push(if of.starts_with("Pin<") || of.contains("::Pin<") { "self:Pin" } else { "self" }.to_string());
                         continue;
                     }
@@ -309,7 +314,7 @@ impl<'t> Reader<'_, 't> {
         if let Some(body) = node.child_by_field_id(FIELDS.body) {
             self.value(body);
         }
-        (self.header, self.locals, self.borrowed) = (around, locals, borrowed);
+        (self.header, self.locals, self.borrowed, self.this) = (around, locals, borrowed, this);
     }
 
     fn item(&mut self, node: Node<'t>, kind: &str) -> bool {
@@ -424,7 +429,7 @@ impl<'t> Reader<'_, 't> {
                     None => format!("g({name})"),
                 }
             }
-            "self" => "s()".to_string(),
+            "self" => self.this.clone(),
             "scoped_identifier" => format!("g({})", self.part(Some(node))),
             "string_literal" | "raw_string_literal" => "t(str)".to_string(),
             "boolean_literal" => "t(bool)".to_string(),
