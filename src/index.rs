@@ -25,7 +25,7 @@ use crate::{
 };
 
 /// Raise this when the storage format changes. If it differs, the index is discarded and rebuilt.
-pub const FORMAT: &str = "23";
+pub const FORMAT: &str = "24";
 /// Number of calls the server tries to sort out in one `settle`. It cuts at file boundaries, so one file with many calls can exceed it. A long run delays applying edits that arrive meanwhile.
 pub const SETTLE: usize = 4000;
 /// Number of calls one worker takes when sorting in parallel. Workers open new connections and drop what they read after each write, so with little work not splitting is faster.
