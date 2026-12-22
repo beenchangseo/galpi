@@ -372,7 +372,8 @@ impl<'t> Reader<'_, 't> {
                 }
                 self.note(node, out);
             }
-            "type_item" => {
+            // What an `impl` gives a trait is no type of the file: `type Error = Error;` means the one imported.
+            "type_item" if self.header.is_none() => {
                 let (generics, of) = (generics(self), self.part(node.child_by_field_id(FIELDS.of_type)));
                 self.note(node, format!("A|{generics}|{of}"));
             }
@@ -414,7 +415,7 @@ impl<'t> Reader<'_, 't> {
                 self.header = around;
             }
             "mod_item" => self.all(node),
-            "use_declaration" | "macro_definition" | "extern_crate_declaration" | "attribute_item" | "inner_attribute_item" => {}
+            "type_item" | "use_declaration" | "macro_definition" | "extern_crate_declaration" | "attribute_item" | "inner_attribute_item" => {}
             _ => return false,
         }
         true

@@ -553,7 +553,7 @@ impl<'a> Rules<'a> {
         if !path.contains("::") {
             let here: bool = self
                 .db
-                .prepare_cached("SELECT EXISTS (SELECT 1 FROM symbol WHERE file = ?1 AND name = ?2 AND kind IN ('class', 'enum', 'interface', 'type'))")?
+                .prepare_cached("SELECT EXISTS (SELECT 1 FROM symbol WHERE file = ?1 AND name = ?2 AND substr(written, 1, 1) IN ('S', 'A', 'T'))")?
                 .query_row(params![file, path], |row| row.get(0))?;
             if here {
                 return Ok(Some(Id::Repo(file, path.into())));

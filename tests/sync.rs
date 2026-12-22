@@ -9172,3 +9172,35 @@ fn rust_what_is_done_with_a_local_later_says_its_type() {
     wanted[0] = (14, 5);
     assert_eq!(found(&index), wanted);
 }
+
+#[test]
+fn rust_a_type_an_impl_gives_a_trait_is_no_type_of_the_file() {
+    let mut bench = Bench::new("rust-associated-types");
+    bench.write("Cargo.toml", "[package]\nname = \"p\"\nversion = \"0.1.0\"\nedition = \"2021\"\n");
+    bench.write("src/fault.rs", "pub struct Error;\nimpl Error { pub fn show(&self) {} }\npub struct Other;\nimpl Other { pub fn show(&self) {} }\n");
+    let lib = bench.write(
+        "src/lib.rs",
+        "mod fault;\n\
+         use fault::Error;\n\
+         pub trait Read { type Error; fn read(&self) -> Self::Error; }\n\
+         pub struct File;\n\
+         impl Read for File { type Error = Error; fn read(&self) -> Self::Error { todo!() } }\n\
+         fn fail() -> Error { Error }\n\
+         fn run(file: File) {\n\
+         \x20   fail().show();\n\
+         \x20   file.read().show();\n\
+         }\n",
+    );
+    let mut index = bench.open();
+    settle(&mut index);
+    let found = |index: &Index| -> Vec<(usize, usize)> {
+        let mut found: Vec<_> = confirmed(index.db()).unwrap().into_iter().filter(|(_, _, name, ..)| name == "show").filter_map(|(_, line, .., at)| Some((line, at?.0))).collect();
+        found.sort();
+        found
+    };
+    assert_eq!(found(&index), [(8, 2), (9, 2)]);
+    let text = fs::read_to_string(&lib).unwrap();
+    fs::write(&lib, text.replace("type Error = Error;", "type Error = fault::Other;")).unwrap();
+    bench.check(&mut index, &[lib], "the impl gives another type");
+    assert_eq!(found(&index), [(8, 2), (9, 4)]);
+}
