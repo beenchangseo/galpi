@@ -77,7 +77,7 @@ fn child<'t>(node: Node<'t>, kind: &str) -> Option<Node<'t>> {
     children(node).into_iter().find(|child| child.kind() == kind)
 }
 
-/// Fills `Symbol::written` and `Call::expr`, and returns the type names they write. `symbol_at` and `call_index` give a definition and a call by where its name starts.
+/// Fills `Symbol::written` and `Call::expr`, and returns the type names they write: simple ones, and whole ones that start with a package. `symbol_at` and `call_index` give a definition and a call by where its name starts.
 pub(crate) fn read(root: Node, text: &str, symbol_at: &HashMap<usize, usize>, call_index: &HashMap<usize, usize>, symbols: &mut [Symbol], calls: &mut [Call]) -> BTreeSet<String> {
     let mut reader = Reader {
         text,
@@ -108,6 +108,12 @@ impl<'t> Reader<'_, 't> {
         &self.text[node.byte_range()]
     }
 
+    /// Notes a dotted type name: the type it starts with, or all of it when it starts with a package.
+    fn want(&mut self, name: &str) {
+        let first = name.split('.').next().unwrap_or("");
+        self.wanted.insert(if first.starts_with(|c: char| c.is_ascii_lowercase()) { name } else { first }.to_string());
+    }
+
     fn dims(&self, node: Option<Node<'t>>) -> String {
         "[]".repeat(node.map_or(0, |node| self.text(node).matches('[').count()))
     }
@@ -135,9 +141,7 @@ impl<'t> Reader<'_, 't> {
                     };
                     name = if name.is_empty() { one } else { format!("{name}.{one}") };
                 }
-                if let Some(first) = name.split('.').next() {
-                    self.wanted.insert(first.to_string());
-                }
+                self.want(&name);
                 name
             }
             "generic_type" => {
@@ -565,6 +569,7 @@ impl<'t> Reader<'_, 't> {
                     // a.b.C.X: a package-qualified type. No name around is a.
                     let first = dotted.split('.').next().unwrap_or("");
                     if first.starts_with(|c: char| c.is_ascii_lowercase()) && !self.bound(first) {
+                        self.want(&format!("{dotted}.{named}"));
                         return format!("s({dotted}.{named})");
                     }
                 }

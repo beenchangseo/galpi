@@ -521,6 +521,18 @@ impl<'a> Rules<'a> {
         Ok(self.files.as_ref().and_then(|files| files.get(package)).map_or(&[], Vec::as_slice))
     }
 
+    /// The type an import names. A type of the repository only when the import's row leads to its file (`linked`): a refresh finds this file by that row.
+    fn imported(&mut self, spec: &str, linked: bool) -> Read<Option<Id>> {
+        let Some((mut id, from)) = self.qualified(spec)? else { return Ok(None) };
+        for inner in spec.split('.').skip(from) {
+            match self.nested(&id, inner)? {
+                Some(next) => id = next,
+                None => return Ok(None),
+            }
+        }
+        Ok(Some(id).filter(|id| linked || !matches!(id, Id::Repo(..))))
+    }
+
     /// The member type `inner` of a type, its own or inherited.
     fn nested(&mut self, of: &Id, inner: &str) -> Read<Option<Id>> {
         if let Some(own) = self.own_nested(of, inner)? {
@@ -559,6 +571,10 @@ impl<'a> Rules<'a> {
             1 => return Ok(Some(Id::Repo(file, name.into()))),
             _ => return Ok(None),
         }
+        // Rows are written for capitalized names only, so a refresh would not follow this one.
+        if name.starts_with(|c: char| c.is_ascii_lowercase()) {
+            return Ok(None);
+        }
         // Member types the classes around inherit hide imports and the package's types (JLS 6.4.1).
         let mut around = within.clone();
         while let Some(class) = around {
@@ -581,43 +597,24 @@ impl<'a> Rules<'a> {
             .collect::<Result<_, _>>()?;
         match rows.first() {
             Some((_, Some(at), Some(local))) => return Ok(Some(Id::Repo(*at, local.as_str().into()))),
-            Some((spec, ..)) if !spec.is_empty() => {
-                return Ok(match self.qualified(spec)? {
-                    Some((mut id, from)) => {
-                        for inner in spec.split('.').skip(from) {
-                            match self.nested(&id, inner)? {
-                                Some(next) => id = next,
-                                None => return Ok(None),
-                            }
-                        }
-                        Some(id)
-                    }
-                    None => None,
-                });
-            }
+            Some((spec, ..)) if !spec.is_empty() => return self.imported(spec, false),
             Some((_, Some(_), None)) => return Ok(None),
             _ => {}
         }
         // Types imported on demand: `import a.b.*`, `import a.b.C.*`, and static imports of member types.
-        let stars: Vec<(String, String)> = self
+        let stars: Vec<(String, bool)> = self
             .db
-            .prepare_cached("SELECT spec, name FROM import WHERE file = ?1 AND (name = '*' OR name = ?2 AND spec LIKE 'static %')")?
+            .prepare_cached("SELECT spec, target IS NOT NULL FROM import WHERE file = ?1 AND (name = '*' OR name = ?2 AND spec LIKE 'static %')")?
             .query_map(params![file, name], |row| Ok((row.get(0)?, row.get(1)?)))?
             .collect::<Result<_, _>>()?;
-        for (spec, _) in &stars {
+        for (spec, linked) in &stars {
             let of = spec.trim_start_matches("static ");
             let Some((of, _)) = of.rsplit_once('.') else { continue };
             if let Some(&at) = library().by_name.get(format!("{of}.{name}").as_str()) {
                 return Ok(Some(Id::Library(at)));
             }
             if of.rsplit('.').next().is_some_and(|last| last.starts_with(|c: char| c.is_ascii_uppercase())) {
-                if let Some((mut id, from)) = self.qualified(of)? {
-                    for inner in of.split('.').skip(from) {
-                        match self.nested(&id, inner)? {
-                            Some(next) => id = next,
-                            None => return Ok(None),
-                        }
-                    }
+                if let Some(id) = self.imported(of, *linked)? {
                     if let Some(found) = self.own_nested(&id, name)? {
                         return Ok(Some(found));
                     }
@@ -1405,15 +1402,15 @@ impl<'a> Rules<'a> {
                 (None, false) => return Ok((Ty::Unknown, false)),
             }
         }
-        let imports: Vec<(String, String)> = self
+        let imports: Vec<(String, bool)> = self
             .db
-            .prepare_cached("SELECT spec, name FROM import WHERE file = ?1 AND spec LIKE 'static %' AND (name = ?2 OR name = '*') ORDER BY name = '*'")?
+            .prepare_cached("SELECT spec, target IS NOT NULL FROM import WHERE file = ?1 AND spec LIKE 'static %' AND (name = ?2 OR name = '*') ORDER BY name = '*'")?
             .query_map(params![row.file, name], |row| Ok((row.get(0)?, row.get(1)?)))?
             .collect::<Result<_, _>>()?;
         let mut unread = false;
-        for (spec, _) in &imports {
+        for (spec, linked) in &imports {
             let Some((holder, _)) = spec["static ".len()..].rsplit_once('.') else { continue };
-            let Some(id) = self.resolve(&Scope::File(row.file, None), holder)? else {
+            let Some(id) = self.imported(holder, *linked)? else {
                 unread = true;
                 continue;
             };
@@ -1793,20 +1790,20 @@ impl<'a> Rules<'a> {
                 return Ok(None);
             }
         }
-        let imports: Vec<(String, String)> = self
+        let imports: Vec<(String, String, bool)> = self
             .db
-            .prepare_cached("SELECT spec, name FROM import WHERE file = ?1 AND spec LIKE 'static %' AND (name = ?2 OR name = '*')")?
-            .query_map(params![row.file, row.name], |row| Ok((row.get(0)?, row.get(1)?)))?
+            .prepare_cached("SELECT spec, name, target IS NOT NULL FROM import WHERE file = ?1 AND spec LIKE 'static %' AND (name = ?2 OR name = '*')")?
+            .query_map(params![row.file, row.name], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
             .collect::<Result<_, _>>()?;
         // A single static import hides the ones on demand (JLS 6.4.1).
-        let single = imports.iter().any(|(_, name)| *name == row.name);
+        let single = imports.iter().any(|(_, name, _)| *name == row.name);
         let mut candidates: Vec<Candidate> = Vec::new();
-        for (spec, name) in &imports {
+        for (spec, name, linked) in &imports {
             if single && name == "*" {
                 continue;
             }
             let Some((holder, _)) = spec["static ".len()..].rsplit_once('.') else { return Ok(None) };
-            let Some(id) = self.resolve(&Scope::File(row.file, None), holder)? else { return Ok(None) };
+            let Some(id) = self.imported(holder, *linked)? else { return Ok(None) };
             let members = self.members(&id, &(Rc::new([]) as Args), &row.name, row.file)?;
             if members.unread {
                 return Ok(None);
@@ -2091,5 +2088,260 @@ fn taken_apart(one: &Candidate, index: usize) -> Option<Ty> {
         Some(Ty::Array(of)) if one.method.rest => Some((**of).clone()),
         Some(of) if index < one.params.len() => Some(of.clone()),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{
+        index::{Index, SHARE, Scan},
+        query::confirmed,
+    };
+
+    /// Types every test uses. A name says what a value of the type can do: only R has r(), only Q has q().
+    const TYPES: &str = "package p;
+import java.util.*;
+import java.util.function.*;
+class R { void r() {} Q toQ() { return null; } static Q ofR(R r) { return null; } }
+class S extends R {}
+class Q { void q() {} R toR() { return null; } }
+class Box<T> { Box(T t) {} T get() { return null; } <U> Box<U> map(Function<? super T, ? extends U> by) { return null; } void each(Consumer<? super T> by) {} T item; }
+class Boxed extends Box<R> { Boxed() { super(null); } }
+class Both<A, B> { A a() { return null; } B b() { return null; } }
+interface Mark {}
+class M {
+    static <T> T first(List<T> all) { return null; }
+    static <T> T same(T one) { return null; }
+    static <T> T either(T one, T other) { return null; }
+    static <T extends R> T bounded() { return null; }
+    static <T extends R & Mark> T crossed() { return null; }
+    static <T> T call(Supplier<T> by) { return null; }
+    static <A, B> B through(A a, Function<A, B> by) { return null; }
+}
+class F {
+    static void wide(long x) {}
+    static void wide(Integer x) {}
+    static void loose(Object x) {}
+    static void loose(int... x) {}
+    static void near(Object x) {}
+    static void near(R x) {}
+    static void near(S x) {}
+    static void cross(R a, Object b) {}
+    static void cross(Object a, R b) {}
+    static void run(Runnable by) {}
+    static <V> void run(java.util.concurrent.Callable<V> by) {}
+    static void count(Consumer<R> by) {}
+    static void count(BiConsumer<R, R> by) {}
+    static void text(CharSequence x) {}
+    static void text(Number x) {}
+    void own() {}
+}
+class Far extends org.ext.Base { void only() {} void two() {} void two(int x) {} }
+record Pair(R left, List<Q> right) {}
+enum Kind { ONE; void k() {} }
+interface Has { static void fixed() {} default void given() {} }
+class Uses implements Has {}
+";
+
+    /// Each case is a statement, a method it calls, and the line of `TYPES` that call must link to (its start), or "" for no link.
+    fn check(what: &str, cases: &[(&str, &str, &str)]) {
+        let dir = std::env::temp_dir().join(format!("galpi-java-types-{}-{what}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("p")).unwrap();
+        std::fs::write(dir.join("p/Types.java"), TYPES).unwrap();
+        let body: String = cases.iter().map(|(statement, ..)| format!("        {{ {statement} }}\n")).collect();
+        let head = "package p;\nimport java.util.*;\nclass Use {\n    void use(R r, S s, Q q, List<R> rs, List<? extends R> up, List<? super R> down, List raw, Box<R> box, Both<R, Q> both, Map<R, List<Q>> map, R[] array, int i, Integer boxed, boolean yes, Object o) {\n";
+        std::fs::write(dir.join("p/Use.java"), format!("{head}{body}    }}\n}}\n")).unwrap();
+        let mut index = Index::open(&dir, &dir.join("index.sqlite")).unwrap();
+        index.sync(Scan::Everything).unwrap();
+        while !index.settle(usize::MAX, SHARE).unwrap() {}
+        let links = confirmed(index.db()).unwrap();
+        let types: Vec<&str> = TYPES.lines().map(str::trim).collect();
+        for (at, (statement, name, want)) in cases.iter().enumerate() {
+            let line = head.lines().count() + 1 + at;
+            let got: Vec<&str> = links.iter().filter(|link| link.0 == "p/Use.java" && link.1 == line && link.2 == *name).filter_map(|link| link.6).map(|(from, _)| types[from - 1]).collect();
+            match want.is_empty() {
+                true => assert!(got.is_empty(), "{what}: {statement}: {name} must not link, got {got:?}"),
+                false => assert!(got.len() == 1 && got[0].starts_with(want), "{what}: {statement}: {name} must link to {want}, got {got:?}"),
+            }
+        }
+        drop(index);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_receivers_type_arguments_replace_the_classs_type_variables() {
+        check(
+            "receiver",
+            &[
+                ("box.get().r();", "r", "class R "),
+                ("box.item.r();", "r", "class R "),
+                ("new Boxed().get().r();", "r", "class R "),
+                ("both.b().q();", "q", "class Q "),
+                ("both.b().r();", "r", ""),
+                ("map.get(r).get(0).q();", "q", "class Q "),
+                ("map.entrySet().iterator().next().getKey().r();", "r", "class R "),
+            ],
+        );
+    }
+
+    #[test]
+    fn a_wildcard_gives_its_upper_bound_and_a_raw_type_its_erasure() {
+        check("wildcard", &[("up.get(0).r();", "r", "class R "), ("down.get(0).r();", "r", ""), ("raw.get(0).r();", "r", ""), ("F.near(raw.get(0));", "near", "static void near(Object x)")]);
+    }
+
+    #[test]
+    fn a_type_argument_of_an_argument_fixes_a_type_parameter() {
+        check("equal", &[("M.first(rs).r();", "r", "class R "), ("M.first(up).r();", "r", "class R "), ("M.first(raw).r();", "r", ""), ("Optional.of(r).get().r();", "r", "class R ")]);
+    }
+
+    #[test]
+    fn an_arguments_type_bounds_a_type_parameter_from_below() {
+        check(
+            "lower",
+            &[
+                ("M.same(r).r();", "r", "class R "),
+                ("M.either(s, r).r();", "r", "class R "),
+                ("M.either(r, null).r();", "r", "class R "),
+                // Their least upper bound is not one of the two.
+                ("M.either(r, q).r();", "r", ""),
+                ("M.either(r, q).q();", "q", ""),
+            ],
+        );
+    }
+
+    #[test]
+    fn written_type_arguments_and_bounds_give_a_type_parameter_nothing_else_fixes() {
+        check(
+            "bounds",
+            &[
+                ("M.<R>same(null).r();", "r", "class R "),
+                ("M.bounded().r();", "r", "class R "),
+                // Two bounds are not read.
+                ("M.crossed().r();", "r", ""),
+            ],
+        );
+    }
+
+    #[test]
+    fn a_lambdas_value_gives_the_return_type() {
+        check(
+            "lambda-value",
+            &[
+                ("M.call(() -> q).q();", "q", "class Q "),
+                ("box.map(x -> x.toQ()).get().q();", "q", "class Q "),
+                ("box.map(x -> { if (yes) return x.toQ(); return null; }).get().q();", "q", "class Q "),
+                ("M.through(r, x -> x.toQ()).q();", "q", "class Q "),
+                ("box.map(x -> o.unknown()).get().q();", "q", ""),
+            ],
+        );
+    }
+
+    #[test]
+    fn a_lambda_parameter_comes_from_the_functional_interface() {
+        check(
+            "lambda-parameter",
+            &[
+                ("box.each(x -> x.r());", "r", "class R "),
+                ("rs.forEach(x -> x.r());", "r", "class R "),
+                ("rs.stream().filter(x -> x != null).map(x -> x.toQ()).forEach(y -> y.q());", "q", "class Q "),
+                ("map.forEach((k, v) -> v.get(0).q());", "q", "class Q "),
+                ("java.util.function.Consumer<R> by = x -> x.r();", "r", "class R "),
+            ],
+        );
+    }
+
+    #[test]
+    fn a_method_reference_returns_what_the_method_it_names_returns() {
+        check(
+            "reference",
+            &[
+                ("box.map(R::toQ).get().q();", "q", "class Q "),
+                ("box.map(R::ofR).get().q();", "q", "class Q "),
+                ("M.call(q::toR).r();", "r", "class R "),
+                ("M.call(R::new).r();", "r", "class R "),
+                ("box.map(R::missing).get().q();", "q", ""),
+            ],
+        );
+    }
+
+    #[test]
+    fn a_diamond_leaves_type_arguments_unknown() {
+        check("diamond", &[("new Box<>(r).get().r();", "r", ""), ("new Box<R>(r).get().r();", "r", "class R ")]);
+    }
+
+    #[test]
+    fn values_of_other_expressions_have_types() {
+        check(
+            "expressions",
+            &[
+                ("array[0].r();", "r", "class R "),
+                ("for (var x : rs) { x.r(); }", "r", "class R "),
+                ("var x = box.get(); x.r();", "r", "class R "),
+                ("(yes ? s : r).r();", "r", "class R "),
+                ("(yes ? q : r).r();", "r", ""),
+                ("new Pair(r, null).right().get(0).q();", "q", "class Q "),
+                ("Kind.values()[0].k();", "k", "enum Kind "),
+                ("Kind.valueOf(null).k();", "k", "enum Kind "),
+            ],
+        );
+    }
+
+    #[test]
+    fn overloads_are_tried_without_boxing_then_with_it_then_as_varargs() {
+        check(
+            "phases",
+            &[
+                ("F.wide(i);", "wide", "static void wide(long x)"),
+                ("F.wide(boxed);", "wide", "static void wide(Integer x)"),
+                ("F.loose(i);", "loose", "static void loose(Object x)"),
+                ("F.loose(i, i);", "loose", "static void loose(int... x)"),
+            ],
+        );
+    }
+
+    #[test]
+    fn the_most_specific_overload_is_chosen_and_none_when_there_is_no_one() {
+        check(
+            "specific",
+            &[
+                ("F.near(s);", "near", "static void near(S x)"),
+                ("F.near(r);", "near", "static void near(R x)"),
+                ("F.near(q);", "near", "static void near(Object x)"),
+                ("F.near(o.unknown());", "near", ""),
+                ("F.cross(r, q);", "cross", "static void cross(R a, Object b)"),
+                ("F.cross(r, r);", "cross", ""),
+                ("F.text(M.same(\"a\"));", "text", "static void text(CharSequence x)"),
+            ],
+        );
+    }
+
+    #[test]
+    fn a_lambda_chooses_an_overload_by_its_parameter_count_and_by_whether_it_gives_a_value() {
+        check(
+            "lambda-overload",
+            &[
+                ("F.run(() -> {});", "run", "static void run(Runnable by)"),
+                ("F.run(() -> o);", "run", "static <V> void run("),
+                ("F.count(x -> {});", "count", "static void count(Consumer<R> by)"),
+                ("F.count((x, y) -> {});", "count", "static void count(BiConsumer<R, R> by)"),
+            ],
+        );
+    }
+
+    #[test]
+    fn a_link_keeps_the_rules_for_classes_outside_the_repository_and_for_static_methods() {
+        check(
+            "rules",
+            &[
+                // The class chain leaves the repository: only the one method of that name the class declares.
+                ("new Far().only();", "only", "class Far "),
+                ("new Far().two();", "two", ""),
+                ("F.own();", "own", ""),
+                ("new Uses().given();", "given", "interface Has "),
+                ("Uses.fixed();", "fixed", ""),
+                ("Has.fixed();", "fixed", "interface Has "),
+            ],
+        );
     }
 }

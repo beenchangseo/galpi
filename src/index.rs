@@ -17,7 +17,7 @@ use ignore::{IncrementalIgnore, WalkBuilder};
 use rusqlite::{Connection, ErrorCode, OpenFlags, OptionalExtension, Transaction, TransactionBehavior, config::DbConfig, params};
 
 use crate::{
-    extract::{Binding, Extractor, Facts, Import, MADE},
+    extract::{Binding, Extractor, Facts, Import, MADE, NAMED},
     lang::{self, Lang},
     query::judge,
     rust::RustWorkspace,
@@ -95,6 +95,7 @@ CREATE INDEX call_by_reference ON call (file) WHERE instr(expr, 'm(') > 0;
 -- A name '<k>' is the type argument at position k that class holder passes to the class it extends. Its type '<j>' is holder's own type parameter at position j.
 -- A name starting with ':' is a static property of class holder (TypeScript, JavaScript): C.p.f() reads it, instances do not.
 -- Names are as written. At query time they are followed through this file's imports to the defining file.
+-- A row of holder '.' says only that a Java file writes a type with its package (`NAMED` in extract.rs).
 -- rank is the order in which an ancestor (name '') is named. Written from 1 only in languages that look up members in order (Python); otherwise 0.
 CREATE TABLE typed (file INTEGER NOT NULL, holder TEXT NOT NULL, name TEXT NOT NULL, type TEXT NOT NULL, rank INTEGER NOT NULL);
 CREATE INDEX typed_by_holder ON typed (file, holder, name);
@@ -791,6 +792,13 @@ impl Index {
         let mut rescope: BTreeSet<String> = BTreeSet::new();
         let java_file = |path: &str| lang::of(path).is_some_and(|lang| matches!(lang.resolver, lang::Resolver::Java));
         let mut java_names_moved = stored.iter().any(|(path, &(id, _))| removed.contains(&id) && java_file(path));
+        // Type names of Java files declared or no longer declared, and packages with the files that joined them.
+        let mut java_types: HashSet<String> = HashSet::new();
+        let mut java_packages: HashMap<String, HashSet<i64>> = HashMap::new();
+        for id in stored.iter().filter(|(path, (id, _))| removed.contains(id) && java_file(path)).map(|(_, (id, _))| *id) {
+            java_types.extend(declared_types(&tx, id)?.into_iter().map(|(name, _)| name));
+            java_packages.extend(package_of(&tx, id)?.map(|package| (package, HashSet::new())));
+        }
         for id in &removed {
             let packaged: Option<String> =
                 tx.prepare_cached("SELECT f.path FROM file f JOIN export e ON e.file = f.id AND e.name = '' WHERE f.id = ?1")?.query_row([id], |row| row.get(0)).optional()?;
@@ -877,10 +885,22 @@ impl Index {
                 Err(_) => (0, Facts { unreadable: true, ..Facts::default() }),
             };
             let id = work.file_id(rel)?.expect("file whose row was created above");
-            let types_before = if java_file(rel) { declared_types(&tx, id)? } else { Vec::new() };
+            let (types_before, package_before) = if java_file(rel) { (declared_types(&tx, id)?, package_of(&tx, id)?) } else { Default::default() };
             let read = if !added.contains(rel) { Some(read_rows(&tx, id)?) } else { None };
             let (exports_changed, kept, hosts, exports_before) = work.rewrite(id, &path, hash, &facts)?;
-            let types_moved = java_file(rel) && declared_types(&tx, id)? != types_before;
+            let types_after = if java_file(rel) { declared_types(&tx, id)? } else { Vec::new() };
+            let types_moved = types_after != types_before;
+            if java_file(rel) {
+                let differs = |one: &[(String, String)], other: &[(String, String)]| one.iter().filter(|of| !other.contains(of)).map(|(name, _)| name.clone()).collect::<Vec<_>>();
+                java_types.extend(differs(&types_before, &types_after).into_iter().chain(differs(&types_after, &types_before)));
+                let package = package_of(&tx, id)?;
+                if package != package_before {
+                    java_packages.extend(package_before.map(|package| (package, HashSet::new())));
+                    if let Some(package) = package {
+                        java_packages.entry(package).or_default().insert(id);
+                    }
+                }
+            }
             rewritten.push(Rewritten { id, path, calls: facts.calls.len(), imports: facts.imports, exports_changed, types_moved, kept, hosts, read, exports_before });
         }
         report.modified = rewritten.len() - report.added.min(rewritten.len());
@@ -987,6 +1007,24 @@ impl Index {
                     .collect::<Result<_, _>>()?;
                 for (id, _) in unresolved.iter().filter(|(_, path)| java_file(path)) {
                     mark.execute(params![id, true])?;
+                }
+                // A name no file answers is a type outside the repository only while no file declares it and the repository lacks the package it is imported from (`simple`, `qualified` in java_types.rs).
+                let mut flipped: HashSet<&str> = HashSet::new();
+                for (package, joined) in &java_packages {
+                    let files: Vec<i64> = tx.prepare_cached("SELECT file FROM export WHERE name = '' AND local = ?1")?.query_map([package], |row| row.get(0))?.collect::<Result<_, _>>()?;
+                    if files.iter().all(|file| joined.contains(file)) {
+                        flipped.insert(package);
+                    }
+                }
+                let unanswered: Vec<(i64, String, String, String)> = tx
+                    .prepare_cached("SELECT i.file, i.spec, i.local, f.path FROM import i CROSS JOIN file f ON f.id = i.file WHERE i.def_file IS NULL AND i.name <> '*'")?
+                    .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)))?
+                    .collect::<Result<_, _>>()?;
+                let packaged = |spec: &str| spec.trim_start_matches("static ").split('.').take_while(|part| !part.starts_with(|c: char| c.is_ascii_uppercase())).collect::<Vec<_>>().join(".");
+                for (id, spec, local, _) in unanswered.iter().filter(|(.., path)| java_file(path)) {
+                    if spec.is_empty() && java_types.contains(local) || flipped.contains(packaged(spec).as_str()) {
+                        mark.execute(params![id, true])?;
+                    }
                 }
             } else {
                 let mut naming = tx.prepare_cached(NAMING)?;
@@ -1720,7 +1758,7 @@ fn widen_sql() -> String {
     )
 }
 
-/// The files whose ancestor rows name a type of Java file ?1 package-qualified (a.b.C). Their walk lands in that file without an import row (`sync` 6).
+/// The files that write a type of Java file ?1 package-qualified (a.b.C), as an ancestor or anywhere else (`NAMED`). Their walk lands in that file without an import row (`sync` 6).
 const NAMING: &str = "SELECT DISTINCT t.file FROM export p CROSS JOIN export e ON e.file = p.file AND e.from_name IS NULL AND e.name <> ''
                        CROSS JOIN typed t ON t.name = '' AND (t.type = p.local || '.' || e.name OR substr(t.type, 1, length(p.local || '.' || e.name) + 1) = p.local || '.' || e.name || '.')
                       WHERE p.file = ?1 AND p.name = ''";
@@ -1739,7 +1777,7 @@ fn read_rows(tx: &Connection, file: i64) -> rusqlite::Result<Read> {
     };
     Ok([
         rows("SELECT name, kind, container, binding, returns, passes, arity, params, accepts, written FROM symbol WHERE file = ?1 ORDER BY 1, 2, 3, 4, 5, 6, 7, 8, 9, 10", 10)?,
-        rows("SELECT holder, name, type, rank FROM typed WHERE file = ?1 ORDER BY 1, 2, 3, 4", 4)?,
+        rows("SELECT holder, name, type, rank FROM typed WHERE file = ?1 AND holder <> '.' ORDER BY 1, 2, 3, 4", 4)?,
         rows("SELECT spec, name, local, target, other, def_file, def_name FROM import WHERE file = ?1 ORDER BY 1, 2, 3, 4, 5, 6, 7", 7)?,
         rows("SELECT name, local, from_spec, from_file, from_other, from_name FROM export WHERE file = ?1 ORDER BY 1, 2, 3, 4, 5, 6", 6)?,
     ])
@@ -1792,10 +1830,10 @@ fn narrow_moved(tx: &Connection, file: i64, before: &Read, exports_changed: bool
     let (old_members, new_members) = (by(&before[0], 0, |row| !fixed_sym(row) && !func_sym(row)), by(&after[0], 0, |row| !fixed_sym(row) && !func_sym(row)));
     let (old_funcs, new_funcs) = (by(&before[0], 0, func_sym), by(&after[0], 0, func_sym));
     let mut members = moved(&old_members, &new_members);
-    // A lambda takes its parameter types from the method its interface leaves without a body (`java_types.rs`), and its file never names that method: widen fully.
+    // A lambda takes its parameter types from the one method its interface leaves without a body (`java_types.rs`), and its file never names that method.
+    // A method with a body counts too: it may be the body of an inherited one. Widen fully.
     let interfaces: HashSet<&str> = after[0].iter().filter(|row| text(&row[1]) == "interface").map(|row| text(&row[0])).collect();
-    let bare = |row: &&Vec<Value>| text(&row[9]).starts_with('!') && interfaces.contains(text(&row[2]));
-    if is_java && members.iter().any(|name| old_members.get(name).into_iter().chain(new_members.get(name)).flatten().any(bare)) {
+    if is_java && members.iter().any(|name| old_members.get(name).into_iter().chain(new_members.get(name)).flatten().any(|row| interfaces.contains(text(&row[2])))) {
         return Ok(None);
     }
     let mut changed_funcs = moved(&old_funcs, &new_funcs);
@@ -1832,11 +1870,9 @@ fn narrow_moved(tx: &Connection, file: i64, before: &Read, exports_changed: bool
     // Check changed import rows: any import mentioned by fixed rows falls back to full widening.
     let fixed_words = words(&before[1].iter().chain(before[0].iter().filter(fixed_sym)).collect::<Vec<_>>());
     for local in moved(&by(&before[2], 2, |_| true), &by(&after[2], 2, |_| true)) {
+        // A star import may give any name of the file another meaning.
         if local.is_empty() {
-            if !is_java {
-                return Ok(None);
-            }
-            continue;
+            return Ok(None);
         }
         if fixed_words.contains(&local) {
             return Ok(None);
@@ -1990,7 +2026,7 @@ fn shape(facts: &Facts) -> i64 {
     for symbol in facts.symbols.iter().filter(|symbol| symbol.kind == "record" || (packaged && matches!(symbol.kind.as_str(), "enum" | "class" | "annotation")) || (symbol.kind == "class" && symbol.binding == Some(Binding::Module))) {
         seen.push((8, symbol.container.as_deref(), &symbol.name, Some(symbol.kind.as_str()), None, 0));
     }
-    for typed in &facts.typed {
+    for typed in facts.typed.iter().filter(|typed| typed.holder != NAMED) {
         // Ancestors also record their written order. A changed order changes which class's member is picked.
         seen.push((4, Some(&typed.holder), &typed.name, Some(&typed.of), None, typed.rank));
     }
@@ -2007,6 +2043,11 @@ fn declared_types(tx: &Connection, file: i64) -> rusqlite::Result<Vec<(String, S
     tx.prepare_cached("SELECT name, kind FROM symbol WHERE file = ?1 AND kind IN ('class', 'interface', 'enum', 'record', 'annotation') ORDER BY name, kind")?
         .query_map([file], |row| Ok((row.get(0)?, row.get(1)?)))?
         .collect()
+}
+
+/// The package a Java file names.
+fn package_of(tx: &Connection, file: i64) -> rusqlite::Result<Option<String>> {
+    tx.prepare_cached("SELECT local FROM export WHERE file = ?1 AND name = ''")?.query_row([file], |row| row.get(0)).optional().map(Option::flatten)
 }
 
 /// Where one imported name links: (name inside this file, defining file, definition name).
@@ -2265,7 +2306,11 @@ impl Work<'_> {
                 let accepts = facts.symbols.iter().flat_map(|symbol| symbol.accepts.as_deref().into_iter().chain(symbol.written.as_deref())).flat_map(|list| list.split(|c: char| !(c.is_alphanumeric() || c == '_' || c == '$')));
                 // A path a top-level variable's value was made by (`T.m()`, `.x.m()`) starts at a type or name resolved the same way.
                 let paths = facts.typed.iter().filter_map(|typed| typed.of.strip_suffix("()")?.trim_start_matches('.').split('.').next().map(str::to_string));
-                let names: HashSet<String> = facts.typed.iter().map(|typed| typed.of.clone()).chain(paths).chain(returns).chain(accepts.filter(|name| !name.is_empty()).map(str::to_string)).collect();
+                let mut names: HashSet<String> = facts.typed.iter().map(|typed| typed.of.clone()).chain(paths).chain(returns).chain(accepts.filter(|name| !name.is_empty()).map(str::to_string)).collect();
+                // Java: a star import, which has no local name, decides what a name no row links means (`java_types.rs`).
+                if facts.symbols.iter().any(|symbol| symbol.written.is_some()) {
+                    names.insert(String::new());
+                }
                 let links = self.links(id, &names)?;
                 Some((names, links))
             }

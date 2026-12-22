@@ -126,6 +126,9 @@ pub struct Typed {
     pub rank: u32,
 }
 
+/// The holder of a row that only says a Java file writes a type with its package (`a.b.C`), in a declaration or in code. No class has this name.
+/// Refreshes find the file by it (`NAMING` in index.rs). It is not part of what other files read.
+pub const NAMED: &str = ".";
 /// The rank of an embedded ancestor: one level deeper than its holder (a type embedded in a Go struct). A member counts only if it is the single one at the shallowest depth (`shallowest` in `query.rs`).
 /// Other ancestors (rows with a different rank) are at the same depth as the holder. An interface embedded in an interface is like that.
 pub const NESTED: u32 = u32::MAX;
@@ -749,6 +752,9 @@ impl Extractor {
             Imports::Types => {
                 let written = crate::java::read(tree.root_node(), source, &read.named_at.0, &read.named_at.1, &mut read.symbols, &mut read.calls);
                 let declared: HashSet<&str> = read.symbols.iter().filter(|symbol| matches!(symbol.kind.as_str(), "class" | "interface" | "enum" | "record" | "annotation")).map(|symbol| symbol.name.as_str()).collect();
+                // A name written with its package gets no import row. A `NAMED` row keeps the file findable by it.
+                let typed = |name: &&String| name.rsplit_once('.').is_some_and(|(_, last)| last.starts_with(|c: char| c.is_ascii_uppercase()));
+                read.typed.extend(written.iter().filter(typed).map(|name| Typed { holder: NAMED.to_string(), name: String::new(), of: name.clone(), rank: 0 }));
                 read.unbound.extend(written.into_iter().filter(|name| name.starts_with(|c: char| c.is_ascii_uppercase()) && !name.contains('.') && !declared.contains(name.as_str())));
                 return type_facts(read);
             }
@@ -6217,7 +6223,7 @@ public class Outer<T> extends Base {
         assert_eq!(exports, [("", Some("p")), ("Outer", Some("Outer"))].into_iter().chain(members).collect::<Vec<_>>());
         let typed: Vec<_> = facts.typed.iter().map(|t| (t.holder.as_str(), t.name.as_str(), t.of.as_str(), t.rank)).collect();
         // Record components are fields (x, y), here of types that are not read.
-        assert_eq!(typed, [("Outer", "", "Base", SUPERCLASS), ("Outer", "later", "Runnable", 0), ("Point", "x", "", 0), ("Point", "y", "", 0)]);
+        assert_eq!(typed, [("Outer", "", "Base", SUPERCLASS), ("Outer", "later", "Runnable", 0), ("Point", "x", "", 0), ("Point", "y", "", 0), (".", "", "p.Outer", 0), (".", "", "p.Outer.Inner", 0)]);
         // The key of a call site is (line of the name, name, whether bare). this(...), super(...) and new of a type written as one name are bare calls.
         // Calls through an object, new of a dotted type, and new and super(...) through an enclosing object are not. A call spanning several lines is on the name's line.
         // Method references, array creation, enum constants with arguments and annotations are not call sites. Calls in lambda bodies and anonymous classes are.
@@ -6432,6 +6438,11 @@ record R(int v) implements Api { void z() { go(); } }
                 ("E", "", "Api", 0),
                 ("R", "", "Api", 0),
                 ("R", "v", "", 0),
+                // Types written with their package, anywhere in the file (NAMED).
+                (".", "", "a.b.Outer", 0),
+                (".", "", "a.b.Outer.Hook", 0),
+                (".", "", "java.io.Serializable", 0),
+                (".", "", "java.util.Map", 0),
             ]
         );
         // Parameter types are joined as written without whitespace. Array dimensions after the name are part of the type; varargs get .... Constructors and types have none.
@@ -6860,7 +6871,7 @@ class G<T> {
         .collect();
         assert_eq!(got, want);
         let typed: Vec<_> = facts.typed.iter().map(|row| (row.holder.as_str(), row.name.as_str(), row.of.as_str())).collect();
-        assert_eq!(typed, [("C", "UP", "Foo"), ("C", "x", "Bar"), ("C", "y", "Foo"), ("D", "", "Base"), ("G", "gt", ""), ("H", "he", ""), ("S", "", "H")]);
+        assert_eq!(typed, [("C", "UP", "Foo"), ("C", "x", "Bar"), ("C", "y", "Foo"), ("D", "", "Base"), ("G", "gt", ""), ("H", "he", ""), ("S", "", "H"), (".", "", "java.util.List"), (".", "", "java.util.function.Function")]);
     }
 
     #[test]

@@ -968,6 +968,76 @@ fn java_calls_read_through_type_arguments_are_judged_again_when_only_the_functio
     assert_eq!(confirmed_edges(&index), linked(true, r));
 }
 
+/// Java chains whose types come from files the caller never names (`java_types.rs`). Use.java stays as it is; each step edits one other file and the links must equal a fresh index's.
+/// - A chain (`a.one().get().go()`) takes its last type from the type argument B writes for its superclass, and from what a method in the middle returns.
+/// - A type written with its package (`q.Deep far()`) has no import row; an edit of Deep.java still reaches the chain.
+/// - A star import swapped for another changes what `List` means in A.java, with no other row changed.
+/// - A default method over an inherited abstract one leaves an interface without the method a lambda needs, though no file calls that method.
+/// - A package appearing in the repository changes whether an outside argument can be a repository type.
+#[test]
+fn java_chains_through_files_the_caller_never_names_are_judged_again_when_one_of_them_changes() {
+    const A: &str = "package p;\n\nimport java.util.*;\n\npublic class A {\n    public B one() { return null; }\n    public q.Deep far() { return null; }\n    public List<C> all() { return null; }\n    public org.ext.Thing thing() { return null; }\n    public Loose loose() { return null; }\n}\n";
+    const B: &str = "package p;\n\npublic class B extends G<C> {\n    public C two() { return null; }\n}\n";
+    const DEEP: &str = "package q;\n\npublic class Deep {\n    public p.C in() { return null; }\n}\n";
+    const FN: &str = "package p;\n\npublic interface Fn extends Base<C> {\n}\n";
+    let mut bench = Bench::new("java-chains");
+    let a = bench.write("lib/src/p/A.java", A);
+    let b = bench.write("lib/src/p/B.java", B);
+    bench.write("lib/src/p/G.java", "package p;\n\npublic class G<T> {\n    public T get() { return null; }\n}\n");
+    bench.write("lib/src/p/C.java", "package p;\n\npublic class C {\n    public void go() {}\n}\n");
+    bench.write("lib/src/p/D.java", "package p;\n\npublic class D {\n    public void go() {}\n}\n");
+    bench.write("lib/src/p/Base.java", "package p;\n\npublic interface Base<T> {\n    void on(T t);\n}\n");
+    let face = bench.write("lib/src/p/Fn.java", FN);
+    let deep = bench.write("lib/src/q/Deep.java", DEEP);
+    bench.write("lib/src/p/Pick.java", "package p;\n\npublic class Pick {\n    public static void take(C c) {}\n    public static void take(Object o) {}\n    public static void run(Fn f) {}\n}\n");
+    bench.write(
+        "app/src/x/Use.java",
+        "package x;\n\nimport p.A;\nimport p.Pick;\n\nclass Use {\n    void use(A a) {\n        a.one().get().go();\n        a.one().two().go();\n        a.far().in().go();\n        a.all().get(0).go();\n        Pick.run(c -> c.go());\n        Pick.take(a.thing());\n        Pick.take(a.loose());\n    }\n}\n",
+    );
+    let mut index = bench.open();
+    // "line file" of every go, and the line of the take each argument picks.
+    let linked = |index: &Index| -> Vec<String> {
+        let mut found: Vec<String> = confirmed(index.db())
+            .unwrap()
+            .into_iter()
+            .filter(|link| link.0 == "app/src/x/Use.java" && matches!(link.2.as_str(), "go" | "take"))
+            .map(|link| format!("{} {}{}", link.1, link.4.rsplit('/').next().unwrap(), if link.2 == "take" { format!(":{}", link.6.unwrap().0) } else { String::new() }))
+            .collect();
+        found.sort();
+        found
+    };
+    let first = ["10 C.java", "11 C.java", "12 C.java", "13 Pick.java:5", "14 Pick.java:5", "8 C.java", "9 C.java"];
+    assert_eq!(linked(&index), first);
+    let but = |line: &str, now: Option<&str>| -> Vec<String> {
+        let mut want: Vec<String> = first.iter().filter(|link| !link.starts_with(&format!("{line} "))).map(|link| link.to_string()).chain(now.map(|to| format!("{line} {to}"))).collect();
+        want.sort();
+        want
+    };
+    for (path, text, from, to, want, what) in [
+        (&b, B, "extends G<C>", "extends G<D>", but("8", Some("D.java")), "another type argument for the superclass"),
+        (&b, B, "public C two", "public D two", but("9", Some("D.java")), "the method in the middle returns another type"),
+        (&deep, DEEP, "public p.C in", "public p.D in", but("10", Some("D.java")), "a method of a type written with its package"),
+        (&a, A, "import java.util.*;", "import org.ext.*;", but("11", None), "a star import swapped"),
+        (&face, FN, "Base<C> {\n", "Base<C> {\n    default void on(C c) {}\n", but("12", None), "a default method over the abstract one"),
+    ] {
+        fs::write(path, text.replace(from, to)).unwrap();
+        bench.check(&mut index, &[path.clone()], what);
+        assert_eq!(linked(&index), want, "{what}");
+        fs::write(path, text).unwrap();
+        bench.check(&mut index, &[path.clone()], what);
+        assert_eq!(linked(&index), first, "{what}, undone");
+    }
+    // Loose and org.ext.Thing are outside the repository, so neither is a C. A Loose A.java does not import changes nothing; once the repository has a package org.ext, Thing may be a type of it that extends C.
+    for (path, text, want) in [("lib/src/z/Loose.java", "package z;\n\npublic class Loose {}\n", first.map(str::to_string).to_vec()), ("lib/src/org/ext/Other.java", "package org.ext;\n\npublic class Other {}\n", but("13", None))] {
+        let added = bench.write(path, text);
+        bench.check(&mut index, &[added.clone()], path);
+        assert_eq!(linked(&index), want, "add {path}");
+        fs::remove_file(&added).unwrap();
+        bench.check(&mut index, &[added], path);
+        assert_eq!(linked(&index), first, "remove {path}");
+    }
+}
+
 /// A Java call on a returned value (`b.one().go()`, `var r = b.one(); r.go()`, `new B().one().go()`) links to a member of the type the method Java chooses returns.
 /// Editing only the file declaring that method (B.java) relinks the untouched caller: another return type moves the links, an overload of another count returning another type
 /// leaves them (the count picks one()), a type parameter as return type drops them.
@@ -3539,14 +3609,10 @@ fn content_java(dice: &mut Dice) -> String {
         let class = upper(defining);
         let mut body = String::new();
         for _ in 0..dice.roll(4) {
-            body += &match dice.roll(17) {
+            body += &match dice.roll(14) {
                 0 => format!(" {}();", name(dice)),
                 1 => format!(" obj.{}();", name(dice)),
                 2 => format!(" new {class}();"),
-                // Calls that need type arguments: a value out of a JDK type, a method reference's return value, a lambda parameter from another file's interface.
-                14 => format!(" java.util.List<{}> l = null; l.get(0).{}(v9);", upper(name(dice)), name(dice)),
-                15 => format!(" java.util.List<{0}> l = null; l.stream().map({0}::{1}).findFirst().get().{2}(v9);", upper(name(dice)), name(dice), name(dice)),
-                16 => format!(" {} f = v7 -> v7.{}(v9);", upper(name(dice)), name(dice)),
                 3 => format!(" new a.{class}<String>();"),
                 4 => format!(" Runnable r = () -> {}();", name(dice)),
                 5 => format!(" new Runnable() {{ public void run() {{ {}(); }} }};", name(dice)),
@@ -3570,7 +3636,7 @@ fn content_java(dice: &mut Dice) -> String {
             format!("    {modifier}{returned} {}(T0 v9) {{{body} }}", name(dice))
         };
         match dice.roll(3) {
-            0 => lines.push(format!("interface {class} {{\n    void {}({});\n{}\n}}", name(dice), [String::new(), format!("{} v8", upper(name(dice)))][dice.roll(2)], method(["default ", "static "][dice.roll(2)], dice))),
+            0 => lines.push(format!("interface {class} {{\n    void {}();\n{}\n}}", name(dice), method(["default ", "static "][dice.roll(2)], dice))),
             1 => lines.push(format!("record {class}(int n) {{\n    {class} {{ check(n); }}\n{}\n}}", method(["", "static "][dice.roll(2)], dice))),
             _ => {
                 // Ancestors are type names from other files or this file. Calls to inherited methods are re-judged when the file declaring that type changes.
@@ -3614,7 +3680,46 @@ fn content_java(dice: &mut Dice) -> String {
     if dice.roll(4) == 0 {
         lines.push("@interface Tag {\n    String value() default \"\";\n}".to_string());
     }
+    // Code read by type arguments comes from dice of its own, so what the checks at the end of the random tests count does not move with it.
+    typed_java(&mut Dice(dice.0 ^ 0x5bd1_e995), !package.is_empty(), &mut lines);
     lines.join("\n") + "\n"
+}
+
+/// Adds what only `java_types.rs` reads: Many0 and Many1, whose methods return a list of a type, a type written with its package and their own type argument; the functional interfaces Fun0 and Fun1, which may
+/// inherit their method or give the inherited one a body; and calls through both, on list elements, lambda parameters and what a method reference returns. A star import decides what List means.
+fn typed_java(dice: &mut Dice, packaged: bool, lines: &mut Vec<String>) {
+    let class = |dice: &mut Dice| {
+        let name = *dice.pick(&NAMES);
+        format!("{}{}", name[..1].to_uppercase(), &name[1..])
+    };
+    lines.insert(packaged as usize, ["import java.util.*;", "import java.util.*;", "import java.util.List;", "import org.ext.*;"][dice.roll(4)].to_string());
+    let (at, many, fun, of) = (dice.roll(100), dice.roll(2), dice.roll(2), class(dice));
+    if dice.roll(2) == 0 {
+        let (each, far, up) = (class(dice), class(dice), class(dice));
+        let above = [String::new(), format!(" extends Many{}<{up}>", 1 - many)][dice.roll(2)].clone();
+        lines.push(format!("class Many{many}<T>{above} {{\n    List<{each}> all() {{ return null; }}\n    {}.{far} far() {{ return null; }}\n    T own() {{ return null; }}\n    void take({of} v8) {{}}\n    void take(Object v8) {{}}\n}}", dice.pick(&["p", "q"])));
+    }
+    if dice.roll(2) == 0 {
+        lines.push(match dice.roll(3) {
+            0 => format!("interface Fun{fun} {{\n    void on({of} v8);\n}}"),
+            1 => format!("interface Fun{fun} extends Fun{} {{\n}}", 1 - fun),
+            _ => format!("interface Fun{fun} extends Fun{} {{\n    default void on({of} v8) {{}}\n}}", 1 - fun),
+        });
+    }
+    let mut body = String::new();
+    for _ in 0..3 {
+        let (many, name, other) = (dice.roll(2), *dice.pick(&NAMES), *dice.pick(&NAMES));
+        body += &match dice.roll(7) {
+            0 => format!(" m{many}.all().get(0).{name}(v8);"),
+            1 => format!(" m{many}.far().{name}(v8);"),
+            2 => format!(" m{many}.own().{name}(v8);"),
+            3 => format!(" m{many}.take(m{}.far());", 1 - many),
+            4 => format!(" Fun{many} f{} = v7 -> v7.{name}(v8);", body.len()),
+            5 => format!(" m{many}.all().stream().map({}::{name}).findFirst().get().{other}(v8);", class(dice)),
+            _ => format!(" new {}.{}().{name}(v8);", dice.pick(&["p", "q"]), class(dice)),
+        };
+    }
+    lines.push(format!("class Typed{at} {{\n    void typed(Many0<{}> m0, Many1<{}> m1, T0 v8) {{{body} }}\n}}", class(dice), class(dice)));
 }
 
 /// Shifts lines; one time in four, renames one method and adds a class.
