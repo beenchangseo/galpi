@@ -5936,6 +5936,20 @@ fn a_function_returning_an_imported_functions_value_is_followed_to_it() {
     assert_eq!(callers_of(&index, "user", "lib/made.ts"), ["app/a.ts:6 unconfirmed", "app/a.ts:7 unconfirmed"]);
 }
 
+/// An interface at a file's top level and a class of its name there are one type, so the class's members are followed. An interface of that name inside a function is another type.
+#[test]
+fn a_class_merged_with_an_interface_of_its_name_is_followed() {
+    let mut bench = Bench::new("merged");
+    let router = "export class Router { use() { return this; } get() {} }\n";
+    bench.write("lib/router.ts", &format!("export interface Router {{ (req: string): void }}\n{router}"));
+    bench.write("app/a.ts", "import { Router } from '../lib/router';\nexport function a(router: Router) {\n router.get();\n new Router().use().get();\n}\n");
+    let mut index = bench.open();
+    assert_eq!(callers_of(&index, "get", "lib/router.ts"), ["app/a.ts:3 confirmed", "app/a.ts:4 confirmed"]);
+    let edited = bench.write("lib/router.ts", &format!("export function f() {{ interface Router {{ a: string }} return {{}} as Router; }}\n{router}"));
+    bench.check(&mut index, &[edited], "the interface moved into a function");
+    assert_eq!(callers_of(&index, "get", "lib/router.ts"), ["app/a.ts:3 unconfirmed", "app/a.ts:4 unconfirmed"]);
+}
+
 /// When the receiver is a value a function returned, the member is looked up in the return type of the definition the producing call linked to, and confirmed.
 #[test]
 fn python_imports_and_types_are_followed_through_to_members() {

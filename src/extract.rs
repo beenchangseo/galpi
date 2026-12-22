@@ -69,6 +69,8 @@ pub enum Binding {
     Static,
     /// A member called both on instances of `container` and on its name. A Python method.
     Shared,
+    /// A type at the file's top level that is not a value (a TypeScript interface). Declarations of its name there are one type with it (APART in query.rs); no call links to it.
+    Type,
 }
 
 /// One call.
@@ -258,6 +260,8 @@ enum Role {
     /// A function type alias and one of its parameters. The parameter's type is `Type`.
     Parameters,
     Parameter,
+    /// The name of a type declared at the file's top level that is not a value (`Binding::Type`).
+    TopType,
     /// The name of a type parameter and the node that declares it.
     Generic,
     GenericScope,
@@ -580,6 +584,7 @@ impl Rules {
                 "split.from" => Role::SplitFrom,
                 "split.nth" => Role::SplitNth,
                 "parameter" => Role::Parameter,
+                "top.type" => Role::TopType,
                 "generic" => Role::Generic,
                 "generic.scope" => Role::GenericScope,
                 "bounded" => Role::Bounded,
@@ -1074,6 +1079,7 @@ fn structure<'a>(rules: &'a Rules, tree: &tree_sitter::Tree, source: &'a str, re
     let mut either_lists: Vec<Node> = Vec::new();
     let mut either_named: HashMap<Span, &str> = HashMap::new();
     let mut either_none: HashSet<Span> = HashSet::new();
+    let mut top_types: HashSet<usize> = HashSet::new();
     // Names that are properties of an object held in a variable (`Role::MemberNamed`), or spread in it (`Role::MemberFrom`, true). Where each object starts -> where the values spread in it start.
     let mut member_names: Vec<(Node, bool)> = Vec::new();
     let mut member_over: HashMap<usize, BTreeSet<usize>> = HashMap::new();
@@ -1219,6 +1225,7 @@ fn structure<'a>(rules: &'a Rules, tree: &tree_sitter::Tree, source: &'a str, re
                 Role::Either => either = Some(node),
                 Role::EitherType => either_type = node.utf8_text(text).ok(),
                 Role::EitherNone => drop(either_none.insert(span(node))),
+                Role::TopType => drop(top_types.insert(node.start_byte())),
                 Role::MemberNamed => member_names.push((node, false)),
                 Role::MemberFrom => member_names.push((node, true)),
                 Role::MemberOver => drop(member_over.entry(node.parent().map_or(0, |object| object.start_byte())).or_default().insert(node.start_byte())),
@@ -1656,7 +1663,7 @@ fn structure<'a>(rules: &'a Rules, tree: &tree_sitter::Tree, source: &'a str, re
                 } else {
                     Binding::Member
                 }),
-                None => scope_of.get(&d.name_at).map(|scope| if scope.is_none() { Binding::Module } else { Binding::Local }),
+                None => scope_of.get(&d.name_at).map(|scope| if scope.is_none() { Binding::Module } else { Binding::Local }).or_else(|| top_types.contains(&d.name_at).then_some(Binding::Type)),
             },
             line: d.lines.0,
             end_line: d.lines.1,
@@ -2044,7 +2051,7 @@ fn structure<'a>(rules: &'a Rules, tree: &tree_sitter::Tree, source: &'a str, re
         .enumerate()
         .filter(|&(idx, d)| {
             matches!(d.kind, "class" | "interface" | "record" | "annotation")
-                && symbols[idx].binding != Some(Binding::Module)
+                && !matches!(symbols[idx].binding, Some(Binding::Module | Binding::Type))
                 && type_name_counts.get(d.name).copied().unwrap_or(0) > 1
         })
         .map(|(idx, _)| idx)
@@ -3858,7 +3865,7 @@ mod tests {
                 // static: even a declaration that writes overloads is called on the class name.
                 ("m", "method", Some("C"), Some(Binding::Static), 3),
                 ("m", "method", Some("C"), Some(Binding::Static), 3),
-                ("I", "interface", None, None, 4),
+                ("I", "interface", None, Some(Binding::Type), 4),
                 // A method written on an interface is a member of that interface.
                 ("go", "method", Some("I"), Some(Binding::Member), 4),
                 ("T", "type", None, None, 5),

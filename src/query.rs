@@ -567,7 +567,7 @@ const RENAMED_AGAIN: &str = "x.local <> x.name AND instr(x.local, '.') = 0";
 /// Java's enum, record and annotation types count too. An enum counts only in a file with a package row (Java), so TypeScript enums change nothing (`shape` reads the same).
 const APART: &str = "NOT EXISTS (SELECT 1 FROM symbol a CROSS JOIN symbol b ON b.file = a.file AND b.name = a.name AND b.id <> a.id
                         AND (b.kind IN ('class', 'interface', 'record', 'annotation') OR b.kind = 'enum' AND EXISTS (SELECT 1 FROM export g WHERE g.file = b.file AND g.name = ''))
-                      WHERE a.file = w.file AND a.name = w.name AND COALESCE(a.binding, '') <> 'module'
+                      WHERE a.file = w.file AND a.name = w.name AND COALESCE(a.binding, '') NOT IN ('module', 'type')
                         AND (a.kind IN ('class', 'interface', 'record', 'annotation') OR a.kind = 'enum' AND EXISTS (SELECT 1 FROM export g WHERE g.file = a.file AND g.name = '')))";
 
 /// Steps still climb to ancestors from such names. A step climbs only when no class of that name has the member, so if every class has the same ancestors the answer is the same.

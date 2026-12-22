@@ -52,7 +52,7 @@ CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL) WITHOUT ROWID;
 -- shape is the fingerprint of the rows read from this file when sorting other files' calls (`shape`). If an edit leaves it unchanged, only that file's calls are sorted again.
 CREATE TABLE file (id INTEGER PRIMARY KEY AUTOINCREMENT, path TEXT NOT NULL UNIQUE, hash INTEGER NOT NULL, unreadable INTEGER NOT NULL, shape INTEGER NOT NULL);
 -- Definitions. binding is where the name is bound: module (file top level), local (inside a function or block),
--- member (a member called on instances of container), static (a member called directly on the container name), shared (both; Python methods). NULL for definitions not reachable by name.
+-- member (a member called on instances of container), static (a member called directly on the container name), shared (both; Python methods), type (a TypeScript interface at the file's top level, which is not a value). NULL for definitions not reachable by name.
 -- returns is the name of the type a function or method returns. As written; at query time it is followed through this file's imports to the defining file.
 --   '<k>' is a member returning its class's type parameter at position k, which the walk fills from the classes it climbed (FILLED in query.rs).
 -- passes is 1 for a function that returns the same type as its first argument (add<T>(o: T): T). The type of the argument value is that call's arg.
@@ -1958,7 +1958,7 @@ fn shape(facts: &Facts) -> i64 {
     let packaged = facts.exports.iter().any(|export| export.name.is_empty());
     for symbol in facts.symbols.iter().filter(|symbol| matches!(symbol.kind.as_str(), "class" | "interface" | "record" | "annotation") || packaged && symbol.kind == "enum") {
         let known = classes.entry(&symbol.name).or_default();
-        *known = (known.0 + 1, known.1 || symbol.binding != Some(Binding::Module));
+        *known = (known.0 + 1, known.1 || !matches!(symbol.binding, Some(Binding::Module | Binding::Type)));
     }
     seen.extend(classes.into_iter().filter(|&(_, (count, inner))| count > 1 && inner).map(|(name, _)| (6, None, name, None, None, 0)));
     for symbol in &facts.symbols {
@@ -2283,6 +2283,7 @@ impl Work<'_> {
                 Binding::Member => "member",
                 Binding::Static => "static",
                 Binding::Shared => "shared",
+                Binding::Type => "type",
             });
             insert.execute(params![id, symbol.name, symbol.kind, symbol.container, binding, symbol.line, symbol.end_line, symbol.returns, symbol.passes, symbol.arity, symbol.params, symbol.accepts])?;
             ids.push(tx.last_insert_rowid());

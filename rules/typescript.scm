@@ -243,6 +243,11 @@
   (method_signature type_parameters: (type_parameters (type_parameter name: (type_identifier) @generic)))
   (abstract_method_signature type_parameters: (type_parameters (type_parameter name: (type_identifier) @generic)))
 ] @generic.scope
+; An interface at the file's top level is one type with a class or another interface of that name there (declaration merging).
+(program [
+  (interface_declaration name: (type_identifier) @top.type)
+  (export_statement declaration: (interface_declaration name: (type_identifier) @top.type))
+])
 ; Names destructured from a typed parameter (function f({ a }: Props), function f({ o: { a } }: Props)). The name is that type's property (or one nested property deeper) ("destructured names" in javascript.scm).
 ; Names destructured from a parameter whose type is written in place (function f({ a }: { a: T })) have the type written on that property.
 ((required_parameter pattern: (object_pattern (shorthand_property_identifier_pattern) @typed) type: (type_annotation (object_type (property_signature name: (property_identifier) @_key type: (type_annotation [(type_identifier) @type (generic_type name: (type_identifier) @type) (union_type [(type_identifier) @type (generic_type name: (type_identifier) @type)] (literal_type [(null) (undefined)])) (union_type (union_type [(type_identifier) @type (generic_type name: (type_identifier) @type)] (literal_type [(null) (undefined)])) (literal_type [(null) (undefined)]))])))))
