@@ -530,8 +530,8 @@ type Typed = (i64, i64, Option<String>, Option<String>, Confirmed, i64, i64);
 #[derive(Clone, Copy)]
 enum Scope<'a> {
     Everything,
-    /// Calls that may be of a definition of this name in this file, and the calls that produced the values those calls are made on.
-    Named(&'a str, i64),
+    /// Calls that may be of a definition of this name, and the calls that produced the values those calls are made on.
+    Named(&'a str),
     /// Calls in the files listed in the temporary table chunk. A call that produced an object value is in the same file, so the set is closed per file.
     Chunk,
 }
@@ -559,7 +559,7 @@ fn through_type(db: &Connection, scope: Scope) -> rusqlite::Result<Vec<Typed>> {
     ),";
     const ONWARD: &str = " AND (c.name = ?1 OR EXISTS (SELECT 1 FROM call x WHERE x.value = c.id))";
     let (need, calls, onward, asked, name) = match scope {
-        Scope::Named(name, _) => (NEED, "need n CROSS JOIN call c ON c.id = n.id", ONWARD, " AND w.member = ?1", Some(name)),
+        Scope::Named(name) => (NEED, "need n CROSS JOIN call c ON c.id = n.id", ONWARD, " AND w.member = ?1", Some(name)),
         Scope::Everything => ("", "call c", "", "", None),
         Scope::Chunk => ("", CHUNK, "", "", None),
     };
@@ -569,7 +569,7 @@ fn through_type(db: &Connection, scope: Scope) -> rusqlite::Result<Vec<Typed>> {
     let packaged: bool = db.prepare_cached("SELECT EXISTS (SELECT 1 FROM export WHERE name = '')")?.query_row([], |row| row.get(0))?;
     // Check whether the index actually contains `passes = 1` (TypeScript generic pass-through) or `params` (Java overloads) before emitting those branches.
     // On single-symbol queries (`Scope::Named`), skip whole-table scans when `!packaged`.
-    let named_scope = matches!(scope, Scope::Named(..));
+    let named_scope = matches!(scope, Scope::Named(_));
     let (passes, java): (u8, bool) = match (packaged, named_scope) {
         (true, _) => db.prepare_cached("SELECT COALESCE(max(passes), 0), COALESCE(max(params IS NOT NULL), 0) FROM symbol")?.query_row([], |row| Ok((row.get(0)?, row.get(1)?)))?,
         (false, false) => (db.prepare_cached("SELECT COALESCE(max(passes), 0) FROM symbol")?.query_row([], |row| row.get(0))?, false),
@@ -886,7 +886,7 @@ fn rust_typed(db: &Connection, scope: Scope) -> rusqlite::Result<Vec<Typed>> {
            FROM call c CROSS JOIN symbol s ON s.id = ?2 CROSS JOIN file f ON f.id = c.file CROSS JOIN file d ON d.id = s.file LEFT JOIN symbol k ON k.id = c.caller WHERE c.id = ?1";
     let ours = written_in(&scope, lang::Resolver::Rust);
     let (calls, asked, name) = match scope {
-        Scope::Named(name, _) => ("call c", " AND c.name = ?1", Some(name)),
+        Scope::Named(name) => ("call c", " AND c.name = ?1", Some(name)),
         Scope::Everything => ("call c", "", None),
         Scope::Chunk => (CHUNK, "", None),
     };
@@ -914,7 +914,7 @@ fn python_typed(db: &Connection, scope: Scope) -> rusqlite::Result<Vec<Typed>> {
            FROM call c CROSS JOIN symbol s ON s.id = ?2 CROSS JOIN file f ON f.id = c.file CROSS JOIN file d ON d.id = s.file LEFT JOIN symbol k ON k.id = c.caller WHERE c.id = ?1";
     let ours = written_in(&scope, lang::Resolver::Python);
     let (calls, asked, name) = match scope {
-        Scope::Named(name, _) => ("call c", " AND c.name = ?1", Some(name)),
+        Scope::Named(name) => ("call c", " AND c.name = ?1", Some(name)),
         Scope::Everything => ("call c", "", None),
         Scope::Chunk => (CHUNK, "", None),
     };
@@ -922,10 +922,10 @@ fn python_typed(db: &Connection, scope: Scope) -> rusqlite::Result<Vec<Typed>> {
         .prepare_cached(&format!("SELECT c.id, c.name FROM {calls} WHERE c.target IS NULL AND c.expr IS NOT NULL AND (c.lexical = 0 OR c.receiver IS NOT NULL OR NOT EXISTS (SELECT 1 FROM import i WHERE i.file = c.file AND i.local = c.name AND i.def_file IS NOT NULL)){asked}{ours}"))?
         .query_map(rusqlite::params_from_iter(name), |row| Ok((row.get(0)?, row.get(1)?)))?
         .collect::<Result<_, _>>()?;
-    // A function may import the definition under another name.
-    if let Scope::Named(name, file) = scope {
-        let renamed = format!("SELECT DISTINCT c.id, c.name FROM import i CROSS JOIN call c ON c.file = i.file WHERE i.def_file = ?2 AND i.def_name = ?1 AND c.name <> ?1 AND c.lexical = 1 AND c.receiver IS NOT NULL AND c.target IS NULL AND c.expr IS NOT NULL{ours}");
-        for row in db.prepare_cached(&renamed)?.query_map(params![name, file], |row| Ok((row.get(0)?, row.get(1)?)))? {
+    // A function may import a definition under another name. Few calls are of such names.
+    if let Scope::Named(name) = scope {
+        let renamed = format!("SELECT c.id, c.name FROM call c INDEXED BY call_by_other_name WHERE c.lexical = 1 AND c.receiver IS NOT NULL AND c.name <> ?1 AND c.target IS NULL AND c.expr IS NOT NULL{ours}");
+        for row in db.prepare_cached(&renamed)?.query_map([name], |row| Ok((row.get(0)?, row.get(1)?)))? {
             rows.push(row?);
         }
     }
@@ -974,7 +974,7 @@ fn either(db: &Connection, holder: &(i64, String), member: &str) -> rusqlite::Re
 fn written_in(scope: &Scope, resolver: lang::Resolver) -> String {
     match scope {
         Scope::Chunk => String::new(),
-        Scope::Named(..) | Scope::Everything => format!(" AND EXISTS (SELECT 1 FROM file o WHERE o.id = c.file AND {})", lang::sql_like("o.path", resolver)),
+        Scope::Named(_) | Scope::Everything => format!(" AND EXISTS (SELECT 1 FROM file o WHERE o.id = c.file AND {})", lang::sql_like("o.path", resolver)),
     }
 }
 
@@ -984,7 +984,7 @@ fn java_typed(db: &Connection, scope: Scope, linked: &HashSet<i64>) -> rusqlite:
            FROM call c CROSS JOIN symbol s ON s.id = ?2 CROSS JOIN file f ON f.id = c.file CROSS JOIN file d ON d.id = s.file LEFT JOIN symbol k ON k.id = c.caller WHERE c.id = ?1";
     let ours = written_in(&scope, lang::Resolver::Java);
     let (calls, asked, name) = match scope {
-        Scope::Named(name, _) => ("call c", " AND c.name = ?1", Some(name)),
+        Scope::Named(name) => ("call c", " AND c.name = ?1", Some(name)),
         Scope::Everything => ("call c", "", None),
         Scope::Chunk => (CHUNK, "", None),
     };
@@ -1993,7 +1993,7 @@ fn one_file(tx: &Connection, root: &Path, name: &str, named: &[Found], found: &[
         }
     } else {
         let mut settled: HashSet<i64> = HashSet::new();
-        for (call, symbol, container, within, (file, line, ..), ..) in through_type(tx, Scope::Named(name, file_id))? {
+        for (call, symbol, container, within, (file, line, ..), ..) in through_type(tx, Scope::Named(name))? {
             settled.insert(call);
             if ids.contains(&symbol) {
                 confirmed.add((file, line, container, within));

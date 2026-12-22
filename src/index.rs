@@ -96,6 +96,8 @@ CREATE INDEX call_by_target ON call (target);
 CREATE INDEX call_by_value ON call (value) WHERE value IS NOT NULL;
 -- Calls whose expr holds a method reference, which no row names (`narrow_moved`).
 CREATE INDEX call_by_reference ON call (file) WHERE instr(expr, 'm(') > 0;
+-- Bare Python calls of a name a function or class binds: the definition may have any other name (`python_typed` in query.rs).
+CREATE INDEX call_by_other_name ON call (file) WHERE lexical = 1 AND receiver IS NOT NULL;
 -- Types written in the source. type is the type name written on property name of class holder. A property whose type is not written as one name has type ''.
 -- If name is '', it is an ancestor holder names with extends.
 -- A name '<k>' is the type argument at position k that class holder passes to the class it extends. Its type '<j>' is holder's own type parameter at position j.

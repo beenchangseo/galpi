@@ -5160,7 +5160,17 @@ fn targeted_edit(dice: &mut Dice, flavor: &Flavor, index: &Index) -> Option<(&'s
         }
         1 => {
             // Go type definitions are also written as returning their own name (conversion). Such a line has no return type to edit, so it is not picked.
-            let returning = rows("SELECT f.path, s.line, s.returns FROM symbol s JOIN file f ON f.id = s.file WHERE s.returns IS NOT NULL AND s.kind NOT IN ('type', 'interface') ORDER BY 1, 2, 3");
+            let mut returning = rows("SELECT f.path, s.line, s.returns FROM symbol s JOIN file f ON f.id = s.file WHERE s.returns IS NOT NULL AND s.kind NOT IN ('type', 'interface') ORDER BY 1, 2, 3");
+            if flavor.ext == "py" {
+                // The index has no column for Python's return types. The line of the definition has them.
+                returning = rows("SELECT f.path, s.line, '' FROM symbol s JOIN file f ON f.id = s.file WHERE s.kind IN ('function', 'method') ORDER BY 1, 2");
+                returning.retain_mut(|(path, line, returns)| {
+                    let text = fs::read_to_string(root.join(path)).unwrap_or_default();
+                    let written = text.lines().nth(*line - 1).and_then(|at| at.split_once(flavor.returns)?.1.split(':').next().map(str::to_string));
+                    *returns = written.unwrap_or_default();
+                    !returns.is_empty()
+                });
+            }
             if returning.is_empty() || dice.roll(2) == 0 {
                 let typed = rows("SELECT path, 0, '' FROM file ORDER BY 1");
                 let (from, to) = (flavor.retyped.0, *dice.pick(&flavor.retyped.1));
@@ -6497,7 +6507,7 @@ fn python_imports_and_types_are_followed_through_to_members() {
 /// Each line of these files that calls something ends with what its calls link to: the definitions by holder and name, with their count where it is not one. The other lines link nothing.
 #[test]
 fn python_calls_link_to_what_their_lines_say() {
-    const FILES: [(&str, &str); 8] = [
+    const FILES: [(&str, &str); 10] = [
         ("named.py", include_str!("python/named.py")),
         ("bound.py", include_str!("python/bound.py")),
         ("shapes.py", include_str!("python/shapes.py")),
@@ -6506,6 +6516,8 @@ fn python_calls_link_to_what_their_lines_say() {
         ("exports.py", include_str!("python/exports.py")),
         ("exported.py", include_str!("python/exported.py")),
         ("picked.py", include_str!("python/picked.py")),
+        ("itself.py", include_str!("python/itself.py")),
+        ("itself_used.py", include_str!("python/itself_used.py")),
     ];
     let bench = Bench::new("python-lines");
     for (path, text) in FILES {
