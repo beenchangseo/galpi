@@ -3065,6 +3065,7 @@ pub fn open() -> io::Result<Circle> { Ok(Circle) }
 pub fn find() -> std::option::Option<&'static Circle> { None }
 pub fn text() -> ast::String { todo!() }
 pub fn run(c: anyhow::Result<Circle>, s: &ast::String) {}
+pub fn lookup() -> Option<&'static dyn Shape> { None }
 "#;
         let facts = extract_rs(src);
         let returns = |name: &str| facts.symbols.iter().find(|s| s.name == name).and_then(|s| s.returns.clone());
@@ -3072,6 +3073,8 @@ pub fn run(c: anyhow::Result<Circle>, s: &ast::String) {}
         assert_eq!(returns("find").as_deref(), Some("Circle"));
         // A type of the repository whose name ends like a std type stays.
         assert_eq!(returns("text").as_deref(), Some("ast::String"));
+        // A trait object behind a reference in a wrapper is the trait.
+        assert_eq!(returns("lookup").as_deref(), Some("Shape"));
     }
 
     #[test]

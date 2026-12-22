@@ -309,14 +309,14 @@
     (type_identifier) @type
     (scoped_type_identifier) @type
     (generic_type type: [(type_identifier) @type (scoped_type_identifier) @type])
-    (reference_type type: [(type_identifier) @type (scoped_type_identifier) @type])
+    (reference_type type: [(type_identifier) @type (scoped_type_identifier) @type (dynamic_type trait: [(type_identifier) @type (scoped_type_identifier) @type])])
     (dynamic_type trait: [(type_identifier) @type (scoped_type_identifier) @type (generic_type type: [(type_identifier) @type (scoped_type_identifier) @type])])
   ])))
   (function_signature_item return_type: (generic_type type: [(type_identifier) @_wrap (scoped_type_identifier name: (type_identifier) @_wrap)] type_arguments: (type_arguments . [
     (type_identifier) @type
     (scoped_type_identifier) @type
     (generic_type type: [(type_identifier) @type (scoped_type_identifier) @type])
-    (reference_type type: [(type_identifier) @type (scoped_type_identifier) @type])
+    (reference_type type: [(type_identifier) @type (scoped_type_identifier) @type (dynamic_type trait: [(type_identifier) @type (scoped_type_identifier) @type])])
     (dynamic_type trait: [(type_identifier) @type (scoped_type_identifier) @type (generic_type type: [(type_identifier) @type (scoped_type_identifier) @type])])
   ])))
 ] @returns (#any-of? @_wrap "Option" "Result" "Box" "Arc" "Rc" "Pin" "Cow" "Ref" "RefMut" "MutexGuard" "RwLockReadGuard" "RwLockWriteGuard" "NonNull")
