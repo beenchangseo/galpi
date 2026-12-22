@@ -389,10 +389,10 @@ enum Role {
     /// Its row is (holder, ':asset', '.asset'), a property leading on at a top-level name of the file, and for a spread name (holder, '', name) as for an ancestor (STATIC_CLASS, NAMED_SELECT in query.rs).
     MemberNamed,
     MemberOver,
-    /// An object written as the value of a property (`NestedKey`) of another object (`NestedIn`). Where a top-level variable holds the outermost one, its functions are members of the type named by its path (`factory.errors`).
+    /// An object written as the value of a property (`NestedKey`) of another object (`NestedPair`, key and value). Where a top-level variable holds the outermost one, its functions are members of the type named by its path (`factory.errors`).
     Nested,
     NestedKey,
-    NestedIn,
+    NestedPair,
     MemberFrom,
     /// A member called directly on the holder's name.
     Static,
@@ -694,7 +694,7 @@ impl Rules {
                 "member.over" => Role::MemberOver,
                 "nested" => Role::Nested,
                 "nested.key" => Role::NestedKey,
-                "nested.in" => Role::NestedIn,
+                "nested.pair" => Role::NestedPair,
                 "member.from" => Role::MemberFrom,
                 "static" => Role::Static,
                 "static.inherited" => Role::StaticInherited,
@@ -1149,7 +1149,7 @@ fn structure<'a>(rules: &'a Rules, tree: &tree_sitter::Tree, source: &'a str, re
     let mut overloads: HashMap<Span, (Span, usize)> = HashMap::new();
     // Names that are properties of an object held in a variable (`Role::MemberNamed`), or spread in it (`Role::MemberFrom`, true). Where each object starts -> where the values spread in it start.
     let mut member_names: Vec<(Node, bool)> = Vec::new();
-    // Objects written in properties of objects, with the property's name and the object around it (`Role::Nested`).
+    // Objects written in properties of objects, with the property's name and the property itself (`Role::Nested`).
     let mut nested: Vec<(Span, &str, Node)> = Vec::new();
     let mut member_over: HashMap<usize, BTreeSet<usize>> = HashMap::new();
     // Counted list → (count, has a syntax error). Lists with varargs, and per list the number of parameters not counted.
@@ -1210,7 +1210,7 @@ fn structure<'a>(rules: &'a Rules, tree: &tree_sitter::Tree, source: &'a str, re
         let (mut passes_node, mut instance, mut handed_value, mut arg_class) = (None, false, None, false);
         let (mut field_instance, mut instance_of, mut made_with, mut made_first) = (None, None, None, None);
         let (mut returns_made, mut returns_made_by) = (None, None);
-        let (mut nested_object, mut nested_key, mut nested_in) = (None, None, None);
+        let (mut nested_object, mut nested_key, mut nested_pair) = (None, None, None);
         let (bound_before, mut after, mut shadows) = (bindings.len(), None, false);
         let (mut argument_typed, mut argument_written, mut declared, mut declared_type, mut bound_of, mut first_bound) = (None, None, None, None, None, None);
         for capture in found.captures() {
@@ -1319,7 +1319,7 @@ fn structure<'a>(rules: &'a Rules, tree: &tree_sitter::Tree, source: &'a str, re
                 Role::ArgType => arg_type = node.utf8_text(text).ok(),
                 Role::TopType => drop(top_types.insert(node.start_byte())),
                 Role::Nested => nested_object = Some(span(node)),
-                Role::NestedIn => nested_in = Some(node),
+                Role::NestedPair => nested_pair = Some(node),
                 Role::NestedKey => nested_key = node.utf8_text(text).ok(),
                 Role::MemberNamed => member_names.push((node, false)),
                 Role::MemberFrom => member_names.push((node, true)),
@@ -1533,8 +1533,8 @@ fn structure<'a>(rules: &'a Rules, tree: &tree_sitter::Tree, source: &'a str, re
         if let Some(function) = passes_node {
             if instance { &mut instancing } else { &mut passing }.insert(function);
         }
-        if let (Some(object), Some(key), Some(outer)) = (nested_object, nested_key, nested_in) {
-            nested.push((object, key, outer));
+        if let (Some(object), Some(key), Some(pair)) = (nested_object, nested_key, nested_pair) {
+            nested.push((object, key, pair));
         }
         if let (Some(function), Some(of)) = (returns_made_by, returns_made) {
             making.push((function, of));
@@ -1845,7 +1845,8 @@ fn structure<'a>(rules: &'a Rules, tree: &tree_sitter::Tree, source: &'a str, re
     let mut nested_rows: Vec<(String, String, String)> = Vec::new();
     let mut paths: HashMap<Span, String> = HashMap::new();
     nested.sort_by_key(|&(object, ..)| object);
-    for (object, key, outer) in nested {
+    for (object, key, pair) in nested {
+        let Some(outer) = pair.parent().filter(|_| !statics.is_empty()) else { continue };
         // A value spread after the property may overwrite it.
         if member_over.get(&outer.start_byte()).is_some_and(|over| over.iter().any(|&at| at > object.0)) {
             continue;
