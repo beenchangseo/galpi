@@ -466,6 +466,8 @@ pub(crate) const RUST_MAIN_FILE: &str = "main.rs";
 pub(crate) const TS_SOURCES: [&str; 4] = ["ts", "tsx", "mts", "cts"];
 pub(crate) const TS_DECLARATIONS: [&str; 3] = ["d.ts", "d.mts", "d.cts"];
 pub(crate) const JS_SOURCES: [&str; 4] = ["js", "jsx", "mjs", "cjs"];
+/// The file an npm package or a folder stands for if its package.json names none.
+pub(crate) const JS_ENTRY: &str = "index.js";
 
 /// SQL predicate matching `file` rows (under column/alias `column`, e.g. `"path"` or `"f.path"`) whose extension belongs to `resolver`.
 pub fn sql_like(column: &str, resolver: Resolver) -> String {

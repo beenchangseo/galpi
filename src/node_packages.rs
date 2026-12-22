@@ -12,7 +12,7 @@ use serde_json::Value;
 
 use crate::{
     index::{above, ignore_matcher, parent, within},
-    lang::{self, JS_SOURCES, TS_DECLARATIONS, TS_SOURCES},
+    lang::{self, JS_ENTRY, JS_SOURCES, TS_DECLARATIONS, TS_SOURCES},
     typescript::TypeScriptImports,
 };
 
@@ -30,6 +30,8 @@ struct Workspace {
     members: BTreeSet<String>,
     /// Whether an install links every member at the top, in reach of every file below. npm and yarn do. pnpm and lerna link what a package.json asks for.
     hoists: bool,
+    /// Whether a version range gets the member it fits. pnpm takes it from outside unless `linkWorkspacePackages` is on, and links members for `workspace:` only.
+    ranges: bool,
 }
 
 /// The packages of this repository. Paths are repository-relative, and the repository folder is "".
@@ -54,8 +56,8 @@ impl NodePackages {
         let read = |path: &str| fs::read_to_string(root.join(path)).unwrap_or_default();
         let json = |path: &str| serde_json::from_str::<Value>(read(path).trim_start_matches('\u{feff}')).unwrap_or_default();
         let mut manifests: BTreeMap<String, Value> = BTreeMap::new();
-        // Workspace folder -> its patterns, and whether pnpm installs it.
-        let mut listed: BTreeMap<String, (Vec<String>, bool)> = BTreeMap::new();
+        // Workspace folder -> its patterns, and if pnpm installs it, whether `linkWorkspacePackages` is on.
+        let mut listed: BTreeMap<String, (Vec<String>, Option<bool>)> = BTreeMap::new();
         let mut tsconfigs = Vec::new();
         for path in configs {
             let folder = parent(path).to_string();
@@ -67,10 +69,14 @@ impl NodePackages {
                     // yarn also takes `{ "packages": [...] }`.
                     let patterns = strings(&manifest["workspaces"]).chain(strings(&manifest["workspaces"]["packages"])).collect();
                     manifests.insert(folder.clone(), manifest);
-                    (patterns, false)
+                    (patterns, None)
                 }
-                "lerna.json" => (strings(&json(path)["packages"]).collect(), false),
-                "pnpm-workspace.yaml" => (pnpm_packages(&read(path)), true),
+                "lerna.json" => (strings(&json(path)["packages"]).collect(), None),
+                "pnpm-workspace.yaml" => {
+                    let text = read(path);
+                    let links = text.lines().filter_map(|line| line.strip_prefix("linkWorkspacePackages:")).any(|value| matches!(value.split_whitespace().next(), Some("true" | "deep")));
+                    (pnpm_packages(&text), Some(links))
+                }
                 name => {
                     if name.starts_with("tsconfig") {
                         tsconfigs.push(path.clone());
@@ -80,7 +86,7 @@ impl NodePackages {
             };
             let entry = listed.entry(folder).or_default();
             entry.0.extend(patterns);
-            entry.1 |= pnpm;
+            entry.1 = entry.1.or(pnpm);
         }
         tsconfigs.sort();
         let mut names: HashMap<String, Vec<String>> = HashMap::new();
@@ -93,9 +99,9 @@ impl NodePackages {
             .into_iter()
             .filter(|(_, (patterns, _))| !patterns.is_empty())
             .map(|(top, (patterns, pnpm))| {
-                let hoists = !pnpm && manifests.get(&top).is_some_and(|manifest| !manifest["workspaces"].is_null());
+                let hoists = pnpm.is_none() && manifests.get(&top).is_some_and(|manifest| !manifest["workspaces"].is_null());
                 let members = members(&top, patterns, manifests.keys());
-                (top, Workspace { members, hoists })
+                (top, Workspace { members, hoists, ranges: pnpm != Some(false) })
             })
             .collect();
         NodePackages { root: root.to_path_buf(), manifests, names, workspaces, configs: tsconfigs, ignored: RefCell::new(ignore_matcher(root)), solved: RefCell::default() }
@@ -122,7 +128,9 @@ impl NodePackages {
         }
         let Some((folder, asked)) = self.package(parent(from), name) else { return Ok(found) };
         // An installed copy is what the compiler reads, unless the importer asks for the workspace's own package. pnpm can install that one as a copy too.
-        if found.is_some() && inside.is_none() && !asked {
+        // A source folder outside this one is no such copy: a worktree inside another checkout reaches the packages of that checkout through its links.
+        let copied = inside.is_none() && found.iter().flat_map(|path| path.iter()).any(|part| part.to_str().is_some_and(lang::skips));
+        if copied && !asked {
             return Ok(found);
         }
         let place = (folder.to_string(), format!(".{}", &spec[at..]));
@@ -138,7 +146,7 @@ impl NodePackages {
         Ok(source.map(|path| self.root.join(path)).or(found))
     }
 
-    /// The folder of the package `name` means to files in `folder`, and whether the importer says that it is the one in this repository (`workspace:`, a folder, its own name).
+    /// The folder of the package `name` means to files in `folder`, and whether it can only be the one in this repository (`workspace:`, a folder, a link, its own name).
     /// That some package.json has the name is not enough: a sample or a test fixture may carry the name of an outside package.
     fn package(&self, folder: &str, name: &str) -> Option<(&str, bool)> {
         let own = |folder: &str| self.manifests.get_key_value(folder).map(|(folder, manifest)| (folder.as_str(), manifest));
@@ -147,6 +155,11 @@ impl NodePackages {
             && manifest["name"] == name
             && !manifest["exports"].is_null()
         {
+            return Some((at, true));
+        }
+        // A link that is there tells which package it is, for whatever reason it was made. The build behind it does not matter.
+        let link = above(folder).map(|at| self.root.join(at).join("node_modules").join(name)).find(|link| link.exists());
+        if let Some((at, _)) = link.and_then(|link| own(link.canonicalize().ok()?.strip_prefix(&self.root).ok()?.to_str()?)) {
             return Some((at, true));
         }
         let asked = above(folder).filter_map(own).find_map(|(at, manifest)| Some((at, wanted(manifest, name)?)));
@@ -170,7 +183,7 @@ impl NodePackages {
             Some((_, range)) if range.starts_with("workspace:") => Some((one, true)),
             // A member that asks for another version gets that one from outside.
             Some((at, range)) if at == top || workspace.members.contains(at) => {
-                satisfies(self.manifests[one]["version"].as_str().unwrap_or_default(), range).then_some((one, false))
+                (workspace.ranges && satisfies(self.manifests[one]["version"].as_str().unwrap_or_default(), range)).then_some((one, false))
             }
             // Not asked for, or by a package outside the workspace, which the install at the top does not read.
             // shortcut: a member named like a module of Node (`util`) is taken for it. If a repository has one, leave out Node's modules here.
@@ -219,7 +232,7 @@ impl NodePackages {
             }
         }
         match extension {
-            "" => self.read_as(&join(path, "index.js"), indexed),
+            "" => self.read_as(&join(path, JS_ENTRY), indexed),
             _ => Ok(None),
         }
     }
@@ -227,7 +240,11 @@ impl NodePackages {
     /// The file a build turns into `target`: by `outDir` and `rootDir` of the package's config files, or else the same path under `src`, or else the same path in the package folder.
     /// The first of the three that has any file decides, and only if it has exactly one.
     fn built_from(&self, imports: &TypeScriptImports, folder: &str, key: &str, target: &str, indexed: Indexed) -> rusqlite::Result<Option<String>> {
-        let (stem, _) = cut(target);
+        let (stem, extension) = cut(target);
+        // A missing or ignored TypeScript file is generated source. No other file stands for it.
+        if TS_SOURCES.contains(&extension) {
+            return Ok(None);
+        }
         let mut by_config = Vec::new();
         for config in self.configs.iter().filter(|path| parent(path) == folder) {
             let (outputs, from) = imports.build(&self.root.join(config));
@@ -348,7 +365,7 @@ fn targets(manifest: &Value, key: &str) -> Vec<(u8, String)> {
         let field = |name: &&str| manifest[name].as_str().map(str::to_string);
         let mut found: Vec<(u8, String)> = ["types", "typings", "main", "module"].iter().filter_map(field).map(|target| (0, target)).collect();
         if found.is_empty() {
-            found.push((0, "index.js".to_string()));
+            found.push((0, JS_ENTRY.to_string()));
         }
         found.extend(field(&"source").map(|target| (UNTAKEN, target)));
         return found;
