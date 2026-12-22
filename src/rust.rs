@@ -933,6 +933,30 @@ impl<'a> WalkCtx<'a> {
         }
     }
 
+    /// A tuple a method of `ty` returns that holds `Self` (`-> (Self, SyntaxNode)`) holds `ty` there: the method returns the tuple written with `ty`, whose elements are the tuple's with `ty` for `Self`.
+    fn own_tuple(&mut self, idx: usize, tuple: &str, ty: &str) {
+        let mut own = String::new();
+        let mut rest = tuple;
+        while let Some(at) = rest.find("Self") {
+            let alone = |c: Option<char>| c.is_none_or(|c| !(c.is_alphanumeric() || c == '_'));
+            let whole = alone(rest[..at].chars().next_back()) && alone(rest[at + 4..].chars().next());
+            own.push_str(&rest[..at]);
+            own.push_str(if whole { ty } else { "Self" });
+            rest = &rest[at + 4..];
+        }
+        own.push_str(rest);
+        if own == tuple {
+            return;
+        }
+        let rows: Vec<Typed> = self.facts.typed.iter().filter(|row| row.holder == tuple).map(|row| Typed { holder: own.clone(), name: row.name.clone(), of: if row.of == "Self" { ty.to_string() } else { row.of.clone() }, rank: row.rank }).collect();
+        for row in rows {
+            if !self.facts.typed.contains(&row) {
+                self.facts.typed.push(row);
+            }
+        }
+        self.facts.symbols[idx].returns = Some(own);
+    }
+
     /// Reads Rust items (`mod`, `use`, `pub use`, `struct`, `enum`, `trait`, `fn`, `type`, nested `cfg_*!`)
     /// inside item-level macro invocations (`cfg_fs! { pub mod fs; }`, `newtype_index! { pub struct Id; }`, `bitflags! { ... }`)
     /// and zero-argument macros (`crate_root!()`).
@@ -1331,6 +1355,8 @@ impl<'a> WalkCtx<'a> {
                                 self.facts.symbols[idx].binding = Some(if has_self { Binding::Shared } else { Binding::Static });
                                 if self.facts.symbols[idx].returns.as_deref() == Some("Self") {
                                     self.facts.symbols[idx].returns = Some(ty.clone());
+                                } else if let Some(tuple) = self.facts.symbols[idx].returns.clone().filter(|returns| returns.starts_with('(')) {
+                                    self.own_tuple(idx, &tuple, &ty);
                                 }
                                 if let Some(ref tr) = trait_name {
                                     self.trait_impl_methods.push((idx, ty.clone(), tr.clone(), fname.clone()));
@@ -3155,6 +3181,58 @@ pub fn run(e: Expr, o: Option<Literal>) {
         let boxed = facts.typed.iter().find(|t| t.holder == "Expr" && t.name == "Boxed").map(|t| t.of.as_str());
         assert_eq!(boxed, Some("Literal"));
         assert!(!facts.typed.iter().any(|t| t.holder == "Expr" && t.name == "Pair"));
+    }
+
+    #[test]
+    fn a_tuple_pattern_takes_each_name_from_its_position_in_the_value() {
+        let src = r#"
+pub struct Sender;
+impl Sender {
+    pub fn send(&self) {}
+}
+pub struct Receiver;
+impl Receiver {
+    pub fn recv(&self) {}
+}
+pub fn channel() -> (Sender, Receiver) { (Sender, Receiver) }
+pub fn split() -> io::Result<(u8, Receiver)> { todo!() }
+impl Receiver {
+    pub fn pair() -> (Self, Sender) { (Receiver, Sender) }
+}
+pub fn run() {
+    let (tx, mut rx) = channel();
+    tx.send();
+    rx.recv();
+    let (_, rx) = split().unwrap();
+    rx.recv();
+    let (rx, _) = Receiver::pair();
+    rx.recv();
+}
+"#;
+        let facts = extract_rs(src);
+        let returns = |name: &str| facts.symbols.iter().find(|s| s.name == name).and_then(|s| s.returns.clone());
+        assert_eq!(returns("channel").as_deref(), Some("(Sender, Receiver)"));
+        assert_eq!(returns("split").as_deref(), Some("(u8, Receiver)"));
+        let rows: Vec<_> = facts.typed.iter().filter(|t| t.holder.starts_with('(')).map(|t| (t.holder.as_str(), t.name.as_str(), t.of.as_str())).collect();
+        assert_eq!(
+            rows,
+            [
+                ("(Receiver, Sender)", "0", "Receiver"),
+                ("(Receiver, Sender)", "1", "Sender"),
+                ("(Self, Sender)", "0", "Self"),
+                ("(Self, Sender)", "1", "Sender"),
+                ("(Sender, Receiver)", "0", "Sender"),
+                ("(Sender, Receiver)", "1", "Receiver"),
+                ("(u8, Receiver)", "1", "Receiver")
+            ]
+        );
+        // `Self` in a tuple a method returns is the impl's type.
+        assert_eq!(returns("pair").as_deref(), Some("(Receiver, Sender)"));
+        let by_value = |name: &str| facts.calls.iter().filter(|c| c.name == name).map(|c| (c.field.clone(), c.value.map(|v| facts.calls[v].name.clone()))).collect::<Vec<_>>();
+        let step = |field: &str, value: &str| (Some(field.to_string()), Some(value.to_string()));
+        assert_eq!(by_value("send"), [step("0", "channel")]);
+        // `?`, `.unwrap()` and `_` keep the positions.
+        assert_eq!(by_value("recv"), [step("1", "channel"), step("1", "split"), step("0", "pair")]);
     }
 
     #[test]

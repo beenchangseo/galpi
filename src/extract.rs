@@ -240,6 +240,8 @@ enum Role {
     SplitHop,
     SplitKey,
     SplitFrom,
+    /// The element of a tuple pattern that holds the destructured name. Its position (`nth`) is the property name, so b in `let (a, b) = f()` is step "1" of the value f returned.
+    SplitNth,
     /// A function type alias and one of its parameters. The parameter's type is `Type`.
     Parameters,
     Parameter,
@@ -256,6 +258,8 @@ enum Role {
     /// A type written as a container, and the step that takes an element out of it (`EACH`, `SENT`). The element's type is `Type` or `TypeHeld`.
     TypeOf(&'static str),
     TypeKey,
+    /// An element of a type written as a tuple (`(A, B)`): the container is its parent node, and the step that takes the element out is its position (`nth`). The element's type is `Type`.
+    TypeNth,
     /// One chain step that takes out an element. Its text stands in the property name slot (`xs[i]` is the value through `EACH` from xs).
     HopBy(&'static str),
     /// Name of a variable or parameter with a written type.
@@ -388,6 +392,13 @@ const SENT: &str = "<-";
 /// A step that calls a value. The value of calling a name written with a function type (`f()`) is the value through this step from that function type.
 const CALLED: &str = "()";
 
+/// The position of a node among its siblings in a list written with commas (a tuple type or pattern): the number of `,` before it, as the step that takes it out ("0", "1", ...).
+/// Like a tuple field read as `t.1`. None past the eighth.
+fn nth(node: Node) -> Option<&'static str> {
+    let commas = std::iter::successors(node.prev_sibling(), Node::prev_sibling).filter(|sibling| sibling.kind() == ",").count();
+    ["0", "1", "2", "3", "4", "5", "6", "7"].get(commas).copied()
+}
+
 /// Capture names the engine does not read. Rules naming a capture that is neither here nor a role are not compiled, so a misspelled role name is not silently dropped.
 /// Names used only in predicates (`#eq?` and the like) need not be listed here if they start with `_`.
 const UNREAD: [&str; 7] = [
@@ -466,6 +477,7 @@ impl Rules {
                 "type.called" => Role::TypeOf(CALLED),
                 "type.part" => Role::TypeOf(""),
                 "type.key" => Role::TypeKey,
+                "type.nth" => Role::TypeNth,
                 "value" => Role::Value,
                 "returns" => Role::Returns,
                 "returns.self" => Role::ReturnsSelf,
@@ -495,6 +507,7 @@ impl Rules {
                 "split.hop" => Role::SplitHop,
                 "split.key" => Role::SplitKey,
                 "split.from" => Role::SplitFrom,
+                "split.nth" => Role::SplitNth,
                 "parameter" => Role::Parameter,
                 "generic" => Role::Generic,
                 "generic.scope" => Role::GenericScope,
@@ -1086,6 +1099,7 @@ fn structure<'a>(rules: &'a Rules, tree: &tree_sitter::Tree, source: &'a str, re
                 Role::Split => split = Some(node),
                 Role::SplitHop => split_hop = node.utf8_text(text).ok(),
                 Role::SplitKey => split_key = node.utf8_text(text).ok(),
+                Role::SplitNth => split_key = nth(node),
                 Role::SplitFrom => split_from = Some(node),
                 Role::Parameter => parameter = Some(node),
                 Role::Generic => generic = node.utf8_text(text).ok(),
@@ -1099,6 +1113,7 @@ fn structure<'a>(rules: &'a Rules, tree: &tree_sitter::Tree, source: &'a str, re
                 }
                 Role::TypeOf(step) => wraps = Some((node, *step)),
                 Role::TypeKey => part = node.utf8_text(text).ok(),
+                Role::TypeNth => wraps = node.parent().zip(nth(node)),
                 Role::HopBy(key) => (hop, hop_key) = (Some(span(node)), Some(*key)),
                 Role::Typed => typed = Some(node),
                 Role::TypedConstructed => constructed = Some(node),

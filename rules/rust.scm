@@ -317,6 +317,22 @@
 ] @returns (#any-of? @_wrap "Option" "Result" "Box" "Arc" "Rc" "Pin" "Cow" "Ref" "RefMut" "MutexGuard" "RwLockReadGuard" "RwLockWriteGuard" "NonNull")
   (#not-any-of? @type "bool" "char" "str" "u8" "u16" "u32" "u64" "u128" "usize" "i8" "i16" "i32" "i64" "i128" "isize" "f32" "f64" "String" "Vec" "Option" "Result" "Box" "Arc" "Rc") (#not-match? @type "::(Vec|Option|Result|Box|Arc|Rc)$"))
 
+; Tuple return types (`-> (Sender<T>, Receiver<T>)`, also in `Option` or `Result`): the written tuple stands for the type, and each element is the step at its position.
+([(function_item return_type: (tuple_type) @type.held)
+  (function_signature_item return_type: (tuple_type) @type.held)] @returns)
+([(function_item return_type: (generic_type type: [(type_identifier) @_wrap (scoped_type_identifier name: (type_identifier) @_wrap)] type_arguments: (type_arguments . (tuple_type) @type.held)))
+  (function_signature_item return_type: (generic_type type: [(type_identifier) @_wrap (scoped_type_identifier name: (type_identifier) @_wrap)] type_arguments: (type_arguments . (tuple_type) @type.held)))] @returns
+  (#any-of? @_wrap "Option" "Result"))
+((tuple_type [
+  (type_identifier) @type
+  (scoped_type_identifier) @type
+  (generic_type type: [(type_identifier) @type (scoped_type_identifier) @type])
+  (reference_type type: [(type_identifier) @type (scoped_type_identifier) @type (generic_type type: [(type_identifier) @type (scoped_type_identifier) @type])])
+] @type.nth)
+  (#not-any-of? @type "bool" "char" "str" "u8" "u16" "u32" "u64" "u128" "usize" "i8" "i16" "i32" "i64" "i128" "isize" "f32" "f64" "String" "Vec" "Option" "Result" "Box" "Arc" "Rc") (#not-match? @type "::(Vec|Option|Result|Box|Arc|Rc)$"))
+; `let (a, b) = f()`: each name is the step at its position of the value.
+(let_declaration pattern: (tuple_pattern [(identifier) @split @split.nth (mut_pattern (identifier) @split) @split.nth]) !type value: (_) @split.from)
+
 ; Operand chains: field access, indexing, references, dereferences, try `?`, `.await`, parentheses,
 ; transparent value-preserving std methods (`clone`, `unwrap`, `as_ref`, ...), and slice/collection iter adaptors (`for x in xs.iter()`).
 (field_expression value: (_) @hop.of field: (field_identifier) @hop.key) @hop
