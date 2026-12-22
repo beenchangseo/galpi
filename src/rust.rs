@@ -2756,8 +2756,11 @@ impl RustWorkspace {
                 if let Some(child) = node.children.get(head) {
                     return Some((child.clone(), 1, None));
                 }
-                // 4. Check crate root's child `mod head;` (Rust 2015 or root-relative use).
-                if let Some(child) = self.files.get(&node.crate_root).and_then(|n| n.children.get(head)) {
+                // 4. Check crate root's child `mod head;` (Rust 2015 or root-relative use), unless a `use` or an item of `from` binds `head`
+                //    (`use std::io; io::stderr()` in a crate with its own `mod io`).
+                let bound_here = from_uses.iter().any(|(_, _, local)| local == head)
+                    || self.exports.get(from).is_some_and(|e| e.direct.contains_key(head) || e.reexports.contains_key(head) || e.private_uses.contains_key(head));
+                if let Some(child) = self.files.get(&node.crate_root).and_then(|n| n.children.get(head)).filter(|_| !bound_here) {
                     return Some((child.clone(), 1, None));
                 }
                 // 5. Check direct inline mod, enum, re-export, or private `use` in `from` (e.g. `use Kind::*`, `use CharCategory::Eol`).

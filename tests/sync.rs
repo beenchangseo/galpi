@@ -6588,6 +6588,18 @@ fn a_rust_path_through_a_module_name_bound_differently_in_a_function_links_to_ne
     assert_eq!(callers_of(&index, "send", "src/lib.rs"), ["tests/t.rs:10 unconfirmed"]);
 }
 
+/// A path whose first name a `use` binds (`use std::io; io::stderr()`) does not start at the crate's own module of that name.
+#[test]
+fn a_rust_path_through_a_used_name_does_not_fall_back_to_the_crates_module() {
+    let bench = Bench::new("rust-used-head");
+    bench.write("Cargo.toml", "[package]\nname = \"tool\"\nversion = \"0.1.0\"\nedition = \"2021\"\n");
+    bench.write("src/lib.rs", "pub mod io;\npub mod out;\n");
+    bench.write("src/io/mod.rs", "pub fn stderr() -> u8 {\n    1\n}\n");
+    bench.write("src/out.rs", "use std::io;\npub fn print() {\n    let _ = io::stderr();\n}\n");
+    let index = bench.open();
+    assert_eq!(callers_of(&index, "stderr", "src/io/mod.rs"), ["src/out.rs:3 unconfirmed"]);
+}
+
 /// Method calls on a closure parameter and a `match`/`if let` binding link through types another file writes.
 #[test]
 fn rust_receivers_bound_by_closures_patterns_and_iterators_link_across_files() {
