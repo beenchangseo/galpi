@@ -2,7 +2,7 @@
 //!
 //! `link` evaluates what a call is made on to a type and looks its name up there. It follows the TypeScript specification and compiler where they decide what a type is: generic classes, functions and aliases, inference of type
 //! arguments, types callbacks get from what they are passed to, overloads, conditional, mapped and indexed types, narrowing by checks.
-//! - A type is known only when the code determines it. Anything read from outside the repository, except the standard library in `rules/typescript-library.d.ts`, is `DARK`: not known. A call on it links nowhere.
+//! - A type is known only when the code determines it. Anything read from outside the repository, except the standard library in `rules/typescript-library.txt`, is `DARK`: not known. A call on it links nowhere.
 //! - The definitions are those the compiler gives for the name: every overload, every member of a union.
 //! - Types are kept once (`ty`), so equal ones have equal numbers. A written type is evaluated when it is looked into (`shown`), with the values of its type parameters (`Env`).
 //!
@@ -17,7 +17,7 @@ use std::sync::OnceLock;
 
 use rusqlite::{Connection, OptionalExtension, params};
 
-const LIBRARY: &str = include_str!("../rules/typescript-library.d.ts");
+const LIBRARY: &str = include_str!("../rules/typescript-library.txt");
 /// The file number of `LIBRARY`.
 const GLOBAL: i64 = 0;
 const HIGHEST: u32 = 2_500;
@@ -228,6 +228,9 @@ enum Value {
     Either(Rc<[ValueId]>),
     Or(ValueId, ValueId),
     And(ValueId, ValueId),
+    Sum(ValueId, ValueId),
+    /// `V as const`
+    Fixed(ValueId),
     Await(ValueId),
     Each(ValueId),
     Class(Name),
@@ -1273,12 +1276,17 @@ impl<'a> Rules<'a> {
                 Value::Param(of, at.number())
             }
             b'|' => Value::Either(Rc::from(self.read_values(block, at))),
-            how @ (b'o' | b'y') => {
+            how @ (b'o' | b'y' | b'+') => {
                 let one = self.read_value(block, at);
                 let other = self.read_value(block, at);
-                if how == b'o' { Value::Or(one, other) } else { Value::And(one, other) }
+                match how {
+                    b'o' => Value::Or(one, other),
+                    b'y' => Value::And(one, other),
+                    _ => Value::Sum(one, other),
+                }
             }
             b'!' => Value::Await(self.read_value(block, at)),
+            b'c' => Value::Fixed(self.read_value(block, at)),
             b'e' => Value::Each(self.read_value(block, at)),
             b'K' => Value::Class(self.name(at.until(b';'))),
             b'$' => Value::This(self.name(at.until(b';'))),
@@ -3469,6 +3477,17 @@ impl<'a> Rules<'a> {
         }
     }
 
+    /// A list `as const` is a tuple.
+    fn fixed(&mut self, of: Ty) -> Read<Ty> {
+        let shown = self.shown(of)?;
+        let Type::Listed(slots) = self.types[shown as usize].clone() else { return Ok(of) };
+        let mut out = Vec::new();
+        for (slot, one) in slots.iter() {
+            out.push((*slot, self.fixed(*one)?));
+        }
+        Ok(self.ty(Type::Tuple(Rc::from(out))))
+    }
+
     /// What going through a value gives each time.
     fn each(&mut self, of: Ty) -> Read<Ty> {
         let shown = self.shown(of)?;
@@ -4079,6 +4098,7 @@ impl<'a> Rules<'a> {
             Value::List(items) => items.iter().any(|(_, item)| self.waits(*item, call, depth + 1)),
             Value::Either(list) => list.iter().any(|one| self.waits(*one, call, depth + 1)),
             Value::Or(one, other) | Value::And(one, other) => self.waits(one, call, depth + 1) || self.waits(other, call, depth + 1),
+            Value::Fixed(of) => self.waits(of, call, depth + 1),
             _ => false,
         }
     }
@@ -4819,6 +4839,25 @@ impl<'a> Rules<'a> {
                 self.reduced(vec![one, other])
             }
             Value::And(_, other) => self.value(other),
+            Value::Sum(one, other) => {
+                let mut numbers = true;
+                for side in [one, other] {
+                    let side = self.value(side)?;
+                    match self.shown(side)? {
+                        STRING => return Ok(STRING),
+                        side => match &self.types[side as usize] {
+                            Type::Text(_) => return Ok(STRING),
+                            Type::Number | Type::Digits(_) => {}
+                            _ => numbers = false,
+                        },
+                    }
+                }
+                Ok(if numbers { NUMBER } else { DARK })
+            }
+            Value::Fixed(of) => {
+                let of = self.value(of)?;
+                self.fixed(of)
+            }
             Value::Await(of) => {
                 if let Value::Module(spec) = self.values[of as usize] {
                     let local = self.name(&format!("import {}", self.text(spec)));
@@ -6096,6 +6135,27 @@ export async function use(r: R, s: S, q: Q, rs: R[], box: Box<R>, map: Map<strin
     }
 
     #[test]
+    fn operators_and_declarations_the_grammar_groups_otherwise() {
+        check(
+            "grouped",
+            &[
+                ("const x = !!same<R>(r).r();", "r", "r() {}"),
+                ("const x = 1 + same<R>(r).r();", "r", "r() {}"),
+                ("const x = await same<R>(r); x.r();", "r", "r() {}"),
+                ("const x = await same<R>(r).toQ(); x.q();", "q", "q() {}"),
+                ("using x = r; x.r();", "r", "r() {}"),
+                ("await using x = r; x.r();", "r", "r() {}"),
+                ("let i = 0; rs[i + 1].r();", "r", "r() {}"),
+                ("let i = 0; i += 1; rs[i].r();", "r", "r() {}"),
+                ("const [x, y] = [r, q] as const; y.q();", "q", "q() {}"),
+                ("const two = () => [r, q] as const; const [, y] = two(); y.q();", "q", "q() {}"),
+                ("const two = () => [r, q]; const [, y] = two(); y.q();", "q", ""),
+                ("const two = () => [r, [q]] as const; two()[1][0].q();", "q", "q() {}"),
+            ],
+        );
+    }
+
+    #[test]
     fn a_member_declared_by_name_goes_before_an_index_signature() {
         check(
             "names",
@@ -6133,6 +6193,14 @@ export async function use(r: R, s: S, q: Q, rs: R[], box: Box<R>, map: Map<strin
     #[ignore = "a tool for looking into one call"]
     fn explain() {
         let get = |name: &str| std::env::var(name).unwrap_or_default();
+        if let Ok(text) = std::fs::read_to_string(get("TREE")) {
+            let mut parser = tree_sitter::Parser::new();
+            parser.set_language(&tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into()).unwrap();
+            let tree = parser.parse(&text, None).unwrap();
+            let mut walk = tree.walk();
+            tree.root_node().named_children(&mut walk).for_each(|node| println!("{}\n    {}", &text[node.byte_range()], node.to_sexp()));
+            return;
+        }
         let (at, name) = (get("AT"), get("NAME"));
         let (path, line) = at.rsplit_once(':').unwrap();
         let db = crate::index::reader(std::path::Path::new(&get("DB"))).unwrap();
@@ -6340,10 +6408,12 @@ impl Rules<'_> {
             Value::Index(of, by) => vec![("[of".into(), of), ("by".into(), by)],
             Value::Nth(at, of) => vec![(format!("item {at} of"), of)],
             Value::Without(_, of) | Value::From(_, of) => vec![("rest of".into(), of)],
+            Value::Fixed(of) => vec![("as const".into(), of)],
             Value::Await(of) => vec![("await".into(), of)],
             Value::Each(of) => vec![("each of".into(), of)],
             Value::Or(one, other) => vec![("or".into(), one), ("".into(), other)],
             Value::And(_, other) => vec![("and".into(), other)],
+            Value::Sum(one, other) => vec![("plus".into(), one), ("".into(), other)],
             Value::Either(list) => list.iter().map(|one| ("either".into(), *one)).collect(),
             Value::Checked(guards, of) => vec![(format!("checked by {}", guards.len()), of)],
             Value::Call(of) => std::iter::once(("callee".to_string(), of.callee)).chain(of.given.iter().map(|(_, given)| ("given".into(), *given))).collect(),

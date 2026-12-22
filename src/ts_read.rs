@@ -18,7 +18,7 @@
 //!
 //! A value: `_` not read, `:T` something of type T, `Nname;` a name of the file, an import or a global, `Ln;` a shared one, `.name;V` a property, `[VV` an element, `nk;V` item k, `rnames;V` an object without these, `Rk;V` a list
 //! from k on, `(V` or `wV` a call or `new` of V, then type arguments `<T,..>`, then `A` and arguments (`*V` spread) and `)`, `{..}` an object literal of `=name;V` `~name;V` (shorthand) `&name;V` (getter) `*V` (spread), `aV..)` a list,
-//! `f` a function (what it is written for, its signature), `Pn;k;` parameter k of function n, `|V..)` one of these, `oVV` a || b, `yVV` a && b, `!V` awaited, `eV` what a loop over V takes, `Kname;` a class itself,
+//! `f` a function (what it is written for, its signature), `Pn;k;` parameter k of function n, `|V..)` one of these, `oVV` a || b, `yVV` a && b, `+VV` their sum, `cV` V as const, `!V` awaited, `eV` what a loop over V takes, `Kname;` a class itself,
 //! `$name;` this in class name, `Tn;` this in object literal n, `Sname;` super in class name, `ispec;` an imported module, `G..)V` V as the checks around it narrow it.
 //!
 //! A check: a letter, `+` when it holds or `-`, then `iV` it is an instance of V, `tname;` typeof, `cn;k;` call n says so of its argument k (-1: of what it is called on), `=name;V..)` its property (or it itself) is one of V, `hname;` it has
@@ -31,7 +31,7 @@ use tree_sitter::Node;
 /// Deeper code than this is not read. It guards the stack.
 const DEEPEST: usize = 200;
 /// A declaration whose value shares more pieces than this is written without it.
-const LARGEST: usize = 400;
+const LARGEST: usize = 4000;
 /// A longer string is kept as `string`.
 const LITERAL: usize = 60;
 /// A value under this many checks is not known.
@@ -68,6 +68,10 @@ enum Value {
     Either(Vec<Id>),
     Or(Id, Id),
     And(Id, Id),
+    /// a + b: a number or text.
+    Sum(Id, Id),
+    /// `a as const`
+    Fixed(Id),
     Await(Id),
     Each(Id),
     Class(String),
@@ -341,6 +345,13 @@ fn child<'t>(node: Node<'t>, kind: &str) -> Option<Node<'t>> {
     node.named_children(&mut cursor).find(|child| child.kind() == kind)
 }
 
+/// The declaration `using x = y` or `await using x = y`, which the grammar reads as an assignment.
+fn using(statement: Node) -> Option<Node> {
+    let inner = first(statement)?;
+    let inner = if inner.kind() == "await_expression" { first(inner)? } else { inner };
+    Some(inner).filter(|inner| inner.kind() == "assignment_expression" && token(*inner, "using"))
+}
+
 fn token(node: Node, text: &str) -> bool {
     let mut cursor = node.walk();
     node.children(&mut cursor).any(|child| !child.is_named() && child.kind() == text)
@@ -387,6 +398,18 @@ fn leaves(node: Node) -> bool {
         },
         _ => false,
     }
+}
+
+/// With type arguments after it the grammar takes `!f`, `await f` or `1 + f` for what is called: what goes around the call instead, the outermost first, and f.
+fn misread(call: Node) -> (Vec<Node>, Option<Node>) {
+    let (mut around, mut function) = (Vec::new(), call.child_by_field_name("function"));
+    if call.child_by_field_name("type_arguments").is_some() {
+        while let Some(part) = function.filter(|part| matches!(part.kind(), "await_expression" | "unary_expression" | "binary_expression")) {
+            around.push(part);
+            function = if part.kind() == "binary_expression" { part.child_by_field_name("right") } else { first(part) };
+        }
+    }
+    (around, function)
 }
 
 /// Whether a statement ends with a `break` of what is around it.
@@ -590,7 +613,7 @@ impl<'t> Reader<'_, 't> {
         for &statement in statements {
             let declared = match statement.kind() {
                 "export_statement" => statement.child_by_field_name("declaration"),
-                "expression_statement" => child(statement, "internal_module"),
+                "expression_statement" => child(statement, "internal_module").or_else(|| using(statement)),
                 _ => Some(statement),
             };
             let Some(mut node) = declared else { continue };
@@ -600,8 +623,13 @@ impl<'t> Reader<'_, 't> {
             }
             let named = node.child_by_field_name("name").map(|name| self.text(name));
             match (node.kind(), named) {
-                ("lexical_declaration" | "variable_declaration", _) => {
-                    let constant = self.text(node).starts_with("const");
+                ("assignment_expression", _) => {
+                    if let Some(name) = node.child_by_field_name("left") {
+                        self.declare_pattern(name, true);
+                    }
+                }
+                ("lexical_declaration" | "variable_declaration" | "using_declaration", _) => {
+                    let constant = !self.text(node).starts_with(['l', 'v']);
                     for one in children(node) {
                         if let Some(name) = one.child_by_field_name("name") {
                             self.declare_pattern(name, constant);
@@ -1518,9 +1546,11 @@ impl<'t> Reader<'_, 't> {
                     self.statement(one);
                 }
             }
-            "lexical_declaration" | "variable_declaration" => {
+            "lexical_declaration" | "variable_declaration" | "using_declaration" => {
                 for one in children(node).into_iter().filter(|one| one.kind() == "variable_declarator") {
-                    self.declarator(one);
+                    if let Some(name) = one.child_by_field_name("name") {
+                        self.declarator(name, one.child_by_field_name("type"), one.child_by_field_name("value"));
+                    }
                 }
             }
             "function_declaration" | "generator_function_declaration" | "function_signature" => self.function(node),
@@ -1591,6 +1621,12 @@ impl<'t> Reader<'_, 't> {
                 }
             }
             "expression_statement" => {
+                if let Some(declared) = using(node) {
+                    if let Some(name) = declared.child_by_field_name("left") {
+                        self.declarator(name, None, declared.child_by_field_name("right"));
+                    }
+                    return;
+                }
                 for one in children(node) {
                     if one.kind() == "internal_module" {
                         self.statement(one);
@@ -1813,10 +1849,9 @@ impl<'t> Reader<'_, 't> {
         self.rows.push(Row { name, part, outer });
     }
 
-    fn declarator(&mut self, node: Node<'t>) {
-        let Some(name) = node.child_by_field_name("name") else { return };
-        let ty = self.annotation(node.child_by_field_name("type"));
-        let value = node.child_by_field_name("value").map(|value| self.expr(value, ty.clone().map_or(Wanted::Nothing, Wanted::Type)));
+    fn declarator(&mut self, name: Node<'t>, ty: Option<Node<'t>>, value: Option<Node<'t>>) {
+        let ty = self.annotation(ty);
+        let value = value.map(|value| self.expr(value, ty.clone().map_or(Wanted::Nothing, Wanted::Type)));
         if name.kind() != "identifier" {
             let from = match ty {
                 Some(ty) => self.typed(ty),
@@ -2164,7 +2199,17 @@ impl<'t> Reader<'_, 't> {
             return UNREAD;
         }
         self.depth += 1;
-        let id = self.expr_at(node, wanted);
+        let mut id = self.expr_at(node, wanted);
+        for part in self.around(node).into_iter().rev() {
+            id = match part.kind() {
+                "await_expression" => self.put(Value::Await(id)),
+                "unary_expression" => self.unary(part),
+                _ => {
+                    let one = part.child_by_field_name("left").map_or(UNREAD, |left| self.expr(left, Wanted::Nothing));
+                    self.binary(part.child_by_field_name("operator").map_or("", |operator| operator.kind()), one, id)
+                }
+            };
+        }
         self.depth -= 1;
         if self.keeping > 0 {
             self.kept.insert(node.id(), id);
@@ -2254,6 +2299,7 @@ impl<'t> Reader<'_, 't> {
                 let of = self.expr(inner, ty.clone().map_or(wanted, Wanted::Type));
                 match ty {
                     Some(ty) if node.kind() == "as_expression" => self.typed(ty),
+                    None if matches!(self.values[of], Value::List(_)) => self.put(Value::Fixed(of)),
                     _ => of,
                 }
             }
@@ -2298,24 +2344,13 @@ impl<'t> Reader<'_, 't> {
                     }
                     _ => {
                         let (one, other) = (self.expr(left, Wanted::Nothing), self.expr(right, Wanted::Nothing));
-                        let number = |of: Id| matches!(&self.values[of], Value::Typed(ty) if ty == NUMBER || ty.starts_with('#'));
-                        self.typed(match operator {
-                            "+" if number(one) && number(other) => NUMBER,
-                            "+" => STRING,
-                            "-" | "*" | "/" | "%" | "**" | "<<" | ">>" | ">>>" | "&" | "|" | "^" => NUMBER,
-                            _ => BOOLEAN,
-                        })
+                        self.binary(operator, one, other)
                     }
                 }
             }
             "unary_expression" => {
                 self.visit(node);
-                self.typed(match field("operator").map_or("", |operator| operator.kind()) {
-                    "typeof" => STRING,
-                    "-" | "+" | "~" => NUMBER,
-                    "void" => UNDEFINED,
-                    _ => BOOLEAN,
-                })
+                self.unary(node)
             }
             "update_expression" => {
                 self.visit(node);
@@ -2352,7 +2387,7 @@ impl<'t> Reader<'_, 't> {
                 self.give(into, None);
                 match operator {
                     "&&=" => value,
-                    "+=" => self.typed(STRING),
+                    "+=" => self.binary("+", into, value),
                     _ => self.typed(NUMBER),
                 }
             }
@@ -2389,7 +2424,7 @@ impl<'t> Reader<'_, 't> {
                 self.put(Value::List(values))
             }
             "jsx_element" | "jsx_self_closing_element" | "jsx_fragment" => {
-                self.jsx(node);
+                self.element(node);
                 self.typed("JSX.Element;")
             }
             "instantiation_expression" => field("function").or_else(|| first(node)).map_or(UNREAD, |of| self.expr(of, wanted)),
@@ -2493,6 +2528,54 @@ impl<'t> Reader<'_, 't> {
         id
     }
 
+    fn binary(&mut self, operator: &str, one: Id, other: Id) -> Id {
+        let is = |of: Id, names: &[&str]| matches!(&self.values[of], Value::Typed(ty) if names.iter().any(|name| ty.starts_with(name)));
+        self.typed(match operator {
+            "+" if is(one, &[STRING, "\""]) || is(other, &[STRING, "\""]) => STRING,
+            "+" if is(one, &[NUMBER, "#"]) && is(other, &[NUMBER, "#"]) => NUMBER,
+            "+" => return self.put(Value::Sum(one, other)),
+            "-" | "*" | "/" | "%" | "**" | "<<" | ">>" | ">>>" | "&" | "|" | "^" => NUMBER,
+            _ => BOOLEAN,
+        })
+    }
+
+    fn unary(&mut self, node: Node<'t>) -> Id {
+        self.typed(match node.child_by_field_name("operator").map_or("", |operator| operator.kind()) {
+            "typeof" => STRING,
+            "-" | "+" | "~" => NUMBER,
+            "void" => UNDEFINED,
+            _ => BOOLEAN,
+        })
+    }
+
+    /// The grammar reads `!f<T>(x).y` as `((!f)<T>(x)).y`. What belongs around the outermost part of such a chain, the outermost first.
+    fn around(&self, node: Node<'t>) -> Vec<Node<'t>> {
+        let mut inner = node;
+        let mut around = Vec::new();
+        loop {
+            let next = match inner.kind() {
+                "member_expression" | "subscript_expression" => inner.child_by_field_name("object"),
+                "non_null_expression" => first(inner),
+                "call_expression" => inner.child_by_field_name("function"),
+                _ => return around,
+            };
+            let Some(next) = next else { return around };
+            if inner.kind() == "call_expression" && matches!(next.kind(), "await_expression" | "unary_expression" | "binary_expression") {
+                around = misread(inner).0;
+                break;
+            }
+            inner = next;
+        }
+        // A part of a chain leaves it to the whole.
+        let whole = node.parent().is_none_or(|parent| match parent.kind() {
+            "member_expression" | "subscript_expression" => parent.child_by_field_name("object") != Some(node),
+            "call_expression" => parent.child_by_field_name("function") != Some(node),
+            "non_null_expression" => false,
+            _ => true,
+        });
+        if whole { around } else { Vec::new() }
+    }
+
     fn call(&mut self, node: Node<'t>, new: bool) -> Id {
         let Some(mut function) = node.child_by_field_name(if new { "constructor" } else { "function" }) else { return UNREAD };
         let written = node.child_by_field_name("type_arguments");
@@ -2504,14 +2587,8 @@ impl<'t> Reader<'_, 't> {
             }
             return spec.map_or(UNREAD, |spec| self.put(Value::Module(spec)));
         }
-        // The grammar reads `await f<T>(x)` as `(await f)<T>(x)`.
-        let mut around = "";
-        if written.is_some()
-            && matches!(function.kind(), "await_expression" | "unary_expression")
-            && let Some(inner) = first(function)
-        {
-            around = function.kind();
-            function = inner;
+        if !new {
+            function = misread(node).1.unwrap_or(function);
         }
         if function.kind() == "identifier"
             && let Some(&call) = self.call_index.get(&function.start_byte()).filter(|call| (self.asked)(**call))
@@ -2555,14 +2632,10 @@ impl<'t> Reader<'_, 't> {
         if let Value::Call(made) = &mut self.values[id] {
             made.given = given;
         }
-        match around {
-            "await_expression" => self.put(Value::Await(id)),
-            "" => id,
-            _ => self.typed(BOOLEAN),
-        }
+        id
     }
 
-    fn jsx(&mut self, node: Node<'t>) {
+    fn element(&mut self, node: Node<'t>) {
         let opening = if node.kind() == "jsx_element" { node.child_by_field_name("open_tag") } else { Some(node) };
         let mut component = UNREAD;
         if let Some(opening) = opening {
@@ -3109,10 +3182,18 @@ impl<'t> Reader<'_, 't> {
                 write!(out, "R{at};").expect("a String");
                 self.write(*of, block, out);
             }
-            Value::Or(one, other) | Value::And(one, other) => {
-                out.push(if matches!(self.values[id], Value::Or(..)) { 'o' } else { 'y' });
+            Value::Or(one, other) | Value::And(one, other) | Value::Sum(one, other) => {
+                out.push(match self.values[id] {
+                    Value::Or(..) => 'o',
+                    Value::And(..) => 'y',
+                    _ => '+',
+                });
                 self.write(*one, block, out);
                 self.write(*other, block, out);
+            }
+            Value::Fixed(of) => {
+                out.push('c');
+                self.write(*of, block, out);
             }
             Value::Await(of) => {
                 out.push('!');

@@ -151,14 +151,25 @@
     parameters: (formal_parameters . (required_parameter type: (type_annotation (type_identifier) @passes.first)))
     return_type: (type_annotation [(type_identifier) @passes.gives (generic_type name: (type_identifier) @passes.instance type_arguments: (type_arguments . (type_identifier) @passes.gives .))])) @passes
   (#eq? @passes.of @passes.first) (#eq? @passes.first @passes.gives) (#eq? @passes.instance "InstanceType"))
-; The parser reads await f<T>(x) and !f<T>(x) as (await f)<T>(x). With type arguments attached, it is a call of f.
+; The parser reads await f<T>(x), !f<T>(x) and 1 + f<T>(x) as (await f)<T>(x). With type arguments attached, it is a call of f.
 (call_expression
-  function: [(await_expression (identifier) @name) (unary_expression argument: (identifier) @name)] @reference.call
+  function: [
+    (await_expression (identifier) @name) @reference.call
+    (unary_expression argument: (identifier) @name) @reference.call
+    (unary_expression argument: (unary_expression argument: (identifier) @name) @reference.call)
+    (unary_expression argument: (await_expression (identifier) @name) @reference.call)
+    (binary_expression right: (identifier) @name) @reference.call
+    (binary_expression right: (await_expression (identifier) @name) @reference.call)
+  ]
   type_arguments: (_))
 (call_expression
   function: [
     (await_expression (member_expression object: (_) @receiver property: (_) @name))
     (unary_expression argument: (member_expression object: (_) @receiver property: (_) @name))
+    (unary_expression argument: (unary_expression argument: (member_expression object: (_) @receiver property: (_) @name)))
+    (unary_expression argument: (await_expression (member_expression object: (_) @receiver property: (_) @name)))
+    (binary_expression right: (member_expression object: (_) @receiver property: (_) @name))
+    (binary_expression right: (await_expression (member_expression object: (_) @receiver property: (_) @name)))
   ]
   type_arguments: (_)
   arguments: (_) @reference.call)
@@ -279,3 +290,5 @@
     (variable_declaration (variable_declarator name: (identifier) @export.ns.member))
   ]))))
 ])
+; using x = y, which the grammar reads as an assignment.
+(assignment_expression "using" left: (identifier) @local.definition)

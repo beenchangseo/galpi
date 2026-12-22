@@ -4100,9 +4100,9 @@ mod tests {
              interface Props { run(far: number): void }\n\
              export function top() { far(); }\n",
         );
-        // Calls of destructured names (lines 2 and 3) are kept with the destructured value as their object. A call with an object is not linked as an imported name (src/query.rs).
+        // Calls of destructured names (lines 2, 3 and 8) are kept with the destructured value as their object. A call with an object is not linked as an imported name (src/query.rs).
         let kept: Vec<_> = facts.calls.iter().filter(|call| call.name == "far").map(|call| (call.line, call.via.is_some() || call.value.is_some())).collect();
-        assert_eq!(kept, vec![(2, true), (3, true), (11, false)], "only far called at the outermost level is the imported far");
+        assert_eq!(kept, vec![(2, true), (3, true), (8, true), (11, false)], "only far called at the outermost level is the imported far");
 
         // Calling a named function expression's name inside it calls itself.
         let facts = read("a.ts", "import { walk } from './walk';\n(function walk(n: number) { if (n) walk(n - 1); })(3);\nwalk();\n");
@@ -4691,9 +4691,11 @@ mod tests {
                 ("setup", true, Some("setup"), None, None),
                 // Calling a name destructured from this is a member of that class.
                 ("open", true, Some("open"), None, None),
-                // Calling a destructured name under its property name calls a member of the destructured value. Names held under another name (r, s) or not destructured (q) are not kept.
+                // Calling a destructured name calls a member of the destructured value. Under another name (r, s) only its value tells which. A name not destructured (q) is not kept.
                 ("page", true, None, None, Some("setup")),
+                ("r", true, None, Some(HELD), None),
                 ("go", true, None, Some("Port"), None),
+                ("s", true, None, Some(HELD), None),
                 ("page", true, None, None, Some("setup")),
                 ("evaluate", false, None, None, Some("page")),
             ]
@@ -4747,6 +4749,8 @@ mod tests {
                 (13, "either", Some(("either", 8))),
                 (13, "run", None),
                 (14, "start", Some(("start", 1))),
+                // Under another name the definition is found when calls are linked.
+                (14, "end", None),
                 // Members of a value returned by a function with a written return type are members of that type. Not linked to the object in the body.
                 (15, "typed", Some(("typed", 18))),
                 (15, "stop", None),
@@ -4768,11 +4772,18 @@ mod tests {
                const three = load<Kind>(a);\n\
                const four = await this.load<Kind>(a); const five = (await a)(b); const six = !a(b);\n\
                return b < c;\n\
+             }\n\
+             async function g(a: any) {\n\
+               const one = !!load<Kind>(a) || !await load<Kind>(a);\n\
+               const two = 1024 * load<Kind>(a) + await load<Kind>(a);\n\
+               const three = !!a.get<Kind>(1);\n\
+               const four = 1024 * a.get<Kind>(1);\n\
              }\n",
         );
         let found: Vec<_> = facts.calls.iter().map(|c| (c.line, c.name.as_str(), c.lexical, c.target.map(|at| facts.symbols[at].name.as_str()))).collect();
         // (await a)(b) without type arguments does not call a. !a(b), calling the parameter a, is not kept.
-        assert_eq!(found, vec![(3, "load", true, Some("load")), (4, "load", true, Some("load")), (5, "load", true, Some("load")), (6, "load", false, None)]);
+        let load = |line| (line, "load", true, Some("load"));
+        assert_eq!(found, vec![load(3), load(4), load(5), (6, "load", false, None), load(10), load(10), load(11), load(11), (12, "get", false, None), (13, "get", false, None)]);
     }
 
     #[test]
