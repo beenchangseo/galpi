@@ -27,6 +27,7 @@ or_else(Fn()->Option<T>)->Option<T>
 insert get_or_insert(T)->T
 get_or_insert_with(Fn()->T)->T
 take as_ref as_mut cloned copied()->Option<T>
+as_pin_mut as_pin_ref()->Option<Pin<T>>
 take_if(Fn(T)->bool)->Option<T>
 replace(T)->Option<T>
 as_deref as_deref_mut()->Option<<T as Deref>::Target>
@@ -91,6 +92,10 @@ clone()->Weak<T>
 #Pin<P> deref=P
 new(P)->Pin<P>
 get_mut into_inner get_ref get_unchecked_mut()->P
+// What `project()` of `pin_project!` gives: a T whose fields marked `#[pin]` are pinned.
+#PinProjection<T> deref=T
+// A reference behind another one, which `project()` gives for a field that is a reference.
+#&<T> deref=T
 #Cow<T> deref=T
 into_owned to_mut()->T
 #Cell<T>

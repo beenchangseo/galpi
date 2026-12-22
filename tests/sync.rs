@@ -8569,3 +8569,111 @@ fn rust_a_macro_given_one_function_writes_it() {
     bench.check(&mut index, &[lib], "the macro is given a second function");
     assert_eq!(found(&index).len(), 4);
 }
+
+#[test]
+fn rust_macros_of_well_known_crates_are_written_out() {
+    let mut bench = Bench::new("rust-listed-macros");
+    bench.write("Cargo.toml", "[package]\nname = \"p\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\nbitflags = \"2\"\npin-project-lite = \"0.2\"\n");
+    bench.write("src/lib.rs", "mod flags;\nmod other;\nmod own;\nmod pinned;\nmod read;\n");
+    let flags = bench.write(
+        "src/flags.rs",
+        "use bitflags::bitflags;\n\
+         \n\
+         bitflags! {\n\
+         \x20   /// What a key does.\n\
+         \x20   #[derive(Clone, Copy)]\n\
+         \x20   pub struct Keys: u8 {\n\
+         \x20       const UP = 1 << 0;\n\
+         \x20       const DOWN = 1 << 1;\n\
+         \x20   }\n\
+         }\n\
+         impl Keys { fn shown(self) {} }\n\
+         fn of(keys: Keys) {\n\
+         \x20   keys.contains(Keys::UP);\n\
+         \x20   Keys::from_bits(3).unwrap().shown();\n\
+         \x20   for key in keys.iter() { key.shown(); }\n\
+         }\n",
+    );
+    // The same words for macros of another crate, and for one the file defines.
+    bench.write("src/other.rs", "use elsewhere::bitflags;\nbitflags! { pub struct Keys: u8 { const UP = 1; } }\nfn of(keys: Keys) { keys.contains(Keys::UP); }\n");
+    bench.write(
+        "src/own.rs",
+        "macro_rules! bitflags { (struct $name:ident) => { struct $name; impl $name { fn contains(&self) {} } }; }\n\
+         bitflags! { struct Keys }\n\
+         fn of(keys: Keys) { keys.contains(); keys.is_empty(); }\n",
+    );
+    bench.write(
+        "src/read.rs",
+        "use std::pin::Pin;\n\
+         pub trait Reads { fn poll_it(self: Pin<&mut Self>); }\n\
+         impl<T: ?Sized + Reads + Unpin> Reads for &mut T {\n\
+         \x20   fn poll_it(self: Pin<&mut Self>) {}\n\
+         }\n",
+    );
+    bench.write(
+        "src/pinned.rs",
+        "use crate::read::Reads;\n\
+         use pin_project_lite::pin_project;\n\
+         use std::pin::Pin;\n\
+         pin_project! {\n\
+         \x20   struct Both<'a, A, B: ?Sized> { #[pin] held: A, lent: &'a mut B, own: Plain }\n\
+         }\n\
+         pin_project! {\n\
+         \x20   #[project = StepProj]\n\
+         \x20   enum Step<A> where A: Reads { First { #[pin] held: A }, Last { own: Plain } }\n\
+         }\n\
+         struct Plain;\n\
+         impl Plain { fn go(&self) {} }\n\
+         impl<A: Reads, B: Reads + Unpin + ?Sized> Both<'_, A, B> {\n\
+         \x20   fn run(mut self: Pin<&mut Self>) {\n\
+         \x20       self.as_mut().project().held.poll_it();\n\
+         \x20       let me = self.project();\n\
+         \x20       me.own.go();\n\
+         \x20       Pin::new(&mut *me.lent).poll_it();\n\
+         \x20       Pin::new(me.lent).poll_it();\n\
+         \x20   }\n\
+         }\n\
+         impl<A: Reads> Step<A> {\n\
+         \x20   fn run(self: Pin<&mut Self>) {\n\
+         \x20       match self.project() {\n\
+         \x20           StepProj::First { held } => held.poll_it(),\n\
+         \x20           StepProj::Last { own } => own.go(),\n\
+         \x20       }\n\
+         \x20   }\n\
+         }\n",
+    );
+    let mut index = bench.open();
+    settle(&mut index);
+    // (line of the call, name, file and line of the definition)
+    let found = |index: &Index, of: &str| -> Vec<(i64, String, String, usize)> {
+        let mut found: Vec<_> = confirmed(index.db()).unwrap().into_iter().filter(|(from, ..)| *from == format!("src/{of}.rs")).map(|(_, line, name, _, to, _, at)| (line as i64, name.to_string(), to.trim_start_matches("src/").to_string(), at.unwrap().0)).collect();
+        found.sort();
+        found
+    };
+    let row = |line: i64, name: &str, to: &str, at: usize| (line, name.to_string(), to.to_string(), at);
+    let of_flags = [row(13, "contains", "flags.rs", 3), row(14, "from_bits", "flags.rs", 3), row(14, "shown", "flags.rs", 11), row(15, "iter", "flags.rs", 3), row(15, "shown", "flags.rs", 11)];
+    assert_eq!(found(&index, "flags"), of_flags);
+    assert_eq!(found(&index, "other"), []);
+    assert_eq!(found(&index, "own"), [row(3, "contains", "own.rs", 2)]);
+    assert_eq!(
+        found(&index, "pinned"),
+        [
+            row(15, "poll_it", "read.rs", 2),
+            row(15, "project", "pinned.rs", 4),
+            row(16, "project", "pinned.rs", 4),
+            row(17, "go", "pinned.rs", 12),
+            row(18, "poll_it", "read.rs", 4),
+            row(19, "poll_it", "read.rs", 4),
+            row(24, "project", "pinned.rs", 7),
+            row(25, "poll_it", "read.rs", 2),
+            row(26, "go", "pinned.rs", 12),
+        ]
+    );
+    let text = fs::read_to_string(&flags).unwrap();
+    fs::write(&flags, text.replace("use bitflags::bitflags;", "use elsewhere::bitflags;")).unwrap();
+    bench.check(&mut index, &[flags.clone()], "the macro comes from another crate");
+    assert_eq!(found(&index, "flags"), []);
+    fs::write(&flags, text).unwrap();
+    bench.check(&mut index, &[flags], "and from its own again");
+    assert_eq!(found(&index, "flags"), of_flags);
+}

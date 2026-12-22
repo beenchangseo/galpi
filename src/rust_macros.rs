@@ -1,13 +1,16 @@
 //! Rust: calls of macros the same file writes with `macro_rules!`, written out in place.
 //!
 //! What such a call makes stands in the file itself, so it is read as ordinary code: the items of `impl_ids!(A, B);`, the values its arguments are used as.
-//! A macro of another file stays closed. So does a call whose arguments fit no rule, or whose text does not parse where it stands.
+//! Of a few well-known crates, `rules/rust-macros.rs` says what their macros make. Any other macro of another file stays closed. So does a call whose arguments fit no rule, or whose text does not parse where it stands.
 //!
 //! The text written out has other lines than the file. `Grown` keeps where each part came from: what was given to the macro keeps its place, and what the macro's rule writes has the lines of the call.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::LazyLock;
 
 use tree_sitter::{InputEdit, Node, Parser, Point, Tree};
+
+const LISTED: &str = include_str!("../rules/rust-macros.rs");
 
 /// Macros that call macros are written out in turns.
 // shortcut: a macro that eats its arguments one by one stays closed after this many steps; raise it when one matters.
@@ -107,7 +110,34 @@ fn line_at(starts: &[usize], at: usize) -> usize {
     starts.partition_point(|&start| start <= at)
 }
 
-/// The names macros defined in this file are called by there. `use _ids as ids;` gives one another name.
+/// A macro `LISTED` describes.
+struct Listed {
+    /// `bitflags::bitflags`
+    path: String,
+    name: &'static str,
+    rules: Option<Vec<Rule<'static>>>,
+}
+
+/// The macros of `LISTED` whose path this file writes.
+fn listed(text: &str) -> impl Iterator<Item = &'static Listed> {
+    static READ: LazyLock<Vec<Listed>> = LazyLock::new(|| {
+        let mut parser = Parser::new();
+        parser.set_language(&tree_sitter_rust::LANGUAGE.into()).expect("the grammar fits the library");
+        // Kept for good, like the table read from it.
+        let tree: &'static Tree = Box::leak(Box::new(parser.parse(LISTED, None).expect("no time limit is set")));
+        let named = |node: Node| node.child_by_field_name("name").map_or("", |name| &LISTED[name.byte_range()]);
+        let modules = children(tree.root_node()).into_iter().filter(|node| node.kind() == "mod_item");
+        modules
+            .flat_map(|module| {
+                let macros = module.child_by_field_name("body").map(children).unwrap_or_default().into_iter().filter(|node| node.kind() == "macro_definition");
+                macros.map(|one| Listed { path: format!("{}::{}", named(module), named(one)), name: named(one), rules: rules(one, LISTED) }).collect::<Vec<_>>()
+            })
+            .collect()
+    });
+    READ.iter().filter(|one| text.contains(&one.path))
+}
+
+/// The names macros defined in this file are called by there. `use _ids as ids;` gives one another name. Those of `LISTED` that it uses count as defined.
 pub(crate) fn defined(text: &str) -> HashSet<&str> {
     let word = |from: usize| text[from..].trim_start().split(|c: char| !(c.is_alphanumeric() || c == '_')).next().unwrap_or("");
     let mut names: HashSet<&str> = text.match_indices("macro_rules!").map(|(at, sign)| word(at + sign.len())).collect();
@@ -115,6 +145,7 @@ pub(crate) fn defined(text: &str) -> HashSet<&str> {
         let given: Vec<&str> = text.match_indices("use ").filter(|(at, sign)| names.contains(word(at + sign.len()))).filter_map(|(at, _)| Some(word(at + text[at..].find(" as ")? + 4))).collect();
         names.extend(given);
     }
+    names.extend(listed(text).map(|one| one.name));
     names
 }
 
@@ -133,7 +164,13 @@ pub(crate) fn write_out(parser: &mut Parser, text: &str, tree: &Tree) -> Option<
 /// Writes out every call that stands open in `old`. None if there is none left.
 fn turn(parser: &mut Parser, old: &Grown, tree: &Tree, starts: &[usize]) -> Option<(Grown, Tree)> {
     let mut read = HashMap::new();
-    let mut made: Vec<Made> = calls(tree, &old.text).into_iter().filter_map(|call| call.made(read.entry(call.rules.id()).or_insert_with(|| rules(call.rules, &old.text)), old, starts)).collect();
+    let mut made: Vec<Made> = calls(tree, &old.text)
+        .into_iter()
+        .filter_map(|call| match call.rules {
+            Ok(node) => call.made(read.entry(node.id()).or_insert_with(|| rules(node, &old.text)), old, starts),
+            Err(listed) => call.made(&listed.rules, old, starts),
+        })
+        .collect();
     // A text that does not parse can spoil what follows it, so this repeats until all that is left parses.
     for _ in 0..3 {
         if made.is_empty() {
@@ -218,7 +255,8 @@ struct Call<'t> {
     /// Where the attributes and comments in front of it start.
     top: usize,
     given: Node<'t>,
-    rules: Node<'t>,
+    /// The macro's definition in the file, or else in `LISTED`.
+    rules: Result<Node<'t>, &'static Listed>,
     /// It stands among items, or else in the code of a function.
     item: bool,
     /// It is part of an expression.
@@ -269,7 +307,13 @@ fn calls<'t>(tree: &'t Tree, text: &'t str) -> Vec<Call<'t>> {
             // `use ids;` and `use _ids as ids;` give the whole module the macro by that name, before its definition too.
             ("use_declaration", Some(around)) => {
                 let named = node.child_by_field_name("argument").into_iter().flat_map(|one| if one.kind() == "use_list" { children(one) } else { vec![one] });
-                names.extend(named.filter(|one| matches!(one.kind(), "identifier" | "use_as_clause")).map(|one| (of(one.child_by_field_name("alias").unwrap_or(one)), of(one.child_by_field_name("path").unwrap_or(one)), *around)));
+                names.extend(named.filter(|one| matches!(one.kind(), "identifier" | "scoped_identifier" | "use_as_clause")).map(|one| {
+                    let (by, path) = match one.kind() {
+                        "use_as_clause" => (one.child_by_field_name("alias"), one.child_by_field_name("path")),
+                        _ => (one.child_by_field_name("name"), None),
+                    };
+                    (of(by.unwrap_or(one)), of(path.unwrap_or(one)), *around)
+                }));
             }
             _ => {}
         }
@@ -287,26 +331,31 @@ fn calls<'t>(tree: &'t Tree, text: &'t str) -> Vec<Call<'t>> {
         above.pop();
         down = false;
     }
-    if rules.is_empty() {
+    let listed: Vec<&Listed> = listed(text).collect();
+    if rules.is_empty() && listed.is_empty() {
         return Vec::new();
     }
     let mut out = Vec::new();
     for (node, whole, around, until) in found {
-        let Some(path) = node.child_by_field_name("macro").filter(|path| path.kind() == "identifier") else { continue };
+        let Some(path) = node.child_by_field_name("macro") else { continue };
         let Some(given) = node.named_children(&mut node.walk()).find(|child| child.kind() == "token_tree") else { continue };
         let start = node.start_byte();
         let seen = |name: &str| -> Vec<&Rules> { rules.iter().filter(|one| one.name == name && one.node.end_byte() <= start && start < one.until && one.holds != Some(false)).collect() };
         let name = of(path);
         let mut known = seen(name);
+        let module = std::iter::successors(node.parent(), |up| up.parent()).find(|up| up.kind() == "declaration_list" && up.parent().is_some_and(|up| up.kind() == "mod_item")).map_or(0, |module| module.start_byte());
+        let used: Vec<&str> = names.iter().filter(|(given, _, around)| *given == name && (module..=start).contains(&around.start_byte()) && start < around.end_byte()).map(|(_, path, _)| *path).collect();
         if known.is_empty() {
-            let module = std::iter::successors(node.parent(), |up| up.parent()).find(|up| up.kind() == "declaration_list" && up.parent().is_some_and(|up| up.kind() == "mod_item")).map_or(0, |module| module.start_byte());
-            let used = names.iter().filter(|(given, _, around)| *given == name && (module..=start).contains(&around.start_byte()) && start < around.end_byte());
-            known = used.flat_map(|(_, path, _)| rules.iter().filter(|one| one.name == *path && one.holds != Some(false))).collect();
+            known = used.iter().flat_map(|path| rules.iter().filter(|one| one.name == *path && one.holds != Some(false))).collect();
         }
         // The last one written counts, unless features choose between them.
         let rules = match known[..] {
-            [only] => only,
-            [.., last] if last.holds == Some(true) => last,
+            [only] => Ok(only.node),
+            [.., last] if last.holds == Some(true) => Ok(last.node),
+            [] => match listed.iter().find(|one| one.path == name || used.contains(&one.path.as_str())) {
+                Some(one) => Err(*one),
+                None => continue,
+            },
             _ => continue,
         };
         let item = matches!(around.kind(), "source_file" | "declaration_list");
@@ -317,7 +366,7 @@ fn calls<'t>(tree: &'t Tree, text: &'t str) -> Vec<Call<'t>> {
             continue;
         }
         let cfg = if item { cfgs(whole, text).into_iter().map(|cfg| format!("#[cfg({cfg})] ")).collect() } else { String::new() };
-        out.push(Call { node, until, top: top(whole, text), given, rules: rules.node, item, value: !item && !statement, cfg });
+        out.push(Call { node, until, top: top(whole, text), given, rules, item, value: !item && !statement, cfg });
     }
     out
 }

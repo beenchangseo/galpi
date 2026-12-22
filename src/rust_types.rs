@@ -289,6 +289,22 @@ impl<'s> Cursor<'s> {
     }
 }
 
+/// The type that `project()` of `pin_project!` was called on, and whether `of` is what that gives.
+fn projected(of: Ty) -> (Ty, bool) {
+    match of {
+        Ty::Named(Id::Library("PinProjection"), args) => (args.first().cloned().unwrap_or(Ty::Unknown), true),
+        of => (of, false),
+    }
+}
+
+/// What a reference refers to that was kept because it stands behind another.
+fn referred(of: Ty) -> Ty {
+    match of {
+        Ty::Named(Id::Library("&"), args) => args[0].clone(),
+        of => of,
+    }
+}
+
 fn of_std(path: &str) -> bool {
     ["std::", "core::", "alloc::"].iter().any(|of| path.starts_with(of))
 }
@@ -1073,6 +1089,26 @@ impl<'a> Rules<'a> {
     fn look(&mut self, of: &Ty, name: &str, from: &Row, pinned: bool) -> Read<Look> {
         let methods = self.named_methods(name)?;
         match of {
+            // `impl Trait for &T` comes before what the reference refers to.
+            Ty::Named(Id::Library("&"), args) => {
+                let mut fits: Vec<(Rc<Method>, Filled)> = Vec::new();
+                for method in methods.of_types.values().flatten().filter(|method| method.parts[3].starts_with('&')) {
+                    let signature = self.signature(method)?;
+                    let Some(of_trait) = &signature.of else { continue };
+                    let mut filled = Vec::new();
+                    if fit(&signature.this, &args[0], &mut filled) && (!matches!(signature.this, Ty::Param(_)) || self.has(&args[0], &of_trait.id)?) && self.in_scope(from, &of_trait.id)? {
+                        fits.push((method.clone(), filled));
+                    }
+                }
+                match fits.len() {
+                    0 => Ok(Look::Missing),
+                    1 => {
+                        let (method, filled) = fits.remove(0);
+                        self.found(&method, of, filled)
+                    }
+                    _ => Ok(Look::Unsure),
+                }
+            }
             Ty::Named(id, args) => {
                 let mut fits: Vec<(Rc<Method>, Filled, bool)> = Vec::new();
                 let own = match id {
@@ -1634,7 +1670,7 @@ impl<'a> Rules<'a> {
             }
         }
         if let Some((of, name)) = path.rsplit_once("::") {
-            if let Ty::Named(id @ Id::Repo(..), _) = self.parse(of, scope)? {
+            if let (Ty::Named(id @ Id::Repo(..), _), _) = projected(self.parse(of, scope)?) {
                 return Ok(Some((id, format!("{name}."))));
             }
         }
@@ -1649,12 +1685,12 @@ impl<'a> Rules<'a> {
 
     /// The type of field `name` of a value.
     fn field(&mut self, of: &Ty, name: &str) -> Read<Ty> {
-        let mut of = of.clone();
+        let (mut of, projected) = projected(of.clone());
         for _ in 0..8 {
             match &of {
                 Ty::Tuple(parts) => return Ok(name.parse::<usize>().ok().and_then(|at| parts.get(at).cloned()).unwrap_or(Ty::Unknown)),
                 Ty::Named(id @ Id::Repo(..), args) => {
-                    if let Some(found) = self.held(id, args, name)? {
+                    if let Some(found) = self.held(id, args, name, projected)? {
                         return Ok(found);
                     }
                 }
@@ -1668,16 +1704,20 @@ impl<'a> Rules<'a> {
         Ok(Ty::Unknown)
     }
 
-    /// A field's type. `placed` says whether it is written as a value, not a reference.
-    fn held(&mut self, id: &Id, args: &Rc<[Ty]>, name: &str) -> Read<Option<Ty>> {
+    /// A field's type, or what `project()` gives for it. `placed` says whether it is written as a value, not a reference.
+    fn held(&mut self, id: &Id, args: &Rc<[Ty]>, name: &str, projected: bool) -> Read<Option<Ty>> {
         let Id::Repo(file, _) = id else { return Ok(None) };
         let Some(info) = self.info(id)?.filter(|info| info.kind == 'S') else { return Ok(None) };
-        let key = format!("{name}:");
-        let Some(written) = split(&info.parts[0], ';').into_iter().find_map(|field| field.strip_prefix(&key)) else { return Ok(None) };
-        self.placed = !written.starts_with('&');
+        let fields = split(&info.parts[0], ';');
+        let written = |key: String| fields.iter().find_map(|field| field.strip_prefix(&key));
+        let pinned = if projected { written(format!("{name}!:")) } else { None };
+        let Some(written) = pinned.or_else(|| written(format!("{name}:"))) else { return Ok(None) };
+        self.placed = !projected && !written.starts_with('&');
         let vars = info.vars.iter().enumerate().map(|(at, (name, _))| (name.clone(), args.get(at).cloned().unwrap_or(Ty::Unknown))).collect();
         let found = self.parse(written, &Scope { file: *file, vars, this: Some(Ty::Named(id.clone(), args.clone())) })?;
-        self.fill(&found, &Vec::new()).map(Some)
+        let found = self.fill(&found, &Vec::new())?;
+        // `project()` gives a reference to the field, which is one itself.
+        Ok(Some(if projected && written.starts_with('&') { named("&", vec![found]) } else { found }))
     }
 
     /// The type of an expression (`rust_read.rs`).
@@ -1721,13 +1761,14 @@ impl<'a> Rules<'a> {
                 self.field(&of, parts.get(1).unwrap_or(&""))?
             }
             'v' if parts.len() == 3 => {
-                let of = self.value(parts[0], row)?;
+                let of = referred(self.value(parts[0], row)?);
                 match (parts[1], &of) {
                     ("Some" | "Ok", Ty::Named(Id::Library("Option" | "Result"), args)) => return Ok(args.first().cloned().unwrap_or(Ty::Unknown)),
                     ("Err", Ty::Named(Id::Library("Result"), args)) => return Ok(args.get(1).cloned().unwrap_or(Ty::Unknown)),
                     ("Some" | "Ok" | "Err", _) => return Ok(Ty::Unknown),
                     _ => {}
                 }
+                let (of, projected) = projected(of);
                 let scope = self.scope(row)?;
                 let known = match &of {
                     // `Alone(x)` after `use Local::*`: a pattern names a variant of the type it is matched with.
@@ -1747,7 +1788,7 @@ impl<'a> Rules<'a> {
                     Ty::Named(known, args) if known == id => args,
                     _ => Rc::new([]),
                 };
-                self.held(&id, &args, &format!("{under}{}", parts[2]))?.unwrap_or(Ty::Unknown)
+                self.held(&id, &args, &format!("{under}{}", parts[2]), projected)?.unwrap_or(Ty::Unknown)
             }
             'i' => {
                 let of = self.value(inner, row)?;
@@ -1757,9 +1798,12 @@ impl<'a> Rules<'a> {
                 let of = self.value(inner, row)?;
                 self.part(&of, "Item", None)?
             }
-            'd' => {
+            'd' | 'r' => {
                 // `*x` of a reference is x. References are not kept, so only what is written as a value goes on to what it dereferences to; for the others the method search does.
                 let of = self.value(inner, row)?;
+                if let Ty::Named(Id::Library("&"), args) = &of {
+                    return Ok(if letter == 'r' { of } else { args[0].clone() });
+                }
                 match inner == "s()" || inner.starts_with("t(") && !inner.starts_with("t(&") || inner.starts_with("f(") && self.placed {
                     true => match self.part(&of, "Target", Some("Deref"))? {
                         Ty::Unknown => of,
@@ -1777,7 +1821,7 @@ impl<'a> Rules<'a> {
                 self.part(&of, "Output", Some("Future"))?
             }
             'o' => {
-                let mut of = self.value(inner, row)?;
+                let mut of = referred(self.value(inner, row)?);
                 // `Box<dyn Fn(A) -> B>` is called like what it holds.
                 while let Ty::Named(Id::Library("Box" | "Rc" | "Arc"), args) = &of {
                     of = args.first().cloned().unwrap_or(Ty::Unknown);

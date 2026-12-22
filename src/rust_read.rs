@@ -12,7 +12,7 @@
 //! - `t(Type)` a value of a type, `s()` self, `g(path)` a constant, `c(N)` the value of the file's Nth call, `k(path;E...)` a value made by `Some(E)` and the like, `T(E;E)` a tuple, `A(E)` an array
 //! - `f(E;name)` a field, `v(E;path;name)` a field of a variant or struct a pattern names, `i(E)` an element by index, `e(E)` what a for loop takes from E
 //! - `m(ON;NAME;PIECE...)` the value of a call of NAME that has no row: the rule of a macro writes it. N below may be one, too
-//! - `d(E)` `*E` (`*self` of a `&self` is `s()`), `q(E)` `E?`, `w(E)` `E.await`, `o(E)` what calling E gives, `b(E;E)` branches of one type, `l(COUNT;E)` a closure and its value, `p(N;I;J)` parameter J of the closure that is argument I of call N, and nothing for what is not read
+//! - `d(E)` `*E` (`*self` of a `&self` is `s()`), `r(E)` `&*E`, `q(E)` `E?`, `w(E)` `E.await`, `o(E)` what calling E gives, `b(E;E)` branches of one type, `l(COUNT;E)` a closure and its value, `p(N;I;J)` parameter J of the closure that is argument I of call N, and nothing for what is not read
 use std::collections::{BTreeSet, HashMap};
 use std::rc::Rc;
 use std::sync::LazyLock;
@@ -281,6 +281,10 @@ impl<'t> Reader<'_, 't> {
             nth += 1;
             let of = self.part(of);
             out.push_str(&format!("{under}{name}:{of};"));
+            // What `project()` of `pin_project!` gives for it.
+            if self.text[..field.start_byte()].trim_end().ends_with("#[pin]") {
+                out.push_str(&format!("{under}{name}!:Pin<{of}>;"));
+            }
         }
     }
 
@@ -460,7 +464,10 @@ impl<'t> Reader<'_, 't> {
                 let is_vec = self.original[..node.start_byte()].trim_end().strip_suffix('!').is_some_and(|before| before.trim_end().ends_with("vec"));
                 if is_vec { format!("k(vec;{of})") } else { format!("A({of})") }
             }
-            "reference_expression" => field(FIELDS.value).map_or(NONE.to_string(), |value| self.value(value)),
+            "reference_expression" => {
+                let of = field(FIELDS.value).map_or(NONE.to_string(), |value| self.value(value));
+                if let Some(of) = of.strip_prefix("d(") { format!("r({of}") } else { of }
+            }
             "unary_expression" => match self.text(node).starts_with('*') {
                 // `*self` where self is `&Self`.
                 true if self.borrowed && self.text(node) == "*self" => "s()".to_string(),
@@ -645,7 +652,7 @@ impl<'t> Reader<'_, 't> {
         let mut pieces = Vec::new();
         for (at, argument) in arguments.into_iter().enumerate() {
             // `&|x| ..` is given where `&dyn Fn(X)` is asked for.
-            let argument = if argument.kind() == "reference_expression" { argument.child_by_field_id(FIELDS.value).unwrap_or(argument) } else { argument };
+            let argument = argument.child_by_field_id(FIELDS.value).filter(|value| argument.kind() == "reference_expression" && value.kind() == "closure_expression").unwrap_or(argument);
             pieces.push(match argument.kind() {
                 "closure_expression" => {
                     let call = if ruled { Some(whole(';', &pieces) + ")") } else { id.map(|id| id.to_string()) };
