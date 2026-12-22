@@ -165,6 +165,9 @@ enum Role {
     Declaration,
     /// A name bound by the same match becomes visible only after this node ends. Before it, the same name from the outer scope is visible (Go's := and var, const inside functions).
     LocalAfter,
+    /// Names bound by the same match are new variables that hide earlier bindings of the same name in the same scope from where they become visible (Rust's `let` shadowing).
+    /// Without it, a name bound several times in one scope is one variable, bound where it is first visible (Go's `a, err :=` then `b, err :=`).
+    LocalShadows,
     /// The object of a call through an object (`a.b` in `a.b.f()`).
     Receiver,
     /// One step of the object chain: the node reading a property or element, the side being read, and the property name. Without a property name it is an element (`a[i]`).
@@ -433,6 +436,7 @@ impl Rules {
                 "local.definition" => Role::LocalDefinition,
                 "local.declaration" => Role::Declaration,
                 "local.after" => Role::LocalAfter,
+                "local.shadows" => Role::LocalShadows,
                 "local.type" => Role::LocalType,
                 "receiver" => Role::Receiver,
                 "hop" => Role::Hop,
@@ -863,6 +867,8 @@ fn structure<'a>(rules: &'a Rules, tree: &tree_sitter::Tree, source: &'a str, re
     let mut bindings: Vec<(&str, usize, Span)> = Vec::new();
     // Position of a bound name -> where that name starts being visible. If absent, it is visible anywhere in the scope.
     let mut visible_from: HashMap<usize, usize> = HashMap::new();
+    // Positions of bound names that hide earlier bindings of the same name in their scope (`Role::LocalShadows`).
+    let mut shadowing: HashSet<usize> = HashSet::new();
     let mut this_scopes: HashMap<Span, Option<(Span, Span)>> = HashMap::new();
     // Places where the type of this is written separately. If written as one name, that name.
     let mut this_typed: HashMap<Span, Option<&str>> = HashMap::new();
@@ -1010,7 +1016,7 @@ fn structure<'a>(rules: &'a Rules, tree: &tree_sitter::Tree, source: &'a str, re
         let mut module_name: Option<Node> = None;
         let (mut arity, mut seek) = (None, None);
         let (mut bounded, mut bound): (Option<Node>, Option<&str>) = (None, None);
-        let (bound_before, mut after) = (bindings.len(), None);
+        let (bound_before, mut after, mut shadows) = (bindings.len(), None, false);
         let (mut argument_typed, mut argument_written, mut declared, mut declared_type, mut bound_of, mut first_bound) = (None, None, None, None, None, None);
         for capture in found.captures() {
             let node = capture.node;
@@ -1026,6 +1032,7 @@ fn structure<'a>(rules: &'a Rules, tree: &tree_sitter::Tree, source: &'a str, re
                     bindings.push((crate::rust::strip_raw(node.utf8_text(text).unwrap_or("")), node.start_byte(), around));
                 }
                 Role::LocalAfter => after = Some(node.end_byte()),
+                Role::LocalShadows => shadows = true,
                 Role::Receiver => receiver = Some(span(node)),
                 Role::Hop => hop = Some(span(node)),
                 Role::HopOf => hop_of = Some(span(node)),
@@ -1183,6 +1190,9 @@ fn structure<'a>(rules: &'a Rules, tree: &tree_sitter::Tree, source: &'a str, re
         }
         if let Some(after) = after {
             visible_from.extend(bindings[bound_before..].iter().map(|&(_, name_at, _)| (name_at, after)));
+        }
+        if shadows {
+            shadowing.extend(bindings[bound_before..].iter().map(|&(_, name_at, _)| name_at));
         }
         if let Some(module) = import_module {
             // The statement is the first one met going up from the module node. An import with an alias (a.b as m) is one level deeper.
@@ -1380,9 +1390,14 @@ fn structure<'a>(rules: &'a Rules, tree: &tree_sitter::Tree, source: &'a str, re
     let mut scope_of: HashMap<usize, Option<usize>> = HashMap::new();
     // Only allocated when a name is bound more than once in the same scope (used to verify all assignments agree before inferring return type from a local variable).
     let mut multi_bound: HashMap<(Option<usize>, &str), Vec<usize>> = HashMap::new();
+    // (scope, name) -> (where it starts being visible, position of the bound name) of bindings that hide earlier ones. At a place, the one visible latest wins.
+    let mut shadowed_by: HashMap<(Option<usize>, &str), Vec<(usize, usize)>> = HashMap::new();
     for (name, name_at, around) in bindings {
         let scope = scopes.around(around);
         let from = visible_from.get(&name_at).copied().unwrap_or(0);
+        if shadowing.contains(&name_at) {
+            shadowed_by.entry((scope, name)).or_default().push((from, name_at));
+        }
         match bound.entry((scope, name)) {
             std::collections::hash_map::Entry::Vacant(slot) => {
                 slot.insert((from, name_at));
@@ -1521,7 +1536,8 @@ fn structure<'a>(rules: &'a Rules, tree: &tree_sitter::Tree, source: &'a str, re
         loop {
             if inner || !scope.is_some_and(|scope| own_scopes.contains(&scopes.spans[scope])) {
                 if let Some(&(_, name_at)) = bound.get(&(scope, name)).filter(|&&(from, _)| from <= here.0) {
-                    break Some(name_at).filter(|at| !carried.contains(at));
+                    let latest = shadowed_by.get(&(scope, name)).and_then(|hiding| hiding.iter().filter(|&&(from, _)| from <= here.0).max_by_key(|&&(from, at)| (from, at)));
+                    break Some(latest.map_or(name_at, |&(_, at)| at)).filter(|at| !carried.contains(at));
                 }
             }
             scope = scopes.parent[scope?];

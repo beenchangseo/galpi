@@ -76,14 +76,14 @@
   (mut_pattern (identifier) @local.definition)
   (tuple_pattern (identifier) @local.definition)
   (tuple_pattern (mut_pattern (identifier) @local.definition))
-]) @local.after
+]) @local.after @local.shadows
 (let_condition pattern: [
   (identifier) @local.definition
   (tuple_struct_pattern (identifier) @local.definition)
   (tuple_struct_pattern (mut_pattern (identifier) @local.definition))
   (tuple_struct_pattern (ref_pattern (identifier) @local.definition))
   (tuple_pattern (identifier) @local.definition)
-]) @local.after
+]) @local.after @local.shadows
 (for_expression pattern: [
   (identifier) @local.definition
   (mut_pattern (identifier) @local.definition)

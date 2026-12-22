@@ -2954,6 +2954,38 @@ pub fn run(c: anyhow::Result<Circle>, s: &ast::String) {}
     }
 
     #[test]
+    fn a_let_hides_an_earlier_binding_of_the_same_name_from_where_it_ends() {
+        let src = r#"
+pub struct Socket;
+impl Socket {
+    pub fn datagram(&self) -> Datagram { Datagram }
+    pub fn connect(&self) {}
+}
+pub struct Datagram;
+impl Datagram {
+    pub fn connect(&self) {}
+}
+pub fn run() {
+    let socket = Socket {};
+    socket.connect();
+    let socket = socket.datagram();
+    socket.connect();
+}
+"#;
+        let facts = extract_rs(src);
+        let connect: Vec<_> = facts.calls.iter().filter(|c| c.name == "connect").collect();
+        assert_eq!(connect.len(), 2);
+        // The first is on the Socket bound first; the second on the value `datagram` returned, not on that Socket.
+        assert_eq!(connect[0].via.as_deref(), Some("Socket"));
+        let datagram = facts.calls.iter().position(|c| c.name == "datagram").unwrap();
+        assert_eq!(connect[1].value, Some(datagram));
+        assert_eq!(connect[1].via, None);
+        // The receiver of `datagram` is still the first binding.
+        assert_eq!(facts.calls[datagram].via.as_deref(), Some("Socket"));
+    }
+
+
+    #[test]
     fn workspace_resolves_cross_crate_deps_zero_arg_macros_and_inline_mod_private_globs() {
         let dir = std::env::temp_dir().join(format!("galpi-rust-ws-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
