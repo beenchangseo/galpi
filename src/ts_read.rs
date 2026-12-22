@@ -30,6 +30,8 @@ const DEEPEST: usize = 200;
 const LARGEST: usize = 400;
 /// A longer string is kept as `string`.
 const LITERAL: usize = 60;
+/// A value under this many checks is not known.
+const MOST_CHECKS: usize = 60;
 
 type Id = usize;
 
@@ -352,6 +354,16 @@ fn leaves(node: Node) -> bool {
 fn case_statements<'t>(case: Node<'t>) -> Vec<Node<'t>> {
     let mut cursor = case.walk();
     case.children_by_field_name("body", &mut cursor).filter(|one| one.is_named() && !one.is_extra()).collect()
+}
+
+/// The names `infer` gives in a condition.
+fn inferred<'t>(node: Option<Node<'t>>, out: &mut Vec<Node<'t>>) {
+    let Some(node) = node else { return };
+    match node.kind() {
+        "conditional_type" => {}
+        "infer_type" => out.extend(first(node)),
+        _ => children(node).into_iter().for_each(|inner| inferred(Some(inner), out)),
+    }
 }
 
 /// The nodes of a union or intersection, which the grammar nests to the left.
@@ -903,9 +915,18 @@ impl<'t> Reader<'_, 't> {
                     if at > 0 {
                         out.push(',');
                     }
-                    // The names `infer` gives are seen in the branch taken only.
-                    if at == 3 {
-                        self.types.truncate(start);
+                    match at {
+                        // The names `infer` gives, however deep, are seen in the branch taken only.
+                        1 => {
+                            let mut names = Vec::new();
+                            inferred(node.child_by_field_name(field), &mut names);
+                            for name in names {
+                                self.vars.push(Var { bound: None, default: None, infer: true, row: None });
+                                self.types.push((self.text(name), TypeName::Var(self.vars.len() - 1)));
+                            }
+                        }
+                        3 => self.types.truncate(start),
+                        _ => {}
                     }
                     self.write_first(node.child_by_field_name(field), out);
                 }
@@ -914,13 +935,8 @@ impl<'t> Reader<'_, 't> {
             "infer_type" => {
                 let parts = children(node);
                 let Some(name) = parts.first().map(|name| self.text(*name)) else { return out.push_str(UNKNOWN) };
-                // A name inferred twice in one condition is one type parameter.
-                let known = self.types.iter().rev().find(|(of, _)| *of == name).and_then(|(_, to)| if let TypeName::Var(var) = to { Some(*var) } else { None }).filter(|var| self.vars[*var].infer);
-                let var = known.unwrap_or_else(|| {
-                    self.vars.push(Var { bound: None, default: None, infer: true, row: None });
-                    self.types.push((name, TypeName::Var(self.vars.len() - 1)));
-                    self.vars.len() - 1
-                });
+                let known = self.types.iter().rev().find(|(of, _)| *of == name).and_then(|(_, to)| if let TypeName::Var(var) = to { Some(*var) } else { None });
+                let Some(var) = known.filter(|var| self.vars[*var].infer) else { return out.push_str(UNKNOWN) };
                 write!(out, "+{VAR}{var};").expect("a String");
                 if let Some(&bound) = parts.get(1) {
                     out.push(':');
@@ -2266,6 +2282,24 @@ impl<'t> Reader<'_, 't> {
         }
     }
 
+    /// A path without what checks around its parts say. With them each of many checks in a row would hold all before it.
+    fn plain(&mut self, id: Id) -> Id {
+        let bare = self.bare(id);
+        let Value::Prop(of, name) = &self.values[bare] else { return bare };
+        let (of, name) = (*of, name.clone());
+        let plain = self.plain(of);
+        if plain == of { bare } else { self.put(Value::Prop(plain, name)) }
+    }
+
+    /// A literal, or a name of the file or a member of one: `Kind.A`.
+    fn constant(&self, id: Id) -> bool {
+        match &self.values[id] {
+            Value::Typed(_) | Value::Free(_) => true,
+            Value::Prop(of, _) => self.constant(*of),
+            _ => false,
+        }
+    }
+
     /// Whether a function written later still finds what was checked before it.
     fn steady(&self, path: &str) -> bool {
         match path.strip_prefix('L') {
@@ -2280,7 +2314,12 @@ impl<'t> Reader<'_, 't> {
         }
         let Some(path) = self.path(id) else { return id };
         let guards: Vec<Guard> = self.facts.iter().filter(|(of, _)| *of == path).map(|(_, guard)| guard.clone()).collect();
-        if guards.is_empty() { id } else { self.put(Value::Checked(id, guards)) }
+        match guards.len() {
+            0 => id,
+            // Without some of them the type would be too wide.
+            MOST_CHECKS.. => UNREAD,
+            _ => self.put(Value::Checked(id, guards)),
+        }
     }
 
     fn under(&mut self, condition: Option<Node<'t>>, holds: bool, work: impl FnOnce(&mut Self)) {
@@ -2319,7 +2358,7 @@ impl<'t> Reader<'_, 't> {
                         self.assume(Some(right), false);
                     }
                     "instanceof" => {
-                        let (of, class) = (self.seen(left), self.seen(right));
+                        let (of, class) = (self.seen(left), self.plain(self.seen(right)));
                         self.fact(of, Guard::Instance(class, holds));
                     }
                     "in" => {
@@ -2382,8 +2421,11 @@ impl<'t> Reader<'_, 't> {
             return;
         }
         let of = self.bare(self.seen(value));
-        let labels: Vec<Id> = labels.iter().map(|label| self.seen(*label)).collect();
-        if let Value::Prop(of, name) = &self.values[of] {
+        let labels: Vec<Id> = labels.iter().map(|label| self.plain(self.seen(*label))).collect();
+        // Which alternative x is, `x.kind` says only when it is a constant.
+        if let Value::Prop(of, name) = &self.values[of]
+            && labels.iter().all(|label| self.constant(*label))
+        {
             self.fact(*of, Guard::Same(name.clone(), labels.clone(), same));
         }
         self.fact(of, Guard::Same(String::new(), labels, same));

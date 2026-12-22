@@ -19,7 +19,7 @@ use rusqlite::{Connection, ErrorCode, OpenFlags, OptionalExtension, Transaction,
 use crate::{
     extract::{Binding, Extractor, Facts, Import, MADE, NAMED},
     lang::{self, Lang},
-    query::judge,
+    query::{Confirmed, confirmed_with, judge, typed_links},
     rust_read::IMPL,
     rust::RustWorkspace,
     typescript::TypeScriptImports,
@@ -668,6 +668,19 @@ impl Index {
 
     pub fn db(&self) -> &Connection {
         &self.db
+    }
+
+    /// `query::confirmed`, judged on as many connections as there are cores: on one, a repository the size of vscode takes minutes. For measurements.
+    pub fn links(&self) -> rusqlite::Result<Vec<Confirmed>> {
+        let files: Vec<i64> = self.db.prepare("SELECT id FROM file")?.query_map([], |row| row.get(0))?.collect::<Result<_, _>>()?;
+        let path = PathBuf::from(self.db.path().expect("the index is in a file"));
+        let parts = std::thread::available_parallelism().map_or(1, |cores| cores.get());
+        let (files, path) = (&files, &path);
+        let typed: Vec<rusqlite::Result<Vec<Confirmed>>> = std::thread::scope(|scope| {
+            let running: Vec<_> = (0..parts).map(|part| scope.spawn(move || in_chunks(&reader(path)?, files.iter().skip(part).step_by(parts), typed_links))).collect();
+            running.into_iter().map(|worker| worker.join().expect("a worker died")).collect()
+        });
+        confirmed_with(&self.db, typed.into_iter().collect::<Result<Vec<_>, _>>()?.into_iter().flatten().collect())
     }
 
     /// Config files TypeScript import resolution read in the last sync. Used by the watcher to keep indirect configs live even inside ignored folders.
@@ -1947,6 +1960,11 @@ const JUDGE_CACHE: &str = "PRAGMA cache_size = -16384;";
 
 /// Sorts out the calls of a few files.
 fn judge_some<'a>(db: &Connection, files: impl Iterator<Item = &'a i64>) -> rusqlite::Result<Vec<(String, i64, i64, Option<i64>)>> {
+    in_chunks(db, files, judge)
+}
+
+/// Reads the calls of some files, with the files of one language at a time in the chunk table.
+fn in_chunks<'a, T>(db: &Connection, files: impl Iterator<Item = &'a i64>, read: impl Fn(&Connection) -> rusqlite::Result<Vec<T>>) -> rusqlite::Result<Vec<T>> {
     db.execute_batch(
         "CREATE TEMP TABLE IF NOT EXISTS chunk (file INTEGER PRIMARY KEY);
          CREATE TEMP TABLE IF NOT EXISTS started (call INTEGER, member TEXT, file INTEGER, name TEXT, field TEXT, ofile INTEGER, oname TEXT, far INTEGER, trail TEXT, apart INTEGER);",
@@ -1970,7 +1988,7 @@ fn judge_some<'a>(db: &Connection, files: impl Iterator<Item = &'a i64>) -> rusq
         for file in files {
             put.execute([file])?;
         }
-        judged.extend(judge(db)?);
+        judged.extend(read(db)?);
     }
     Ok(judged)
 }

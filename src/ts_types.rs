@@ -29,6 +29,8 @@ const WIDEST: usize = 400;
 /// How far properties are compared when types are not declared from one another.
 const COMPARED: u8 = 4;
 const STACK: usize = 512 << 20;
+/// Among more alternatives than this none is left out as a kind of another.
+const REDUCED: usize = 12;
 /// Kept types and steps are dropped between calls past this many.
 const KEPT: usize = 3_000_000;
 
@@ -125,6 +127,8 @@ enum Type {
     /// An object literal.
     Made(ValueId, Env),
     Tuple(Rc<[(Slot, Ty)]>),
+    /// A list written in place, with the type of each item. A tuple where one is wanted, else an array.
+    Listed(Rc<[(Slot, Ty)]>),
     Union(Rc<[Ty]>),
     Both(Rc<[Ty]>),
     Var(Var),
@@ -403,12 +407,12 @@ enum Seen {
 enum Key {
     Shown(Ty),
     Piece(BlockId, u32),
-    Member(SigOrValue),
+    Member(ValueId),
     Returns(SigId),
     Param(SigId, u32),
     Argument(ValueId, u32),
     Choice(ValueId),
-    Inferred(ValueId, Var, u32),
+    Inferred(ValueId, Var, Env, u32),
     Declared(DeclId),
     Find(Ty, Name),
     Raw(Ty, Name),
@@ -416,9 +420,8 @@ enum Key {
     Fits(Ty, Ty, u8),
     Names(Ty),
     Seen(Ty, DeclId),
+    Item(Ty),
 }
-
-type SigOrValue = ValueId;
 
 #[derive(Clone)]
 enum Answer {
@@ -1595,7 +1598,7 @@ impl<'a> Rules<'a> {
                     add(*of);
                     add(*by);
                 }
-                Type::Tuple(slots) => slots.iter().for_each(|(_, of)| add(*of)),
+                Type::Tuple(slots) | Type::Listed(slots) => slots.iter().for_each(|(_, of)| add(*of)),
                 _ => {}
             }
         }
@@ -1623,7 +1626,7 @@ impl<'a> Rules<'a> {
                 blocks.push(self.value_block[*value as usize]);
                 true
             }
-            Type::Alias(..) | Type::Instance(..) | Type::Keys(_) | Type::Awaited(_) | Type::Rest(..) | Type::At(..) | Type::Tuple(_) => true,
+            Type::Alias(..) | Type::Instance(..) | Type::Keys(_) | Type::Awaited(_) | Type::Rest(..) | Type::At(..) | Type::Tuple(_) | Type::Listed(_) => true,
             _ => false,
         };
         let blocks = if blocks.is_empty() {
@@ -1747,6 +1750,10 @@ impl<'a> Rules<'a> {
             Type::Tuple(slots) => {
                 let slots = slots.iter().map(|(slot, one)| (*slot, self.replace(*one, env))).collect();
                 self.ty(Type::Tuple(slots))
+            }
+            Type::Listed(slots) => {
+                let slots = slots.iter().map(|(slot, one)| (*slot, self.replace(*one, env))).collect();
+                self.ty(Type::Listed(slots))
             }
             Type::Keys(one) => {
                 let one = self.replace(one, env);
@@ -2061,7 +2068,7 @@ impl<'a> Rules<'a> {
     fn spread(&mut self, of: Ty, out: &mut Vec<(Slot, Ty)>) -> Read<()> {
         let shown = self.shown(of)?;
         match self.types[shown as usize].clone() {
-            Type::Tuple(slots) => out.extend(slots.iter().copied()),
+            Type::Tuple(slots) | Type::Listed(slots) => out.extend(slots.iter().copied()),
             // Each stands for any number of T.
             Type::Var(_) => out.push((Slot::Many, self.ty(Type::At(shown, NUMBER)))),
             _ => {
@@ -2134,7 +2141,7 @@ impl<'a> Rules<'a> {
             Type::Dark => return Ok(DARK),
             Type::Unknown => return Ok(NEVER),
             Type::Var(_) => return Ok(self.ty(Type::Keys(shown))),
-            Type::Tuple(_) => return Ok(NUMBER),
+            Type::Tuple(_) | Type::Listed(_) => return Ok(NUMBER),
             _ => {}
         }
         let Some(names) = self.names_of(shown)? else { return Ok(DARK) };
@@ -2448,6 +2455,10 @@ impl<'a> Rules<'a> {
                 }
                 let each = self.unite(slots.iter().map(|(_, one)| *one).collect());
                 self.in_global("Array", vec![each], name)
+            }
+            Type::Listed(_) => {
+                let list = self.arrayed(of)?;
+                self.find(list, name)
             }
             Type::Union(list) => {
                 let (mut types, mut defs, mut optional) = (Vec::new(), Vec::new(), false);
@@ -3144,6 +3155,72 @@ impl<'a> Rules<'a> {
         UNDEFINED
     }
 
+    /// The array a list written in place is.
+    fn arrayed(&mut self, of: Ty) -> Read<Ty> {
+        let Type::Listed(slots) = self.types[of as usize].clone() else { return Ok(of) };
+        let each = self.keep(Key::Item(of), |rules| rules.reduced(slots.iter().map(|(_, one)| *one).collect()))?;
+        self.global("Array", vec![each])
+    }
+
+    /// The type of what may be any of these. One that is a kind of another is left out, as the compiler does for values that meet.
+    fn reduced(&mut self, list: Vec<Ty>) -> Read<Ty> {
+        let whole = self.unite(list);
+        let Type::Union(list) = self.types[whole as usize].clone() else { return Ok(whole) };
+        if list.len() > REDUCED {
+            return Ok(whole);
+        }
+        let mut left = list.to_vec();
+        for at in (0..left.len()).rev() {
+            for other in 0..left.len() {
+                if other != at && self.is_kind(left[at], left[other])? {
+                    left.remove(at);
+                    break;
+                }
+            }
+        }
+        Ok(if left.len() == list.len() { whole } else { self.unite(left) })
+    }
+
+    fn is_kind(&mut self, one: Ty, other: Ty) -> Read<bool> {
+        let (a, b) = (self.shown(one)?, self.shown(other)?);
+        if a == b {
+            return Ok(true);
+        }
+        if a == UNDEFINED || self.is_unit(a) && self.is_unit(b) || matches!(a, DARK | ANY | UNKNOWN) || matches!(b, DARK | UNDEFINED | UNKNOWN | OBJECT) {
+            return Ok(false);
+        }
+        if let (Type::Instance(from, _), Type::Instance(to, _)) = (self.types[a as usize].clone(), self.types[b as usize].clone())
+            && self.is_class(from)
+            && self.is_class(to)
+            && !matches!(self.seen_as(a, to)?, Seen::Yes(_))
+        {
+            return Ok(false);
+        }
+        if let Type::Made(value, _) = self.types[b as usize]
+            && matches!(&self.values[value as usize], Value::Object(members) if members.is_empty())
+        {
+            return Ok(false);
+        }
+        if self.fits(a, b, 0)? != Some(true) {
+            return Ok(false);
+        }
+        if matches!(self.types[a as usize], Type::Made(..)) || self.is_simple(a) {
+            return Ok(true);
+        }
+        // What `b` may have and `a` never says keeps both.
+        let Some(names) = self.names_of(b)? else { return Ok(true) };
+        for name in names.iter() {
+            if self.find(b, *name)?.optional && self.find(a, *name)?.there != Some(true) {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    fn is_class(&self, decl: DeclId) -> bool {
+        self.decls[decl as usize].parts.iter().any(|part| matches!(part.kind, Kind::Class { .. }))
+    }
+
     /// Item `at` of a list.
     fn nth_of(&mut self, of: Ty, at: u32) -> Read<Ty> {
         let shown = self.shown(of)?;
@@ -3169,6 +3246,7 @@ impl<'a> Rules<'a> {
         let shown = self.shown(of)?;
         match self.types[shown as usize].clone() {
             Type::Tuple(slots) => Ok(self.unite(slots.iter().map(|(_, one)| *one).collect())),
+            Type::Listed(_) => self.each(shown),
             Type::Union(list) => {
                 let mut each = Vec::new();
                 for one in list.iter().filter(|one| **one != UNDEFINED) {
@@ -3194,6 +3272,10 @@ impl<'a> Rules<'a> {
             Type::Dark => return Ok(DARK),
             Type::String | Type::Text(_) => return Ok(STRING),
             Type::Tuple(slots) => return Ok(self.unite(slots.iter().map(|(_, one)| *one).collect())),
+            Type::Listed(_) => {
+                let list = self.arrayed(shown)?;
+                return Ok(if let Type::Instance(_, args) = &self.types[list as usize] { args[0] } else { DARK });
+            }
             Type::Union(list) => {
                 let mut each = Vec::new();
                 for one in list.iter().filter(|one| **one != UNDEFINED) {
@@ -3281,6 +3363,10 @@ impl<'a> Rules<'a> {
             Type::Tuple(slots) => {
                 let each = self.unite(slots.iter().map(|(_, one)| *one).collect());
                 let list = self.global("Array", vec![each])?;
+                self.seen_as(list, decl)
+            }
+            Type::Listed(_) => {
+                let list = self.arrayed(of)?;
                 self.seen_as(list, decl)
             }
             Type::String | Type::Text(_) => {
@@ -3403,7 +3489,7 @@ impl<'a> Rules<'a> {
                     for value in values {
                         each.push(rules.value(*value)?);
                     }
-                    let whole = if each.is_empty() { UNDEFINED } else { rules.unite(each) };
+                    let whole = if each.is_empty() { UNDEFINED } else { rules.reduced(each)? };
                     match (asynchronous, generator) {
                         (_, true) => rules.global(if *asynchronous { "AsyncGenerator" } else { "Generator" }, vec![whole, ANY, ANY]),
                         (true, _) => {
@@ -3643,7 +3729,7 @@ impl<'a> Rules<'a> {
         let mut pairs = Vec::new();
         for &var in form.vars.iter() {
             if self.mentions(ty, var) {
-                pairs.push((var, self.inferred(call, var, stage)?));
+                pairs.push((var, self.inferred(call, form, var, stage)?));
             }
         }
         let env = self.env(pairs);
@@ -3657,23 +3743,9 @@ impl<'a> Rules<'a> {
         }
     }
 
-    /// The value a call gives type parameter `var`.
-    fn inferred(&mut self, call: ValueId, var: Var, stage: u32) -> Read<Ty> {
-        self.keep(Key::Inferred(call, var, stage), |rules| {
-            let choice = rules.choice(call)?;
-            match rules.form_with(&choice, var) {
-                Some(form) => rules.inferred_read(call, &form, var, stage),
-                None => Ok(DARK),
-            }
-        })
-    }
-
-    fn form_with(&self, choice: &Choice, var: Var) -> Option<Form> {
-        match choice {
-            Choice::One(form) if form.vars.contains(&var) => Some(form.clone()),
-            Choice::Each(list) => list.iter().find_map(|one| self.form_with(one, var)),
-            _ => None,
-        }
+    /// The value a call gives type parameter `var` of one way to call.
+    fn inferred(&mut self, call: ValueId, form: &Form, var: Var, stage: u32) -> Read<Ty> {
+        self.keep(Key::Inferred(call, var, form.env, stage), |rules| rules.inferred_read(call, form, var, stage))
     }
 
     fn inferred_read(&mut self, call: ValueId, form: &Form, var: Var, stage: u32) -> Read<Ty> {
@@ -3750,11 +3822,10 @@ impl<'a> Rules<'a> {
     }
 
     fn filled_others(&mut self, call: ValueId, form: &Form, ty: Ty, var: Var, stage: u32) -> Read<Ty> {
-        let form = Form { vars: form.vars.iter().copied().filter(|one| *one != var).collect(), ..form.clone() };
-        let ty = self.filled(call, &form, ty, stage)?;
-        // A bound that names the type parameter itself.
+        // A bound may name the type parameter itself.
         let env = self.env(vec![(var, ANY)]);
-        Ok(self.replace(ty, env))
+        let ty = self.replace(ty, env);
+        self.filled(call, form, ty, stage)
     }
 
     /// Whether a rest parameter's type is a type parameter or depends on one as a whole, not a list of items.
@@ -3902,30 +3973,23 @@ impl<'a> Rules<'a> {
     fn takes(&mut self, call: ValueId, of: &Call, form: &Form) -> Read<Option<bool>> {
         let Some(sig) = form.sig else { return Ok(Some(true)) };
         let mut whole = Some(true);
-        // Type parameters are anything within their bounds.
-        let open: Vec<(Var, Ty)> = form.vars.iter().map(|var| (*var, ANY)).collect();
-        let any = self.env(open);
+        // The type parameters as the arguments say, within their bounds.
+        for &var in form.vars.iter() {
+            let Some(bound) = self.vars[var as usize].bound else { continue };
+            let given = self.inferred(call, form, var, 0)?;
+            let bound = self.closed(bound, form.env)?;
+            let bound = self.filled_others(call, form, bound, var, 0)?;
+            if self.fits(given, bound, 0)? == Some(false) {
+                return Ok(Some(false));
+            }
+        }
         for (at, (spread, given)) in of.given.iter().enumerate() {
             if *spread {
                 whole = None;
                 break;
             }
             let Some(param) = self.param(sig, form.env, at)? else { return Ok(Some(false)) };
-            let bounds: Vec<(Var, Ty)> = {
-                let mut out = Vec::new();
-                for &var in form.vars.iter() {
-                    if self.mentions(param, var) {
-                        let bound = match self.vars[var as usize].bound {
-                            Some(bound) => self.closed(bound, form.env)?,
-                            None => ANY,
-                        };
-                        out.push((var, self.replace(bound, any)));
-                    }
-                }
-                out
-            };
-            let env = self.env(bounds);
-            let param = self.replace(param, env);
+            let param = self.filled(call, form, param, 0)?;
             let fits = if self.waits(*given, call, 0) { self.takes_function(*given, param)? } else {
                 let ty = self.value(*given)?;
                 self.fits(ty, param, 0)?
@@ -4033,10 +4097,9 @@ impl<'a> Rules<'a> {
                 continue;
             }
             // The one the others are kinds of.
-            match self.fits(one, other, 0)? {
-                Some(true) if from.is_empty() => {}
+            let fits = if from.is_empty() { self.fits(other, one, 0)? } else { self.fits(one, other, 0)? };
+            match fits {
                 Some(true) => one = other,
-                Some(false) if from.is_empty() => one = other,
                 Some(false) => {}
                 None => return Ok(Some(DARK)),
             }
@@ -4055,6 +4118,7 @@ impl<'a> Rules<'a> {
             return Ok(());
         }
         if self.types[target as usize] == Type::Var(var) {
+            let source = self.taken_as(var, source)?;
             found.given.push((found.rank, against, source));
             return Ok(());
         }
@@ -4085,7 +4149,10 @@ impl<'a> Rules<'a> {
         let shown = self.shown(target)?;
         let source = shown_source;
         match self.types[shown as usize].clone() {
-            Type::Var(one) if one == var => found.given.push((found.rank, against, source)),
+            Type::Var(one) if one == var => {
+                let source = self.taken_as(var, source)?;
+                found.given.push((found.rank, against, source));
+            }
             Type::Awaited(inner) => self.infer(inner, source, var, found, against, depth + 1)?,
             Type::Union(list) => self.infer_union(&list, source, var, found, against, depth)?,
             Type::Both(list) => {
@@ -4113,7 +4180,7 @@ impl<'a> Rules<'a> {
             Type::Shape(..) => self.infer_members(shown, source, var, found, against, depth)?,
             Type::Fn(..) | Type::New(..) => self.infer_calls(shown, source, var, found, against, depth)?,
             Type::Tuple(slots) => match self.types[source as usize].clone() {
-                Type::Tuple(given) => {
+                Type::Tuple(given) | Type::Listed(given) => {
                     for (at, (slot, one)) in slots.iter().enumerate() {
                         match slot {
                             Slot::Many => {
@@ -4186,6 +4253,19 @@ impl<'a> Rules<'a> {
         Ok(())
     }
 
+    /// A list written in place is a tuple only for a type parameter within one: `T extends unknown[] | []`.
+    fn taken_as(&mut self, var: Var, source: Ty) -> Read<Ty> {
+        let Type::Listed(slots) = self.types[source as usize].clone() else { return Ok(source) };
+        if let Some(bound) = self.vars[var as usize].bound {
+            let bound = self.closed(bound, 0)?;
+            let shown = self.shown(bound)?;
+            if self.members_of(shown).iter().any(|one| matches!(self.types[*one as usize], Type::Tuple(_))) {
+                return Ok(self.ty(Type::Tuple(slots)));
+            }
+        }
+        self.arrayed(source)
+    }
+
     fn infer_union(&mut self, list: &[Ty], source: Ty, var: Var, found: &mut Inferred, against: bool, depth: u8) -> Read<()> {
         let sources: Vec<Ty> = match self.types[source as usize].clone() {
             Type::Union(list) => list.to_vec(),
@@ -4206,6 +4286,7 @@ impl<'a> Rules<'a> {
         }
         if !naked.is_empty() && !left.is_empty() {
             let left = self.unite(left);
+            let left = self.taken_as(var, left)?;
             // T | Foo: less certain than what a whole parameter says.
             found.given.push((found.rank + 1, against, left));
         }
@@ -4362,7 +4443,7 @@ impl<'a> Rules<'a> {
             Value::From(at, of) => {
                 let of = self.value(of)?;
                 let shown = self.shown(of)?;
-                if let Type::Tuple(slots) = self.types[shown as usize].clone() {
+                if let Type::Tuple(slots) | Type::Listed(slots) = self.types[shown as usize].clone() {
                     let rest: Vec<(Slot, Ty)> = slots.iter().enumerate().filter(|(place, (slot, _))| *place >= at as usize || *slot == Slot::Many).map(|(_, slot)| *slot).collect();
                     return Ok(self.ty(Type::Tuple(Rc::from(rest))));
                 }
@@ -4377,12 +4458,7 @@ impl<'a> Rules<'a> {
                     let ty = self.value(*item)?;
                     if *spread { self.spread(ty, &mut slots)? } else { slots.push((Slot::One, ty)) }
                 }
-                if slots.len() > 60 {
-                    // A long table: what one of its items is.
-                    let each = self.unite(slots.iter().map(|(_, one)| *one).collect());
-                    return self.global("Array", vec![each]);
-                }
-                Ok(self.ty(Type::Tuple(Rc::from(slots))))
+                Ok(self.ty(Type::Listed(Rc::from(slots))))
             }
             Value::Func(sig) => Ok(self.ty(Type::Fn(Rc::from([sig]), 0))),
             Value::Param(func, at) => {
@@ -4397,14 +4473,13 @@ impl<'a> Rules<'a> {
                 for one in list.iter() {
                     each.push(self.value(*one)?);
                 }
-                Ok(self.unite(each))
+                self.reduced(each)
             }
             Value::Or(one, other) => {
                 let one = self.value(one)?;
                 let one = self.narrowed_true(one, true)?;
                 let other = self.value(other)?;
-                // `x || {}`: what the empty object lacks is undefined, so the other says what there is.
-                Ok(self.unite(vec![one, other]))
+                self.reduced(vec![one, other])
             }
             Value::And(_, other) => self.value(other),
             Value::Await(of) => {
@@ -4519,7 +4594,7 @@ impl<'a> Rules<'a> {
             Type::Undefined | Type::False => Some(false),
             Type::Text(name) => Some(!self.names[name as usize].is_empty()),
             Type::Digits(name) => Some(&*self.names[name as usize] != "0"),
-            Type::True | Type::Instance(..) | Type::Shape(..) | Type::Made(..) | Type::Fn(..) | Type::New(..) | Type::Function(_) | Type::Side(_) | Type::Tuple(_) | Type::Object | Type::Mapped(..) => Some(true),
+            Type::True | Type::Instance(..) | Type::Shape(..) | Type::Made(..) | Type::Fn(..) | Type::New(..) | Type::Function(_) | Type::Side(_) | Type::Tuple(_) | Type::Listed(_) | Type::Object | Type::Mapped(..) => Some(true),
             _ => None,
         }
     }
@@ -4755,7 +4830,7 @@ impl<'a> Rules<'a> {
                 Type::Symbol => Some("symbol"),
                 Type::BigInt => Some("bigint"),
                 Type::Fn(..) | Type::New(..) | Type::Function(_) | Type::Side(_) => Some("function"),
-                Type::Made(..) | Type::Tuple(_) => Some("object"),
+                Type::Made(..) | Type::Tuple(_) | Type::Listed(_) => Some("object"),
                 Type::Instance(..) | Type::Shape(..) => {
                     let (call, new) = (self.find(one, self.common.call)?.there, self.find(one, self.common.new)?.there);
                     match (call, new) {
@@ -4789,6 +4864,7 @@ impl<'a> Rules<'a> {
 
     fn fits_read(&mut self, one: Ty, other: Ty, depth: u8) -> Read<Option<bool>> {
         let (a, b) = (self.shown(one)?, self.shown(other)?);
+        let b = self.arrayed(b)?;
         if (a, b) != (one, other) {
             return self.fits(a, b, depth);
         }
@@ -4900,7 +4976,7 @@ impl<'a> Rules<'a> {
         if let (Type::Side(one), Type::Side(other)) = (&left, &right) {
             return Ok(if one == other { Some(true) } else { None });
         }
-        if let (Type::Tuple(slots), Type::Tuple(wanted)) = (&left, &right) {
+        if let (Type::Tuple(slots) | Type::Listed(slots), Type::Tuple(wanted)) = (&left, &right) {
             let needed = wanted.iter().filter(|(slot, _)| *slot == Slot::One).count();
             let many = slots.iter().any(|(slot, _)| *slot == Slot::Many);
             let open = wanted.iter().any(|(slot, _)| *slot == Slot::Many);
@@ -5089,4 +5165,270 @@ struct Inferred {
     /// How certain (0 most), whether the place takes the type instead of giving it, the type.
     given: Vec<(u8, bool, Ty)>,
     rank: u8,
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{
+        index::{Index, SHARE, Scan},
+        query::confirmed,
+    };
+
+    /// Types every test uses. A name says what a value of the type can do: only R has r(), only Q has q().
+    const TYPES: &str = "
+export class R {
+    r() {}
+    toQ(): Q { return null!; }
+    self(): this { return this; }
+    static of(): R { return null!; }
+}
+export class S extends R {
+    s() {}
+}
+export class Q {
+    q() {}
+    toR(): R { return null!; }
+}
+export interface Face { face(): void; kind: 'face'; }
+export interface Other { other(): void; kind: 'other'; }
+export interface Third { third(): void; kind: 'third'; }
+export type Any3 = Face | Other | Third;
+export class Box<T> {
+    constructor(readonly item: T) {}
+    get(): T { return this.item; }
+    map<U>(by: (one: T) => U): Box<U> { return null!; }
+    each(by: (one: T, at: number) => void): void {}
+    static make<V>(of: V): Box<V> { return null!; }
+}
+export class Boxed extends Box<R> {}
+export interface Id<T> { (...args: any[]): void; type?: T; mark: string; }
+export interface Accessor { get<T>(id: Id<T>): T; }
+export interface Maker { new (): Q; make(): R; }
+export type Event<T> = (listener: (e: T) => unknown, self?: unknown) => R;
+export class Emitter<T> {
+    event!: Event<T>;
+    fire(one: T) {}
+}
+export function same<T>(one: T): T { return one; }
+export function either<T>(one: T, other: T): T { return one; }
+export function first<T>(all: readonly T[]): T | undefined { return all[0]; }
+export function made<T>(of: new (...args: any[]) => T): T { return null!; }
+export function call<T>(by: () => T): T { return by(); }
+export function through<A, B>(one: A, by: (one: A) => B): B { return by(one); }
+export function pick<T, K extends keyof T>(of: T, key: K): T[K] { return of[key]; }
+export function isR(one: unknown): one is R { return true; }
+export function assertQ(one: unknown): asserts one is Q {}
+export function over(one: string): R;
+export function over(one: number): Q;
+export function over(one: any): any { return null; }
+export function handled(by: { on: (one: R) => void; off?(one: Q): void }) {}
+export async function later() { return new R(); }
+export function* some() { yield new R(); }
+export function bare() { return new R(); }
+export function pair() { return [new R(), new Q()] as [R, Q]; }
+export function parted() { return { left: new R(), right: new Q() }; }
+export interface Shape { r: R; q: Q; maybe?: R; nested: { deep: Q }; list: R[]; act(): void; }
+export const ids = { one: new R(), two: { three: new Q() } };
+export enum Kind { A, B }
+export type Tagged = { tag: Kind.A; value: R } | { tag: Kind.B; value: Q };
+export type Partly<T> = { [P in keyof T]?: T[P] };
+export type Turned<T> = { [P in keyof T]: Box<T[P]> };
+export type Given<T> = T extends Box<infer U> ? U : never;
+export const lazy = <T,>(by: () => T) => ({ get value(): T { return by(); } });
+export namespace Space { export class In { r2() {} } export function open(): In { return null!; } }
+";
+
+    const HEAD: &str = "import { R, S, Q, Box, Boxed, Id, Accessor, Maker, Emitter, Event, Shape, Any3, Face, Other, Tagged, Kind, Partly, Turned, Given } from './types';
+import { same, either, first, made, call, through, pick, isR, assertQ, over, handled, later, some, bare, pair, parted, ids, lazy, Space } from './types';
+import * as all from './types';
+export async function use(r: R, s: S, q: Q, rs: R[], box: Box<R>, map: Map<string, Q>, id: Id<Q>, access: Accessor, maker: Maker, shape: Shape, one: Any3, emitter: Emitter<R>, on: Event<Q>, tagged: Tagged, u: unknown, a: any, maybe: R | undefined, yes: boolean, rq: R | Q, text: string) {
+";
+
+    /// Each case is a statement, a method it calls, and the line of `TYPES` the call must link to (its start), or \"\" for no link.
+    fn check(what: &str, cases: &[(&str, &str, &str)]) {
+        let dir = std::env::temp_dir().join(format!("galpi-ts-types-{}-{what}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("types.ts"), TYPES).unwrap();
+        let body: String = cases.iter().map(|(statement, ..)| format!("    {{ {statement} }}\n")).collect();
+        std::fs::write(dir.join("use.ts"), format!("{HEAD}{body}}}\n")).unwrap();
+        let mut index = Index::open(&dir, &dir.join("index.sqlite")).unwrap();
+        index.sync(Scan::Everything).unwrap();
+        while !index.settle(usize::MAX, SHARE).unwrap() {}
+        let links = confirmed(index.db()).unwrap();
+        let types: Vec<&str> = TYPES.lines().map(str::trim).collect();
+        let mut wrong = Vec::new();
+        for (at, (statement, name, want)) in cases.iter().enumerate() {
+            let line = HEAD.lines().count() + 1 + at;
+            let mut got: Vec<String> = links.iter().filter(|link| link.0 == "use.ts" && link.1 == line && link.2 == *name).filter_map(|link| link.6.map(|(from, _)| types[from - 1].to_string())).collect();
+            got.dedup();
+            let wanted: Vec<&str> = want.split(" + ").filter(|want| !want.is_empty()).collect();
+            if got.len() != wanted.len() || !got.iter().all(|got| wanted.iter().any(|want| got.starts_with(want))) {
+                wrong.push(format!("{statement}: {name} must link to {wanted:?}, got {got:?}"));
+            }
+        }
+        drop(index);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(wrong.is_empty(), "{what}:\n{}", wrong.join("\n"));
+    }
+
+    #[test]
+    fn declared_types_say_what_a_value_is() {
+        check(
+            "declared",
+            &[
+                ("r.toQ().toR().r();", "r", "r() {}"),
+                ("const x: R = a; x.r();", "r", "r() {}"),
+                ("shape.nested.deep.q();", "q", "q() {}"),
+                ("shape.maybe?.r();", "r", "r() {}"),
+                ("shape['r'].r();", "r", "r() {}"),
+                ("shape.list[0].r();", "r", "r() {}"),
+                ("shape.act();", "act", "export interface Shape"),
+                ("shape.q.r();", "r", ""),
+                ("a.r();", "r", ""),
+                ("s.self().s();", "s", "s() {}"),
+                ("ids.two.three.q();", "q", "q() {}"),
+                ("all.ids.one.r();", "r", "r() {}"),
+                ("Space.open().r2();", "r2", "export namespace Space"),
+                ("(a as R).r();", "r", "r() {}"),
+                ("(<Q>a).q();", "q", "q() {}"),
+                ("(a satisfies R).r();", "r", ""),
+                ("maybe!.r();", "r", "r() {}"),
+                ("R.of().r();", "r", "r() {}"),
+            ],
+        );
+    }
+
+    #[test]
+    fn type_arguments_replace_type_parameters() {
+        check(
+            "arguments",
+            &[
+                ("box.get().r();", "r", "r() {}"),
+                ("box.item.r();", "r", "r() {}"),
+                ("new Boxed(a).get().r();", "r", "r() {}"),
+                ("new Box(q).get().q();", "q", "q() {}"),
+                ("Box.make(q).item.q();", "q", "q() {}"),
+                ("box.map(x => x.toQ()).get().q();", "q", "q() {}"),
+                ("box.map(x => x.toQ()).get().r();", "r", ""),
+                ("map.get('a')!.q();", "q", "q() {}"),
+                ("[...map.values()][0].q();", "q", "q() {}"),
+                ("access.get(id).q();", "q", "q() {}"),
+                ("new maker().q();", "q", "q() {}"),
+                ("maker.make().r();", "r", "r() {}"),
+                ("same(r).r();", "r", "r() {}"),
+                ("same<Q>(a).q();", "q", "q() {}"),
+                ("either(s, r).r();", "r", "r() {}"),
+                ("first(rs)!.r();", "r", "r() {}"),
+                ("made(Q).q();", "q", "q() {}"),
+                ("call(() => q).q();", "q", "q() {}"),
+                ("through(r, x => x.toQ()).q();", "q", "q() {}"),
+                ("pick(shape, 'q').q();", "q", "q() {}"),
+                ("pick(shape, 'q').r();", "r", ""),
+            ],
+        );
+    }
+
+    #[test]
+    fn a_functions_parameters_get_what_it_is_written_for() {
+        check(
+            "wanted",
+            &[
+                ("rs.forEach(x => x.r());", "r", "r() {}"),
+                ("rs.map(x => x.toQ()).forEach(x => x.q());", "q", "q() {}"),
+                ("box.each(function (x) { x.r(); });", "r", "r() {}"),
+                ("emitter.event(e => e.r());", "r", "r() {}"),
+                ("on(e => { e.q(); });", "q", "q() {}"),
+                ("handled({ on: x => x.r() });", "r", "r() {}"),
+                ("handled({ on() {}, off(x) { x.q(); } });", "q", "q() {}"),
+                ("const by: (x: Q) => void = x => x.q();", "q", "q() {}"),
+                ("later().then(x => x.r());", "r", "r() {}"),
+                ("Promise.all([later(), q]).then(([x, y]) => { y.q(); });", "q", "q() {}"),
+                ("rs.reduce((all, x) => { x.r(); return all; }, 0);", "r", "r() {}"),
+                ("rs.filter(x => x).sort((x, y) => { y.r(); return 0; });", "r", "r() {}"),
+                ("Object.entries({ k: q }).forEach(([k, v]) => v.q());", "q", "q() {}"),
+            ],
+        );
+    }
+
+    #[test]
+    fn what_a_function_returns_is_read_from_its_body() {
+        check(
+            "returned",
+            &[
+                ("bare().r();", "r", "r() {}"),
+                ("(await later()).r();", "r", "r() {}"),
+                ("for (const x of some()) x.r();", "r", "r() {}"),
+                ("const [x, y] = pair(); y.q();", "q", "q() {}"),
+                ("const { left, right: z } = parted(); z.q();", "q", "q() {}"),
+                ("const { nested: { deep } } = shape; deep.q();", "q", "q() {}"),
+                ("const { r: x, ...rest } = shape; rest.q.q();", "q", "q() {}"),
+                ("lazy(() => q).value.q();", "q", "q() {}"),
+                ("const f = () => yes ? r : s; f().r();", "r", "r() {}"),
+                ("const f = () => yes ? r : q; f().r();", "r", ""),
+                ("over('a').r();", "r", "r() {}"),
+                ("over(1).q();", "q", "q() {}"),
+                ("over(a).q();", "q", ""),
+            ],
+        );
+    }
+
+    #[test]
+    fn checks_narrow_a_union() {
+        check(
+            "narrowed",
+            &[
+                ("if (rq instanceof Q) rq.q();", "q", "q() {}"),
+                ("if (!(rq instanceof Q)) rq.r();", "r", "r() {}"),
+                ("if (rq instanceof Q) return; rq.r();", "r", "r() {}"),
+                ("if (isR(u)) u.r();", "r", "r() {}"),
+                ("assertQ(u); u.q();", "q", "q() {}"),
+                ("if (one.kind === 'other') one.other();", "other", "export interface Other"),
+                ("if (one.kind !== 'other' && one.kind !== 'face') one.third();", "third", "export interface Third"),
+                ("switch (one.kind) { case 'face': one.face(); break; case 'other': break; default: one.third(); }", "third", "export interface Third"),
+                ("if ('face' in one) one.face();", "face", "export interface Face"),
+                ("if (tagged.tag === Kind.B) tagged.value.q();", "q", "q() {}"),
+                ("u instanceof R && u.r();", "r", "r() {}"),
+                ("const x = maybe ?? q; if (x instanceof R) x.r();", "r", "r() {}"),
+            ],
+        );
+    }
+
+    #[test]
+    fn types_made_from_types() {
+        check(
+            "made",
+            &[
+                ("const x: Partly<Shape> = a; x.r!.r();", "r", "r() {}"),
+                ("const x: Partly<Shape> = a; x.act?.();", "act", "export interface Shape"),
+                ("const x: Turned<Shape> = a; x.q.get().q();", "q", "q() {}"),
+                ("const x: Given<Box<Q>> = a; x.q();", "q", "q() {}"),
+                ("const x: Omit<Shape, 'q'> = a; x.r.r();", "r", "r() {}"),
+                ("const x: Omit<Shape, 'q'> = a; x.act();", "act", "export interface Shape"),
+                ("const x: Pick<Shape, 'act'> = a; x.act();", "act", "export interface Shape"),
+                ("const x: ReturnType<typeof bare> = a; x.r();", "r", "r() {}"),
+                ("const x: InstanceType<typeof Q> = a; x.q();", "q", "q() {}"),
+                ("const x: Record<string, R> = a; x.k.r();", "r", "r() {}"),
+                ("const x: Awaited<ReturnType<typeof later>> = a; x.r();", "r", "r() {}"),
+                ("const x: NonNullable<Shape['maybe']> = a; x.r();", "r", "r() {}"),
+                ("const x: Parameters<typeof handled>[0] = a; x.on(r);", "on", ""),
+                ("const x: Extract<Any3, { kind: 'face' }> = a; x.face();", "face", "export interface Face"),
+            ],
+        );
+    }
+
+    #[test]
+    fn values_that_meet_are_one_of_their_types() {
+        check(
+            "meet",
+            &[
+                ("for (const { run } of [{ run: () => r }, { run: () => r }]) run().r();", "r", "r() {}"),
+                ("[r, s][0].r();", "r", "r() {}"),
+                ("[r, q][0].r();", "r", ""),
+                ("let x; if (yes) x = r; else x = s; x.r();", "r", "r() {}"),
+                ("(maybe || s).r();", "r", "r() {}"),
+                ("(yes && r || s).r();", "r", "r() {}"),
+            ],
+        );
+    }
 }

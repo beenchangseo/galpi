@@ -2682,6 +2682,15 @@ pub type Confirmed = (String, usize, String, bool, String, String, Option<(usize
 
 /// Every call linked as confirmed. The same conditions as what `find` answers as confirmed. Used by measurements against compiler answers.
 pub fn confirmed(db: &Connection) -> rusqlite::Result<Vec<Confirmed>> {
+    confirmed_with(db, through_type(db, Scope::Everything)?.into_iter().map(|typed| typed.4).collect())
+}
+
+/// The calls of the chunk table linked by following types.
+pub(crate) fn typed_links(db: &Connection) -> rusqlite::Result<Vec<Confirmed>> {
+    Ok(through_type(db, Scope::Chunk)?.into_iter().map(|typed| typed.4).collect())
+}
+
+pub(crate) fn confirmed_with(db: &Connection, typed: Vec<Confirmed>) -> rusqlite::Result<Vec<Confirmed>> {
     let row = |row: &rusqlite::Row| -> rusqlite::Result<Confirmed> {
         let lines: (Option<usize>, Option<usize>) = (row.get(6)?, row.get(7)?);
         Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?, lines.0.zip(lines.1)))
@@ -2729,7 +2738,7 @@ pub fn confirmed(db: &Connection) -> rusqlite::Result<Vec<Confirmed>> {
         .query_map([], row)?
         .collect::<Result<Vec<_>, _>>()?;
     found.extend(imported);
-    found.extend(through_type(db, Scope::Everything)?.into_iter().map(|typed| typed.4));
+    found.extend(typed);
     Ok(found)
 }
 

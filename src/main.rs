@@ -304,7 +304,7 @@ fn print_edges(index: &Index) -> Result<(), Error> {
 fn print_calls(index: &Index) -> Result<(), Error> {
     let db = index.db();
     let mut reached: HashMap<(String, usize, String, bool), Vec<serde_json::Value>> = HashMap::new();
-    for (file, line, name, lexical, to_file, to_name, lines) in query::confirmed(db)? {
+    for (file, line, name, lexical, to_file, to_name, lines) in index.links()? {
         reached.entry((file, line, name, lexical)).or_default().push(serde_json::json!([to_file, to_name, lines.map(|l| l.0), lines.map(|l| l.1)]));
     }
     let mut symbols = db.prepare("SELECT name, line, end_line FROM symbol WHERE file = ?1 ORDER BY line, name")?;
