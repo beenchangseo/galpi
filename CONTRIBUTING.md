@@ -28,7 +28,7 @@ cargo test --release
 
 ## Rules for code
 
-- Language-specific rules go in the rule files under `rules/`, not in Rust code.
+- Language-specific rules go in the rule files under `rules/`, not in Rust code. Type inference that a rule file cannot express is the exception (`src/java_types.rs`, `src/rust.rs`).
 - A rule that links calls must not link them wrongly. A call that cannot be pinned to one definition is answered as unconfirmed.
 - Do not copy code from other tools. Write implementations from scratch.
 - Use only public repositories and public names in code, docs and test data.
