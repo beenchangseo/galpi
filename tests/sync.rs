@@ -7695,6 +7695,28 @@ fn rust_star_imported_modules_and_blanket_impls_link() {
     assert_eq!(callers_of(&index, "take", "src/edit.rs"), ["src/grammar/args.rs:6 unconfirmed"]);
 }
 
+/// A returned tuple naming a type parameter still gives its other elements; the parameter's own element links nowhere.
+#[test]
+fn rust_a_returned_tuple_with_a_type_parameter_gives_its_other_elements() {
+    let bench = Bench::new("rust-generic-tuple");
+    bench.write("Cargo.toml", "[package]\nname = \"tool\"\nversion = \"0.1.0\"\nedition = \"2021\"\n");
+    bench.write(
+        "src/editor.rs",
+        "pub struct Editor;\n\
+         impl Editor {\n    pub fn with<T>(root: &T) -> (Self, T) { todo!() }\n    pub fn replace(&self) {}\n}\n\
+         pub struct Held<K>(K);\n\
+         impl<K> Held<K> {\n    pub fn split(self) -> Option<(K, Editor)> { None }\n    pub fn text(&self) {}\n}\n",
+    );
+    bench.write(
+        "src/lib.rs",
+        "pub mod editor;\nuse editor::{Editor, Held};\n\
+         pub fn run(node: Held<u8>) {\n    let (editor, root) = Editor::with(&node);\n    editor.replace();\n    root.text();\n    let (_key, other) = node.split().unwrap();\n    other.replace();\n}\n",
+    );
+    let index = bench.open();
+    assert_eq!(callers_of(&index, "replace", "src/editor.rs"), ["src/lib.rs:5 confirmed", "src/lib.rs:8 confirmed"]);
+    assert_eq!(callers_of(&index, "text", "src/editor.rs"), ["src/lib.rs:6 unconfirmed"]);
+}
+
 /// A `let` whose value is a `match`, an `if` or a block has the type of a branch that is read.
 #[test]
 fn rust_a_branch_gives_the_type_of_the_value() {

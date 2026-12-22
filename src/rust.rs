@@ -595,6 +595,8 @@ type LeftOutUse = (Vec<(Vec<String>, Option<String>, bool)>, bool, bool, Vec<Str
 
 struct ImplInfo {
     target_type: String,
+    /// The type parameters written on the `impl`.
+    params: Vec<String>,
     /// What `*self` leads to where the `impl` is on a pointer (`impl_inner`).
     inner: Option<String>,
     /// Whether the `impl` is on a reference or an owning pointer.
@@ -1895,7 +1897,7 @@ impl<'a> WalkCtx<'a> {
             }
             let (inner, arguments) = (self.impl_inner(node), self.impl_arguments(node));
             let pointer = node.child_by_field_name("type").is_some_and(|written| self.unwrapped(written).is_none_or(|inner| inner.id() != written.id()));
-            self.impl_stack.push(ImplInfo { target_type: ty.clone(), inner, pointer, arguments });
+            self.impl_stack.push(ImplInfo { target_type: ty.clone(), params: self.impl_params(node), inner, pointer, arguments });
         }
         if let Some(body) = node.child_by_field_name("body") {
             self.walk_children(body, None);
@@ -1958,13 +1960,39 @@ impl<'a> WalkCtx<'a> {
 
     /// `fn find<N: Node>(&self) -> Option<N>` returns the type the call writes first (`x.find::<Name>()`), kept in `Call::arg`.
     fn record_passes(&mut self, node: Node) {
-        let Some(first) = self.impl_params(node).into_iter().next() else { return };
         let Some(returned) = node.child_by_field_name("return_type").and_then(|t| self.unwrapped(t)) else { return };
-        if returned.kind() != "type_identifier" || self.text(returned) != first {
+        let mut params = self.impl_params(node);
+        if returned.kind() == "tuple_type" {
+            params.extend(self.impl_stack.last().into_iter().flat_map(|up| up.params.clone()));
+            self.record_generic_tuple(node, returned, &params);
+            return;
+        }
+        let Some(first) = params.first() else { return };
+        if returned.kind() != "type_identifier" || self.text(returned) != first.as_str() {
             return;
         }
         for idx in self.symbols_of(node) {
             self.facts.symbols[idx].passes = true;
+        }
+    }
+
+    /// `fn with<T>(root: &T) -> (Self, T)`: the elements that are no type parameter are known for every call.
+    fn record_generic_tuple(&mut self, node: Node, tuple: Node, params: &[String]) {
+        let ids: Vec<usize> = self.symbols_of(node).into_iter().filter(|&idx| self.facts.symbols[idx].returns.is_none()).collect();
+        if ids.is_empty() {
+            return;
+        }
+        let own = self.impl_stack.last().map(|up| up.target_type.clone());
+        let mut w = tuple.walk();
+        let elements: Vec<(usize, String)> = tuple.named_children(&mut w).filter(|c| !c.is_extra()).enumerate().filter_map(|(at, element)| Some((at, self.type_path(element)?))).collect();
+        // Named by the function too: `T` in two signatures is two types.
+        let holder = format!("{} {}", self.text(node.child_by_field_name("name").unwrap_or(node)), self.text(tuple));
+        for (at, of) in elements.into_iter().filter(|(_, of)| !params.contains(of)) {
+            let Some(of) = (if of == "Self" { own.clone() } else { Some(of) }) else { continue };
+            self.facts.typed.push(Typed { holder: holder.clone(), name: at.to_string(), of, rank: 0 });
+        }
+        for idx in ids {
+            self.facts.symbols[idx].returns = Some(holder.clone());
         }
     }
 
