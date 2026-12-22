@@ -6004,6 +6004,22 @@ fn a_call_with_the_fewest_arguments_picks_the_overloads_that_need_no_more() {
     assert_eq!(callers_of(&index, "listen", "lib/factory.ts"), ["app/a.ts:4 unconfirmed", "app/a.ts:6 unconfirmed", "app/a.ts:10 unconfirmed"]);
 }
 
+/// Fields and methods with private names (`#user`) are read like the others.
+#[test]
+fn private_names_are_followed_like_other_members() {
+    let mut bench = Bench::new("private_names");
+    let lib = |method: &str| format!("export class User {{ {method}() {{}} }}\n");
+    bench.write("lib/user.ts", &lib("build"));
+    bench.write(
+        "app/a.ts",
+        "import { User } from '../lib/user';\nexport class Key {\n #user!: User;\n #users: User[] = [];\n #made = new User();\n a() {\n  this.#user.build();\n  this.#users[0].build();\n  this.#made.build();\n }\n}\n",
+    );
+    let mut index = bench.open();
+    assert_eq!(callers_of(&index, "build", "lib/user.ts"), ["app/a.ts:7 confirmed", "app/a.ts:8 confirmed", "app/a.ts:9 confirmed"]);
+    let edited = bench.write("lib/user.ts", &lib("other"));
+    bench.check(&mut index, &[edited], "the member is gone");
+}
+
 /// When the receiver is a value a function returned, the member is looked up in the return type of the definition the producing call linked to, and confirmed.
 #[test]
 fn python_imports_and_types_are_followed_through_to_members() {

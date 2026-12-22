@@ -72,7 +72,7 @@
 ; Properties record their name even when the type cannot be read, so members of that name are not looked up in ancestors.
 ; Interface properties are read only when directly in the interface body, and alias properties only when directly in the object type the alias names.
 ; Properties of object types written as a parameter or property type ({ a: T }) do not belong to that class, interface or alias.
-(public_field_definition name: (property_identifier) @field)
+(public_field_definition name: [(property_identifier) (private_property_identifier)] @field)
 (interface_body (property_signature name: (property_identifier) @field))
 (type_alias_declaration value: (object_type (property_signature name: (property_identifier) @field)))
 (required_parameter [(accessibility_modifier) "readonly"] pattern: (identifier) @field)
@@ -85,7 +85,7 @@
 (variable_declarator name: (identifier) @typed !type value: (new_expression constructor: (identifier) @type))
 ; Properties and names written as arrays (T[], readonly T[]). The element type T is recorded. For a property it is recorded as the property name followed by []
 ; so it is not mixed with calls of the array's own members (push, map). this.x[i].f() and xs[i].f() call the element's members (javascript.scm).
-(public_field_definition name: (property_identifier) @element type: (type_annotation [(array_type [(type_identifier) @type (generic_type name: (type_identifier) @type)]) (readonly_type (array_type [(type_identifier) @type (generic_type name: (type_identifier) @type)])) (union_type [(array_type [(type_identifier) @type (generic_type name: (type_identifier) @type)]) (readonly_type (array_type [(type_identifier) @type (generic_type name: (type_identifier) @type)]))] (literal_type [(null) (undefined)]))]))
+(public_field_definition name: [(property_identifier) (private_property_identifier)] @element type: (type_annotation [(array_type [(type_identifier) @type (generic_type name: (type_identifier) @type)]) (readonly_type (array_type [(type_identifier) @type (generic_type name: (type_identifier) @type)])) (union_type [(array_type [(type_identifier) @type (generic_type name: (type_identifier) @type)]) (readonly_type (array_type [(type_identifier) @type (generic_type name: (type_identifier) @type)]))] (literal_type [(null) (undefined)]))]))
 (interface_body (property_signature name: (property_identifier) @element type: (type_annotation [(array_type [(type_identifier) @type (generic_type name: (type_identifier) @type)]) (readonly_type (array_type [(type_identifier) @type (generic_type name: (type_identifier) @type)])) (union_type [(array_type [(type_identifier) @type (generic_type name: (type_identifier) @type)]) (readonly_type (array_type [(type_identifier) @type (generic_type name: (type_identifier) @type)]))] (literal_type [(null) (undefined)]))])))
 (type_alias_declaration value: (object_type (property_signature name: (property_identifier) @element type: (type_annotation [(array_type [(type_identifier) @type (generic_type name: (type_identifier) @type)]) (readonly_type (array_type [(type_identifier) @type (generic_type name: (type_identifier) @type)])) (union_type [(array_type [(type_identifier) @type (generic_type name: (type_identifier) @type)]) (readonly_type (array_type [(type_identifier) @type (generic_type name: (type_identifier) @type)]))] (literal_type [(null) (undefined)]))]))))
 (variable_declarator name: (identifier) @element.typed type: (type_annotation [(array_type [(type_identifier) @type (generic_type name: (type_identifier) @type)]) (readonly_type (array_type [(type_identifier) @type (generic_type name: (type_identifier) @type)])) (union_type [(array_type [(type_identifier) @type (generic_type name: (type_identifier) @type)]) (readonly_type (array_type [(type_identifier) @type (generic_type name: (type_identifier) @type)]))] (literal_type [(null) (undefined)]))]))
@@ -94,7 +94,7 @@
 ; Calling a property written with a function type (page: () => T) gives T. It is recorded as the property name followed by () (src/query.rs).
 (interface_body (property_signature name: (property_identifier) @field.call type: (type_annotation (function_type return_type: [(type_identifier) @type (generic_type name: (type_identifier) @type) (union_type [(type_identifier) @type (generic_type name: (type_identifier) @type)] (literal_type [(null) (undefined)])) (union_type (union_type [(type_identifier) @type (generic_type name: (type_identifier) @type)] (literal_type [(null) (undefined)])) (literal_type [(null) (undefined)]))]))))
 (type_alias_declaration value: (object_type (property_signature name: (property_identifier) @field.call type: (type_annotation (function_type return_type: [(type_identifier) @type (generic_type name: (type_identifier) @type) (union_type [(type_identifier) @type (generic_type name: (type_identifier) @type)] (literal_type [(null) (undefined)])) (union_type (union_type [(type_identifier) @type (generic_type name: (type_identifier) @type)] (literal_type [(null) (undefined)])) (literal_type [(null) (undefined)]))])))))
-(public_field_definition name: (property_identifier) @field.call type: (type_annotation (function_type return_type: [(type_identifier) @type (generic_type name: (type_identifier) @type) (union_type [(type_identifier) @type (generic_type name: (type_identifier) @type)] (literal_type [(null) (undefined)])) (union_type (union_type [(type_identifier) @type (generic_type name: (type_identifier) @type)] (literal_type [(null) (undefined)])) (literal_type [(null) (undefined)]))])))
+(public_field_definition name: [(property_identifier) (private_property_identifier)] @field.call type: (type_annotation (function_type return_type: [(type_identifier) @type (generic_type name: (type_identifier) @type) (union_type [(type_identifier) @type (generic_type name: (type_identifier) @type)] (literal_type [(null) (undefined)])) (union_type (union_type [(type_identifier) @type (generic_type name: (type_identifier) @type)] (literal_type [(null) (undefined)])) (literal_type [(null) (undefined)]))])))
 ; A variable holding `x as T` has type T.
 (variable_declarator name: (identifier) @typed !type
   value: (as_expression [(type_identifier) @type (generic_type name: (type_identifier) @type) (union_type [(type_identifier) @type (generic_type name: (type_identifier) @type)] (literal_type [(null) (undefined)])) (union_type (union_type [(type_identifier) @type (generic_type name: (type_identifier) @type)] (literal_type [(null) (undefined)])) (literal_type [(null) (undefined)]))] .))
@@ -120,7 +120,7 @@
 (program (lexical_declaration (variable_declarator name: (identifier) @valued.held !type value: [(call_expression) (await_expression)])))
 (program (export_statement declaration: (lexical_declaration (variable_declarator name: (identifier) @valued.held !type value: [(call_expression) (await_expression)]))))
 ; Properties holding a value without a written type. this.x.f() in the same class goes through that value.
-(public_field_definition name: (property_identifier) @valued !type value: (_) @value)
+(public_field_definition name: [(property_identifier) (private_property_identifier)] @valued !type value: (_) @value)
 (public_field_definition value: (identifier) @base.name)
 ; The first parameter of a function passed to a built-in method that receives array elements one by one is, if untyped, that array's element.
 ; The element type is looked up only for things written as arrays (T[]), so other types with same-named methods (Map, Set) do not link.
@@ -212,13 +212,13 @@
   type_arguments: (_))
 (call_expression
   function: [
-    (await_expression (member_expression object: (_) @receiver property: (property_identifier) @name))
-    (unary_expression argument: (member_expression object: (_) @receiver property: (property_identifier) @name))
+    (await_expression (member_expression object: (_) @receiver property: [(property_identifier) (private_property_identifier)] @name))
+    (unary_expression argument: (member_expression object: (_) @receiver property: [(property_identifier) (private_property_identifier)] @name))
   ]
   type_arguments: (_)
   arguments: (_) @reference.call)
 (call_expression
-  function: (await_expression [(identifier) @chain.name (member_expression property: (property_identifier) @chain.name)])
+  function: (await_expression [(identifier) @chain.name (member_expression property: [(property_identifier) (private_property_identifier)] @chain.name)])
   type_arguments: (_)) @chain.call
 ; The value of x as T is an instance of T, and the value of x as typeof C is C itself (the start of the "operand chain" in javascript.scm).
 (as_expression [(type_identifier) @base.type (generic_type name: (type_identifier) @base.type)] .) @base.at
@@ -291,13 +291,13 @@
 ((optional_parameter pattern: (identifier) @typed
   type: (type_annotation (generic_type name: (type_identifier) @wrap type_arguments: (type_arguments . [(type_identifier) @type (generic_type name: (type_identifier) @type) (union_type [(type_identifier) @type (generic_type name: (type_identifier) @type)] (literal_type [(null) (undefined)])) (union_type (union_type [(type_identifier) @type (generic_type name: (type_identifier) @type)] (literal_type [(null) (undefined)])) (literal_type [(null) (undefined)]))]))))
   (#any-of? @wrap "Pick" "Omit" "Partial" "Required" "Readonly" "NonNullable"))
-(public_field_definition name: (property_identifier) @field
+(public_field_definition name: [(property_identifier) (private_property_identifier)] @field
   type: (type_annotation [(type_identifier) @type (generic_type name: (type_identifier) @type) (union_type [(type_identifier) @type (generic_type name: (type_identifier) @type)] (literal_type [(null) (undefined)])) (union_type (union_type [(type_identifier) @type (generic_type name: (type_identifier) @type)] (literal_type [(null) (undefined)])) (literal_type [(null) (undefined)]))]))
-(public_field_definition name: (property_identifier) @field !type value: (new_expression constructor: (identifier) @type))
+(public_field_definition name: [(property_identifier) (private_property_identifier)] @field !type value: (new_expression constructor: (identifier) @type))
 ; A getter with a written return type reads like a property of that type (this.view.f() through get view(): View).
 ; A static getter, like a static property (@static), is the class's own: C.p.f() reads it, this.p and instances do not.
-(method_definition "get" name: (property_identifier) @field return_type: (type_annotation [(type_identifier) @type (generic_type name: (type_identifier) @type) (union_type [(type_identifier) @type (generic_type name: (type_identifier) @type)] (literal_type [(null) (undefined)])) (union_type (union_type [(type_identifier) @type (generic_type name: (type_identifier) @type)] (literal_type [(null) (undefined)])) (literal_type [(null) (undefined)]))]))
-(method_definition "get" name: (property_identifier) @element return_type: (type_annotation [(array_type [(type_identifier) @type (generic_type name: (type_identifier) @type)]) (readonly_type (array_type [(type_identifier) @type (generic_type name: (type_identifier) @type)])) (union_type [(array_type [(type_identifier) @type (generic_type name: (type_identifier) @type)]) (readonly_type (array_type [(type_identifier) @type (generic_type name: (type_identifier) @type)]))] (literal_type [(null) (undefined)]))]))
+(method_definition "get" name: [(property_identifier) (private_property_identifier)] @field return_type: (type_annotation [(type_identifier) @type (generic_type name: (type_identifier) @type) (union_type [(type_identifier) @type (generic_type name: (type_identifier) @type)] (literal_type [(null) (undefined)])) (union_type (union_type [(type_identifier) @type (generic_type name: (type_identifier) @type)] (literal_type [(null) (undefined)])) (literal_type [(null) (undefined)]))]))
+(method_definition "get" name: [(property_identifier) (private_property_identifier)] @element return_type: (type_annotation [(array_type [(type_identifier) @type (generic_type name: (type_identifier) @type)]) (readonly_type (array_type [(type_identifier) @type (generic_type name: (type_identifier) @type)])) (union_type [(array_type [(type_identifier) @type (generic_type name: (type_identifier) @type)]) (readonly_type (array_type [(type_identifier) @type (generic_type name: (type_identifier) @type)]))] (literal_type [(null) (undefined)]))]))
 (interface_body (property_signature name: (property_identifier) @field
   type: (type_annotation [(type_identifier) @type (generic_type name: (type_identifier) @type) (union_type [(type_identifier) @type (generic_type name: (type_identifier) @type)] (literal_type [(null) (undefined)])) (union_type (union_type [(type_identifier) @type (generic_type name: (type_identifier) @type)] (literal_type [(null) (undefined)])) (literal_type [(null) (undefined)]))])))
 (type_alias_declaration value: (object_type (property_signature name: (property_identifier) @field
