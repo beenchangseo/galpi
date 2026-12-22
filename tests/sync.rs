@@ -288,8 +288,8 @@ fn when_a_type_in_another_file_changes_calls_through_that_type_are_judged_again(
 }
 
 /// A file whose body alone changed has only its own calls judged again. With few calls it is judged inside the refresh, and no files to judge again remain when the refresh ends.
-/// Widening to the files that go through a file happens only when lines other files read from it changed.
-/// Whether widening can be skipped is checked by the graph equalling the re-indexed graph (`check`). Whether it was skipped is checked by the marks left when the refresh ends.
+/// Other files are judged again only when they reach a name whose meaning changed (`readers` in index.rs).
+/// Whether the others can be skipped is checked by the graph equalling the re-indexed graph (`check`). Whether they were skipped is checked by the marks left when the refresh ends.
 #[test]
 fn when_lines_other_files_read_are_unchanged_only_the_edited_file_is_judged_again() {
     let mut bench = Bench::new("narrow");
@@ -316,12 +316,13 @@ fn when_lines_other_files_read_are_unchanged_only_the_edited_file_is_judged_agai
     assert_eq!(bench.marked, []);
     assert_eq!(callers_of(&index, "stop", "lib/b.ts"), ["lib/mid.ts:6 confirmed", "app/use.ts:2 unconfirmed"]);
 
-    // Even when only bodies changed, widen if in the same refresh a type name declared in that file links to another definition.
+    // Even when only bodies changed, go on to other files if in the same refresh a type name declared in that file links to another definition.
     // An ancestor imported through a re-exporting file becomes another file's. The calling file imports that ancestor directly from neither of the two edited files.
     fs::write(&pick, "export { Base } from './b';\n").unwrap();
     fs::write(&mid, format!("// moved\nimport {{ Base }} from './pick';\n{class}")).unwrap();
     bench.check(&mut index, &[pick.clone(), mid.clone()], "ancestor of a body-only file changed in the same refresh");
-    assert_eq!(bench.marked, [("lib/mid.ts".to_string(), true), ("lib/pick.ts".to_string(), true)]);
+    let own = |paths: &[&str]| paths.iter().map(|path| (path.to_string(), false)).collect::<Vec<_>>();
+    assert_eq!(bench.marked, own(&["app/use.ts", "lib/mid.ts", "lib/pick.ts"]));
     assert_eq!(callers_of(&index, "stop", "lib/b.ts"), ["app/use.ts:2 confirmed"]);
     assert_eq!(callers_of(&index, "run", "lib/a.ts"), ["app/use.ts:2 unconfirmed"]);
 
@@ -342,15 +343,15 @@ fn when_lines_other_files_read_are_unchanged_only_the_edited_file_is_judged_agai
     assert_eq!(marked(&index), [("lib/big.ts".to_string(), false), ("lib/mid.ts".to_string(), false)]);
     bench.check(&mut index, &[], "deferred work judged");
 
-    // If an edit that needs widening (changing an ancestor) has not been judged yet and the body of the same file changes again, the widening mark stays.
+    // If an edit other files read (changing an ancestor) has not been judged yet and the body of the same file changes again, those files stay marked.
     let no_base = class.replace(" extends Base", "");
     fs::write(&mid, format!("import {{ Base }} from './pick';\n{no_base}")).unwrap();
     index.sync(Scan::Paths(&[mid.clone()])).unwrap();
     fs::write(&mid, format!("// moved\nimport {{ Base }} from './pick';\n{no_base}")).unwrap();
     index.sync(Scan::Paths(&[mid.clone()])).unwrap();
-    assert_eq!(marked(&index), [("lib/mid.ts".to_string(), true)]);
-    bench.check(&mut index, &[], "body-only edit with the widening mark still set");
-    // Restoring `extends Base` and adding a member narrows directly to the file calling `stop`.
+    assert_eq!(marked(&index), own(&["app/use.ts", "lib/big.ts", "lib/mid.ts"]));
+    bench.check(&mut index, &[], "body-only edit with other files still marked");
+    // Restore `extends Base` and add a member.
     let wider = class.replace("own()", "stop() {} own()");
     fs::write(&mid, format!("import {{ Base }} from './pick';\n{wider}")).unwrap();
     bench.check(&mut index, &[mid.clone()], "member added");
@@ -404,36 +405,33 @@ fn when_any_line_other_files_read_changes_files_going_through_it_are_judged_agai
     // The judged lines for the calls of app/use.ts.
     let leaning = |index: &Index| -> Vec<String> { index.dump().unwrap().into_iter().filter(|line| (line.starts_with("'tied'") || line.starts_with("'loose'")) && line.contains("'app/use.ts'")).collect() };
 
-    // (what changes, text to replace, replacement text, whether it narrows directly to affected files instead of full widening). Only one place changes.
+    let read = [("app/use.ts".to_string(), false), ("lib/mid.ts".to_string(), false)];
+    // (what changes, text to replace, replacement text). Only one place changes.
     let one_line = [
-        ("member return type", "own(): Mid", "own(): Base", true),
-        ("exported function return type", "make(): Mid", "make(): Base", true),
-        ("static member return type", "static of(): Mid", "static of(): Base", true),
-        ("whether a static member exists", " static of(): Mid { return new Mid(); }", "", true),
-        ("declared property type", "p: Mid", "p: Base", false),
-        ("ancestor", " extends Base", "", false),
-        ("whether a member exists", "only() {}", "only() {} stop() {}", true),
-        ("whether it returns the first argument's type", "same<T>(o: T): T", "same<T>(n: number, o: T): T", true),
-        ("declared type of a top-level variable", "k: Base = new Base()", "k: Mid = new Mid()", false),
-        ("name in this file an export points to", "export { Ia as I }", "export { Ib as I }", false),
+        ("member return type", "own(): Mid", "own(): Base"),
+        ("exported function return type", "make(): Mid", "make(): Base"),
+        ("static member return type", "static of(): Mid", "static of(): Base"),
+        ("whether a static member exists", " static of(): Mid { return new Mid(); }", ""),
+        ("declared property type", "p: Mid", "p: Base"),
+        ("ancestor", " extends Base", ""),
+        ("whether a member exists", "only() {}", "only() {} stop() {}"),
+        ("whether it returns the first argument's type", "same<T>(o: T): T", "same<T>(n: number, o: T): T"),
+        ("declared type of a top-level variable", "k: Base = new Base()", "k: Mid = new Mid()"),
+        ("name in this file an export points to", "export { Ia as I }", "export { Ib as I }"),
     ];
-    for (what, from, to, narrowed) in one_line {
+    for (what, from, to) in one_line {
         assert_eq!(WHOLE.matches(from).count(), 1, "{what}");
         fs::write(&mid, WHOLE).unwrap();
         bench.check(&mut index, &[mid.clone()], &format!("{what}: before the edit"));
         let before = leaning(&index);
         fs::write(&mid, WHOLE.replace(from, to)).unwrap();
         bench.check(&mut index, &[mid.clone()], what);
-        let expected = match narrowed {
-            true => vec![("app/use.ts".to_string(), false), ("lib/mid.ts".to_string(), false)],
-            false => vec![("lib/mid.ts".to_string(), true)],
-        };
-        assert_eq!(bench.marked, expected, "{what}");
+        assert_eq!(bench.marked, read, "{what}");
         assert_ne!(leaning(&index), before, "{what}: judged lines of the unedited file did not change");
     }
 
     // Only bodies changed, but in the same refresh a type name declared in that file links to another definition. The name appears in only one of declared types and return types.
-    for (what, text, narrowed) in [("name in a declared type", WHOLE, false), ("name in a return type", RETURNS, true)] {
+    for (what, text) in [("name in a declared type", WHOLE), ("name in a return type", RETURNS)] {
         fs::write(&pick, "export { Base } from './a';\n").unwrap();
         fs::write(&mid, text).unwrap();
         bench.check(&mut index, &[pick.clone(), mid.clone()], &format!("{what}: before the edit"));
@@ -441,17 +439,53 @@ fn when_any_line_other_files_read_changes_files_going_through_it_are_judged_agai
         fs::write(&pick, "export { Base } from './b';\n").unwrap();
         fs::write(&mid, format!("{text}function extra() {{}}\n")).unwrap();
         bench.check(&mut index, &[pick.clone(), mid.clone()], what);
-        let expected = match narrowed {
-            true => vec![("app/use.ts".to_string(), false), ("lib/mid.ts".to_string(), false), ("lib/pick.ts".to_string(), true)],
-            false => vec![("lib/mid.ts".to_string(), true), ("lib/pick.ts".to_string(), true)],
-        };
-        assert_eq!(bench.marked, expected, "{what}");
+        assert_eq!(bench.marked, [&read[..], &[("lib/pick.ts".to_string(), false)]].concat(), "{what}");
         assert_ne!(leaning(&index), before, "{what}: judged lines of the unedited file did not change");
         // With the same content, a body-only edit judges only that file again.
         fs::write(&mid, format!("// moved\n{text}function extra() {{ make(); }}\n")).unwrap();
         bench.check(&mut index, &[mid.clone()], &format!("{what}: body only"));
         assert_eq!(bench.marked, [], "{what}: body only");
     }
+}
+
+/// A TypeScript name that changed is followed name by name: through names of its file that mention it, and through imports of those. Files importing another name of an edited file are left alone.
+#[test]
+fn typescript_files_are_judged_again_only_when_they_reach_a_name_that_changed() {
+    let mut bench = Bench::new("reach");
+    bench.write("lib/a.ts", "export class A { run() {} }\n");
+    bench.write("lib/b.ts", "export class B { run() {} }\n");
+    let source = "import { A } from './a';\nimport { B } from './b';\nexport class One { a = new A(); }\nexport class Two { b = new B(); }\nexport function two() { return new Two(); }\n";
+    let both = bench.write("lib/both.ts", source);
+    bench.write("lib/index.ts", "export * from './both';\n");
+    bench.write("lib/more.ts", "import { One, two } from '.';\nexport const far = () => two().b;\nexport const near = () => new One().a;\n");
+    bench.write("app/one.ts", "import { One } from '../lib';\nnew One().a.run();\n");
+    bench.write("app/two.ts", "import { Two } from '../lib/both';\nnew Two().b.run();\n");
+    bench.write("app/far.ts", "import { far } from '../lib/more';\nfar().run();\n");
+    bench.write("app/near.ts", "import { near } from '../lib/more';\nnear().run();\n");
+    bench.write("app/whole.ts", "import * as lib from '../lib/both';\nlib.two().b.run();\n");
+    bench.write("app/late.ts", "export async function late() {\n  const { far } = await import('../lib/more');\n  far().run();\n}\n");
+    let mut index = bench.open();
+    let through_two = ["app/far.ts:2 confirmed", "app/late.ts:3 confirmed", "app/two.ts:2 confirmed", "app/whole.ts:2 confirmed"];
+    assert_eq!(callers_of(&index, "run", "lib/b.ts"), through_two);
+    assert_eq!(callers_of(&index, "run", "lib/a.ts"), ["app/near.ts:2 confirmed", "app/one.ts:2 confirmed"]);
+
+    fs::write(&both, source.replace("b = new B()", "b = new A()")).unwrap();
+    bench.check(&mut index, &[both.clone()], "type of a field no one wrote down");
+    let marked = |bench: &Bench| bench.marked.iter().map(|(path, _)| path.clone()).collect::<Vec<_>>();
+    assert_eq!(marked(&bench), ["app/far.ts", "app/late.ts", "app/two.ts", "app/whole.ts", "lib/both.ts", "lib/more.ts"]);
+    assert_eq!(callers_of(&index, "run", "lib/b.ts"), [] as [&str; 0]);
+    assert_eq!(callers_of(&index, "run", "lib/a.ts").len(), 6);
+
+    // Only a file importing the whole file can reach a name no one imports. One that is not exported is out of reach.
+    let source = source.replace("b = new B()", "b = new A()");
+    fs::write(&both, format!("{source}export function three() {{ return new One(); }}\n")).unwrap();
+    bench.check(&mut index, &[both.clone()], "exported function added");
+    assert_eq!(marked(&bench), ["app/whole.ts", "lib/both.ts"]);
+    fs::write(&both, format!("{source}function three() {{ return new One(); }}\n")).unwrap();
+    bench.check(&mut index, &[both.clone()], "function no longer exported");
+    fs::write(&both, format!("{source}function three() {{ return new Two(); }}\n")).unwrap();
+    bench.check(&mut index, &[both], "function of the file itself changed");
+    assert_eq!(marked(&bench), [] as [&str; 0]);
 }
 
 #[test]
@@ -2898,7 +2932,77 @@ fn content(dice: &mut Dice) -> String {
         "export async function chain() {{ k9.{}(); mk9().{}(); const v = mk9(); v.{}(); same9(new C9()).{}(); (await mk9()).{}().{}(); maker().{}(); }}",
         name(dice), name(dice), name(dice), name(dice), name(dice), name(dice), name(dice)
     ));
+    // A die of its own, so the seeds keep the rolls they had.
+    lines.extend(untold(&mut Dice(dice.0 ^ 0x9e37_79b9_7f4a_7c15), &kinds, module));
     lines.join("\n") + "\n"
+}
+
+/// Forms whose types no one wrote down, or that `ts_types.rs` works out from more than one file: inferred results, generics, guards, overloads, namespaces, whole modules, and names taken out of a value.
+fn untold(dice: &mut Dice, kinds: &[&str], module: impl Fn(&mut Dice) -> String) -> Vec<String> {
+    let mut lines = vec![
+        format!("import {{ guess as gs8, Box as Box8, Shape as Shape8, isC as is8, Inner as Inner8, made as made8, pick as pick8 }} from '{}';", module(dice)),
+        format!("import * as ns8 from '{}';", module(dice)),
+    ];
+    let kind = |dice: &mut Dice| dice.pick(kinds).to_string();
+    let name = |dice: &mut Dice| *dice.pick(&NAMES);
+    // One in five is another file's, by name or among all it exports. One in ten is missing.
+    let mut give = |dice: &mut Dice, name: &str, text: String| match dice.roll(10) {
+        0 => lines.push(format!("export {{ {name} }} from '{}';", module(dice))),
+        1 => lines.push(format!("export * from '{}';", module(dice))),
+        2 => {}
+        _ => lines.push(text),
+    };
+    let guess = match dice.roll(4) {
+        0 => format!("export const guess = () => new {}();", kind(dice)),
+        1 => "export function guess() { const one = mk9(); return one; }".to_string(),
+        2 => format!("export function guess(x?: C9) {{ if (x) {{ return x.{}(); }} return new {}(); }}", name(dice), kind(dice)),
+        _ => format!("export const guess = () => gs8().{}();", name(dice)),
+    };
+    give(dice, "guess", guess);
+    let open = ["return this.item;", "return this.item.p;", "return ns8.guess();"][dice.roll(3)];
+    let text = format!(
+        "export class Box<T extends {}> {{ constructor(public item: T) {{}} open() {{ {open} }} map<U>(f: (item: T) => U): Box<U> {{ return null as any; }} static of<V>(v: V) {{ return new Box(v); }} }}",
+        kind(dice)
+    );
+    give(dice, "Box", text);
+    let text = match dice.roll(3) {
+        0 => format!("export interface Shape {{ p: {}; {}(): {} }}", kind(dice), name(dice), kind(dice)),
+        1 => format!("export type Shape = {{ p: {} }} & {};", kind(dice), kind(dice)),
+        _ => "export type Shape = { p: ReturnType<typeof gs8> };".to_string(),
+    };
+    give(dice, "Shape", text);
+    let text = match dice.roll(3) {
+        0 => format!("export function isC(x: unknown): x is {} {{ return true; }}", kind(dice)),
+        1 => "export const isC = (x: unknown) => x instanceof C9;".to_string(),
+        _ => "export const isC = (x: unknown) => is8(x);".to_string(),
+    };
+    give(dice, "isC", text);
+    let text = format!("export namespace Inner {{ export class D {{ {}(): {} {{ return null!; }} }} export const d = new D(); export const far = new {}(); }}", name(dice), kind(dice), kind(dice));
+    give(dice, "Inner", text);
+    let text = format!("export const made = {{ one: mk9(), two: new {}(), three() {{ return this.two; }} }};", kind(dice));
+    give(dice, "made", text);
+    let text = format!("export function pick(a: string): {};\nexport function pick(a: number): {};\nexport function pick(a: any): any {{}}", kind(dice), kind(dice));
+    give(dice, "pick", text);
+    let calls = [
+        format!("gs8().{}();", name(dice)),
+        format!("new Box8(mk9()).open().{}();", name(dice)),
+        format!("Box8.of(new C9()).item.{}();", name(dice)),
+        format!("b.map((one) => one.p).open().{}();", name(dice)),
+        format!("s.p.{}();", name(dice)),
+        format!("if (is8(u)) {{ u.{}(); }} else {{ u.{}(); }}", name(dice), name(dice)),
+        format!("new Inner8.D().{}().{}();", name(dice), name(dice)),
+        format!("Inner8.far.{}(); ns8.Inner.d.{}();", name(dice), name(dice)),
+        format!("made8.one.{}(); made8.three().{}();", name(dice), name(dice)),
+        format!("const {{ alpha: first, beta }} = {}; first(); beta();", ["k9", "ns8.k", "gs8()"][dice.roll(3)]),
+        format!("[new C9(), mk9()].map((one) => one.{}());", name(dice)),
+        format!("pick8(1).{}(); pick8('').{}();", name(dice), name(dice)),
+        format!("ns8.k.{}(); ns8.guess().{}(); new ns8.C().{}();", name(dice), name(dice), name(dice)),
+        format!("const whole = ns8; whole.k.{}();", name(dice)),
+        format!("const m = await import('{}'); m.k.{}(); m.guess().{}();", module(dice), name(dice), name(dice)),
+    ];
+    let calls: Vec<String> = calls.into_iter().filter(|_| dice.roll(3) > 0).map(|call| format!("  {call}")).collect();
+    lines.push(format!("export async function untold(u: C9 | K, s: Shape8, b: Box8<C9>) {{\n{}\n}}", calls.join("\n")));
+    lines
 }
 
 /// Edits only bodies. Shifts lines and adds an unexported function that calls through imported names. The lines other files read from this file stay the same.
