@@ -10,7 +10,7 @@
 //!
 //! `Call::expr` is what the call is made on, a `<A,B>` piece when type arguments are written, and one piece per argument, joined with `|`. What it is made on is an expression, or `P(path)` for `path(..)`. An expression is one of:
 //! - `t(Type)` a value of a type, `s()` self, `g(path)` a constant, `c(N)` the value of the file's Nth call, `k(path;E...)` a value made by `Some(E)` and the like, `T(E;E)` a tuple, `A(E)` an array
-//! - `f(E;name)` a field, `v(E;path;name)` a field of a variant or struct a pattern names, `i(E)` an element by index, `e(E)` what a for loop takes from E
+//! - `f(E;name)` a field, `v(E;path;name)` a field of a variant or struct a pattern names, `i(E;INDEX)` an element, `e(E)` what a for loop takes from E
 //! - `m(ON;NAME;PIECE...)` the value of a call of NAME that has no row: the rule of a macro writes it. N below may be one, too
 //! - `d(E)` `*E` (`*self` of a `&self` is `s()`), `r(E)` `&*E`, `q(E)` `E?`, `w(E)` `E.await`, `o(E)` what calling E gives, `b(E;E)` branches of one type, `l(COUNT;E)` a closure and its value, `p(N;I;J)` parameter J of the closure that is argument I of call N, and nothing for what is not read
 use std::collections::{BTreeSet, HashMap};
@@ -488,8 +488,12 @@ impl<'t> Reader<'_, 't> {
                 let parts = self.children(node);
                 let of = parts.first().map_or(NONE.to_string(), |of| self.value(*of));
                 let range = parts.get(1).is_some_and(|by| by.kind() == "range_expression");
-                parts.iter().skip(1).for_each(|by| drop(self.value(*by)));
-                if range || of == NONE { of } else { format!("i({of})") }
+                let by = parts.get(1).map_or(NONE.to_string(), |by| self.value(*by));
+                match by.is_empty() || by.len() > LONGEST / 4 {
+                    _ if range || of == NONE => of,
+                    true => format!("i({of})"),
+                    false => format!("i({of};{by})"),
+                }
             }
             "type_cast_expression" => {
                 field(FIELDS.value).map(|value| self.value(value));

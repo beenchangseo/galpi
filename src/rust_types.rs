@@ -759,12 +759,13 @@ impl<'a> Rules<'a> {
             return Ok(Ty::Unknown);
         }
         self.depth += 1;
-        let found = self.part_of(of, name, of_trait);
+        let found = self.part_of(of, name, of_trait, None);
         self.depth -= 1;
         found
     }
 
-    fn part_of(&mut self, of: &Ty, name: &str, of_trait: Option<&str>) -> Read<Ty> {
+    /// `by` is what the trait must be for (`Index<by>`).
+    fn part_of(&mut self, of: &Ty, name: &str, of_trait: Option<&str>, by: Option<&Ty>) -> Read<Ty> {
         match of {
             Ty::Bound(traits) => {
                 for of_one in self.above(traits)? {
@@ -808,6 +809,9 @@ impl<'a> Rules<'a> {
                 let mut found: Vec<Ty> = Vec::new();
                 for one in self.impls(id, false)?.iter() {
                     if of_trait.is_some_and(|want| !one.of.as_ref().is_some_and(|of| matches!(&of.id, Id::Library(name) if *name == want) || matches!(&of.id, Id::Other(name) if last(name) == want))) {
+                        continue;
+                    }
+                    if by.is_some_and(|by| !one.of.as_ref().and_then(|of| of.args.first()).is_some_and(|arg| exact(arg, by))) {
                         continue;
                     }
                     let Some(text) = split(&one.parts, ';').into_iter().find_map(|item| item.strip_prefix(name)?.strip_prefix('=')) else { continue };
@@ -1928,8 +1932,8 @@ impl<'a> Rules<'a> {
                 self.held(&id, &args, &format!("{under}{}", parts[2]), projected)?.unwrap_or(Ty::Unknown)
             }
             'i' => {
-                let of = self.value(inner, row)?;
-                self.element(&of)?
+                let of = self.value(parts[0], row)?;
+                self.element(&of, parts.get(1).unwrap_or(&""), row)?
             }
             'e' => {
                 let of = self.value(inner, row)?;
@@ -1980,16 +1984,22 @@ impl<'a> Rules<'a> {
         })
     }
 
-    fn element(&mut self, of: &Ty) -> Read<Ty> {
+    fn element(&mut self, of: &Ty, by: &str, row: &Row) -> Read<Ty> {
         let mut of = of.clone();
         for _ in 0..4 {
             match &of {
                 Ty::Named(Id::Library("[]" | "Vec" | "VecDeque"), args) => return Ok(args.first().cloned().unwrap_or(Ty::Unknown)),
                 Ty::Named(Id::Library("HashMap" | "BTreeMap"), args) => return Ok(args.get(1).cloned().unwrap_or(Ty::Unknown)),
-                Ty::Named(Id::Repo(..), _) => match self.part(&of, "Output", Some("Index"))? {
-                    Ty::Unknown => {}
-                    found => return Ok(found),
-                },
+                Ty::Named(Id::Repo(..), _) => {
+                    let mut found = self.part(&of, "Output", Some("Index"))?;
+                    if found == Ty::Unknown && !by.is_empty() {
+                        let by = self.value(by, row)?;
+                        found = self.part_of(&of, "Output", Some("Index"), Some(&by))?;
+                    }
+                    if found != Ty::Unknown {
+                        return Ok(found);
+                    }
+                }
                 _ => {}
             }
             of = self.part(&of, "Target", Some("Deref"))?;

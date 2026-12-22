@@ -8933,3 +8933,43 @@ fn rust_impls_for_a_reference_and_for_an_alias_of_another_crates_type() {
     bench.check(&mut index, &[lib], "it gives a reference now");
     assert_eq!(found(&index), [(9, 7), (10, 6), (22, 3), (23, 3), (24, 4), (25, 3), (26, 7)]);
 }
+
+#[test]
+fn rust_the_type_of_an_index_says_what_the_element_is() {
+    let mut bench = Bench::new("rust-index-types");
+    bench.write("Cargo.toml", "[package]\nname = \"p\"\nversion = \"0.1.0\"\nedition = \"2021\"\n");
+    let lib = bench.write(
+        "src/lib.rs",
+        "use std::ops::Index;\n\
+         pub struct Row;\n\
+         impl Row { fn show(&self) {} }\n\
+         pub struct Cell;\n\
+         impl Cell { fn show(&self) {} }\n\
+         #[derive(Clone, Copy)]\n\
+         pub struct RowId(u32);\n\
+         #[derive(Clone, Copy)]\n\
+         pub struct CellId(u32);\n\
+         pub struct Table { first: RowId }\n\
+         impl Index<RowId> for Table { type Output = Row; fn index(&self, _: RowId) -> &Row { todo!() } }\n\
+         impl Index<CellId> for Table { type Output = Cell; fn index(&self, _: CellId) -> &Cell { todo!() } }\n\
+         fn calls(table: &Table, row: RowId, cell: CellId) {\n\
+         \x20   table[row].show();\n\
+         \x20   table[cell].show();\n\
+         \x20   table[table.first].show();\n\
+         \x20   table[elsewhere::id()].show();\n\
+         }\n",
+    );
+    let mut index = bench.open();
+    settle(&mut index);
+    // (line of the call, line of the definition)
+    let found = |index: &Index| -> Vec<(usize, usize)> {
+        let mut found: Vec<_> = confirmed(index.db()).unwrap().into_iter().filter(|(_, _, name, ..)| name == "show").filter_map(|(_, line, .., at)| Some((line, at?.0))).collect();
+        found.sort();
+        found
+    };
+    assert_eq!(found(&index), [(14, 3), (15, 5), (16, 3)]);
+    let text = fs::read_to_string(&lib).unwrap();
+    fs::write(&lib, text.replace("first: RowId", "first: CellId")).unwrap();
+    bench.check(&mut index, &[lib], "the field has another type");
+    assert_eq!(found(&index), [(14, 3), (15, 5), (16, 5)]);
+}
