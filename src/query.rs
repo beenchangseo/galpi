@@ -16,6 +16,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
 
 use crate::{
+    diff,
     extract::{EITHER, MADE, NESTED, SAME, SUPERCLASS, fits},
     index::{View, fingerprint, view},
     java_types, lang, links, overview, rust_types, several, walk, words,
@@ -1868,6 +1869,8 @@ pub struct Request {
     /// Give the source of each call site's line.
     pub snippets: bool,
     pub show: Show,
+    /// Instead of a name: a commit or branch the files on disk are compared with. The question is about the definitions that differ.
+    pub diff: Option<String>,
 }
 
 /// Changes not yet in the graph.
@@ -1961,7 +1964,7 @@ fn build_profile(path: &str) -> Option<&'static str> {
 
 pub(crate) fn query_key(request: &Request, file: Option<&str>) -> u64 {
     let mut key = DefaultHasher::new();
-    (&request.name, file, request.show).hash(&mut key);
+    (&request.name, file, request.show, &request.diff).hash(&mut key);
     key.finish()
 }
 
@@ -2040,6 +2043,9 @@ pub fn find(db: &Connection, root: &Path, request: &Request, pending: &Pending, 
         }
     }
     between();
+    if let Some(asked) = &request.diff {
+        return diff::answer(&tx, root, request, asked, offset, (source, snippets), &now, answer);
+    }
     if let Some(name) = request.name.as_deref().filter(|name| name.contains(',') || name.contains("->")) {
         return several::answer(&tx, root, request, name, offset, (source, snippets), &now, answer);
     }
@@ -2231,7 +2237,7 @@ fn section(tx: &Connection, root: &Path, show: Show, name: &str, named: &[Found]
         Show::Callers => return one_file(tx, root, name, named, found, window, answer),
         Show::Calls => links::listing(tx, found)?,
         Show::Impact => walk::callers(tx, found, &HashSet::new())?.impact(walk::importing(tx, found, name)?),
-        Show::Tests => walk::callers(tx, found, &HashSet::new())?.tests(walk::importing(tx, found, name)?),
+        Show::Tests => walk::callers(tx, found, &HashSet::new())?.tests(walk::importing(tx, found, name)?, &BTreeSet::new()),
     };
     // The definitions head the list: each, or how many when they would crowd it out.
     let heads = if found.len() <= SEVERAL { found } else { &[] };

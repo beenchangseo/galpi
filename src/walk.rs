@@ -1,6 +1,6 @@
 //! Follows calls outwards from a definition, one level after the other: what reaches it through other definitions, and which tests do.
 use std::{
-    collections::{BTreeSet, HashMap, HashSet},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     sync::LazyLock,
 };
 
@@ -33,7 +33,7 @@ pub(crate) struct Step {
     pub name: Option<String>,
     /// Lines of the calls that made the walk come here.
     pub lines: Vec<usize>,
-    /// What those calls call. None if that is the definition asked about.
+    /// What those calls call. None if that is the one definition asked about.
     pub to: Option<String>,
     /// The definition their first call reaches, and the step that is part of.
     reaches: i64,
@@ -61,6 +61,8 @@ struct Around {
     name: String,
     holder: Option<String>,
     symbols: Vec<(i64, String)>,
+    /// The first of them that is not local.
+    named: i64,
 }
 
 /// A local function runs as part of the function around it, and a constructor when its class is called: their callers count too.
@@ -72,13 +74,17 @@ fn around(db: &Connection, file: i64, symbol: i64) -> rusqlite::Result<Around> {
     type Row = (String, String, Option<String>, Option<String>, usize, usize);
     let mut read = |id: i64| about.query_row([id], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?)));
     let mut row: Row = read(symbol)?;
-    let mut found = Around { name: full(row.2.as_deref(), &row.0), holder: row.2.clone(), symbols: Vec::new() };
+    let mut found = Around { name: full(row.2.as_deref(), &row.0), holder: row.2.clone(), symbols: Vec::new(), named: symbol };
     let mut at = symbol;
+    let mut local = true;
     loop {
         let (name, kind, holder, binding, line, end_line) = &row;
         let called = full(holder.as_deref(), name);
         found.symbols.push((at, called.clone()));
         let inner = binding.as_deref().is_none_or(|binding| binding == "local");
+        if local {
+            (found.named, local) = (at, inner);
+        }
         if !inner {
             for other in alike.query_map(params![file, name, holder], |row| row.get(0))? {
                 found.symbols.push((other?, called.clone()));
@@ -93,6 +99,34 @@ fn around(db: &Connection, file: i64, symbol: i64) -> rusqlite::Result<Around> {
     }
 }
 
+/// The definition that `row` is part of: itself unless it is local.
+pub(crate) fn named(db: &Connection, row: &Found) -> rusqlite::Result<i64> {
+    if row.5.as_deref().is_some_and(|binding| binding != "local") { Ok(row.0) } else { Ok(around(db, row.1, row.0)?.named) }
+}
+
+/// The direct callers of one definition, each with its first call and whether it is a test, and the number of unconfirmed calls of its name. Calls outside of definitions are one for each line.
+pub(crate) fn direct(callers: &mut Callers, db: &Connection, row: &Found) -> rusqlite::Result<(Vec<(String, bool)>, usize)> {
+    let mut path_of = db.prepare_cached("SELECT path FROM file WHERE id = ?1")?;
+    let mut about = db.prepare_cached("SELECT name, container FROM symbol WHERE id = ?1")?;
+    let start = around(db, row.1, row.0)?;
+    let symbols: Vec<i64> = start.symbols.iter().map(|symbol| symbol.0).collect::<BTreeSet<_>>().into_iter().collect();
+    let mut calls: BTreeMap<(String, Option<String>, usize), (usize, bool)> = BTreeMap::new();
+    for site in callers.of(lang::of(&row.2).map(|lang| lang.resolver), &symbols)? {
+        let holder: Option<(String, Option<String>)> = site.caller.map(|caller| about.query_row([caller], |row| Ok((row.get(0)?, row.get(1)?)))).transpose()?;
+        let name = holder.as_ref().map(|(name, holder)| full(holder.as_deref(), name));
+        if site.file == row.1 && name.as_ref() == Some(&start.name) {
+            continue;
+        }
+        let path: String = path_of.query_row([site.file], |row| row.get(0))?;
+        let test = is_test(&path, holder.and_then(|holder| holder.1).as_deref());
+        let apart = if name.is_some() { 0 } else { site.line };
+        let first = calls.entry((path, name, apart)).or_insert((site.line, test));
+        first.0 = first.0.min(site.line);
+    }
+    let unconfirmed = callers.unconfirmed(&row.2, &[start.named])?.iter().map(|name| name.1).sum();
+    Ok((calls.into_iter().map(|((path, name, _), (line, test))| (name.map_or_else(|| format!("{path}:{line}"), |name| format!("{path} {name}:{line}")), test)).collect(), unconfirmed))
+}
+
 /// Where to end a walk before there is nothing left to follow.
 enum Until<'a> {
     /// At `MOST` callers.
@@ -103,12 +137,17 @@ enum Until<'a> {
     Reaches(&'a HashSet<i64>),
 }
 
-/// Everything that reaches the definitions `found` (of one language) through confirmed calls. Callers in the files `inside` are part of what is asked about.
+/// Everything that reaches the definitions `found` through confirmed calls. Callers in the files `inside` are part of what is asked about.
 pub(crate) fn callers(db: &Connection, found: &[&Found], inside: &HashSet<i64>) -> rusqlite::Result<Walk> {
     let mut callers = Callers::new(db)?;
     let (mut walk, definitions) = follow(&mut callers, db, found, inside, Until::Most)?;
-    if let Some(first) = found.first() {
-        walk.unconfirmed = callers.unconfirmed(&first.2, &definitions)?;
+    let mut languages = Vec::new();
+    for row in found {
+        let language = lang::of(&row.2).map(|lang| lang.resolver);
+        if !languages.contains(&language) {
+            languages.push(language);
+            walk.unconfirmed.extend(callers.unconfirmed(&row.2, &definitions)?);
+        }
     }
     Ok(walk)
 }
@@ -129,7 +168,7 @@ fn follow(callers: &mut Callers, db: &Connection, found: &[&Found], inside: &Has
     let mut arounds: HashMap<i64, Around> = HashMap::new();
     let mut walk = Walk { steps: Vec::new(), stopped: false, reached: false, unsorted: 0, unconfirmed: Vec::new() };
     let mut place: HashMap<(i64, Option<String>), usize> = HashMap::new();
-    // Definitions whose callers have been or will be asked for, with their names and the step they are part of. No name for those asked about.
+    // Definitions whose callers have been or will be asked for, with their names and the step they are part of. No name for the one asked about.
     let mut asked: HashMap<i64, (Option<String>, Option<usize>)> = HashMap::new();
     // Calls are looked up a language at a time.
     let mut level: Vec<(Option<Resolver>, Vec<i64>)> = Vec::new();
@@ -141,11 +180,12 @@ fn follow(callers: &mut Callers, db: &Connection, found: &[&Found], inside: &Has
         }
     };
     let mut own: HashSet<(i64, String)> = HashSet::new();
-    for row in found {
-        let start = around(db, row.1, row.0)?;
+    let starts = found.iter().map(|row| around(db, row.1, row.0)).collect::<rusqlite::Result<Vec<_>>>()?;
+    let several = starts.iter().any(|start| start.name != starts[0].name);
+    for (row, start) in found.iter().zip(starts) {
         for (symbol, name) in start.symbols {
             if !asked.contains_key(&symbol) {
-                asked.insert(symbol, ((name != start.name).then_some(name), None));
+                asked.insert(symbol, ((several || name != start.name).then_some(name), None));
                 add(&mut level, &row.2, symbol);
             }
         }
@@ -353,11 +393,17 @@ impl Walk {
     }
 
     /// Test files that reach the definition, each at its shortest distance, then those that only import it.
-    pub fn tests(&self, importing: Importing) -> List {
+    /// `changed` are files that are part of what is asked about: tests among them are to be run too.
+    pub fn tests(&self, importing: Importing, changed: &BTreeSet<String>) -> List {
         let mut nearest: HashMap<&str, usize> = HashMap::new();
         let shown: Vec<&Step> = self.steps.iter().filter(|step| step.test && *nearest.entry(&step.path).or_insert(step.depth) == step.depth).collect();
         let mut groups = Self::by_distance(&shown, Some(PLACES));
-        let more = importing.beyond(&shown, true, &mut groups);
+        let mut more = importing.beyond(&shown, true, &mut groups);
+        let own: Vec<Item> = changed.iter().filter(|path| is_test(path, None) && !nearest.contains_key(path.as_str())).map(|path| Item { text: path.clone(), quote: None }).collect();
+        if !own.is_empty() {
+            more = format!("; {} more changed{more}", own.len());
+            groups.insert(0, ("changed".to_string(), own));
+        }
         List { summary: format!("tests: {} files reach it by calls{more}", nearest.len()), note: self.note(), groups }
     }
 

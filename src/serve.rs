@@ -84,6 +84,7 @@ pub fn tool_schema(fixed: Option<usize>) -> Value {
             "name": { "type": "string", "description": "Name of a function, method, class, interface, type or enum. May be qualified: `Class.method`. Several share the limit: `A, B`. How one reaches another through calls: `A -> B`. Name not known: words of it in any order, `date parse`." },
             "file": { "type": "string", "description": file },
             "show": { "type": "string", "enum": Show::ALL.map(|(name, _)| name), "description": "What to tell about `name`, or about a `file` alone. `callers` (default): source and callers. `calls`: where everything it calls is defined, with signatures. `impact`: callers of callers, before changing it. `tests`: test files that reach it." },
+            "diff": { "type": "string", "description": "Instead of `name`: a commit or branch (`HEAD`, `main`). Tells which definitions differ from it on disk, with their callers; with `show`, what that reaches and which tests to run." },
             "limit": { "type": "integer", "minimum": 1, "description": limit },
             "cursor": { "type": "string", "description": "Continue the previous answer using the same arguments. A cursor printed after `name <name>` or `file <path>` goes back with those." },
             "source": { "type": "boolean", "description": "False skips the definition's source; use false for caller sweeps or long definitions. Default true." },
@@ -110,15 +111,18 @@ pub fn request(arguments: &JsonObject, fixed: Option<usize>) -> Result<Request, 
         (None, None | Some(Value::Null)) => DEFAULT_LIMIT,
         (None, Some(value)) => value.as_u64().filter(|&n| n > 0).ok_or("`limit` must be a positive integer")? as usize,
     };
-    let (name, file) = (text("name")?, text("file")?);
-    if name.is_none() && file.is_none() {
-        return Err("`name` or `file` is required".to_string());
+    let (name, file, diff) = (text("name")?, text("file")?, text("diff")?);
+    if name.is_none() && file.is_none() && diff.is_none() {
+        return Err("`name`, `file` or `diff` is required".to_string());
     }
     let show = match text("show")? {
         None => Show::default(),
         Some(asked) => Show::ALL.iter().find(|(name, _)| *name == asked).map(|(_, show)| *show).ok_or_else(|| format!("`show` must be one of {}", Show::ALL.map(|(name, _)| name).join(", ")))?,
     };
-    Ok(Request { name, file, limit, cursor: text("cursor")?, source: flag("source")?, snippets: flag("snippets")?, show })
+    if diff.is_some() && (name.is_some() || show == Show::Calls) {
+        return Err("`diff` goes with `file` and `show` (`callers`, `impact`, `tests`), not with `name` or `show: calls`".to_string());
+    }
+    Ok(Request { name, file, limit, cursor: text("cursor")?, source: flag("source")?, snippets: flag("snippets")?, show, diff })
 }
 
 struct Bound {

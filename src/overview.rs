@@ -1,7 +1,7 @@
 //! What a folder holds, and which files use a file or folder: those that import it or call something it defines. The index has no rows for other mentions (a Go type in a signature, a Java annotation of the same package), so the answers say "imported or called".
 use std::{
     cell::OnceCell,
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
 };
 
 use rusqlite::{Connection, ToSql};
@@ -89,7 +89,7 @@ pub(crate) fn file(db: &Connection, id: i64, path: &str, show: Show) -> rusqlite
             .collect::<Result<_, _>>()?;
         let walk = walk::callers(db, &found.iter().collect::<Vec<_>>(), &HashSet::from([id]))?;
         let importing = Importing { what: "it".to_string(), paths: users(db, id)?.into_iter().map(|user| user.0).collect() };
-        if show == Show::Tests { walk.tests(importing) } else { walk.impact(importing) }
+        if show == Show::Tests { walk.tests(importing, &BTreeSet::new()) } else { walk.impact(importing) }
     };
     list.summary.insert_str(0, &format!("{path}: "));
     Ok(list)

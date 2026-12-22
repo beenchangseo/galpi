@@ -1412,8 +1412,8 @@ fn a_folder_tells_what_is_in_it_and_a_file_who_uses_it() {
     let want = [
         "src/lib/dates.ts: impact: 2 direct and 0 indirect callers in 2 files, and 1 test files; 1 more import it",
         "directly",
-        "  src/app.ts app:3",
-        "  src/page.ts page:3",
+        "  src/app.ts app:3 > parse",
+        "  src/page.ts page:3 > parse",
         "import it, no call found",
         "  src/lib/index.ts",
     ];
@@ -1464,5 +1464,102 @@ fn words_find_names_in_any_order_best_match_first() {
     assert_eq!(first("fetchUserIdByToken"), "  getUserIdFromToken function src/users/model.ts:8");
     let (_, inside) = client.find(json!({ "name": "parse date", "file": "src" }));
     assert_eq!(body(&inside), ["no definition named \"parse date\" in src"]);
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn a_change_since_a_commit_is_told_by_definition_with_what_calls_it() {
+    let dir = scratch("diff");
+    committed(
+        &dir,
+        &[
+            ("README.md", "one\n"),
+            ("src/price.ts", "export const RATE = 2;\nexport function price(x: number) {\n  return x * RATE;\n}\nexport function gone(x: number) {\n  return x;\n}\nexport function same() {}\nexport class Shop {\n  open() {\n    return 1;\n  }\n}\n"),
+            ("src/cart.ts", "import { price, gone } from './price';\nexport function total(x: number) {\n  return price(x) + gone(x);\n}\n"),
+            ("src/cart.test.ts", "import { total } from './cart';\ntest('total', () => {\n  total(1);\n});\n"),
+            ("src/alias.ts", "import { gone as old } from './price';\nexport const again = () => old(1);\n"),
+            ("src/drop.ts", "export function drop() {\n  return 1;\n}\nexport function sent() {\n  return 2;\n}\n"),
+            ("src/inner.ts", "export function inner() {\n  return 1;\n}\n"),
+            ("src/keep.ts", "import { drop } from './drop';\nexport const kept = () => drop();\n"),
+            ("src/old.ts", "export function still() {\n  return 'a file that only moves';\n}\n"),
+        ],
+    );
+    let price = fs::read_to_string(dir.join("src/price.ts")).unwrap();
+    let price = price.replace("x * RATE", "x * RATE + 1").replace("export function gone(x: number) {\n  return x;\n}\n", "").replace("    return 1;\n", "") + "export function fresh() {\n  return 3;\n}\n";
+    fs::write(dir.join("src/price.ts"), price).unwrap();
+    fs::write(dir.join("src/cart.ts"), format!("// what is bought\n{}", fs::read_to_string(dir.join("src/cart.ts")).unwrap())).unwrap();
+    fs::write(dir.join("README.md"), "two\n").unwrap();
+    fs::remove_file(dir.join("src/drop.ts")).unwrap();
+    fs::write(dir.join("src/inner.ts"), "export function inner() {\n}\n").unwrap();
+    git(&dir, &["mv", "src/old.ts", "src/name.ts"]);
+    fs::write(dir.join("src/extra.ts"), "import { price } from './price';\nexport function extra() {\n  return price(2);\n}\nexport function sent() {\n  return 2;\n}\n").unwrap();
+
+    // A server that starts looks at every file before it says it is settled.
+    let ask = |arguments: Value| Client::handshake(&dir, &[]).find_settled(arguments);
+    let changed = ask(json!({ "diff": "HEAD" }));
+    let since = body(&changed)[0].split_once(')').unwrap().0.to_string() + ")";
+    assert!(since.starts_with("since HEAD (") && since.len() == 25, "{since}");
+    assert_eq!(
+        body(&changed),
+        [
+            &format!("{since}: definitions 3 changed, 3 new, 3 taken out, in 4 files"),
+            "also lines outside of definitions in src/cart.ts; moved src/old.ts to src/name.ts; not indexed README.md",
+            "src/drop.ts (deleted)",
+            "  taken out: function drop; 1 call of that name finds no definition: src/keep.ts:2",
+            "  taken out: function sent, now in src/extra.ts; no call or import of that name is left, other uses are not known",
+            "src/extra.ts (new)",
+            "  2-4 new function extra: no caller found",
+            "  5-7 new function sent: no caller found",
+            "src/inner.ts",
+            "  1-2 function inner: no caller found",
+            "src/price.ts",
+            "  2-4 function price: 2 callers: src/cart.ts total:4, src/extra.ts extra:3",
+            "  7-8 method Shop.open: no caller found",
+            "  10-12 new function fresh: no caller found",
+            "  taken out: function gone; 1 call of that name finds no definition: src/cart.ts:4; still imported by src/alias.ts",
+        ]
+    );
+    // The same change, followed to indirect callers and to the tests to run.
+    let impact = ask(json!({ "diff": "HEAD", "show": "impact" }));
+    assert_eq!(body(&impact)[0], format!("{since}: definitions 3 changed, 3 new, 3 taken out, in 4 files; impact: 1 direct and 0 indirect callers in 1 files, and 1 test files"));
+    assert!(body(&impact)[1].ends_with("; taken out, their callers are not here: drop, sent, gone"), "{impact}");
+    let tests = ask(json!({ "diff": "HEAD", "show": "tests" }));
+    assert_eq!(body(&tests)[2..], ["2 calls away", "  src/cart.test.ts 3 > total"]);
+    let inside = ask(json!({ "diff": "HEAD", "file": "src/extra.ts" }));
+    assert_eq!(body(&inside).len(), 4, "{inside}");
+
+    // Compared with a branch, what that branch got since is not part of the change.
+    git(&dir, &["checkout", "-q", "-b", "work"]);
+    git(&dir, &["add", "-A"]);
+    git(&dir, &["commit", "-qm", "work"]);
+    git(&dir, &["checkout", "-q", "main"]);
+    fs::write(dir.join("src/late.ts"), "export function late() {}\n").unwrap();
+    git(&dir, &["add", "-A"]);
+    git(&dir, &["commit", "-qm", "late"]);
+    git(&dir, &["checkout", "-q", "work"]);
+    let branch = ask(json!({ "diff": "main" }));
+    assert_eq!(body(&branch)[0], format!("{}: definitions 3 changed, 3 new, 3 taken out, in 4 files", since.replace("since HEAD", "since this parted from main")));
+    assert_eq!(body(&branch)[2..], body(&changed)[2..]);
+    let nothing = ask(json!({ "diff": "HEAD" }));
+    assert!(body(&nothing)[0].ends_with("): nothing changed"), "{nothing}");
+
+    // A change of many definitions is given a page at a time.
+    fs::write(dir.join("src/many.ts"), (0..30).map(|at| format!("export function many{at}() {{\n}}\n")).collect::<String>()).unwrap();
+    let mut client = Client::handshake(&dir, &[]);
+    let first = client.find_settled(json!({ "diff": "HEAD", "limit": 20 }));
+    let (left, cursor) = more(&first).unwrap();
+    let (_, second) = client.find(json!({ "diff": "HEAD", "limit": 100, "cursor": cursor }));
+    let listed: BTreeSet<&str> = body(&first).into_iter().chain(body(&second)).filter(|line| line.contains(" new function many")).collect();
+    assert_eq!((listed.len(), left > 0, more(&second)), (30, true, None), "{first}{second}");
+
+    // Only a commit is taken, never an option or a range, and not together with a name.
+    for wrong in ["nope", "--output=x", "main..work", "^main"] {
+        let (_, refused) = client.find(json!({ "diff": wrong }));
+        assert_eq!(error(&refused), Some("bad_diff"), "{wrong}: {refused}");
+    }
+    let (_, missing) = client.find(json!({ "diff": "HEAD", "file": "src/typo.ts" }));
+    assert_eq!(error(&missing), Some("bad_diff"), "{missing}");
+    let refused = client.request("tools/call", json!({ "name": "find_symbol", "arguments": { "diff": "HEAD", "name": "price" } }));
+    assert!(refused["error"]["message"].as_str().is_some_and(|message| message.contains("`diff` goes with")), "{refused}");
     let _ = fs::remove_dir_all(dir);
 }
