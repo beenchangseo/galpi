@@ -1,14 +1,17 @@
 //! Tells the refresh side which config files TypeScript and JavaScript import resolution read.
 use std::{
     collections::BTreeSet,
-    io,
+    fs, io,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
 };
 
-use oxc_resolver::{FileMetadata, FileSystem, FileSystemOs, ResolveError, ResolveOptions, ResolverGeneric, TsconfigDiscovery};
+use oxc_resolver::{FileMetadata, FileSystem, FileSystemOs, ResolveError, ResolveOptions, ResolverGeneric, TsConfig, TsconfigDiscovery};
 
-use crate::lang;
+use crate::{
+    lang,
+    node_packages::{Indexed, NodePackages},
+};
 
 type ReadPaths = Arc<Mutex<BTreeSet<String>>>;
 
@@ -76,6 +79,8 @@ impl FileSystem for TrackedFiles {
 pub(super) struct TypeScriptImports {
     resolver: ResolverGeneric<TrackedFiles>,
     reading: ReadPaths,
+    /// The packages of this repository. None until the folders were walked in this process.
+    pub(super) packages: Option<NodePackages>,
 }
 
 impl TypeScriptImports {
@@ -89,16 +94,37 @@ impl TypeScriptImports {
             condition_names: vec!["import".into()],
             ..ResolveOptions::default()
         });
-        Self { resolver, reading }
+        Self { resolver, reading, packages: None }
     }
 
     pub(super) fn begin(&mut self) {
         self.resolver.clear_cache();
         self.reading.lock().unwrap().clear();
+        self.packages.iter().for_each(NodePackages::begin);
     }
 
-    pub(super) fn resolve(&self, from: &Path, spec: &str) -> Option<PathBuf> {
-        self.resolver.resolve_dts(from, spec).ok().map(|resolution| resolution.path().to_path_buf())
+    pub(super) fn resolve(&self, from: &Path, spec: &str, indexed: Indexed) -> rusqlite::Result<Option<PathBuf>> {
+        let found = self.resolver.resolve_dts(from, spec).ok().map(|resolution| resolution.path().to_path_buf());
+        match &self.packages {
+            Some(packages) => packages.resolve(self, from, spec, found, indexed),
+            None => Ok(found),
+        }
+    }
+
+    /// The folders a tsconfig writes its build to (`outDir`, `declarationDir`), and its `rootDir`.
+    pub(super) fn build(&self, config: &Path) -> (Vec<PathBuf>, Option<PathBuf>) {
+        let Ok(config) = self.resolver.resolve_tsconfig(config) else { return Default::default() };
+        let options = &config.compiler_options;
+        let outputs: Vec<PathBuf> = [&options.out_dir, &options.declaration_dir].into_iter().flatten().cloned().collect();
+        if outputs.is_empty() {
+            return Default::default();
+        }
+        // oxc_resolver leaves out `rootDir`. It is written and inherited like `outDir`, so the same text with that name in its place gives it.
+        let from = std::iter::once(config.path()).chain(config.extended_paths().iter().map(PathBuf::as_path)).find_map(|path| {
+            let text = fs::read_to_string(path).ok()?.replace("\"outDir\"", "\"\"").replace("\"rootDir\"", "\"outDir\"");
+            TsConfig::parse(true, path, path, text.replace("${configDir}", config.directory().to_str()?)).ok()?.compiler_options.out_dir
+        });
+        (outputs, from)
     }
 
     pub(super) fn take_reads(&self) -> BTreeSet<String> {

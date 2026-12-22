@@ -4,6 +4,7 @@ pub mod install;
 pub mod lang;
 mod java;
 mod java_types;
+mod node_packages;
 pub mod query;
 pub(crate) mod rust;
 mod rust_read;

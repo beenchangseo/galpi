@@ -19,6 +19,7 @@ use rusqlite::{Connection, ErrorCode, OpenFlags, OptionalExtension, Transaction,
 use crate::{
     extract::{Binding, Extractor, Facts, Import, MADE, NAMED},
     lang::{self, Lang},
+    node_packages::NodePackages,
     query::judge,
     rust_read::IMPL,
     rust::RustWorkspace,
@@ -780,6 +781,7 @@ impl Index {
             submodules_moved = added.iter().any(packaged) || stored.keys().any(|path| packaged(path) && !disk.contains(path));
             self.python = disk.iter().find_map(rooted).map(|lang| Python::new(lang, root, &disk, &markers));
             self.go_modules = disk.iter().find_map(moduled).map(|lang| GoModules::new(lang, root, &disk, &configs));
+            self.typescript.packages = Some(NodePackages::new(root, &configs));
             self.rust_configs = disk.iter().any(rusted).then(|| configs.iter().filter(|c| c.rsplit('/').next() == Some("Cargo.toml")).cloned().collect());
             // When a whole folder disappears, the files in it may not get their own notifications. Forget paths that are gone now.
             self.seen.retain(|path| fs::symlink_metadata(path).is_ok());
@@ -828,17 +830,22 @@ impl Index {
 
         // 3. Read files whose content changed again and write definitions, calls and exports.
         // ponytail: files are read one at a time. If the first index is slow, split per-file extraction across threads. Extraction is independent per file.
-        // Python roots and the Go module map are reused if the file set is unchanged. The first time in this process, the folders are walked to find them.
+        // Python roots, the Go module map and the npm packages are reused if the file set is unchanged. The first time in this process, the folders are walked to find them.
         let python = stored.keys().find_map(rooted).filter(|_| self.python.is_none());
         let go = stored.keys().find_map(moduled).filter(|_| self.go_modules.is_none());
         let rust_missing = stored.keys().any(rusted) && self.rust_configs.is_none();
-        if python.is_some() || go.is_some() || rust_missing {
+        let scripts = |path: &String| lang::of(path).is_some_and(|lang| matches!(lang.resolver, lang::Resolver::Oxc));
+        let packages_missing = self.typescript.packages.is_none() && stored.keys().any(scripts);
+        if python.is_some() || go.is_some() || rust_missing || packages_missing {
             let (disk, markers, configs, _) = walk(root);
             if let Some(lang) = python {
                 self.python = Some(Python::new(lang, root, &disk, &markers));
             }
             if let Some(lang) = go {
                 self.go_modules = Some(GoModules::new(lang, root, &disk, &configs));
+            }
+            if packages_missing {
+                self.typescript.packages = Some(NodePackages::new(root, &configs));
             }
             if rust_missing {
                 self.rust_configs = Some(configs.into_iter().filter(|c| c.rsplit('/').next() == Some("Cargo.toml")).collect());
@@ -1576,7 +1583,7 @@ fn directives(text: &str) -> Vec<(String, Vec<String>)> {
 }
 
 /// The folder in the repository that relative path `path` seen from folder `folder` points to. None if outside the repository.
-fn within(folder: &str, path: &str) -> Option<String> {
+pub(crate) fn within(folder: &str, path: &str) -> Option<String> {
     if path.starts_with('/') {
         return None;
     }
@@ -1592,7 +1599,7 @@ fn within(folder: &str, path: &str) -> Option<String> {
 }
 
 /// The folder holding a path. "" if it is directly in the repository folder.
-fn parent(path: &str) -> &str {
+pub(crate) fn parent(path: &str) -> &str {
     path.rsplit_once('/').map_or("", |(folder, _)| folder)
 }
 
@@ -1605,7 +1612,7 @@ fn directly(folder: &str) -> (&'static str, Vec<String>) {
 }
 
 /// A folder and the folders above it. Nearest first, repository folder ("") last.
-fn above(folder: &str) -> impl Iterator<Item = &str> {
+pub(crate) fn above(folder: &str) -> impl Iterator<Item = &str> {
     std::iter::successors(Some(folder), |folder| (!folder.is_empty()).then(|| parent(folder)))
 }
 
@@ -2218,7 +2225,7 @@ impl Work<'_> {
                     None => ImportTarget::Unresolved,
                 });
             }
-            Some((_, lang::Resolver::Oxc)) | None => self.typescript.resolve(from, spec),
+            Some((_, lang::Resolver::Oxc)) | None => self.typescript.resolve(from, spec, &|rel| Ok(self.file_id(rel)?.is_some()))?,
         };
         let Some(rel) = found.as_ref().and_then(|path| path.strip_prefix(self.root).ok()).and_then(Path::to_str) else { return Ok(ImportTarget::Unresolved) };
         if rel.split('/').any(lang::skips) {
