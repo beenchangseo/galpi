@@ -27,6 +27,7 @@ type Args = Rc<[Ty]>;
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
 enum Id {
     /// A type of the repository: (file, `Declared::key`), or (file, `#L.M:Type`) for an anonymous class.
+    /// An intersection type is (file, `&key of the class around&A&B`), of file 0 when the list writes it. Its one type argument is its first part.
     Repo(i64, Rc<str>),
     /// A type of `LIBRARY`, by position.
     Library(usize),
@@ -488,7 +489,7 @@ impl<'a> Rules<'a> {
                 *at = end;
                 if bytes.get(*at) == Some(&b'{') {
                     *at += 1;
-                    let bound = if bytes.get(*at) == Some(&b'}') { object() } else { self.parse_at(scope, text, at, false)? };
+                    let bound = if bytes.get(*at) == Some(&b'}') { object() } else { self.bound_at(scope, text, at, false)? };
                     *at += 1;
                     Ty::Variable(mark as char, name, Some(bound).filter(|bound| *bound != Ty::Unknown).map(Rc::new))
                 } else if mark == b'^' && infer {
@@ -545,6 +546,34 @@ impl<'a> Rules<'a> {
             of = if of == Ty::Unknown { of } else { Ty::Array(Rc::new(of)) };
         }
         Ok(of)
+    }
+
+    /// Reads a type parameter's bound, `A&B` included.
+    fn bound_at(&mut self, scope: &Scope, text: &str, at: &mut usize, infer: bool) -> Read<Ty> {
+        let start = *at;
+        let first = self.parse_at(scope, text, at, infer)?;
+        if !text[*at..].starts_with('&') {
+            return Ok(first);
+        }
+        while text[*at..].starts_with('&') {
+            *at += 1;
+            self.parse_at(scope, text, at, infer)?;
+        }
+        let (file, within) = match scope {
+            Scope::File(file, within) => (*file, within.as_deref().unwrap_or("")),
+            Scope::Library => (0, ""),
+        };
+        Ok(Ty::Class(Id::Repo(file, format!("&{within}&{}", &text[start..*at]).into()), Rc::new([first])))
+    }
+
+    /// The superclass and interfaces of a class with these ancestors, whose first may be either.
+    fn above(&mut self, mut parts: Vec<Ty>) -> Read<(Option<Ty>, Vec<Ty>)> {
+        let implements = match parts.first() {
+            Some(Ty::Class(up, _)) => self.info(up)?.is_some_and(|up| matches!(up.kind.as_str(), "interface" | "annotation")),
+            _ => false,
+        };
+        let superclass = if implements { object() } else { parts.remove(0) };
+        Ok((Some(superclass), parts))
     }
 
     /// The type a written name means, `own` when it names a class around (`C<@>`).
@@ -834,12 +863,7 @@ impl<'a> Rules<'a> {
             let mut bound = object();
             if text[at..].starts_with(':') {
                 at += 1;
-                bound = self.parse_at(scope, text, &mut at, infer)?;
-                while text[at..].starts_with('&') {
-                    at += 1;
-                    self.parse_at(scope, text, &mut at, infer)?;
-                    bound = Ty::Unknown;
-                }
+                bound = self.bound_at(scope, text, &mut at, infer)?;
             }
             if text[at..].starts_with(',') {
                 at += 1;
@@ -879,12 +903,21 @@ impl<'a> Rules<'a> {
                 let within = self.types(*file)?.iter().rev().find(|of| holds(of.lines, (lines[0], lines[0]))).map(|of| of.key.clone());
                 let scope = Scope::File(*file, within);
                 let up = self.parse(&scope, of, false)?;
-                let implements = match &up {
-                    Ty::Class(up, _) => self.info(up)?.is_some_and(|up| matches!(up.kind.as_str(), "interface" | "annotation")),
-                    _ => false,
-                };
-                let (superclass, interfaces) = if implements { (object(), vec![up]) } else { (up, Vec::new()) };
-                Ok(Some(Info { kind: "class".to_string(), vars: Vec::new(), superclass: Some(superclass), interfaces, fields: HashMap::new(), scope }))
+                let (superclass, interfaces) = self.above(vec![up])?;
+                Ok(Some(Info { kind: "class".to_string(), vars: Vec::new(), superclass, interfaces, fields: HashMap::new(), scope }))
+            }
+            // It has the members of a class that is all of its parts (JLS 4.9).
+            Id::Repo(file, name) if name.starts_with('&') => {
+                let Some((within, text)) = name[1..].split_once('&') else { return Ok(None) };
+                let scope = if *file == 0 { Scope::Library } else { Scope::File(*file, Some(within).filter(|within| !within.is_empty()).map(Rc::from)) };
+                let (mut parts, mut at) = (Vec::new(), 0);
+                while at < text.len() {
+                    // What its type variables stand for is not known here.
+                    parts.push(filled(&self.parse_at(&scope, text, &mut at, true)?, &|_, _| Some(Ty::Unknown)));
+                    at += 1;
+                }
+                let (superclass, interfaces) = self.above(parts)?;
+                Ok(Some(Info { kind: "class".to_string(), vars: vec![("".into(), object())], superclass, interfaces, fields: HashMap::new(), scope }))
             }
             Id::Repo(file, name) => {
                 let types = self.types(*file)?;
@@ -1055,6 +1088,14 @@ impl<'a> Rules<'a> {
             },
             (Ty::Array(_), Ty::Class(Id::Library(at), _)) => Some(matches!(library().types[*at].name, "java.lang.Cloneable" | "java.io.Serializable")),
             (Ty::Array(_), _) | (_, Ty::Array(_)) => Some(false),
+            (_, Ty::Class(other @ Id::Repo(_, name), _)) if name.starts_with('&') => {
+                let Some(info) = self.info(other)? else { return Ok(None) };
+                let mut each = Vec::new();
+                for part in info.superclass.iter().chain(&info.interfaces) {
+                    each.push(self.sub(of, part)?);
+                }
+                all(each)
+            }
             (Ty::Class(one, args), Ty::Class(other, wanted)) => match self.seen_as(one, args, other)? {
                 (Some(args), _) => self.contains(&args, wanted)?,
                 (None, true) => Some(false),
@@ -1116,6 +1157,8 @@ impl<'a> Rules<'a> {
 
     fn erased(&self, of: &Ty, vars: &[(Rc<str>, Ty)], depth: usize) -> Ty {
         match of {
+            // The erasure of an intersection is its first part's (JLS 4.6).
+            Ty::Class(Id::Repo(_, name), args) if name.starts_with('&') => self.erased(&args[0], vars, depth),
             Ty::Class(id, _) => Ty::Class(id.clone(), Rc::new([])),
             Ty::Array(inner) => Ty::Array(Rc::new(self.erased(inner, vars, depth))),
             Ty::Variable(_, _, Some(bound)) if depth < 4 => self.erased(bound, vars, depth + 1),
@@ -2433,6 +2476,9 @@ class M {
     static <T> T either(T one, T other) { return null; }
     static <T extends R> T bounded() { return null; }
     static <T extends R & Mark> T crossed() { return null; }
+    static <T extends Built & Has & Comparable<T>> T faces(T one) { return null; }
+    static <T extends R & Mark> void only(T one) {}
+    static <T extends Q> void only(T one) {}
     static <T> T call(Supplier<T> by) { return null; }
     static <T> T made(Class<T> of) { return null; }
     static <A, B> B through(A a, Function<A, B> by) { return null; }
@@ -2492,6 +2538,7 @@ class Source<T> {
     static void out(org.ext.B b, int x) {}
 }
 interface FastBuilt extends Built {}
+class Marked extends R implements Mark {}
 class Rest { static R rest(@Deprecated Object x, final R @p.Mark ... all) { return all[0]; } static Q rest(Object x) { return null; } }
 ";
 
@@ -2582,10 +2629,27 @@ class Rest { static R rest(@Deprecated Object x, final R @p.Mark ... all) { retu
             &[
                 ("M.<R>same(null).r();", "r", "class R "),
                 ("M.bounded().r();", "r", "class R "),
-                // Two bounds are not read.
-                ("M.crossed().r();", "r", ""),
+                ("M.crossed().r();", "r", "class R "),
+                ("M.faces(null).b();", "b", "interface Built "),
+                ("M.only(new Marked());", "only", "static <T extends R & Mark>"),
+                ("M.only(q);", "only", "static <T extends Q>"),
+                ("M.only(r);", "only", ""),
             ],
         );
+        let text = "package p;
+class Use<T extends R & Mark> {
+    T item;
+    void go() {
+        item.r(); //= r class R
+        M.only(item); //= only static <T extends R & Mark>
+    }
+    <V extends Has & Comparable<V>> void with(V v) {
+        v.given(); //= given interface Has
+        M.only(v); //= only
+    }
+}
+";
+        check_marked("both-bounds", text);
     }
 
     #[test]
@@ -2844,7 +2908,7 @@ class Use {
     fn check_marked(what: &str, text: &str) {
         let links = links(what, text);
         let lines: Vec<&str> = text.lines().map(str::trim).collect();
-        let types: Vec<&str> = TYPES.lines().collect();
+        let types: Vec<&str> = TYPES.lines().map(str::trim).collect();
         for (at, line) in lines.iter().enumerate() {
             let Some((code, case)) = line.split_once("//= ") else { continue };
             let (name, want) = case.split_once(' ').unwrap_or((case, ""));

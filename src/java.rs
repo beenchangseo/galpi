@@ -4,7 +4,7 @@
 //!
 //! Types are written without whitespace and annotations. `%T` is a type variable of a class, `^T` one of a method, `?`, `?+B` (extends) and `?-B` (super) are wildcards,
 //! `<*>` are type arguments not written (`new C<>()`), and `*` is a type not read. In an expression a type variable carries its bound: `%T{Foo}`, or `%T{}` without one.
-//! - A type: `<T:Bound,U>+Super<%T>;Interface|field Type|*component Type`. `+` marks the superclass. An enum's constants are fields of the enum's type.
+//! - A type: `<T:Bound&Bound,U>+Super<%T>;Interface|field Type|*component Type`. `+` marks the superclass. An enum's constants are fields of the enum's type.
 //! - A method: `!<R:Bound>Return(Param;Param...)`. `!` marks a method without a body. A constructor returns nothing.
 //!
 //! `Call::expr` is what the call is made on, then `|` and one piece per argument (after a `<A,B>` piece when type arguments are written). What it is made on is an expression, `b(LEVELS)` for a bare call,
@@ -185,12 +185,7 @@ impl<'t> Reader<'_, 't> {
             bounds.push(child(one, "type_bound"));
         }
         for (index, bound) in bounds.into_iter().enumerate() {
-            // T extends A & B is not read.
-            self.generics[from + index].2 = match bound.map(children).as_deref() {
-                None => String::new(),
-                Some([one]) => self.ty(*one, false),
-                Some(_) => "*".to_string(),
-            };
+            self.generics[from + index].2 = bound.map(children).unwrap_or_default().into_iter().map(|one| self.ty(one, false)).collect::<Vec<_>>().join("&");
         }
         let written: Vec<String> = self.generics[from..].iter().map(|(name, _, bound)| if bound.is_empty() { name.to_string() } else { format!("{name}:{bound}") }).collect();
         format!("<{}>", written.join(","))
