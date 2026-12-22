@@ -921,7 +921,8 @@ fn java_calls_through_a_receivers_declared_type_are_judged_again_when_the_file_d
 /// A Java call on a returned value (`b.one().go()`, `var r = b.one(); r.go()`, `new B().one().go()`) links to a member of the type the method Java chooses returns.
 /// Editing only the file declaring that method (B.java) relinks the untouched caller: another return type moves the links, an overload of another count returning another type
 /// leaves them (the count picks one()), a type parameter as return type drops them.
-/// When the method the walk finds first (B.one(int)) is not the one Java chooses (the inherited A.one()), nothing links; neither does a value from a static method that does not fit (B.make(1)).
+/// When the method the walk finds first (B.one(int)) is not the one Java chooses (the inherited A.one()), the call of one does not link, but the call on its value does,
+/// to a member of the type A.one() returns (`valued` in query.rs). A value from a static method that does not fit (B.make(1)) links nothing.
 /// A value from a statically imported method (`made().go()`) follows that method's return type, and moves when only its file (H.java) changes.
 #[test]
 fn java_calls_through_a_returned_value_are_judged_again_when_the_file_declaring_the_method_changes() {
@@ -962,6 +963,7 @@ fn java_calls_through_a_returned_value_are_judged_again_when_the_file_declaring_
     bench.check(&mut index, &[maker.clone()], "inherit the method Java chooses");
     let mut edges: Vec<Edge> = held("lib/src/p/R.java").into();
     edges.push(edge("app/src/x/Use.java", 10, "lib/src/p/B.java", "B"));
+    edges.extend([7, 9, 10].map(|line| edge("app/src/x/Use.java", line, "lib/src/p/R.java", "go")));
     edges.sort();
     assert_eq!(confirmed_edges(&index), edges);
     fs::write(&maker, MAKER).unwrap();
@@ -1466,6 +1468,31 @@ fn java_an_enum_valueof_overload_is_chosen_against_the_compiler_made_one_by_argu
     fs::write(&style, STYLE).unwrap();
     bench.check(&mut index, &[style], "restore it");
     assert_eq!(confirmed_edges(&index), linked);
+}
+
+/// A call made on a value whose method only a later pass settles links to the method of the type that value has:
+/// `Kit.engine("x").execute()`, where the argument type chooses among two engine methods, and `make().run()`, where make is found in the class's superclass.
+/// Editing Kit.java so engine(String) returns a type without execute drops that link from the untouched Use.java; restoring it brings it back.
+#[test]
+fn java_a_call_on_a_value_settled_by_a_later_pass_links_through_the_type_of_that_value() {
+    const KIT: &str = "package p;\n\npublic class Kit {\n    public static Builder engine(String id) { return null; }\n    public static Builder engine(Engine e) { return null; }\n}\n";
+    let mut bench = Bench::new("java-later-value");
+    let kit = bench.write("lib/src/p/Kit.java", KIT);
+    bench.write("lib/src/p/Engine.java", "package p;\n\npublic class Engine {\n}\n");
+    bench.write("lib/src/p/Builder.java", "package p;\n\npublic class Builder {\n    public void execute() {}\n}\n");
+    bench.write("lib/src/p/Other.java", "package p;\n\npublic class Other {\n}\n");
+    bench.write("lib/src/p/Base.java", "package p;\n\npublic class Base {\n    protected Builder make() { return null; }\n}\n");
+    bench.write("app/src/q/Use.java", "package q;\n\nimport p.*;\n\nclass Use extends Base {\n    void go() {\n        Kit.engine(\"x\").execute();\n        make().execute();\n    }\n}\n");
+    let mut index = bench.open();
+    let chosen = |index: &Index| -> Vec<(u64, String)> { confirmed_edges(index).into_iter().filter(|edge| edge.3 == "execute").map(|edge| (edge.1, edge.2)).collect() };
+    let builder = "lib/src/p/Builder.java".to_string();
+    assert_eq!(chosen(&index), [(7, builder.clone()), (8, builder.clone())]);
+    fs::write(&kit, KIT.replace("public static Builder engine(String id)", "public static Other engine(String id)")).unwrap();
+    bench.check(&mut index, &[kit.clone()], "engine(String) returns an Other");
+    assert_eq!(chosen(&index), [(8, builder.clone())]);
+    fs::write(&kit, KIT).unwrap();
+    bench.check(&mut index, &[kit], "restore it");
+    assert_eq!(chosen(&index), [(7, builder.clone()), (8, builder)]);
 }
 
 #[test]
@@ -6331,7 +6358,8 @@ fn java_overloads_crtp_static_imports_and_cross_file_args_link_and_refresh() {
     fs::write(&selectors, "package p;\npublic class Selectors {\n    public static String selectPkg(String p) { return null; }\n}\n").unwrap();
     bench.check(&mut index, &[selectors], "change return type of cross-file argument call");
     assert_eq!(callers(&index, "with", "p/BaseBuilder.java"), 0);
-    assert_eq!(callers(&index, "subOnly", "p/SubBuilder.java"), 0);
+    // No with fits a String, but both return the builder (B), so the value with gives is a SubBuilder whichever Java would take.
+    assert_eq!(callers(&index, "subOnly", "p/SubBuilder.java"), 1);
 }
 
 /// Python accuracy features:
