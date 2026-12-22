@@ -9262,3 +9262,50 @@ fn rust_types_and_locals_that_go_round_are_read_to_an_end() {
     found.sort();
     assert_eq!(found, [10, 10, 11]);
 }
+
+/// The build that is read has every cargo feature and is one for x86-64 linux.
+#[test]
+fn rust_features_and_the_machine_say_which_of_two_is_meant() {
+    let mut bench = Bench::new("rust-cfg-features");
+    bench.write("Cargo.toml", "[package]\nname = \"p\"\nversion = \"0.1.0\"\nedition = \"2021\"\n");
+    let lib = bench.write(
+        "src/lib.rs",
+        "macro_rules! error_trait {\n\
+         \x20   ($($above:tt)*) => { pub trait Error: $($above)* { fn custom(text: &str) -> Self; } };\n\
+         }\n\
+         #[cfg(feature = \"std\")]\n\
+         error_trait!(Sized + std::error::Error);\n\
+         #[cfg(not(feature = \"std\"))]\n\
+         error_trait!(Sized + std::fmt::Debug);\n\
+         #[cfg(target_arch = \"wasm32\")]\n\
+         mod place { pub struct Spot; impl Spot { pub fn at(&self) {} } pub fn find() -> Spot { make() } fn make() -> Spot { Spot } }\n\
+         #[cfg(target_pointer_width = \"64\")]\n\
+         mod place { pub struct Spot; impl Spot { pub fn at(&self) {} } pub fn find() -> Spot { make() } fn make() -> Spot { Spot } }\n\
+         pub struct Own;\n\
+         #[cfg(feature = \"one\")]\n\
+         impl Own { fn open(&self) {} }\n\
+         #[cfg(feature = \"other\")]\n\
+         impl Own { fn open(&self) {} }\n\
+         fn calls<E: Error>(own: &Own, spot: &place::Spot) -> E {\n\
+         \x20   spot.at();\n\
+         \x20   place::find();\n\
+         \x20   own.open();\n\
+         \x20   Error::custom(\"\")\n\
+         }\n",
+    );
+    let mut index = bench.open();
+    settle(&mut index);
+    // (line of the call, name, line of the definition)
+    let found = |index: &Index| -> Vec<(usize, String, usize)> {
+        let mut found: Vec<_> = confirmed(index.db()).unwrap().into_iter().filter_map(|(_, line, name, .., at)| Some((line, name, at?.0))).collect();
+        found.sort();
+        found
+    };
+    let of = |line, name: &str, at| (line, name.to_string(), at);
+    // What is left out calls what is left out with it. Features that exclude each other leave `open` undecided.
+    assert_eq!(found(&index), [of(9, "make", 9), of(11, "make", 11), of(18, "at", 11), of(19, "find", 11), of(21, "custom", 4)]);
+    let text = fs::read_to_string(&lib).unwrap();
+    fs::write(&lib, text.replace("wasm32", "x86_64").replace("\"64\"", "\"32\"").replace("feature = \"std\"", "windows")).unwrap();
+    bench.check(&mut index, &[lib], "the other ones are built");
+    assert_eq!(found(&index), [of(9, "make", 9), of(11, "make", 11), of(18, "at", 9), of(19, "find", 9), of(21, "custom", 6)]);
+}

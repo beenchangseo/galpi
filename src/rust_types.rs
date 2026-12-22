@@ -7,7 +7,7 @@
 //! - Types outside the repository are known when `rules/rust-library.txt` lists them. Any other has unknown members and ends the search.
 //!
 //! These read only rows `shape` (index.rs) covers, so the answer does not depend on which calls are judged together.
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::OnceLock;
 
@@ -1158,6 +1158,9 @@ impl<'a> Rules<'a> {
                 false => found.of_types.entry(last(method.parts[3].trim_start_matches('&')).to_string()).or_default().push(method),
             }
         }
+        // Of a trait `#[cfg]` writes twice, the one of the build that is read.
+        let built: HashSet<(i64, String)> = found.of_traits.iter().filter(|method| !method.left_out).map(|method| (method.file, method.parts[2].clone())).collect();
+        found.of_traits.retain(|method| !method.left_out || !built.contains(&(method.file, method.parts[2].clone())));
         // `impl<N> AstId<N>` where `AstId` is an alias is an `impl` for the type it stands for.
         for alias in found.of_types.keys().cloned().collect::<Vec<_>>() {
             let known = match self.aliases.get(&alias) {
