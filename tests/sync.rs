@@ -6969,6 +6969,52 @@ fn a_rust_alias_bound_differently_in_two_functions_links_to_neither() {
     assert_eq!(callers_of(&index, "two", "src/lib.rs"), ["src/lib.rs:15 confirmed"]);
 }
 
+/// A path through such a local (`mpsc::channel()`, `mpsc::Sender`) is linked to neither either, also where no block binds it.
+#[test]
+fn a_rust_path_through_a_module_name_bound_differently_in_a_function_links_to_neither() {
+    let bench = Bench::new("rust-alias-paths");
+    bench.write("Cargo.toml", "[package]\nname = \"tool\"\nversion = \"0.1.0\"\nedition = \"2021\"\n");
+    bench.write(
+        "src/lib.rs",
+        "pub mod sync {\n    pub mod mpsc {\n        pub fn channel() -> u8 { 1 }\n        pub struct Sender;\n        impl Sender {\n            pub fn send(&self) {}\n        }\n    }\n}\n",
+    );
+    bench.write(
+        "tests/t.rs",
+        "use std::sync::mpsc;\n\
+         fn theirs() {\n    let _ = mpsc::channel::<u8>();\n}\n\
+         fn ours() -> u8 {\n    use tool::sync::mpsc;\n    mpsc::channel()\n}\n\
+         fn hold(tx: mpsc::Sender<u8>) {\n    tx.send(1).unwrap();\n}\n",
+    );
+    let index = bench.open();
+    assert_eq!(callers_of(&index, "channel", "src/lib.rs"), ["tests/t.rs:3 unconfirmed", "tests/t.rs:7 unconfirmed"]);
+    assert_eq!(callers_of(&index, "send", "src/lib.rs"), ["tests/t.rs:10 unconfirmed"]);
+}
+
+/// A path whose first name a `use` binds (`use std::io; io::stderr()`) does not start at the crate's own module of that name.
+#[test]
+fn a_rust_path_through_a_used_name_does_not_fall_back_to_the_crates_module() {
+    let bench = Bench::new("rust-used-head");
+    bench.write("Cargo.toml", "[package]\nname = \"tool\"\nversion = \"0.1.0\"\nedition = \"2021\"\n");
+    bench.write("src/lib.rs", "pub mod io;\npub mod out;\n");
+    bench.write("src/io/mod.rs", "pub fn stderr() -> u8 {\n    1\n}\n");
+    bench.write("src/out.rs", "use std::io;\npub fn print() {\n    let _ = io::stderr();\n}\n");
+    let index = bench.open();
+    assert_eq!(callers_of(&index, "stderr", "src/io/mod.rs"), ["src/out.rs:3 unconfirmed"]);
+}
+
+/// A path ending in a name a module re-exports from a child module of the same name (`mod canonicalize; pub use self::canonicalize::canonicalize;`) is the item.
+#[test]
+fn a_rust_path_to_an_item_reexported_from_a_same_named_module_links_to_the_item() {
+    let bench = Bench::new("rust-reexport-same-name");
+    bench.write("Cargo.toml", "[package]\nname = \"tool\"\nversion = \"0.1.0\"\nedition = \"2021\"\n");
+    bench.write("src/lib.rs", "pub mod fs;\n");
+    bench.write("src/fs/mod.rs", "mod canonicalize;\npub use self::canonicalize::canonicalize;\n");
+    bench.write("src/fs/canonicalize.rs", "pub fn canonicalize() -> u8 {\n    1\n}\n");
+    bench.write("tests/t.rs", "use tool::fs;\nfn run() -> u8 {\n    fs::canonicalize()\n}\n");
+    let index = bench.open();
+    assert_eq!(callers_of(&index, "canonicalize", "src/fs/canonicalize.rs"), ["tests/t.rs:3 confirmed"]);
+}
+
 /// Method calls on a closure parameter and a `match`/`if let` binding link through types another file writes.
 #[test]
 fn rust_receivers_bound_by_closures_patterns_and_iterators_link_across_files() {

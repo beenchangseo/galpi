@@ -61,20 +61,17 @@ struct Opened {
     blank: Option<(usize, usize)>,
 }
 
-/// The source with expression-position macro calls opened, so the rules read their arguments as ordinary expressions (`assert_eq!(a.f(), 1)` becomes `assert_eq (a.f(), 1)`, `vec![x.g()]` becomes `     [x.g()]`).
-/// Bytes are only replaced with spaces, so lines and byte positions stay. Macros inside macro arguments (`assert!(matches!(..))`) open with the outer one.
-/// A macro whose opened text does not parse as one call or array expression (a pattern, a DSL, an item-level macro) is left as written, and `scan_token_tree` reads its arguments as before.
+/// The source with macro calls opened, so the rules read what they hold as ordinary code. Bytes are only replaced with spaces, so lines and byte positions stay.
+/// - Item-level macros whose braced body is items (`cfg_rt! { pub fn spawn() {} }`) open first (`open_item_macros`): their items are read where the macro stands.
+/// - Expression-position macros (`assert_eq!(a.f(), 1)` becomes `assert_eq (a.f(), 1)`, `vec![x.g()]` becomes `     [x.g()]`). Macros inside macro arguments (`assert!(matches!(..))`) open with the outer one.
+///   A macro whose opened text does not parse as one call or array expression (a pattern, a DSL) is left as written, and `scan_token_tree` reads its arguments as before.
 /// Returns the text (None if nothing was opened), its tree, and the (line, name) of each opened `name!(..)`, whose own call `drop_macro_names` removes (a macro call is not a call site).
 /// None if the source does not parse.
 pub(crate) fn open_macros(parser: &mut Parser, source: &str) -> Option<(Option<String>, Tree, Vec<(usize, String)>)> {
-    let original = parser.parse(source, None)?;
+    let first = parser.parse(source, None)?;
+    let (items, original) = open_item_macros(parser, source, first);
+    let source = items.as_deref().unwrap_or(source);
     let mut candidates = macros_to_open(&original, source);
-    // Bytes are replaced in place, so positions do not move: each replaced range is told to the parser as an edit of equal length, and it parses again only around them.
-    let line_starts: Vec<usize> = std::iter::once(0).chain(source.match_indices('\n').map(|(at, _)| at + 1)).collect();
-    let point = |at: usize| {
-        let row = line_starts.partition_point(|&start| start <= at) - 1;
-        tree_sitter::Point { row, column: at - line_starts[row] }
-    };
     let ranges = |m: &Opened| [Some((if m.bracketed { m.start } else { m.bang }, m.bang + 1)), m.blank].into_iter().flatten();
     // Keep a macro only if the opened text is one call (`name (..)`) or array (`[..]`) node spanning it without errors.
     let parsed = |tree: &Tree, m: &Opened| {
@@ -88,12 +85,7 @@ pub(crate) fn open_macros(parser: &mut Parser, source: &str) -> Option<(Option<S
         if candidates.is_empty() {
             break;
         }
-        let (mut bytes, mut edited) = (source.as_bytes().to_vec(), original.clone());
-        for (from, to) in candidates.iter().flat_map(ranges) {
-            bytes[from..to].iter_mut().filter(|b| **b != b'\n').for_each(|b| *b = b' ');
-            edited.edit(&tree_sitter::InputEdit { start_byte: from, old_end_byte: to, new_end_byte: to, start_position: point(from), old_end_position: point(to), new_end_position: point(to) });
-        }
-        let text = String::from_utf8(bytes).ok()?;
+        let (text, edited) = blanked(source, &original, candidates.iter().flat_map(ranges))?;
         let tree = parser.parse(&text, Some(&edited))?;
         let before = candidates.len();
         candidates.retain(|m| parsed(&tree, m));
@@ -102,7 +94,105 @@ pub(crate) fn open_macros(parser: &mut Parser, source: &str) -> Option<(Option<S
             return Some((Some(text), tree, names));
         }
     }
-    Some((None, original, Vec::new()))
+    Some((items, original, Vec::new()))
+}
+
+/// `source` with the byte ranges replaced by spaces (line feeds kept), and `tree` told of each as an edit of equal length, so a parse given it reads again only around them.
+/// None if the result is not text (a range cut a character).
+fn blanked(source: &str, tree: &Tree, ranges: impl Iterator<Item = (usize, usize)>) -> Option<(String, Tree)> {
+    let line_starts: Vec<usize> = std::iter::once(0).chain(source.match_indices('\n').map(|(at, _)| at + 1)).collect();
+    let point = |at: usize| {
+        let row = line_starts.partition_point(|&start| start <= at) - 1;
+        tree_sitter::Point { row, column: at - line_starts[row] }
+    };
+    let (mut bytes, mut edited) = (source.as_bytes().to_vec(), tree.clone());
+    for (from, to) in ranges {
+        bytes[from..to].iter_mut().filter(|b| **b != b'\n').for_each(|b| *b = b' ');
+        edited.edit(&tree_sitter::InputEdit { start_byte: from, old_end_byte: to, new_end_byte: to, start_position: point(from), old_end_position: point(to), new_end_position: point(to) });
+    }
+    Some((String::from_utf8(bytes).ok()?, edited))
+}
+
+/// Opens item-level macro calls whose braced body is items (tokio's `cfg_rt! { .. }` and `feature! { .. }`, `pin_project! { struct .. }`): the path, `!` and the two braces become spaces,
+/// so the items stand where the macro stood, at the top of the file, a `mod` or an `impl`/`trait` body, and are read as definitions there.
+/// A macro is opened only if its items then parse there without errors (`bitflags!`, `lazy_static!` and DSL bodies stay as written; `handle_item_macro` reads them as before).
+/// Macros held in opened ones become item-level macros themselves and open in the next round.
+fn open_item_macros(parser: &mut Parser, source: &str, tree: Tree) -> (Option<String>, Tree) {
+    let (mut text, mut tree, mut opened) = (source.to_string(), tree, false);
+    // ponytail: four rounds of nesting; tokio nests two deep (`cfg_rt! { cfg_unstable! { .. } }`).
+    for _ in 0..4 {
+        let mut found = item_macros(&tree, &text);
+        let mut done = None;
+        // Dropping a macro whose items did not parse can change how others parse, so this repeats until all left parse.
+        for _ in 0..3 {
+            if found.is_empty() {
+                break;
+            }
+            let Some((next, edited)) = blanked(&text, &tree, found.iter().flat_map(|(_, blank)| blank.iter().copied())) else { break };
+            let Some(next_tree) = parser.parse(&next, Some(&edited)) else { break };
+            let before = found.len();
+            found.retain(|&(span, _)| items_fit(&next_tree, span));
+            if found.len() == before {
+                done = Some((next, next_tree));
+                break;
+            }
+        }
+        let Some((next, next_tree)) = done else { break };
+        (text, tree, opened) = (next, next_tree, true);
+    }
+    (opened.then_some(text), tree)
+}
+
+/// Item-level macro calls with a braced body, not in `SKIP_MACROS`: their span, and the ranges to blank (path and `!`, opening brace, closing brace).
+fn item_macros(tree: &Tree, source: &str) -> Vec<((usize, usize), [(usize, usize); 3])> {
+    let mut found = Vec::new();
+    let mut cursor = tree.walk();
+    let mut down = true;
+    loop {
+        let node = cursor.node();
+        if down && matches!(node.kind(), "source_file" | "declaration_list") {
+            for call in node.named_children(&mut node.walk()).filter(|child| child.kind() == "macro_invocation") {
+                let path = call.child_by_field_name("macro");
+                let name = path.and_then(|path| if path.kind() == "scoped_identifier" { path.child_by_field_name("name") } else { Some(path) });
+                let body = call.named_children(&mut call.walk()).find(|child| child.kind() == "token_tree");
+                let (Some(path), Some(name), Some(body)) = (path, name, body) else { continue };
+                let word = strip_raw(name.utf8_text(source.as_bytes()).unwrap_or(""));
+                let Some(bang) = source[..body.start_byte()].rfind('!').filter(|&at| at >= name.end_byte()) else { continue };
+                if SKIP_MACROS.contains(&word) || source.as_bytes()[body.start_byte()] != b'{' || body.named_child_count() == 0 || call.end_byte() != body.end_byte() {
+                    continue;
+                }
+                let (start, end) = (path.start_byte(), body.end_byte());
+                found.push(((start, end), [(start, bang + 1), (body.start_byte(), body.start_byte() + 1), (end - 1, end)]));
+            }
+        }
+        // Token trees hold no item nodes; macros inside an opened body are found in the next round.
+        if down && node.kind() != "token_tree" && node.kind() != "macro_invocation" && cursor.goto_first_child() {
+            continue;
+        }
+        if cursor.goto_next_sibling() {
+            down = true;
+            continue;
+        }
+        if !cursor.goto_parent() {
+            break;
+        }
+        down = false;
+    }
+    found
+}
+
+/// Whether the opened span holds only whole items without errors at the top of a file, `mod` or `impl`/`trait` body.
+fn items_fit(tree: &Tree, (start, end): (usize, usize)) -> bool {
+    let Some(holder) = tree.root_node().descendant_for_byte_range(start, end) else { return false };
+    if !matches!(holder.kind(), "source_file" | "declaration_list") {
+        return false;
+    }
+    let inside: Vec<Node> = holder.children(&mut holder.walk()).filter(|child| child.end_byte() > start && child.start_byte() < end).collect();
+    !inside.is_empty()
+        && inside.iter().all(|child| {
+            matches!(child.kind(), "line_comment" | "block_comment")
+                || child.start_byte() >= start && child.end_byte() <= end && child.is_named() && !child.has_error() && !matches!(child.kind(), "expression_statement" | "ERROR")
+        })
 }
 
 /// The macro calls in expression position that `open_macros` may open: macro nodes, and inside the arguments of those that open the `path ! (..)` tokens of macros they hold.
@@ -843,6 +933,30 @@ impl<'a> WalkCtx<'a> {
         }
     }
 
+    /// A tuple a method of `ty` returns that holds `Self` (`-> (Self, SyntaxNode)`) holds `ty` there: the method returns the tuple written with `ty`, whose elements are the tuple's with `ty` for `Self`.
+    fn own_tuple(&mut self, idx: usize, tuple: &str, ty: &str) {
+        let mut own = String::new();
+        let mut rest = tuple;
+        while let Some(at) = rest.find("Self") {
+            let alone = |c: Option<char>| c.is_none_or(|c| !(c.is_alphanumeric() || c == '_'));
+            let whole = alone(rest[..at].chars().next_back()) && alone(rest[at + 4..].chars().next());
+            own.push_str(&rest[..at]);
+            own.push_str(if whole { ty } else { "Self" });
+            rest = &rest[at + 4..];
+        }
+        own.push_str(rest);
+        if own == tuple {
+            return;
+        }
+        let rows: Vec<Typed> = self.facts.typed.iter().filter(|row| row.holder == tuple).map(|row| Typed { holder: own.clone(), name: row.name.clone(), of: if row.of == "Self" { ty.to_string() } else { row.of.clone() }, rank: row.rank }).collect();
+        for row in rows {
+            if !self.facts.typed.contains(&row) {
+                self.facts.typed.push(row);
+            }
+        }
+        self.facts.symbols[idx].returns = Some(own);
+    }
+
     /// Reads Rust items (`mod`, `use`, `pub use`, `struct`, `enum`, `trait`, `fn`, `type`, nested `cfg_*!`)
     /// inside item-level macro invocations (`cfg_fs! { pub mod fs; }`, `newtype_index! { pub struct Id; }`, `bitflags! { ... }`)
     /// and zero-argument macros (`crate_root!()`).
@@ -1241,6 +1355,8 @@ impl<'a> WalkCtx<'a> {
                                 self.facts.symbols[idx].binding = Some(if has_self { Binding::Shared } else { Binding::Static });
                                 if self.facts.symbols[idx].returns.as_deref() == Some("Self") {
                                     self.facts.symbols[idx].returns = Some(ty.clone());
+                                } else if let Some(tuple) = self.facts.symbols[idx].returns.clone().filter(|returns| returns.starts_with('(')) {
+                                    self.own_tuple(idx, &tuple, &ty);
                                 }
                                 if let Some(ref tr) = trait_name {
                                     self.trait_impl_methods.push((idx, ty.clone(), tr.clone(), fname.clone()));
@@ -2515,8 +2631,10 @@ impl RustWorkspace {
                     }
                 }
             }
-            // 3. Check direct child file module `mod seg;`.
-            if let Some(child) = self.files.get(&cur_file).and_then(|n| n.children.get(&mod_key)) {
+            // 3. Check direct child file module `mod seg;`. As the last segment, an item re-exported under the same name comes first
+            //    (`mod canonicalize; pub use self::canonicalize::canonicalize;` makes `fs::canonicalize` the function).
+            let reexported = is_last && !is_glob && self.exports.get(&cur_file).is_some_and(|e| e.reexports.contains_key(&mod_key));
+            if let Some(child) = self.files.get(&cur_file).and_then(|n| n.children.get(&mod_key)).filter(|_| !reexported) {
                 cur_file = child.clone();
                 inline_prefix = None;
                 idx += 1;
@@ -2640,8 +2758,11 @@ impl RustWorkspace {
                 if let Some(child) = node.children.get(head) {
                     return Some((child.clone(), 1, None));
                 }
-                // 4. Check crate root's child `mod head;` (Rust 2015 or root-relative use).
-                if let Some(child) = self.files.get(&node.crate_root).and_then(|n| n.children.get(head)) {
+                // 4. Check crate root's child `mod head;` (Rust 2015 or root-relative use), unless a `use` or an item of `from` binds `head`
+                //    (`use std::io; io::stderr()` in a crate with its own `mod io`).
+                let bound_here = from_uses.iter().any(|(_, _, local)| local == head)
+                    || self.exports.get(from).is_some_and(|e| e.direct.contains_key(head) || e.reexports.contains_key(head) || e.private_uses.contains_key(head));
+                if let Some(child) = self.files.get(&node.crate_root).and_then(|n| n.children.get(head)).filter(|_| !bound_here) {
                     return Some((child.clone(), 1, None));
                 }
                 // 5. Check direct inline mod, enum, re-export, or private `use` in `from` (e.g. `use Kind::*`, `use CharCategory::Eol`).
@@ -2670,6 +2791,11 @@ impl RustWorkspace {
     /// - `local = "shape::solid::Cube"` -> path `shape::solid::Cube`
     /// - `local = "Round"` / `"Cube"` -> looks up `name` across the file's glob imports (`use shape::Kind::*`, `use shape::solid::*`) and crate scope!
     pub(crate) fn resolve_scope(&self, from: &str, name: &str, local: &str, from_uses: &[(String, String, String)]) -> Option<(i64, String)> {
+        // A path through a name that `use`s in blocks bind to different items (`clashing`, left out of `from_uses`) means neither (`mpsc::channel`, `mpsc::Sender`).
+        let head = local.split(['.', ':']).next().unwrap_or(local);
+        if head != local && self.exports.get(from).is_some_and(|e| e.block_uses.contains(head)) && !from_uses.iter().any(|(_, _, bound)| bound == head) {
+            return None;
+        }
         // 1. Module/crate-qualified call (`util.helper` -> `util::helper`, `shape::units.to_cm` -> `shape::units::to_cm`).
         if let Some((prefix, member)) = local.rsplit_once('.') {
             let path = format!("{prefix}::{member}");
@@ -2934,6 +3060,189 @@ pub fn run(opt: Option<Circle>) {
         assert!(facts.exports.iter().any(|e| e.name == "@m_re:crate_root:Exported"));
         assert!(facts.exports.iter().any(|e| e.name == "@macro_export:crate_root"));
         assert!(!facts.exports.iter().any(|e| e.from.is_some()), "zero-arg macro expansion must not emit source pub use edges");
+    }
+
+    #[test]
+    fn scoped_result_and_option_wrappers_are_taken_off_like_their_bare_names() {
+        let src = r#"
+pub struct Circle;
+pub fn open() -> io::Result<Circle> { Ok(Circle) }
+pub fn find() -> std::option::Option<&'static Circle> { None }
+pub fn text() -> ast::String { todo!() }
+pub fn run(c: anyhow::Result<Circle>, s: &ast::String) {}
+pub fn lookup() -> Option<&'static dyn Shape> { None }
+"#;
+        let facts = extract_rs(src);
+        let returns = |name: &str| facts.symbols.iter().find(|s| s.name == name).and_then(|s| s.returns.clone());
+        assert_eq!(returns("open").as_deref(), Some("Circle"));
+        assert_eq!(returns("find").as_deref(), Some("Circle"));
+        // A type of the repository whose name ends like a std type stays.
+        assert_eq!(returns("text").as_deref(), Some("ast::String"));
+        // A trait object behind a reference in a wrapper is the trait.
+        assert_eq!(returns("lookup").as_deref(), Some("Shape"));
+    }
+
+    #[test]
+    fn a_let_hides_an_earlier_binding_of_the_same_name_from_where_it_ends() {
+        let src = r#"
+pub struct Socket;
+impl Socket {
+    pub fn datagram(&self) -> Datagram { Datagram }
+    pub fn connect(&self) {}
+}
+pub struct Datagram;
+impl Datagram {
+    pub fn connect(&self) {}
+}
+pub fn run() {
+    let socket = Socket {};
+    socket.connect();
+    let socket = socket.datagram();
+    socket.connect();
+}
+"#;
+        let facts = extract_rs(src);
+        let connect: Vec<_> = facts.calls.iter().filter(|c| c.name == "connect").collect();
+        assert_eq!(connect.len(), 2);
+        // The first is on the Socket bound first; the second on the value `datagram` returned, not on that Socket.
+        assert_eq!(connect[0].via.as_deref(), Some("Socket"));
+        let datagram = facts.calls.iter().position(|c| c.name == "datagram").unwrap();
+        assert_eq!(connect[1].value, Some(datagram));
+        assert_eq!(connect[1].via, None);
+        // The receiver of `datagram` is still the first binding.
+        assert_eq!(facts.calls[datagram].via.as_deref(), Some("Socket"));
+    }
+
+
+    #[test]
+    fn items_inside_item_level_macros_are_read_where_the_macro_stands() {
+        let src = r#"
+cfg_rt! {
+    pub struct Pool {}
+    impl Pool {
+        cfg_metrics! {
+            pub fn count(&self) -> usize { 0 }
+        }
+        pub fn run(&self) {}
+    }
+}
+pub struct Thing {}
+impl Thing {
+    forward_to_deserialize_any! {
+        bool i8 struct enum
+    }
+    pub fn make(&self) -> Pool { Pool {} }
+}
+pub fn main() {
+    let pool = Pool {};
+    pool.run();
+    Thing {}.make().count();
+}
+"#;
+        let facts = extract_rs(src);
+        let symbol = |name: &str| facts.symbols.iter().find(|s| s.name == name).map(|s| (s.line, s.container.clone()));
+        assert_eq!(symbol("Pool").map(|s| s.0), Some(3));
+        assert_eq!(symbol("run"), Some((8, Some("Pool".to_string()))));
+        // A macro inside an opened one opens too.
+        assert_eq!(symbol("count"), Some((6, Some("Pool".to_string()))));
+        // A body that is not items stays as written, and the items after it are read.
+        assert_eq!(symbol("make").map(|s| s.0), Some(16));
+        assert!(symbol("bool").is_none());
+        let run = facts.calls.iter().find(|c| c.name == "run").unwrap();
+        assert_eq!(run.via.as_deref(), Some("Pool"));
+        assert!(facts.calls.iter().all(|c| !c.name.starts_with("cfg_")));
+    }
+
+    #[test]
+    fn a_tuple_variant_pattern_binds_the_field_the_variant_holds() {
+        let src = r#"
+pub struct Literal;
+impl Literal {
+    pub fn token(&self) {}
+}
+pub enum Expr {
+    Lit(Literal),
+    Pair(Literal, Literal),
+    Boxed(Box<Literal>),
+    Empty,
+}
+pub fn run(e: Expr, o: Option<Literal>) {
+    match e {
+        Expr::Lit(lit) => lit.token(),
+        Expr::Pair(a, _) => a.token(),
+        _ => {}
+    }
+    if let Expr::Lit(ref l) = e {
+        l.token();
+    }
+    if let Some(l) = o {
+        l.token();
+    }
+    let Expr::Lit(lit) = e else { return };
+    lit.token();
+}
+"#;
+        let facts = extract_rs(src);
+        let token: Vec<_> = facts.calls.iter().filter(|c| c.name == "token").map(|c| (c.via.as_deref(), c.field.as_deref())).collect();
+        // A variant with two fields is not read; `Some(l)` is the value the Option holds, as before.
+        assert_eq!(token, [(Some("Expr"), Some("Lit")), (None, None), (Some("Expr"), Some("Lit")), (Some("Literal"), None), (Some("Expr"), Some("Lit"))]);
+        let lit = facts.typed.iter().find(|t| t.holder == "Expr" && t.name == "Lit").map(|t| t.of.as_str());
+        assert_eq!(lit, Some("Literal"));
+        let boxed = facts.typed.iter().find(|t| t.holder == "Expr" && t.name == "Boxed").map(|t| t.of.as_str());
+        assert_eq!(boxed, Some("Literal"));
+        assert!(!facts.typed.iter().any(|t| t.holder == "Expr" && t.name == "Pair"));
+    }
+
+    #[test]
+    fn a_tuple_pattern_takes_each_name_from_its_position_in_the_value() {
+        let src = r#"
+pub struct Sender;
+impl Sender {
+    pub fn send(&self) {}
+}
+pub struct Receiver;
+impl Receiver {
+    pub fn recv(&self) {}
+}
+pub fn channel() -> (Sender, Receiver) { (Sender, Receiver) }
+pub fn split() -> io::Result<(u8, Receiver)> { todo!() }
+impl Receiver {
+    pub fn pair() -> (Self, Sender) { (Receiver, Sender) }
+}
+pub fn run() {
+    let (tx, mut rx) = channel();
+    tx.send();
+    rx.recv();
+    let (_, rx) = split().unwrap();
+    rx.recv();
+    let (rx, _) = Receiver::pair();
+    rx.recv();
+}
+"#;
+        let facts = extract_rs(src);
+        let returns = |name: &str| facts.symbols.iter().find(|s| s.name == name).and_then(|s| s.returns.clone());
+        assert_eq!(returns("channel").as_deref(), Some("(Sender, Receiver)"));
+        assert_eq!(returns("split").as_deref(), Some("(u8, Receiver)"));
+        let rows: Vec<_> = facts.typed.iter().filter(|t| t.holder.starts_with('(')).map(|t| (t.holder.as_str(), t.name.as_str(), t.of.as_str())).collect();
+        assert_eq!(
+            rows,
+            [
+                ("(Receiver, Sender)", "0", "Receiver"),
+                ("(Receiver, Sender)", "1", "Sender"),
+                ("(Self, Sender)", "0", "Self"),
+                ("(Self, Sender)", "1", "Sender"),
+                ("(Sender, Receiver)", "0", "Sender"),
+                ("(Sender, Receiver)", "1", "Receiver"),
+                ("(u8, Receiver)", "1", "Receiver")
+            ]
+        );
+        // `Self` in a tuple a method returns is the impl's type.
+        assert_eq!(returns("pair").as_deref(), Some("(Receiver, Sender)"));
+        let by_value = |name: &str| facts.calls.iter().filter(|c| c.name == name).map(|c| (c.field.clone(), c.value.map(|v| facts.calls[v].name.clone()))).collect::<Vec<_>>();
+        let step = |field: &str, value: &str| (Some(field.to_string()), Some(value.to_string()));
+        assert_eq!(by_value("send"), [step("0", "channel")]);
+        // `?`, `.unwrap()` and `_` keep the positions.
+        assert_eq!(by_value("recv"), [step("1", "channel"), step("1", "split"), step("0", "pair")]);
     }
 
     #[test]

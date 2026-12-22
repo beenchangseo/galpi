@@ -172,6 +172,9 @@ enum Role {
     Declaration,
     /// A name bound by the same match becomes visible only after this node ends. Before it, the same name from the outer scope is visible (Go's := and var, const inside functions).
     LocalAfter,
+    /// Names bound by the same match are new variables that hide earlier bindings of the same name in the same scope from where they become visible (Rust's `let` shadowing).
+    /// Without it, a name bound several times in one scope is one variable, bound where it is first visible (Go's `a, err :=` then `b, err :=`).
+    LocalShadows,
     /// The object of a call through an object (`a.b` in `a.b.f()`).
     Receiver,
     /// One step of the object chain: the node reading a property or element, the side being read, and the property name. Without a property name it is an element (`a[i]`).
@@ -250,6 +253,8 @@ enum Role {
     SplitHop,
     SplitKey,
     SplitFrom,
+    /// The element of a tuple pattern that holds the destructured name. Its position (`nth`) is the property name, so b in `let (a, b) = f()` is step "1" of the value f returned.
+    SplitNth,
     /// A function type alias and one of its parameters. The parameter's type is `Type`.
     Parameters,
     Parameter,
@@ -271,6 +276,8 @@ enum Role {
     TypeMade,
     /// One entry of a list of values taken by position (a Go function's results). The list is the `TypeOf` node, and the entry's position in it is the step (`NTH`).
     TypeNth,
+    /// An element of a type written as a tuple (`(A, B)`): the container is its parent node, and the step that takes the element out is its position (`tuple_nth`). The element's type is `Type`.
+    TypeTuple,
     /// One chain step that takes out an element. Its text stands in the property name slot (`xs[i]` is the value through `EACH` from xs).
     HopBy(&'static str),
     /// Name of a variable or parameter with a written type.
@@ -446,6 +453,13 @@ fn nth(list: Node, node: Node) -> Option<&'static str> {
 /// What a member returning its class's type parameter at position k returns (`Role::ExtendsArg`). Not a type name, so no walk step takes it as one.
 const FILLED: [&str; 8] = ["<0>", "<1>", "<2>", "<3>", "<4>", "<5>", "<6>", "<7>"];
 
+/// The position of a node among its siblings in a list written with commas (a tuple type or pattern): the number of `,` before it, as the step that takes it out ("0", "1", ...).
+/// Like a tuple field read as `t.1`. None past the eighth.
+fn tuple_nth(node: Node) -> Option<&'static str> {
+    let commas = std::iter::successors(node.prev_sibling(), Node::prev_sibling).filter(|sibling| sibling.kind() == ",").count();
+    ["0", "1", "2", "3", "4", "5", "6", "7"].get(commas).copied()
+}
+
 /// Capture names the engine does not read. Rules naming a capture that is neither here nor a role are not compiled, so a misspelled role name is not silently dropped.
 /// Names used only in predicates (`#eq?` and the like) need not be listed here if they start with `_`.
 const UNREAD: [&str; 7] = [
@@ -494,6 +508,7 @@ impl Rules {
                 "local.definition" => Role::LocalDefinition,
                 "local.declaration" => Role::Declaration,
                 "local.after" => Role::LocalAfter,
+                "local.shadows" => Role::LocalShadows,
                 "local.type" => Role::LocalType,
                 "receiver" => Role::Receiver,
                 "hop" => Role::Hop,
@@ -526,6 +541,7 @@ impl Rules {
                 "type.part" => Role::TypeOf(""),
                 "type.key" => Role::TypeKey,
                 "type.nth" => Role::TypeNth,
+                "type.tuple" => Role::TypeTuple,
                 "type.made" => Role::TypeMade,
                 "value" => Role::Value,
                 "returns" => Role::Returns,
@@ -556,6 +572,7 @@ impl Rules {
                 "split.hop" => Role::SplitHop,
                 "split.key" => Role::SplitKey,
                 "split.from" => Role::SplitFrom,
+                "split.nth" => Role::SplitNth,
                 "parameter" => Role::Parameter,
                 "generic" => Role::Generic,
                 "generic.scope" => Role::GenericScope,
@@ -936,6 +953,8 @@ fn structure<'a>(rules: &'a Rules, tree: &tree_sitter::Tree, source: &'a str, re
     let mut bindings: Vec<(&str, usize, Span)> = Vec::new();
     // Position of a bound name -> where that name starts being visible. If absent, it is visible anywhere in the scope.
     let mut visible_from: HashMap<usize, usize> = HashMap::new();
+    // Positions of bound names that hide earlier bindings of the same name in their scope (`Role::LocalShadows`).
+    let mut shadowing: HashSet<usize> = HashSet::new();
     let mut this_scopes: HashMap<Span, Option<(Span, Span)>> = HashMap::new();
     // Places where the type of this is written separately. If written as one name, that name.
     let mut this_typed: HashMap<Span, Option<&str>> = HashMap::new();
@@ -1100,7 +1119,7 @@ fn structure<'a>(rules: &'a Rules, tree: &tree_sitter::Tree, source: &'a str, re
         let (mut bounded, mut bound): (Option<Node>, Option<&str>) = (None, None);
         let (mut extends_arg, mut extends_list, mut generic_at) = (None, None, None);
         let (mut either, mut either_type) = (None, None);
-        let (bound_before, mut after) = (bindings.len(), None);
+        let (bound_before, mut after, mut shadows) = (bindings.len(), None, false);
         let (mut argument_typed, mut argument_written, mut declared, mut declared_type, mut bound_of, mut first_bound) = (None, None, None, None, None, None);
         for capture in found.captures() {
             let node = capture.node;
@@ -1116,6 +1135,7 @@ fn structure<'a>(rules: &'a Rules, tree: &tree_sitter::Tree, source: &'a str, re
                     bindings.push((crate::rust::strip_raw(node.utf8_text(text).unwrap_or("")), node.start_byte(), around));
                 }
                 Role::LocalAfter => after = Some(node.end_byte()),
+                Role::LocalShadows => shadows = true,
                 Role::Receiver => receiver = Some(span(node)),
                 Role::Hop => hop = Some(span(node)),
                 Role::HopOf => hop_of = Some(span(node)),
@@ -1177,6 +1197,7 @@ fn structure<'a>(rules: &'a Rules, tree: &tree_sitter::Tree, source: &'a str, re
                 Role::Split => split = Some(node),
                 Role::SplitHop => split_hop = node.utf8_text(text).ok(),
                 Role::SplitKey => split_key = node.utf8_text(text).ok(),
+                Role::SplitNth => split_key = tuple_nth(node),
                 Role::SplitFrom => split_from = Some(node),
                 Role::Parameter => parameter = Some(node),
                 Role::Generic => (generic, generic_at) = (node.utf8_text(text).ok(), Some(node.start_byte())),
@@ -1198,6 +1219,7 @@ fn structure<'a>(rules: &'a Rules, tree: &tree_sitter::Tree, source: &'a str, re
                 Role::TypeKey => part = node.utf8_text(text).ok(),
                 Role::TypeNth => nth_at = Some(node),
                 Role::TypeMade => (written, made) = (node.utf8_text(text).ok(), true),
+                Role::TypeTuple => wraps = node.parent().zip(tuple_nth(node)),
                 Role::HopBy(key) => (hop, hop_key) = (Some(span(node)), Some(*key)),
                 Role::Typed => typed = Some(node),
                 Role::TypedConstructed => constructed = Some(node),
@@ -1291,6 +1313,9 @@ fn structure<'a>(rules: &'a Rules, tree: &tree_sitter::Tree, source: &'a str, re
         }
         if let Some(after) = after {
             visible_from.extend(bindings[bound_before..].iter().map(|&(_, name_at, _)| (name_at, after)));
+        }
+        if shadows {
+            shadowing.extend(bindings[bound_before..].iter().map(|&(_, name_at, _)| name_at));
         }
         if let Some(module) = import_module {
             // The statement is the first one met going up from the module node. An import with an alias (a.b as m) is one level deeper.
@@ -1505,9 +1530,14 @@ fn structure<'a>(rules: &'a Rules, tree: &tree_sitter::Tree, source: &'a str, re
     let mut scope_of: HashMap<usize, Option<usize>> = HashMap::new();
     // Only allocated when a name is bound more than once in the same scope (used to verify all assignments agree before inferring return type from a local variable).
     let mut multi_bound: HashMap<(Option<usize>, &str), Vec<usize>> = HashMap::new();
+    // (scope, name) -> (where it starts being visible, position of the bound name) of bindings that hide earlier ones. At a place, the one visible latest wins.
+    let mut shadowed_by: HashMap<(Option<usize>, &str), Vec<(usize, usize)>> = HashMap::new();
     for (name, name_at, around) in bindings {
         let scope = scopes.around(around);
         let from = visible_from.get(&name_at).copied().unwrap_or(0);
+        if shadowing.contains(&name_at) {
+            shadowed_by.entry((scope, name)).or_default().push((from, name_at));
+        }
         match bound.entry((scope, name)) {
             std::collections::hash_map::Entry::Vacant(slot) => {
                 slot.insert((from, name_at));
@@ -1646,7 +1676,8 @@ fn structure<'a>(rules: &'a Rules, tree: &tree_sitter::Tree, source: &'a str, re
         loop {
             if inner || !scope.is_some_and(|scope| own_scopes.contains(&scopes.spans[scope])) {
                 if let Some(&(_, name_at)) = bound.get(&(scope, name)).filter(|&&(from, _)| from <= here.0) {
-                    break Some(name_at).filter(|at| !carried.contains(at));
+                    let latest = shadowed_by.get(&(scope, name)).and_then(|hiding| hiding.iter().filter(|&&(from, _)| from <= here.0).max_by_key(|&&(from, at)| (from, at)));
+                    break Some(latest.map_or(name_at, |&(_, at)| at)).filter(|at| !carried.contains(at));
                 }
             }
             scope = scopes.parent[scope?];
