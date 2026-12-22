@@ -68,6 +68,7 @@ CREATE INDEX symbol_by_name ON symbol (name);
 -- Calls. caller is the enclosing definition, target the definition settled within the same file.
 -- A lexical call with a NULL target is an imported or global name. Imported names are linked through imports at query time.
 -- receiver is, for a call through an object, the name when the object is a single name not bound in this file. If imported, it is linked through imports at query time.
+--   It is also a top-level class of this file when the call reaches a static member through the class's ancestors (C.f() lacking C's own static f).
 -- via is the name when the object is an instance of the type written with that name, and field is the property name when the object is a property of that instance (x in this.x.f()).
 -- Members are looked up in that type and its ancestors at query time (typed).
 -- value is the call when the object is the value that call in the same file returned (f() in f().g()). The member is looked up in the returns of the definition that call links to.
@@ -1951,7 +1952,8 @@ fn shape(facts: &Facts) -> i64 {
         }
     }
     // class, enum and annotation in a file with a package row are Java's. Their presence tells them from interfaces.
-    for symbol in facts.symbols.iter().filter(|symbol| symbol.kind == "record" || (packaged && matches!(symbol.kind.as_str(), "enum" | "class" | "annotation"))) {
+    // A top-level class elsewhere: walks go from a call on its name to its static side (STATIC_CLASS in query.rs).
+    for symbol in facts.symbols.iter().filter(|symbol| symbol.kind == "record" || (packaged && matches!(symbol.kind.as_str(), "enum" | "class" | "annotation")) || (symbol.kind == "class" && symbol.binding == Some(Binding::Module))) {
         seen.push((8, symbol.container.as_deref(), &symbol.name, Some(symbol.kind.as_str()), None, 0));
     }
     for typed in &facts.typed {

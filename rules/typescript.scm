@@ -26,6 +26,7 @@
 (public_field_definition "static") @static
 ; Overload declarations (methods without a body) are called on the class name too if static.
 (method_signature "static") @static
+(abstract_class_declaration) @static.inherited
 
 ; Inside a function that declares this's type as a parameter, this is that type and is not linked to the class's members. If written as a single name, it links to that type's members.
 [

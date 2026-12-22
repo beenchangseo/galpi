@@ -5485,6 +5485,53 @@ fn following_declared_types_links_through_to_members() {
     assert_eq!(callers_of(&index, "hidden", "app/other.ts"), ["app/service.ts:9 unconfirmed"]);
 }
 
+/// A static member a class lacks is looked up in its ancestors' static members: on the class name, imported or not, and on this inside a static member.
+/// Instance members of the same name neither answer nor stop the climb, and calls on instances do not reach static members.
+#[test]
+fn static_members_are_looked_up_in_the_ancestors_of_the_class_called_on() {
+    let mut bench = Bench::new("statics");
+    bench.write("lib/base.ts", "export class Model { static create() {} static find() {} hide() {} }\n");
+    bench.write(
+        "lib/mid.ts",
+        "import { Model } from './base';\nexport class Paranoid extends Model { static find() {} create() {} }\nexport class Plain { static create() {} }\n",
+    );
+    bench.write(
+        "app/doc.ts",
+        "import { Paranoid } from '../lib/mid';\n\
+         export class Doc extends Paranoid {\n\
+           static make() { this.create(); this.find(); this.hide(); }\n\
+           run() { this.create(); this.find(); }\n\
+         }\n\
+         class Local extends Doc {}\n\
+         export function go(doc: Doc) { Local.create(); Doc.find(); Doc.hide(); doc.create(); }\n",
+    );
+    bench.write("app/use.ts", "import { Doc } from './doc';\nimport { Plain } from '../lib/mid';\nexport function use() { Doc.create(); Doc.find(); Doc.make(); Plain.find(); }\n");
+    let mut index = bench.open();
+    assert_eq!(
+        confirmed_edges(&index),
+        [
+            // this in a static member is the class: create comes from Model past Paranoid's instance create, find from the nearer Paranoid. hide is an instance method.
+            edge("app/doc.ts", 3, "lib/base.ts", "create"),
+            edge("app/doc.ts", 3, "lib/mid.ts", "find"),
+            // this in an instance method is an instance: create is Paranoid's instance method, and the static find is not its member.
+            edge("app/doc.ts", 4, "lib/mid.ts", "create"),
+            // A class of this file (Local) climbs through Doc. Doc.hide() is not linked, and doc.create() on an instance is the instance method.
+            edge("app/doc.ts", 7, "lib/base.ts", "create"),
+            edge("app/doc.ts", 7, "lib/mid.ts", "create"),
+            edge("app/doc.ts", 7, "lib/mid.ts", "find"),
+            // An imported class climbs the same way. Its own static member links through the class. Plain has no ancestor holding find.
+            edge("app/use.ts", 3, "app/doc.ts", "make"),
+            edge("app/use.ts", 3, "lib/base.ts", "create"),
+            edge("app/use.ts", 3, "lib/mid.ts", "find"),
+        ]
+    );
+    // Removing the nearer static member moves the calls to the ancestor's.
+    let mid = bench.write("lib/mid.ts", "import { Model } from './base';\nexport class Paranoid extends Model { create() {} }\nexport class Plain { static create() {} }\n");
+    bench.check(&mut index, &[mid], "a static member removed from the middle class");
+    // this.find() on an instance and Plain.find() stay unconfirmed.
+    assert_eq!(callers_of(&index, "find", "lib/base.ts"), ["app/doc.ts:3 confirmed", "app/doc.ts:7 confirmed", "app/use.ts:3 confirmed", "app/doc.ts:4 unconfirmed", "app/use.ts:3 unconfirmed"]);
+}
+
 /// When the receiver is a value a function returned, the member is looked up in the return type of the definition the producing call linked to, and confirmed.
 #[test]
 fn python_imports_and_types_are_followed_through_to_members() {

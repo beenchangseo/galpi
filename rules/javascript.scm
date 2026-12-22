@@ -164,3 +164,5 @@
 (class_body) @members
 ; Members marked static are called directly on the class name, not on instances. this inside them is the class.
 [(method_definition "static") (class_static_block)] @static
+; Static members are inherited: a subclass's name reaches its ancestors' static members, and so does this inside a static member.
+[(class_declaration) (class)] @static.inherited

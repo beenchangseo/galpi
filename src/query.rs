@@ -174,6 +174,7 @@ fn receiver_settled() -> String {
 ///   The step records those assumptions and carries them to the end (trail): the type the climb started from, the name found, the type found it in, and for a member its definition (`{took}`, `{held}`). `through_type` drops a step if any of them is wrong.
 ///   A marked step does not continue through the value a property with a function type returned. No language that records such rows has embedded ancestors.
 ///   The step does not climb to an ancestor whose name was not read (a row whose written type is ''). Climbing would read the remaining path as that file's top-level names.
+/// - A call on a class name whose class lacks the static member (`C.f()`) goes to the class's static side (`STATIC_CLASS`): the climb looks for static members instead of instance members.
 /// - The calls to look at are picked by starting from their table, not by `IN (table)`. With `IN`, the list was rebuilt over and over inside the steps, and `dispose` in vscode took 6 seconds.
 const THROUGH_TYPE: &str = "WITH RECURSIVE {bridge}, {need}
     made(call, symbol) AS (
@@ -221,11 +222,12 @@ const THROUGH_TYPE: &str = "WITH RECURSIVE {bridge}, {need}
         SELECT w.call, w.member, i.def_file, '', substr(w.field, instr(w.field, '.') + 1), NULL, NULL, w.far, w.trail, 1
           FROM walk w
           JOIN import i ON i.file = w.file AND i.local = {first} AND i.def_name = '*'
-         WHERE w.name = '' AND instr(w.field, '.') > 0{py_dotted_star}{py_class}{rust_type}
+         WHERE w.name = '' AND instr(w.field, '.') > 0{py_dotted_star}{py_class}{static_class}{rust_type}
         UNION
         SELECT w.call, w.member, CASE WHEN t.type = '@this' THEN COALESCE(w.ofile, w.file) ELSE COALESCE(e.file, t.file) END, CASE WHEN t.type = '@this' THEN COALESCE(w.oname, w.name) ELSE COALESCE(e.local, t.type) END, CASE WHEN t.name = '' THEN w.field WHEN instr(w.field, '.') > 0 THEN substr(w.field, instr(w.field, '.') + 1) END, CASE WHEN t.name = '' THEN COALESCE(w.ofile, w.file) END, CASE WHEN t.name = '' THEN COALESCE(w.oname, w.name) END, CASE WHEN t.name = '' THEN w.far | {wide} ELSE w.far & 5 END, CASE WHEN t.name = '' THEN w.trail ELSE {held}0 || ';' END END, CASE WHEN t.type = '@this' THEN 1 ELSE {apart_of_type} END
           FROM walk w
           JOIN typed t ON t.file = w.file AND t.holder = w.name AND t.name IN ({first}, '') AND ((t.name = {first} AND t.type <> '') OR (t.name = '' AND t.type <> '' AND NOT CASE
+                WHEN w.field IS NULL AND (w.far & 8) <> 0 THEN EXISTS (SELECT 1 FROM symbol s WHERE s.file = w.file AND s.name = w.member AND s.container = w.name AND s.binding = 'static')
                 WHEN w.field IS NULL THEN EXISTS (SELECT 1 FROM symbol s WHERE s.file = w.file AND s.name = w.member AND s.container = w.name AND s.binding IN ('member', 'shared'))
                     OR EXISTS (SELECT 1 FROM typed x WHERE x.file = w.file AND x.holder = w.name AND x.name = w.member){elsewhere}{rust_elsewhere}
                 ELSE EXISTS (SELECT 1 FROM typed x WHERE x.file = w.file AND x.holder = w.name AND x.name = {first}) END))
@@ -235,7 +237,7 @@ const THROUGH_TYPE: &str = "WITH RECURSIVE {bridge}, {need}
         UNION
         SELECT c.id, c.name, CASE WHEN s.returns = '@this' THEN COALESCE(w.ofile, w.file) ELSE COALESCE(e.file, s.file) END, CASE WHEN s.returns = '@this' THEN COALESCE(w.oname, w.name) ELSE COALESCE(e.local, s.returns) END, c.field, NULL, NULL, (w.far & 5) | {multi_ret}, {took}s.id || ';' END, CASE WHEN s.returns = '@this' THEN 1 ELSE {apart_of_returns} END
           FROM walk w
-          CROSS JOIN symbol s ON s.file = w.file AND s.name = w.member AND s.container = w.name AND s.binding IN ('member', 'shared')
+          CROSS JOIN symbol s ON s.file = w.file AND s.name = w.member AND s.container = w.name AND CASE WHEN (w.far & 8) <> 0 THEN s.binding = 'static' ELSE s.binding IN ('member', 'shared') END
           CROSS JOIN call c ON c.value = w.call
           LEFT JOIN import i ON i.file = s.file AND i.local = s.returns
           LEFT JOIN export e ON e.file = i.def_file AND e.name = i.def_name AND e.from_name IS NULL AND e.local IS NOT NULL
@@ -255,7 +257,7 @@ const THROUGH_TYPE: &str = "WITH RECURSIVE {bridge}, {need}
       -- Java calls static methods on instances too (inherited f(), x.f()). Among languages with package rows, only Java has static (Go has none).
       -- The walk does not stop at a static method. A same-named method above it has a different signature (javac rejects an equal one), so `inherited` sees an overload and does not link.
       CROSS JOIN symbol s ON s.file = w.file AND s.name = w.member AND s.container = w.name
-            AND (s.binding IN ('member', 'shared') OR s.binding = 'static' AND EXISTS (SELECT 1 FROM export g WHERE g.file = s.file AND g.name = ''))
+            AND CASE WHEN (w.far & 8) <> 0 THEN s.binding = 'static' ELSE s.binding IN ('member', 'shared') OR s.binding = 'static' AND EXISTS (SELECT 1 FROM export g WHERE g.file = s.file AND g.name = '') END
       CROSS JOIN call c ON c.id = w.call
       CROSS JOIN file f ON f.id = c.file CROSS JOIN file d ON d.id = s.file LEFT JOIN symbol k ON k.id = c.caller
      WHERE w.field IS NULL AND w.apart{asked}{cross_select}{rust_select}";
@@ -286,6 +288,18 @@ const PY_CLASS: &str = "\n        UNION
           CROSS JOIN symbol s ON s.file = w.file AND s.name = {first} AND s.kind = 'class' AND s.binding = 'module' AND s.returns = s.name
           CROSS JOIN file pf ON pf.id = s.file AND {py_like_pf}
          WHERE w.name = '' AND (instr(w.field, '.') > 0 OR NOT EXISTS (SELECT 1 FROM symbol m WHERE m.file = s.file AND m.container = s.name AND m.name = w.member AND m.binding = 'shared') OR EXISTS (SELECT 1 FROM call c WHERE c.id = w.call AND (c.receiver IS NULL OR instr(c.receiver, '.') > 0)))";
+
+/// A call on a class name (`C.f()`, `this.f()` in a static member) whose class lacks that static member: the walk goes on to the class's static side (the fourth bit of far, 8),
+/// which climbs extends rows like instances do but stops at, and links only to, static members. Seeded from the receiver, which names a top-level class of the receiver's file
+/// or an imported one (`climbs` in extract.rs). Only classes of files whose language marks classes this way (TypeScript, JavaScript) are taken; omitted on chunks without such files.
+/// The class's own static member is linked through its holder (THROUGH_HOLDER, or in the same file at index time), so the branch starts only where the class lacks it.
+const STATIC_CLASS: &str = "\n        UNION
+        SELECT w.call, w.member, w.file, s.name, NULL, NULL, NULL, w.far | 8, w.trail, {apart_of_static}
+          FROM walk w
+          CROSS JOIN symbol s ON s.file = w.file AND s.name = w.field AND s.kind = 'class' AND s.binding = 'module'
+          CROSS JOIN file sf ON sf.id = s.file AND {oxc_like_sf}
+         WHERE w.name = '' AND instr(w.field, '.') = 0
+           AND NOT EXISTS (SELECT 1 FROM symbol m WHERE m.file = s.file AND m.container = s.name AND m.name = w.member AND m.binding = 'static')";
 
 /// TypeScript first-argument-type pass-through (`passes = 1`) seed and walk branches (omitted on non-TS chunks).
 const PASSING_SEED: &str = "\n        UNION
@@ -633,6 +647,7 @@ fn through_type(db: &Connection, scope: Scope) -> rusqlite::Result<Vec<Typed>> {
     };
     let py_dotted_star = if has_dotted_star { PY_DOTTED_STAR } else { "" };
     let (passing_seed, passing_walk) = if passing { (PASSING_SEED, PASSING_WALK) } else { ("", "") };
+    let static_class = if ts_files { STATIC_CLASS.replace("{oxc_like_sf}", &lang::sql_like("sf.path", lang::Resolver::Oxc)) } else { String::new() };
     let (cross_walk, cross_select) = if cross_file { (CROSS_WALK, CROSS_SELECT) } else { ("", "") };
     let rust_like_f = lang::sql_like("f.path", lang::Resolver::Rust);
     let rust_like_rf = lang::sql_like("rf.path", lang::Resolver::Rust);
@@ -663,6 +678,7 @@ fn through_type(db: &Connection, scope: Scope) -> rusqlite::Result<Vec<Typed>> {
         .replace("{py_super}", py_super)
         .replace("{py_dotted_star}", py_dotted_star)
         .replace("{py_class}", &py_class)
+        .replace("{static_class}", &static_class)
         .replace("{passing_seed}", passing_seed)
         .replace("{passing_walk}", passing_walk)
         .replace("{cross_walk}", cross_walk)
@@ -696,6 +712,7 @@ fn through_type(db: &Connection, scope: Scope) -> rusqlite::Result<Vec<Typed>> {
         .replace("{apart_of_super}", &apart_of("COALESCE(te.file, t.file)", "COALESCE(te.local, t.type)"))
         .replace("{apart_of_returns}", &apart_of("COALESCE(e.file, s.file)", "COALESCE(e.local, s.returns)"))
         .replace("{apart_of_self_class}", &apart_of("s.file", "s.name"))
+        .replace("{apart_of_static}", &apart_of("s.file", "s.name"))
         .replace("{apart_of_arg}", &apart_of("COALESCE(e.file, k.file)", "COALESCE(e.local, k.arg)"))
         .replace("{apart_of_class}", &apart_of("w.file", FIRST))
         .replace("{apart_of_type}", &apart_of("COALESCE(e.file, t.file)", "COALESCE(e.local, t.type)"))

@@ -84,6 +84,7 @@ pub struct Call {
     /// A bare call with None is an imported name or a global name.
     pub target: Option<usize>,
     /// For a call through an object, the name when the object is a single name not bound in this file (ns in `ns.f()`). An imported name or a global name.
+    /// Also a top-level class of this file whose static member is looked up in its ancestors (`Role::StaticInherited`): `C.f()` or `this.f()` in a static member when C lacks a static f.
     pub receiver: Option<String>,
     /// The object is an instance of the type written with this name (`x.f()` with `x: T`, `this.f()` inside class T). The member is looked up in that type and its ancestors at query time.
     pub via: Option<String>,
@@ -312,6 +313,9 @@ enum Role {
     MembersStatic,
     /// A member called directly on the holder's name.
     Static,
+    /// A class whose static members its subclasses also have. A call on its name, or on this inside its static member, that the class itself does not answer is looked up
+    /// in its ancestors' static members (`receiver` on the call; the class must be at the file's top level).
+    StaticInherited,
     /// The name of a definition's holder, for members written outside the holder's body (the receiver type of a Go method). If present, this name is the holder instead of the enclosing definition.
     /// Even without a member-holding node (`Members`), that definition is a member called on instances of the holder.
     MemberOf,
@@ -539,6 +543,7 @@ impl Rules {
                 "members" => Role::Members,
                 "members.static" => Role::MembersStatic,
                 "static" => Role::Static,
+                "static.inherited" => Role::StaticInherited,
                 "member.of" => Role::MemberOf,
                 "package" => Role::Package,
                 "arity" => Role::Arity,
@@ -869,6 +874,8 @@ fn structure<'a>(rules: &'a Rules, tree: &tree_sitter::Tree, source: &'a str, re
     let mut members: HashSet<Span> = HashSet::new();
     // Nodes of members called directly on the holder's name (static), and nodes holding only such members (objects held in variables).
     let mut statics: HashSet<Span> = HashSet::new();
+    // Classes whose static members subclasses also have (`Role::StaticInherited`).
+    let mut static_inherited: HashSet<Span> = HashSet::new();
     // Variables and parameters with written types: name position -> type name
     let mut typed_at: HashMap<usize, &str> = HashMap::new();
     // Variables assigned from uppercase calls (`x = T()`, `x = m.T()`): name position -> written call target
@@ -1132,6 +1139,7 @@ fn structure<'a>(rules: &'a Rules, tree: &tree_sitter::Tree, source: &'a str, re
                 Role::Members => drop((members.insert(span(node)), node.parent().map(|holder| body_of.insert(span(node), span(holder))))),
                 Role::MembersStatic => drop((members.insert(span(node)), statics.insert(span(node)))),
                 Role::Static => drop(statics.insert(span(node))),
+                Role::StaticInherited => drop(static_inherited.insert(span(node))),
                 Role::MemberOf => member_of = node.utf8_text(text).ok(),
                 Role::Package => package = node.utf8_text(text).ok(),
                 Role::Arity => {
@@ -1866,6 +1874,12 @@ fn structure<'a>(rules: &'a Rules, tree: &tree_sitter::Tree, source: &'a str, re
 
     // The class name when this is an instance.
     let instance = |at: usize| this_holder(at).filter(|&(_, direct)| !direct).map(|(holder, _)| holder);
+    // The name of a top-level class whose static members subclasses also have (`Role::StaticInherited`). A call on it that the class does not answer is recorded with that name
+    // as its receiver, like an imported class, and the walk looks in the ancestors' static members (`STATIC_CLASS` in query.rs).
+    let climbs = |holder: usize| {
+        let d = &definitions[holder];
+        Some(d.name.to_string()).filter(|_| static_inherited.contains(&d.whole) && scope_of.get(&d.name_at) == Some(&None))
+    };
     // Goes from the node with the value to the position of the name of the call that produced it. await and parentheses are skipped.
     let source = |mut at: Span| loop {
         if let Some(&name) = call_name.get(&at) {
@@ -2617,6 +2631,8 @@ fn structure<'a>(rules: &'a Rules, tree: &tree_sitter::Tree, source: &'a str, re
                             }
                         } else {
                             via = this_written(at);
+                            // this inside a static member is the class itself: an ancestor's static member.
+                            receiver = this_holder(at).filter(|_| via.is_none()).and_then(|(holder, direct)| climbs(holder).filter(|_| direct));
                         }
                     }
                 }
@@ -2703,6 +2719,10 @@ fn structure<'a>(rules: &'a Rules, tree: &tree_sitter::Tree, source: &'a str, re
                                 Some(hop) => format!("{hop}.{property}"),
                                 None => property.to_string(),
                             });
+                        }
+                        // A static member the class itself does not have may be an ancestor's.
+                        if target.is_none() && via.is_none() && first.is_none() && rest.is_empty() {
+                            receiver = symbol_at.get(&name_at).and_then(|&holder| climbs(holder));
                         }
                     }
                     // A name that may be an enclosing-class field (Java) is looked up from the innermost class outwards (`field_of`). Found: a field of that class, or of its ancestors.
@@ -3704,8 +3724,8 @@ mod tests {
                 // A name bound again in an inner scope follows the inner type. What is created from a class held in a parameter is not recorded.
                 (13, "find", false, Some("Repo"), None, None),
                 (13, "find", false, None, None, None),
-                // this inside a static method is not an instance.
-                (15, "shared", false, None, None, None),
+                // this inside a static method is not an instance. It is the class, and a static member it lacks is looked up in its ancestors from the class name.
+                (15, "shared", false, None, None, Some("Service")),
                 (15, "take", false, None, None, None),
                 // Top-level variables.
                 (17, "run", false, Some("Service"), None, None),
