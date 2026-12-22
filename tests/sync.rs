@@ -9028,3 +9028,44 @@ fn rust_collect_fills_what_a_type_leaves_open() {
     (wanted[3], wanted[6]) = ((17, 6), (22, 6));
     assert_eq!(found(&index), wanted);
 }
+
+#[test]
+fn rust_what_return_and_break_give_is_a_branch() {
+    let mut bench = Bench::new("rust-return-branches");
+    bench.write("Cargo.toml", "[package]\nname = \"p\"\nversion = \"0.1.0\"\nedition = \"2021\"\n");
+    let lib = bench.write(
+        "src/lib.rs",
+        "pub struct Leaf;\n\
+         impl Leaf { fn show(&self) {} }\n\
+         pub struct Twig;\n\
+         impl Twig { fn show(&self) {} }\n\
+         fn calls(leaves: Vec<Leaf>, twigs: Vec<Twig>, on: bool) -> Option<u8> {\n\
+         \x20   leaves.iter().find_map(|leaf| { if on { return Some(leaf); } None }).unwrap().show();\n\
+         \x20   let one = if on { None } else { Some(&twigs[0]) };\n\
+         \x20   one?.show();\n\
+         \x20   let two = match on { true => Err(1u8), false => Ok(&leaves[0]) };\n\
+         \x20   two.unwrap().show();\n\
+         \x20   let three = loop { if on { break twigs.pop()?; } };\n\
+         \x20   three.show();\n\
+         \x20   leaves.iter().map(|_| { fn inner(of: Twig) -> Twig { return of; } elsewhere::leaf() }).next()?.show();\n\
+         \x20   let four = 'out: loop { let five = loop { break 'out twigs.pop()?; }; five.show(); };\n\
+         \x20   let six = std::iter::once(1).map(|_| async { if on { return Leaf; } todo!() }).next()?;\n\
+         \x20   async { six.await.show(); };\n\
+         \x20   None\n\
+         }\n",
+    );
+    let mut index = bench.open();
+    settle(&mut index);
+    // (line of the call, line of the definition)
+    let found = |index: &Index| -> Vec<(usize, usize)> {
+        let mut found: Vec<_> = confirmed(index.db()).unwrap().into_iter().filter(|(_, _, name, ..)| name == "show").filter_map(|(_, line, .., at)| Some((line, at?.0))).collect();
+        found.sort();
+        found
+    };
+    // The `return` of `inner` is no branch of the closure around it, and `break 'out` none of the loop it stands in.
+    assert_eq!(found(&index), [(6, 2), (8, 4), (10, 2), (12, 4), (16, 2)]);
+    let text = fs::read_to_string(&lib).unwrap();
+    fs::write(&lib, text.replace("break twigs.pop()?; } };", "break leaves.pop()?; } };")).unwrap();
+    bench.check(&mut index, &[lib], "the loop gives something else");
+    assert_eq!(found(&index), [(6, 2), (8, 4), (10, 2), (12, 2), (16, 2)]);
+}

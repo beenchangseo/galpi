@@ -2039,13 +2039,14 @@ impl<'a> Rules<'a> {
                 if let Ty::Fn(_, gives) = of { (*gives).clone() } else { Ty::Unknown }
             }
             'b' => {
+                let mut known = Ty::Unknown;
                 for part in parts {
-                    let of = self.value(part, row)?;
-                    if of != Ty::Unknown {
-                        return Ok(of);
+                    known = met(&known, &self.value(part, row)?);
+                    if !open(&known) {
+                        break;
                     }
                 }
-                Ty::Unknown
+                known
             }
             'l' => Ty::Fn(Rc::new([]), Rc::new(self.value(parts.get(1).unwrap_or(&""), row)?)),
             'p' if parts.len() == 3 => self.handed(parts[0], parts[1].parse().unwrap_or(usize::MAX - 1), parts[2].parse().unwrap_or(usize::MAX), row)?,

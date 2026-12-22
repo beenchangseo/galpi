@@ -102,6 +102,9 @@ struct Reader<'a, 't> {
     borrowed: bool,
     /// What `self` is there: `s()`, or the type written for it (`self: Pin<&mut Self>`).
     this: String,
+    /// What `return` gives in the closure around, and `break` in the loop around.
+    returned: Vec<String>,
+    broken: Vec<String>,
     written: Vec<(usize, String)>,
     exprs: Vec<(usize, String)>,
     impls: Vec<Typed>,
@@ -121,7 +124,7 @@ pub(crate) fn read(
     calls: &mut [Call],
     block_uses: &[BlockUse],
 ) -> (Vec<Typed>, BTreeSet<String>) {
-    let mut reader = Reader { text, original, call_at, symbol_at, block_uses, locals: Vec::new(), header: None, borrowed: false, this: "s()".to_string(), written: Vec::new(), exprs: Vec::new(), impls: Vec::new(), wanted: BTreeSet::new(), depth: 0, cursor: root.walk() };
+    let mut reader = Reader { text, original, call_at, symbol_at, block_uses, locals: Vec::new(), header: None, borrowed: false, this: "s()".to_string(), returned: Vec::new(), broken: Vec::new(), written: Vec::new(), exprs: Vec::new(), impls: Vec::new(), wanted: BTreeSet::new(), depth: 0, cursor: root.walk() };
     reader.all(root);
     for (at, written) in reader.written {
         symbols[at].written = Some(written);
@@ -327,7 +330,9 @@ impl<'t> Reader<'_, 't> {
         let hidden = kind == "i" && !part("visibility_modifier").is_some_and(|word| matches!(self.text(word), "pub" | "pub(crate)"));
         self.note(node, format!("{kind}{}{}{rest}|{generics}|{}|{returns}|{bounds}", if hidden { "p" } else { "" }, if is_async { "a" } else { "" }, params.join(";")));
         if let Some(body) = node.child_by_field_id(FIELDS.body) {
+            let around = std::mem::take(&mut self.returned);
             self.value(body);
+            self.returned = around;
         }
         (self.header, self.locals, self.borrowed, self.this) = (around, locals, borrowed, this);
     }
@@ -583,8 +588,30 @@ impl<'t> Reader<'_, 't> {
                 last
             }
             "async_block" => {
+                let around = std::mem::take(&mut self.returned);
                 let of = self.child(node, "block").map_or(NONE.to_string(), |body| self.value(body));
+                let of = branches(std::iter::once(of).chain(std::mem::replace(&mut self.returned, around)).collect());
                 if of == NONE { of } else { format!("k(async;{of})") }
+            }
+            "return_expression" => {
+                let of = self.children(node).first().map_or(NONE.to_string(), |of| self.value(*of));
+                self.returned.push(of);
+                NONE.to_string()
+            }
+            "loop_expression" => {
+                let around = std::mem::take(&mut self.broken);
+                self.all(node);
+                self.locals.truncate(mark);
+                branches(std::mem::replace(&mut self.broken, around))
+            }
+            "break_expression" => {
+                let parts = self.children(node);
+                let of = parts.last().map_or(NONE.to_string(), |of| self.value(*of));
+                // `break 'outer x` may leave another loop.
+                if parts.len() == 1 {
+                    self.broken.push(of);
+                }
+                NONE.to_string()
             }
             "macro_invocation" => {
                 let stands = node.parent().is_some_and(|around| matches!(around.kind(), "expression_statement" | "block"));
@@ -620,7 +647,9 @@ impl<'t> Reader<'_, 't> {
             self.bind(pattern, &of);
         }
         let returns = self.part(node.child_by_field_id(FIELDS.return_type));
+        let around = std::mem::take(&mut self.returned);
         let of = node.child_by_field_id(FIELDS.body).map_or(NONE.to_string(), |body| self.value(body));
+        let of = branches(std::iter::once(of).chain(std::mem::replace(&mut self.returned, around)).collect());
         self.locals.truncate(mark);
         let of = if returns.is_empty() { of } else { format!("t({returns})") };
         format!("l({};{of})", params.len())
@@ -776,9 +805,10 @@ fn partial(of: &str) -> bool {
     of.split(|c: char| !(c.is_alphanumeric() || c == '_')).any(|word| word == "_")
 }
 
-/// The branches of an `if` or `match` have one type. The first few that are read are kept.
+/// The branches of an `if` or `match` have one type. The first few that are read are kept, `None` last: it says the least.
 fn branches(of: Vec<String>) -> String {
     let mut read: Vec<String> = of.into_iter().filter(|of| of != NONE).collect();
+    read.sort_by_key(|of| of == "g(None)");
     read.dedup();
     read.truncate(3);
     match read.len() {
