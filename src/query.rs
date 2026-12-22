@@ -293,13 +293,14 @@ const PY_CLASS: &str = "\n        UNION
 /// which climbs extends rows like instances do but stops at, and links only to, static members. Seeded from the receiver, which names a top-level class of the receiver's file
 /// or an imported one (`climbs` in extract.rs). Only classes of files whose language marks classes this way (TypeScript, JavaScript) are taken; omitted on chunks without such files.
 /// The class's own static member is linked through its holder (THROUGH_HOLDER, or in the same file at index time), so the branch starts only where the class lacks it.
+/// A call through a static property (`C.p.f()`) goes to the static side with the property written as static rows are (':p', extract.rs), so the class and its ancestors are looked up for it.
 const STATIC_CLASS: &str = "\n        UNION
-        SELECT w.call, w.member, w.file, s.name, NULL, NULL, NULL, w.far | 8, w.trail, {apart_of_static}
+        SELECT w.call, w.member, w.file, s.name, CASE instr(w.field, '.') WHEN 0 THEN NULL ELSE ':' || substr(w.field, instr(w.field, '.') + 1) END, NULL, NULL, w.far | 8, w.trail, {apart_of_static}
           FROM walk w
-          CROSS JOIN symbol s ON s.file = w.file AND s.name = w.field AND s.kind = 'class' AND s.binding = 'module'
+          CROSS JOIN symbol s ON s.file = w.file AND s.name = {first} AND s.kind = 'class' AND s.binding = 'module'
           CROSS JOIN file sf ON sf.id = s.file AND {oxc_like_sf}
-         WHERE w.name = '' AND instr(w.field, '.') = 0
-           AND NOT EXISTS (SELECT 1 FROM symbol m WHERE m.file = s.file AND m.container = s.name AND m.name = w.member AND m.binding = 'static')";
+         WHERE w.name = '' AND (instr(w.field, '.') > 0
+           OR NOT EXISTS (SELECT 1 FROM symbol m WHERE m.file = s.file AND m.container = s.name AND m.name = w.member AND m.binding = 'static'))";
 
 /// TypeScript first-argument-type pass-through (`passes = 1`) seed and walk branches (omitted on non-TS chunks).
 const PASSING_SEED: &str = "\n        UNION

@@ -5532,6 +5532,51 @@ fn static_members_are_looked_up_in_the_ancestors_of_the_class_called_on() {
     assert_eq!(callers_of(&index, "find", "lib/base.ts"), ["app/doc.ts:3 confirmed", "app/doc.ts:7 confirmed", "app/use.ts:3 confirmed", "app/doc.ts:4 unconfirmed", "app/use.ts:3 unconfirmed"]);
 }
 
+/// A getter with a written return type is a property of that type. A static property or getter is the class's: reached on the class name, also through a subclass, and not on instances.
+#[test]
+fn getters_and_static_properties_are_followed_through_their_written_types() {
+    let mut bench = Bench::new("getters");
+    bench.write("lib/client.ts", "export class Client { send() {} }\n");
+    bench.write(
+        "lib/store.ts",
+        "import { Client } from './client';\n\
+         export class Store {\n\
+           static get shared(): Client { return new Client(); }\n\
+           static pool: Client;\n\
+           get client(): Client { return new Client(); }\n\
+           get clients(): Client[] { return []; }\n\
+           run() { this.client.send(); this.clients[0].send(); this.pool.send(); }\n\
+         }\n\
+         export class Child extends Store {}\n",
+    );
+    bench.write(
+        "app/use.ts",
+        "import { Store, Child } from '../lib/store';\n\
+         export function use(store: Store) { Store.shared.send(); Child.pool.send(); store.client.send(); store.shared.send(); }\n",
+    );
+    let mut index = bench.open();
+    assert_eq!(
+        confirmed_edges(&index),
+        [
+            // Static ones on the class name and on a subclass's name, and the instance getter. store.shared on an instance is not linked.
+            edge("app/use.ts", 2, "lib/client.ts", "send"),
+            edge("lib/store.ts", 3, "lib/client.ts", "Client"),
+            edge("lib/store.ts", 5, "lib/client.ts", "Client"),
+            // The getter and the element of an array getter. this.pool in an instance method is not the static property.
+            edge("lib/store.ts", 7, "lib/client.ts", "send"),
+        ]
+    );
+    assert_eq!(callers_of(&index, "send", "lib/client.ts"), ["app/use.ts:2 confirmed", "lib/store.ts:7 confirmed", "app/use.ts:2 unconfirmed", "lib/store.ts:7 unconfirmed"]);
+    // Making the static property an instance one moves Child.pool off it.
+    let store = bench.write(
+        "lib/store.ts",
+        "import { Client } from './client';\nexport class Store {\n  pool: Client;\n  get client(): Client { return new Client(); }\n}\nexport class Child extends Store {}\n",
+    );
+    bench.check(&mut index, &[store], "a static property made an instance property");
+    // Only store.client.send() stays confirmed; Store.shared, Child.pool and store.shared are unconfirmed calls on the same line.
+    assert_eq!(callers_of(&index, "send", "lib/client.ts"), ["app/use.ts:2 confirmed", "app/use.ts:2 unconfirmed"]);
+}
+
 /// When the receiver is a value a function returned, the member is looked up in the return type of the definition the producing call linked to, and confirmed.
 #[test]
 fn python_imports_and_types_are_followed_through_to_members() {

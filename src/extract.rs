@@ -1851,6 +1851,17 @@ fn structure<'a>(rules: &'a Rules, tree: &tree_sitter::Tree, source: &'a str, re
         .filter(|(node, of, part)| part.is_empty() && !of.is_empty() && !guessed.contains(&node.start_byte()))
         .filter_map(|&(node, ..)| Some((*held(node)?, node.utf8_text(text).ok()?)))
         .collect();
+    // A static property (`Role::Static`) is the class's, not its instances': its row is written with the name after ':' (`C.p.f()`, STATIC_CLASS in query.rs), and this.p in the class does not read it.
+    let held_static = |node: Node| {
+        let mut at = node;
+        loop {
+            let parent = at.parent()?;
+            if members.contains(&span(parent)) {
+                break parent.parent().and_then(|holder| first_at.get(&span(holder))).filter(|_| statics.contains(&span(at)));
+            }
+            at = parent;
+        }
+    };
     for (node, of, part) in found {
         match (held(node), node.utf8_text(text), part) {
             (Some(&holder), Ok(name), "") if guessed.contains(&node.start_byte()) && declared.contains(&(holder, name)) => {}
@@ -1859,6 +1870,11 @@ fn structure<'a>(rules: &'a Rules, tree: &tree_sitter::Tree, source: &'a str, re
                 field_at.entry((holder, name)).or_insert(of.is_empty().then_some(node.start_byte()));
             }
             (Some(&holder), Ok(name), part) => write(definitions[holder].name, &format!("{name}{part}"), of, 0),
+            (None, Ok(name), part) if !guessed.contains(&node.start_byte()) => {
+                if let Some(&holder) = held_static(node) {
+                    write(definitions[holder].name, &format!(":{name}{part}"), of, 0);
+                }
+            }
             _ => {}
         }
     }
@@ -3741,8 +3757,10 @@ mod tests {
                 // An interface can name several ancestors.
                 ("Port", "", "Other"),
                 ("Port", "", "Wide"),
-                // Ancestors and properties of a class. A property whose type is not written as one name (log) records only its name. Static properties (pool) are not recorded.
+                // Ancestors and properties of a class. A property whose type is not written as one name (log) records only its name.
+                // A static property (pool) is the class's, written after ':' so instances do not read it.
                 ("Service", "", "Base"),
+                ("Service", ":pool", "Pool"),
                 ("Service", "cache", "Cache"),
                 ("Service", "log", ""),
                 ("Service", "repo", "Repo"),
