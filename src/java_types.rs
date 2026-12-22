@@ -3,7 +3,7 @@
 //! `settle` answers the calls the other passes of `through_type` (query.rs) left unlinked. It reads the type of an expression as the Java Language Specification gives it, with type arguments:
 //! a method's return type for the receiver's type arguments, type parameters inferred from the arguments (JLS 18, without the bounds a target type adds), a lambda parameter from the functional interface it is made for.
 //! - Every relation between types is true, false or unknown. When an unknown one could change the answer, no method is chosen and the value has no known type.
-//! - Types outside the repository are known when `rules/java-library.txt` lists them (the JDK's public API). Any other outside type has unknown members.
+//! - Types outside the repository are known when `rules/java-library.txt` lists them (the public API of the JDK and of some published libraries). Any other outside type has unknown members.
 //! - Methods are chosen as JLS 15.12.2 does: strict, then loose, then variable arity; then the most specific.
 //! - A link follows the user's rules in `inherited` (query.rs): no link when the class chain reaches a class nothing here knows, unless the class at its start declares the only method of that name.
 //!   A class `rules/java-library.txt` lists is known: its public and protected methods are all there, and no others can be called.
@@ -665,7 +665,7 @@ impl<'a> Rules<'a> {
         if self.anywhere(name)? {
             return Ok(None);
         }
-        // With one package imported on demand that is neither the repository's nor the JDK's, the type is that package's: the same name an import of the type alone gives.
+        // With one package imported on demand that is neither the repository's nor listed, the type is that package's: the same name an import of the type alone gives.
         let mut from = Vec::new();
         for (spec, _) in stars.iter().filter(|(spec, _)| !spec.starts_with("static ")) {
             let package = spec.trim_end_matches(".*");
@@ -2264,6 +2264,11 @@ class Near { void lone() {} void pair() {} void pair(int x) {} }
 
     /// Each case is a statement, a method it calls, and the line of `TYPES` that call must link to (its start), or "" for no link.
     fn check(what: &str, cases: &[(&str, &str, &str)]) {
+        check_with("", what, cases);
+    }
+
+    /// `imports`: more imports of the calling file, on one line.
+    fn check_with(imports: &str, what: &str, cases: &[(&str, &str, &str)]) {
         let dir = std::env::temp_dir().join(format!("galpi-java-types-{}-{what}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("p")).unwrap();
@@ -2271,7 +2276,7 @@ class Near { void lone() {} void pair() {} void pair(int x) {} }
         // In its own header, Outer's member Built is not in scope yet: the name is the package's interface.
         std::fs::write(dir.join("p/Outer.java"), "package p; abstract class Outer implements Built { Outer built() { return this; } static class Built {} }").unwrap();
         let body: String = cases.iter().map(|(statement, ..)| format!("        {{ {statement} }}\n")).collect();
-        let head = "package p;\nimport java.util.*;\nclass Use {\n    void use(R r, S s, Q q, List<R> rs, List<? extends R> up, List<? super R> down, List raw, Box<R> box, Both<R, Q> both, Map<R, List<Q>> map, R[] array, int i, Integer boxed, boolean yes, Object o) {\n";
+        let head = "package p;\nimport java.util.*;IMPORTS\nclass Use {\n    void use(R r, S s, Q q, List<R> rs, List<? extends R> up, List<? super R> down, List raw, Box<R> box, Both<R, Q> both, Map<R, List<Q>> map, R[] array, int i, Integer boxed, boolean yes, Object o) {\n".replace("IMPORTS", imports);
         std::fs::write(dir.join("p/Use.java"), format!("{head}{body}    }}\n}}\n")).unwrap();
         let mut index = Index::open(&dir, &dir.join("index.sqlite")).unwrap();
         index.sync(Scan::Everything).unwrap();
@@ -2470,6 +2475,24 @@ class Near { void lone() {} void pair() {} void pair(int x) {} }
                 ("class Of extends R implements Has { void given() {} void of() { Has.super.given(); } }", "given", "interface Has "),
             ],
         );
+    }
+
+    #[test]
+    fn a_published_librarys_signatures_apply_where_its_type_is_imported() {
+        let calls = [
+            ("verify(r).r();", "r"),
+            ("verify(r, times(2)).r();", "r"),
+            ("inOrder(r).verify(r).r();", "r"),
+            ("doThrow(new Error()).when(r).r();", "r"),
+            ("mock(R.class).r();", "r"),
+            ("ArgumentCaptor<R> kept = null; kept.getValue().r();", "r"),
+        ];
+        let with = |want| calls.map(|(statement, name)| (statement, name, want));
+        check_with("import static org.mockito.Mockito.*;import org.mockito.*;", "published", &with("class R "));
+        check_with("import static org.example.Mockito.*;import org.example.*;", "unlisted", &with(""));
+        check("unimported", &with(""));
+        // Assert's members are known, so its star import leaves `same` to M.
+        check_with("import static org.junit.Assert.*;import static p.M.*;", "assert", &[("same(r).r();", "r", "class R "), ("assertThrows(Error.class, null).getMessage();", "assertThrows", "")]);
     }
 
     #[test]
