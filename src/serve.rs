@@ -81,7 +81,7 @@ pub fn tool_schema(fixed: Option<usize>) -> Value {
     json!({
         "type": "object",
         "properties": {
-            "name": { "type": "string", "description": "Name of a function, method, class, interface, type or enum. May be qualified: `Class.method`. Several share the limit: `A, B`. How one reaches another through calls: `A -> B`." },
+            "name": { "type": "string", "description": "Name of a function, method, class, interface, type or enum. May be qualified: `Class.method`. Several share the limit: `A, B`. How one reaches another through calls: `A -> B`. Name not known: words of it in any order, `date parse`." },
             "file": { "type": "string", "description": file },
             "show": { "type": "string", "enum": Show::ALL.map(|(name, _)| name), "description": "What to tell about `name`, or about a `file` alone. `callers` (default): source and callers. `calls`: where everything it calls is defined, with signatures. `impact`: callers of callers, before changing it. `tests`: test files that reach it." },
             "limit": { "type": "integer", "minimum": 1, "description": limit },

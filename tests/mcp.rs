@@ -2,6 +2,7 @@
 //!
 //! JSON lines are exchanged directly instead of using an MCP library, because a library that is wrong the same way on both sides would hide the error.
 use std::{
+    collections::BTreeSet,
     fs,
     io::{BufRead, BufReader, Write},
     path::{Path, PathBuf},
@@ -838,7 +839,7 @@ fn an_unknown_name_gets_similar_names() {
     assert_eq!(body(&elsewhere), ["no definition named \"other\" in src/b.ts", "similar names:", "other function src/a.ts:6"]);
 
     // The searched name's characters are matched literally.
-    for name in ["rend_r", "%"] {
+    for name in ["r_nder", "%"] {
         let (failed, none) = client.find(json!({ "name": name }));
         assert!(!failed && body(&none) == [format!("no definition named \"{name}\"")], "{none}");
     }
@@ -1421,5 +1422,47 @@ fn a_folder_tells_what_is_in_it_and_a_file_who_uses_it() {
     // A folder also narrows a name down.
     assert_eq!(body(&asked(json!({ "name": "app", "file": "src" })))[0], "src/app.ts:3-3 function app");
     assert_eq!(body(&asked(json!({ "name": "app", "file": "src/lib" })))[0], "no definition named \"app\" in src/lib");
+    let _ = fs::remove_dir_all(dir);
+}
+
+/// An agent that does not know a name has words for it. Names are split at case and underscore, the words may come in any order, and what holds a definition and where it is count too.
+#[test]
+fn words_find_names_in_any_order_best_match_first() {
+    let dir = scratch("words");
+    let many: String = (0..40).map(|at| format!("export function defaultThing{at}() {{}}\n")).collect();
+    committed(
+        &dir,
+        &[
+            ("src/config.ts", "export const DEFAULT_LIMIT = () => 60;\nexport function limitRate() {}\nexport function onError() {}\nexport function error() {}\n"),
+            ("src/users/model.ts", "export class User {\n  load() {}\n  ids() {}\n}\nexport class Team {\n  load() {}\n}\nexport function getUserIdFromToken(token: string) { return token; }\n"),
+            ("src/socket.ts", "export class WebSocketServer {}\n"),
+            ("src/many.ts", &many),
+            ("lib/text.py", "def parse_date(text):\n    return text\n\ndef parse(text):\n    return text\n"),
+            ("lib/dates.test.ts", "function parseDates() {}\n"),
+        ],
+    );
+    let mut client = Client::handshake(&dir, &[]);
+    let found = client.find_settled(json!({ "name": "limit default" }));
+    // A name with only the rarer word is still worth listing, the forty with only the common one are not.
+    assert_eq!(body(&found), ["no definition named \"limit default\"; names that match its words, best first", "  DEFAULT_LIMIT function src/config.ts:1", "  limitRate function src/config.ts:2"]);
+    // A page of names is short unless a limit is given, and goes on.
+    let (_, many) = client.find(json!({ "name": "thing default" }));
+    let (_, rest) = client.find(json!({ "name": "thing default", "limit": 100, "cursor": more(&many).unwrap().1 }));
+    let listed: BTreeSet<&str> = body(&many)[1..16].iter().chain(&body(&rest)[1..]).copied().collect();
+    assert_eq!((body(&many).len(), more(&many).unwrap().0, listed.len()), (17, 25, 40), "{many}{rest}");
+    let mut first = |name: &str| body(&client.find(json!({ "name": name })).1)[1].to_string();
+    // A word can be another form of the one in the name, or run across its parts.
+    assert_eq!(first("tokens users"), "  getUserIdFromToken function src/users/model.ts:8");
+    assert_eq!(first("websocket servers"), "  WebSocketServer class src/socket.ts:1");
+    // What is in a test comes after what is not, and small words only decide between names that are alike otherwise.
+    assert_eq!(first("dates parsing"), "  parse_date function lib/text.py:1");
+    assert_eq!(first("error on"), "  onError function src/config.ts:3");
+    assert_eq!(first("where is the error"), "  error function src/config.ts:4");
+    // The holder tells definitions of one name apart.
+    assert_eq!(first("team load"), "  load method src/users/model.ts:6 in Team; method src/users/model.ts:2 in User");
+    // A name that is not there is looked for by its words when no name has it as a part.
+    assert_eq!(first("fetchUserIdByToken"), "  getUserIdFromToken function src/users/model.ts:8");
+    let (_, inside) = client.find(json!({ "name": "parse date", "file": "src" }));
+    assert_eq!(body(&inside), ["no definition named \"parse date\" in src"]);
     let _ = fs::remove_dir_all(dir);
 }

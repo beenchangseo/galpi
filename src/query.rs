@@ -18,7 +18,7 @@ use serde_json::{Value, json};
 use crate::{
     extract::{EITHER, MADE, NESTED, SAME, SUPERCLASS, fits},
     index::{View, fingerprint, view},
-    java_types, lang, links, overview, rust_types, several, walk,
+    java_types, lang, links, overview, rust_types, several, walk, words,
 };
 
 /// Default number of answer lines given at once.
@@ -2152,7 +2152,16 @@ pub(crate) fn one_name(tx: &Connection, root: &Path, request: &Request, offset: 
     }
     if files.is_empty() {
         let limit = limit.min(reply_room(&answer, limit, 3));
-        let (total, page) = similar(tx, name, limit, offset)?;
+        // No name has a space in it: these are words.
+        let (total, page) = if asked.contains(char::is_whitespace) { (0, Vec::new()) } else { similar(tx, name, limit, offset)? };
+        if total == 0 && let Some(list) = words::find(tx, asked, request.file.as_deref())? {
+            // Best first, so far down the list there is little worth its tokens unless more was asked for.
+            let limit = if request.limit == DEFAULT_LIMIT { words::FIRST } else { limit };
+            let window = Window { source: false, snippets, offset, limit, lines: reply_room(&answer, limit, 0), skip_unconfirmed: false };
+            let end = list.write(tx, root, &window, &mut answer)?;
+            rest(&mut answer, end.at, end.total, request.file.as_deref());
+            return Ok(answer);
+        }
         answer["name"] = json!(asked);
         // Asked with a file chosen, the answer is that it is not in that file. Similar names are looked up in other files too.
         if let Some(file) = &request.file {
@@ -2814,6 +2823,9 @@ fn similar(db: &Connection, name: &str, limit: usize, offset: usize) -> rusqlite
     let literal: String = name.chars().flat_map(|letter| matches!(letter, '%' | '_' | '\\').then_some('\\').into_iter().chain([letter])).collect();
     let (inside, leading) = (format!("%{literal}%"), format!("{literal}%"));
     let count = db.prepare_cached("SELECT COUNT(*) FROM symbol WHERE name LIKE ?1 ESCAPE '\\'")?.query_row([&inside], |row| row.get(0))?;
+    if count == 0 {
+        return Ok((0, Vec::new()));
+    }
     let listed = db
         .prepare_cached(
             "SELECT s.name, s.kind, f.path, s.line, s.container FROM symbol s JOIN file f ON f.id = s.file
