@@ -2260,6 +2260,7 @@ class Chain<U extends Chain<U>> { static <V extends Chain<V>> V start() { return
 class Link extends Chain<Link> {}
 interface Built { void b(); }
 class Near { void lone() {} void pair() {} void pair(int x) {} }
+class Rest { static R rest(@Deprecated Object x, final R @p.Mark ... all) { return all[0]; } static Q rest(Object x) { return null; } }
 ";
 
     /// Each case is a statement, a method it calls, and the line of `TYPES` that call must link to (its start), or "" for no link.
@@ -2475,6 +2476,11 @@ class Near { void lone() {} void pair() {} void pair(int x) {} }
                 ("class Of extends R implements Has { void given() {} void of() { Has.super.given(); } }", "given", "interface Has "),
             ],
         );
+    }
+
+    #[test]
+    fn variable_arity_with_an_annotation_before_the_dots_is_read() {
+        check("rest", &[("Rest.rest(o, r, r).r();", "r", "class R "), ("Rest.rest(o).q();", "q", "class Q ")]);
     }
 
     #[test]

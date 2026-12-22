@@ -337,7 +337,7 @@ impl<'t> Reader<'_, 't> {
         let mut params: Vec<String> = Vec::new();
         let mut whole = true;
         if let Some(list) = node.child_by_field_name("parameters") {
-            whole = !list.has_error();
+            whole = list.children(&mut list.walk()).all(|one| !one.has_error() || self.annotated_rest(one).is_some());
             params = self.parameters(list);
         }
         if let Some(index) = node.child_by_field_name("name").and_then(|name| self.symbol_at.get(&name.start_byte())).filter(|_| (whole || of.is_some()) && node.kind() != "compact_constructor_declaration") {
@@ -362,7 +362,8 @@ impl<'t> Reader<'_, 't> {
     /// Puts written parameters in scope and returns their types.
     fn parameters(&mut self, list: Node<'t>) -> Vec<String> {
         let mut params = Vec::new();
-        for one in children(list) {
+        // Errors count as extras, which `children` leaves out.
+        for one in list.named_children(&mut list.walk()) {
             match one.kind() {
                 "formal_parameter" => {
                     let (Some(of), Some(name)) = (one.child_by_field_name("type"), one.child_by_field_name("name")) else { continue };
@@ -379,10 +380,25 @@ impl<'t> Reader<'_, 't> {
                     let of = self.ty(of, true);
                     self.locals.push((self.text(name), format!("t({of}[])")));
                 }
+                "ERROR" => {
+                    let Some((of, name)) = self.annotated_rest(one) else { continue };
+                    params.push(format!("{}...", self.ty(of, false)));
+                    let of = self.ty(of, true);
+                    self.locals.push((self.text(name), format!("t({of}[])")));
+                }
                 _ => {}
             }
         }
         params
+    }
+
+    /// The type and the name in `T @A ... x`. The grammar reads it as an error: T, then the annotation `@A.x` with two dots skipped.
+    fn annotated_rest(&self, error: Node<'t>) -> Option<(Node<'t>, Node<'t>)> {
+        let parts: Vec<Node> = children(error).into_iter().filter(|part| part.kind() != "modifiers").collect();
+        let [of, annotation] = parts[..] else { return None };
+        let path = annotation.child_by_field_name("name").filter(|_| error.is_error() && annotation.kind() == "marker_annotation")?;
+        let (scope, name) = (path.child_by_field_name("scope")?, path.child_by_field_name("name")?);
+        (self.text[scope.end_byte()..name.start_byte()].trim() == "...").then_some((of, name))
     }
 
     fn scoped(&mut self, nodes: Vec<Node<'t>>) {
