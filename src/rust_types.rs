@@ -1418,8 +1418,8 @@ impl<'a> Rules<'a> {
         let local = if prefix.is_empty() { name.to_string() } else { format!("{prefix}.{name}") };
         let defined: Vec<(i64, String)> = self
             .db
-            .prepare_cached("SELECT DISTINCT def_file, def_name FROM import WHERE file = ?1 AND local = ?2 AND def_file IS NOT NULL")?
-            .query_map(params![row.file, local], |row| Ok((row.get(0)?, row.get(1)?)))?
+            .prepare_cached("SELECT DISTINCT def_file, def_name FROM import WHERE file = ?1 AND local IN (?2, ?3) AND def_file IS NOT NULL")?
+            .query_map(params![row.file, local, path], |row| Ok((row.get(0)?, row.get(1)?)))?
             .collect::<Result<_, _>>()?;
         if let [(file, name)] = &defined[..] {
             let found: Vec<Method> = self

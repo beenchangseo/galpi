@@ -8395,3 +8395,47 @@ fn rust_functions_held_by_locals_and_fields() {
     bench.check(&mut index, &[shapes], "what the returned function gives");
     assert_eq!(found(&index), [(5, 2), (6, 2), (7, 2), (8, 4), (9, 4), (10, 2)]);
 }
+
+#[test]
+fn rust_names_beside_a_test_of_that_name_and_a_macros_type() {
+    let mut bench = Bench::new("rust-names-beside");
+    bench.write("Cargo.toml", "[package]\nname = \"p\"\nversion = \"0.1.0\"\nedition = \"2021\"\n");
+    bench.write("src/lib.rs", "pub mod task;\nmod file;\nmod mocks;\nmod other;\n");
+    bench.write("src/task.rs", "pub struct Task;\nimpl Task { pub fn poll(&self) {} }\npub fn spawn() -> Task { Task }\n");
+    bench.write("tests/task.rs", "use p::task;\nfn polls() { task::spawn().poll(); }\n");
+    bench.write("tests/task/main.rs", "use p::*;\nfn polls_through_a_star() { task::spawn().poll(); }\n");
+    let mocks = bench.write("src/mocks.rs", "mock! { pub File { pub fn make() -> Self; } }\n");
+    bench.write("src/other.rs", "pub struct Link;\nimpl Link { pub fn make() -> Link { Link } pub fn sync(&self) {} }\n");
+    bench.write(
+        "src/file.rs",
+        "pub struct File;\n\
+         impl File { pub fn make() -> File { File } pub fn sync(&self) {} }\n\
+         pub struct Link;\n\
+         impl Link { pub fn make() -> Link { Link } pub fn sync(&self) {} }\n\
+         mod tests;\n\
+         fn in_a_block() { use crate::task; task::spawn().poll(); }\n",
+    );
+    bench.write(
+        "src/file/tests.rs",
+        "use super::*;\n\
+         use crate::mocks::*;\n\
+         use crate::other::*;\n\
+         fn syncs() { File::make().sync(); }\n\
+         fn declared_twice() { Link::make().sync(); }\n",
+    );
+    let mut index = bench.open();
+    settle(&mut index);
+    // (file of the call, line, name)
+    let found = |index: &Index| -> Vec<(String, i64, String)> {
+        let mut found: Vec<(String, i64, String)> = confirmed(index.db()).unwrap().into_iter().map(|(from, line, name, ..)| (from, line as i64, name)).filter(|(.., name)| matches!(name.as_str(), "poll" | "sync")).collect();
+        found.sort();
+        found
+    };
+    let link = |from: &str, line, name: &str| (from.to_string(), line, name.to_string());
+    let mut polls = vec![link("src/file.rs", 6, "poll"), link("src/file/tests.rs", 4, "sync"), link("tests/task.rs", 2, "poll"), link("tests/task/main.rs", 2, "poll")];
+    assert_eq!(found(&index), polls);
+    fs::write(&mocks, "pub struct File;\n").unwrap();
+    bench.check(&mut index, &[mocks], "the other star import declares the type too");
+    polls.remove(1);
+    assert_eq!(found(&index), polls);
+}

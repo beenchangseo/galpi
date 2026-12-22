@@ -3364,7 +3364,7 @@ fn flatten_use_bytes(node: Node, bytes: &[u8], mut prefix: Vec<String>, out: &mu
 /// One Cargo crate target (lib, bin, test, bench, example, or build script).
 #[derive(Debug, Clone)]
 struct CrateInfo {
-    /// Normalized crate name (`-` replaced with `_`).
+    /// Normalized crate name (`-` replaced with `_`). Empty for a target no path can name: in `tests/task.rs`, `task::f()` is not the test itself.
     name: String,
     /// Extern crate name (normalized) -> lib root path of the dependency crate inside the repository.
     deps: HashMap<String, String>,
@@ -3601,7 +3601,7 @@ impl RustWorkspace {
             }
 
             // Explicit targets (`[[bin]]`, `[[test]]`, `[[bench]]`, `[[example]]`) + auto-discovery honoring `auto* = false`.
-            let mut target_roots: Vec<(String, String)> = Vec::new();
+            let mut target_roots: Vec<String> = Vec::new();
             for (kind, default_dir, auto_key) in [
                 ("bin", "src/bin", "autobins"),
                 ("test", "tests", "autotests"),
@@ -3616,7 +3616,7 @@ impl RustWorkspace {
                             .or_else(|| join_rel(dir, &format!("{default_dir}/{tname}{RUST_EXT}")))
                             .or_else(|| join_rel(dir, &format!("{default_dir}/{tname}/{RUST_MAIN_FILE}")));
                         if let Some(p) = candidate.filter(|p| rs_files.contains_key(p)) {
-                            target_roots.push((p, tname));
+                            target_roots.push(p);
                         }
                     }
                 }
@@ -3626,23 +3626,21 @@ impl RustWorkspace {
                     let main_suffix = format!("/{RUST_MAIN_FILE}");
                     for path in rs_files.keys() {
                         if let Some(rest) = path.strip_prefix(&prefix) {
-                            if let Some(stem) = rest.strip_suffix(RUST_EXT).filter(|s| !s.contains('/')) {
-                                target_roots.push((path.clone(), stem.replace('-', "_")));
-                            } else if let Some(stem) = rest.strip_suffix(&main_suffix).filter(|s| !s.contains('/')) {
-                                target_roots.push((path.clone(), stem.replace('-', "_")));
+                            if [RUST_EXT, &main_suffix].iter().any(|end| rest.strip_suffix(*end).is_some_and(|stem| !stem.contains('/'))) {
+                                target_roots.push(path.clone());
                             }
                         }
                     }
                 }
             }
             if let Some(main_rs) = join_rel(dir, RUST_MAIN).filter(|p| rs_files.contains_key(p)) {
-                target_roots.push((main_rs, norm_pkg.clone()));
+                target_roots.push(main_rs);
             }
             if let Some(build_rs) = join_rel(dir, RUST_BUILD).filter(|p| rs_files.contains_key(p)) {
-                target_roots.push((build_rs, "build_script_build".to_string()));
+                target_roots.push(build_rs);
             }
-            for (troot, tname) in target_roots {
-                ws.crates.entry(troot).or_insert_with(|| CrateInfo { name: tname, deps: target_deps.clone() });
+            for troot in target_roots {
+                ws.crates.entry(troot).or_insert_with(|| CrateInfo { name: String::new(), deps: target_deps.clone() });
             }
         }
 
@@ -4228,6 +4226,10 @@ impl RustWorkspace {
                     }
                 }
             }
+        }
+        // Two star imports that both bring the name in do not compile, so a type only seen given to a macro is not there beside a declared one.
+        if found.len() > 1 {
+            found.retain(|(file, name)| !self.id_to_path(*file).and_then(|path| self.exports.get(path)).is_some_and(|e| e.impl_types.contains(name)));
         }
         if let [only] = found.as_slice() {
             return Some(only.clone());
