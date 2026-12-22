@@ -6154,6 +6154,42 @@ fn an_instance_of_a_class_a_function_returned_is_followed_to_the_type_the_class_
     assert_eq!(found(&index), ["app/a.ts:6 confirmed"]);
 }
 
+/// A function of an object written in a property of an object a top-level variable holds is called through the path of properties. A value spread after the property, or after the function, may overwrite it, and a variable
+/// with a written type has that type's members.
+#[test]
+fn a_function_in_a_nested_object_is_called_through_its_path() {
+    let mut bench = Bench::new("nested-objects");
+    let lib = |tail: &str| {
+        format!(
+            "const other = () => ({{}});\nexport const factory = {{\n errors: {{\n  invalid: () => 1,\n  deep: {{ worst() {{}} }},\n }},\n lost: {{ covered() {{}}, ...other(), kept() {{}} }}{tail}\n}};\n\
+             export const typed: Shape = {{ errors: {{ hidden() {{}} }} }};\n"
+        )
+    };
+    bench.write("lib/factory.ts", &lib(""));
+    bench.write(
+        "app/a.ts",
+        "import { factory, typed } from '../lib/factory';\nexport function a() {\n factory.errors.invalid();\n factory.errors.deep.worst();\n factory.lost.covered();\n factory.lost.kept();\n typed.errors.hidden();\n\
+         \x20factory.invalid();\n factory.other.invalid();\n}\n",
+    );
+    let mut index = bench.open();
+    let found = |index: &Index, name: &str| callers_of(index, name, "lib/factory.ts").into_iter().filter(|line| line.ends_with(" confirmed")).collect::<Vec<_>>();
+    assert_eq!(found(&index, "invalid"), ["app/a.ts:3 confirmed"]);
+    assert_eq!(found(&index, "worst"), ["app/a.ts:4 confirmed"]);
+    assert_eq!(found(&index, "kept"), ["app/a.ts:6 confirmed"]);
+    for name in ["covered", "hidden"] {
+        assert_eq!(found(&index, name), [""; 0], "{name}");
+    }
+    let edited = bench.write("lib/factory.ts", &lib(", ...other()"));
+    bench.check(&mut index, &[edited], "a value spread after the properties");
+    for name in ["invalid", "worst", "kept"] {
+        assert_eq!(found(&index, name), [""; 0], "{name}");
+    }
+    let edited = bench.write("lib/factory.ts", &lib("").replace(" errors: {", " faults: {"));
+    bench.check(&mut index, &[edited], "the property has another name");
+    assert_eq!(found(&index, "invalid"), [""; 0]);
+    assert_eq!(found(&index, "kept"), ["app/a.ts:6 confirmed"]);
+}
+
 /// When the receiver is a value a function returned, the member is looked up in the return type of the definition the producing call linked to, and confirmed.
 #[test]
 fn python_imports_and_types_are_followed_through_to_members() {

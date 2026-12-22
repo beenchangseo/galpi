@@ -389,6 +389,10 @@ enum Role {
     /// Its row is (holder, ':asset', '.asset'), a property leading on at a top-level name of the file, and for a spread name (holder, '', name) as for an ancestor (STATIC_CLASS, NAMED_SELECT in query.rs).
     MemberNamed,
     MemberOver,
+    /// An object written as the value of a property (`NestedKey`) of another object (`NestedIn`). Where a top-level variable holds the outermost one, its functions are members of the type named by its path (`factory.errors`).
+    Nested,
+    NestedKey,
+    NestedIn,
     MemberFrom,
     /// A member called directly on the holder's name.
     Static,
@@ -688,6 +692,9 @@ impl Rules {
                 "members.static" => Role::MembersStatic,
                 "member.named" => Role::MemberNamed,
                 "member.over" => Role::MemberOver,
+                "nested" => Role::Nested,
+                "nested.key" => Role::NestedKey,
+                "nested.in" => Role::NestedIn,
                 "member.from" => Role::MemberFrom,
                 "static" => Role::Static,
                 "static.inherited" => Role::StaticInherited,
@@ -1142,6 +1149,8 @@ fn structure<'a>(rules: &'a Rules, tree: &tree_sitter::Tree, source: &'a str, re
     let mut overloads: HashMap<Span, (Span, usize)> = HashMap::new();
     // Names that are properties of an object held in a variable (`Role::MemberNamed`), or spread in it (`Role::MemberFrom`, true). Where each object starts -> where the values spread in it start.
     let mut member_names: Vec<(Node, bool)> = Vec::new();
+    // Objects written in properties of objects, with the property's name and the object around it (`Role::Nested`).
+    let mut nested: Vec<(Span, &str, Node)> = Vec::new();
     let mut member_over: HashMap<usize, BTreeSet<usize>> = HashMap::new();
     // Counted list → (count, has a syntax error). Lists with varargs, and per list the number of parameters not counted.
     let mut lists: HashMap<Span, (usize, bool)> = HashMap::new();
@@ -1201,6 +1210,7 @@ fn structure<'a>(rules: &'a Rules, tree: &tree_sitter::Tree, source: &'a str, re
         let (mut passes_node, mut instance, mut handed_value, mut arg_class) = (None, false, None, false);
         let (mut field_instance, mut instance_of, mut made_with, mut made_first) = (None, None, None, None);
         let (mut returns_made, mut returns_made_by) = (None, None);
+        let (mut nested_object, mut nested_key, mut nested_in) = (None, None, None);
         let (bound_before, mut after, mut shadows) = (bindings.len(), None, false);
         let (mut argument_typed, mut argument_written, mut declared, mut declared_type, mut bound_of, mut first_bound) = (None, None, None, None, None, None);
         for capture in found.captures() {
@@ -1308,6 +1318,9 @@ fn structure<'a>(rules: &'a Rules, tree: &tree_sitter::Tree, source: &'a str, re
                 Role::ArgWritten => arg_written = true,
                 Role::ArgType => arg_type = node.utf8_text(text).ok(),
                 Role::TopType => drop(top_types.insert(node.start_byte())),
+                Role::Nested => nested_object = Some(span(node)),
+                Role::NestedIn => nested_in = Some(node),
+                Role::NestedKey => nested_key = node.utf8_text(text).ok(),
                 Role::MemberNamed => member_names.push((node, false)),
                 Role::MemberFrom => member_names.push((node, true)),
                 Role::MemberOver => drop(member_over.entry(node.parent().map_or(0, |object| object.start_byte())).or_default().insert(node.start_byte())),
@@ -1519,6 +1532,9 @@ fn structure<'a>(rules: &'a Rules, tree: &tree_sitter::Tree, source: &'a str, re
         }
         if let Some(function) = passes_node {
             if instance { &mut instancing } else { &mut passing }.insert(function);
+        }
+        if let (Some(object), Some(key), Some(outer)) = (nested_object, nested_key, nested_in) {
+            nested.push((object, key, outer));
         }
         if let (Some(function), Some(of)) = (returns_made_by, returns_made) {
             making.push((function, of));
@@ -1822,6 +1838,32 @@ fn structure<'a>(rules: &'a Rules, tree: &tree_sitter::Tree, source: &'a str, re
         // Other files read the name at this file's top level, so it is the one bound there or not bound in this file (imported).
         if scope_of.get(&definitions[holder].name_at) == Some(&None) && at.is_none_or(|at| scope_of.get(&at) == Some(&None)) {
             named_members.push((holder, name, from));
+        }
+    }
+    // Objects in properties of an object a top-level variable holds: the object -> its path. Each is a type of its own, whose functions are its members, and a property row leads to it from the object around it.
+    // shortcut: calls in the variable's own file stay unlinked, as every path of properties from such a variable there; when such calls matter, record that path like an imported name's.
+    let mut nested_rows: Vec<(String, String, String)> = Vec::new();
+    let mut paths: HashMap<Span, String> = HashMap::new();
+    nested.sort_by_key(|&(object, ..)| object);
+    for (object, key, outer) in nested {
+        // A value spread after the property may overwrite it.
+        if member_over.get(&outer.start_byte()).is_some_and(|over| over.iter().any(|&at| at > object.0)) {
+            continue;
+        }
+        let top = || first_at.get(&span(Some(outer).filter(|outer| statics.contains(&span(*outer)))?.parent()?)).filter(|&&holder| scope_of.get(&definitions[holder].name_at) == Some(&None));
+        let (around, name) = match (paths.get(&span(outer)), top()) {
+            (Some(path), _) => (path.clone(), key.to_string()),
+            (None, Some(&holder)) => (definitions[holder].name.to_string(), format!(":{key}")),
+            _ => continue,
+        };
+        let path = format!("{around}.{key}");
+        nested_rows.push((around, name, path.clone()));
+        paths.insert(object, path);
+    }
+    for (symbol, d) in symbols.iter_mut().zip(&definitions).filter(|_| !paths.is_empty()) {
+        let Some((body, path)) = d.above.and_then(|(body, _)| Some((body, paths.get(&body)?))) else { continue };
+        if member_over.get(&body.0).is_none_or(|over| over.iter().all(|&at| at < d.whole.0)) {
+            (symbol.container, symbol.binding) = (Some(path.clone()), Some(Binding::Member));
         }
     }
     // T in func f[T I](x T) is not the package's T. If a type name is bound there to a type name of an inner scope, that type is not read.
@@ -2188,6 +2230,9 @@ fn structure<'a>(rules: &'a Rules, tree: &tree_sitter::Tree, source: &'a str, re
         for name in names.into_iter().filter(|_| whole) {
             write(definitions[alias].name, "", name, EITHER);
         }
+    }
+    for (around, name, path) in &nested_rows {
+        write(around, name, path, 0);
     }
     for &(holder, name, from) in &named_members {
         match from {
@@ -4158,7 +4203,7 @@ mod tests {
                 ("save", "method", Some("D"), Some(Binding::Member), 9),
             ]
         );
-        // Variables inside functions are not definitions. A function held in an object inside an object is not a member.
+        // Variables inside functions are not definitions. A function held in an object inside an object is a member of the type named by the path to that object.
         let facts = read("a.ts", "function f() { const local = wrap(g); }\nexport const o = { deep: { key: () => 1 } };\nlet later;\n");
         let got: Vec<_> = facts.symbols.iter().map(|s| (s.name.as_str(), s.kind.as_str(), s.container.as_deref(), s.binding)).collect();
         assert_eq!(
@@ -4166,7 +4211,7 @@ mod tests {
             vec![
                 ("f", "function", None, Some(Binding::Module)),
                 ("o", "variable", None, Some(Binding::Module)),
-                ("key", "function", Some("o"), None),
+                ("key", "function", Some("o.deep"), Some(Binding::Member)),
                 ("later", "variable", None, Some(Binding::Module)),
             ]
         );

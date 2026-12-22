@@ -168,7 +168,9 @@
 ; A property written as a name alone in such an object (const factory = { asset }) is what that name is: factory.asset() calls asset. A value spread in the object gives it that value's members.
 (variable_declarator value: (object (shorthand_property_identifier) @member.named))
 (variable_declarator value: (object (spread_element (identifier) @member.from)))
-(variable_declarator value: (object (spread_element) @member.over))
+(object (spread_element) @member.over)
+; An object written in a property of such an object (const factory = { errors: { invalid() {} } }) is a type of its own, named by its path: factory.errors.invalid() calls the member invalid of factory.errors.
+(object (pair key: (property_identifier) @nested.key value: (object) @nested)) @nested.in
 ; Members marked static are called directly on the class name, not on instances. this inside them is the class.
 [(method_definition "static") (class_static_block)] @static
 ; Static members are inherited: a subclass's name reaches its ancestors' static members, and so does this inside a static member.
