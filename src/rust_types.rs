@@ -376,6 +376,56 @@ fn fit(pattern: &Ty, of: &Ty, filled: &mut Filled) -> bool {
     }
 }
 
+/// Whether a part of a type is not known.
+fn open(of: &Ty) -> bool {
+    match of {
+        Ty::Unknown => true,
+        Ty::Named(_, args) | Ty::Tuple(args) => args.iter().any(open),
+        _ => false,
+    }
+}
+
+/// A type with what it leaves open taken from another reading of it.
+fn met(of: &Ty, other: &Ty) -> Ty {
+    let all = |ones: &[Ty], others: &[Ty]| ones.iter().zip(others).map(|(one, other)| met(one, other)).collect::<Rc<[Ty]>>();
+    match (of, other) {
+        (Ty::Unknown, _) => other.clone(),
+        (Ty::Named(id, args), Ty::Named(known, given)) if id == known && args.len() == given.len() => Ty::Named(id.clone(), all(args, given)),
+        (Ty::Tuple(ones), Ty::Tuple(others)) if ones.len() == others.len() => Ty::Tuple(all(ones, others)),
+        _ => of.clone(),
+    }
+}
+
+/// The items that a call of `collect()` and the like puts into the type it is asked for.
+fn gives(row: &Row, choice: &Choice) -> Option<Ty> {
+    let gathers = choice.id.is_none() && matches!(row.name.as_str(), "collect" | "unzip" | "partition");
+    gathers.then(|| choice.filled.iter().find(|(name, _)| **name == *"T").map_or(Ty::Unknown, |(_, of)| of.clone()))
+}
+
+/// What that call makes of these items when a type with open parts is asked for.
+fn gathered(name: &str, asked: &Ty, item: &Ty) -> Ty {
+    match (asked, item) {
+        (Ty::Tuple(asked), Ty::Tuple(items)) if name == "unzip" && asked.len() == items.len() => Ty::Tuple(asked.iter().zip(items.iter()).map(|(asked, item)| gathered("collect", asked, item)).collect()),
+        (Ty::Tuple(asked), _) if name == "partition" => Ty::Tuple(asked.iter().map(|asked| gathered("collect", asked, item)).collect()),
+        (Ty::Named(id @ Id::Library("Option" | "Result"), args), Ty::Named(of, given)) if id == of && !args.is_empty() => {
+            Ty::Named(id.clone(), args.iter().zip(given.iter()).enumerate().map(|(at, (asked, given))| if at == 0 { gathered(name, asked, given) } else { met(asked, given) }).collect())
+        }
+        // `Box<[_]>`
+        (Ty::Named(id @ Id::Library("Box" | "Rc" | "Arc"), args), _) if matches!(args.first(), Some(Ty::Named(Id::Library("[]"), _))) => Ty::Named(id.clone(), Rc::new([gathered(name, &args[0], item)])),
+        (Ty::Named(id @ Id::Library(of), args), _) => {
+            let filled: Vec<Ty> = match (library()[of].item, item) {
+                ("T", _) => vec![item.clone()],
+                ("(K,V)", Ty::Tuple(items)) => items.to_vec(),
+                ("" | "(K,V)", _) => Vec::new(),
+                // The parameter of a `SmallVec` is an array of its items.
+                _ => vec![named("[]", vec![item.clone()])],
+            };
+            Ty::Named(id.clone(), args.iter().enumerate().map(|(at, asked)| filled.get(at).map_or(asked.clone(), |of| met(asked, of))).collect())
+        }
+        _ => asked.clone(),
+    }
+}
+
 /// Whether `of` is what `pattern` asks for and nothing else could be. A type parameter alone takes too much to tell.
 fn exact(pattern: &Ty, of: &Ty) -> bool {
     let all = |ones: &[Ty], others: &[Ty]| ones.len() == others.len() && ones.iter().zip(others).all(|(one, other)| matches!(one, Ty::Param(_)) || exact(one, other));
@@ -1677,13 +1727,10 @@ impl<'a> Rules<'a> {
         let turbofish = pieces.get(1).filter(|piece| piece.starts_with('<'));
         let scope = self.scope(row)?;
         if let Some(piece) = turbofish {
-            // `collect::<Vec<_>>()`: what is left open is the item.
-            if choice.id.is_none() && row.name == "collect" {
-                let item = filled.iter().find(|(name, _)| **name == *"T").map_or(Ty::Unknown, |(_, of)| of.clone());
-                return Ok(match self.parse(&piece[1..piece.len() - 1], &scope)? {
-                    Ty::Named(id, args) if args.len() == 1 && args[0] == Ty::Unknown => Ty::Named(id, Rc::new([item])),
-                    of => self.fill(&of, &Vec::new())?,
-                });
+            // `collect::<Vec<_>>()`
+            if let Some(item) = gives(row, &choice) {
+                let asked = self.parse(&piece[1..piece.len() - 1], &scope)?;
+                return Ok(gathered(&row.name, &self.fill(&asked, &Vec::new())?, &item));
             }
             let (given, _) = self.list(&mut Cursor { text: piece, at: 1 }, &scope, b'>')?;
             for (name, of) in choice.signature.vars.iter().zip(&given) {
@@ -1878,6 +1925,28 @@ impl<'a> Rules<'a> {
             'c' => {
                 let call = self.nth(row.file, inner)?;
                 self.result(call)?
+            }
+            'a' if parts.len() == 2 => {
+                let scope = self.scope(row)?;
+                let asked = self.parse(parts[0], &scope)?;
+                let asked = self.fill(&asked, &Vec::new())?;
+                // `let x: Vec<_> = items.collect()`, or `items.collect::<Result<_, _>>()?`
+                let tried = parts[1].strip_prefix("q(").and_then(|of| of.strip_suffix(')'));
+                if let Some(at) = tried.unwrap_or(parts[1]).strip_prefix("c(").and_then(|of| of.strip_suffix(')')) {
+                    let call = self.nth(row.file, at)?;
+                    if let (Some(row), Some(choice)) = (self.row(call)?, self.choose(call)?) {
+                        if let Some(item) = gives(&row, &choice) {
+                            return Ok(match (&item, tried) {
+                                (Ty::Named(Id::Library("Option" | "Result"), args), Some(_)) => gathered(&row.name, &asked, args.first().unwrap_or(&Ty::Unknown)),
+                                (_, Some(_)) => asked,
+                                (_, None) => gathered(&row.name, &asked, &item),
+                            });
+                        }
+                    }
+                }
+                let of = self.value(parts[1], row)?;
+                let met = met(&asked, &of);
+                if open(&met) && of != Ty::Unknown { of } else { met }
             }
             'm' => {
                 let row = Self::ruled(row, inner);

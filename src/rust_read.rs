@@ -12,7 +12,7 @@
 //! - `t(Type)` a value of a type, `s()` self, `g(path)` a constant, `c(N)` the value of the file's Nth call, `k(path;E...)` a value made by `Some(E)` and the like, `T(E;E)` a tuple, `A(E)` an array
 //! - `f(E;name)` a field, `v(E;path;name)` a field of a variant or struct a pattern names, `i(E;INDEX)` an element, `e(E)` what a for loop takes from E
 //! - `m(ON;NAME;PIECE...)` the value of a call of NAME that has no row: the rule of a macro writes it. N below may be one, too
-//! - `d(E)` `*E` (`*self` of a `&self` is `s()`), `r(E)` `&*E`, `q(E)` `E?`, `w(E)` `E.await`, `o(E)` what calling E gives, `b(E;E)` branches of one type, `l(COUNT;E)` a closure and its value, `p(N;I;J)` parameter J of the closure that is argument I of call N, and nothing for what is not read
+//! - `d(E)` `*E` (`*self` of a `&self` is `s()`), `r(E)` `&*E`, `q(E)` `E?`, `w(E)` `E.await`, `o(E)` what calling E gives, `a(Type;E)` E where a type with open parts (`Vec<_>`) is asked for, `b(E;E)` branches of one type, `l(COUNT;E)` a closure and its value, `p(N;I;J)` parameter J of the closure that is argument I of call N, and nothing for what is not read
 use std::collections::{BTreeSet, HashMap};
 use std::rc::Rc;
 use std::sync::LazyLock;
@@ -509,8 +509,12 @@ impl<'t> Reader<'_, 't> {
                 let written = self.part(field(FIELDS.of_type));
                 let of = field(FIELDS.value).map_or(NONE.to_string(), |value| self.value(value));
                 field(FIELDS.alternative).map(|other| self.value(other));
-                // `Vec<_>` says less than the value, unless that is not read (`collect()`).
-                let of = if written.is_empty() || written.contains('_') && partial(&written) && of != NONE && !of.starts_with("c(") { of } else { format!("t({written})") };
+                // `Vec<_>` leaves the rest to the value.
+                let of = match written.is_empty() {
+                    true => of,
+                    false if of != NONE && partial(&written) => format!("a({written};{of})"),
+                    false => format!("t({written})"),
+                };
                 if let Some(pattern) = field(FIELDS.pattern) {
                     self.bind(pattern, &of);
                 }

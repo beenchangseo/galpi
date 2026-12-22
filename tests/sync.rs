@@ -8973,3 +8973,58 @@ fn rust_the_type_of_an_index_says_what_the_element_is() {
     bench.check(&mut index, &[lib], "the field has another type");
     assert_eq!(found(&index), [(14, 3), (15, 5), (16, 5)]);
 }
+
+#[test]
+fn rust_collect_fills_what_a_type_leaves_open() {
+    let mut bench = Bench::new("rust-collect-open");
+    bench.write("Cargo.toml", "[package]\nname = \"p\"\nversion = \"0.1.0\"\nedition = \"2021\"\n");
+    let lib = bench.write(
+        "src/lib.rs",
+        "use std::collections::HashMap;\n\
+         use smallvec::SmallVec;\n\
+         pub struct Key;\n\
+         impl Key { fn show(&self) {} fn check(self) -> Result<Key, u8> { Ok(self) } }\n\
+         pub struct Leaf;\n\
+         impl Leaf { fn show(&self) {} fn is_empty(&self) -> bool { true } }\n\
+         pub struct Own<T>(T);\n\
+         impl<T> Own<T> { fn first(&self) -> &T { &self.0 } }\n\
+         fn calls(keys: Vec<Key>, leaves: Vec<Leaf>, pairs: Vec<(Key, Leaf)>) -> Result<(), u8> {\n\
+         \x20   let some: Vec<_> = leaves.iter().collect();\n\
+         \x20   some[0].show();\n\
+         \x20   let known: Result<Vec<_>, _> = keys.into_iter().map(|key| key.check()).collect();\n\
+         \x20   known?[0].show();\n\
+         \x20   let tried: Vec<_> = keys.into_iter().map(|key| key.check()).collect::<Result<_, _>>()?;\n\
+         \x20   tried[0].show();\n\
+         \x20   let by: HashMap<_, _> = pairs.iter().collect();\n\
+         \x20   for (key, leaf) in &by { key.show(); leaf.show(); }\n\
+         \x20   let few: SmallVec<_> = leaves.iter().collect();\n\
+         \x20   few.is_empty();\n\
+         \x20   for leaf in few { leaf.show(); }\n\
+         \x20   let (left, right): (Vec<_>, Vec<_>) = pairs.iter().unzip();\n\
+         \x20   left[0].show(); right[0].show();\n\
+         \x20   let (yes, no): (Vec<_>, Vec<_>) = leaves.iter().partition(|leaf| leaf.is_empty());\n\
+         \x20   yes[0].show(); no[0].show();\n\
+         \x20   let own: Own<_> = leaves.iter().collect();\n\
+         \x20   own.first().show();\n\
+         \x20   let far: Vec<_> = elsewhere::leaves().collect();\n\
+         \x20   far[0].show();\n\
+         \x20   Ok(())\n\
+         }\n",
+    );
+    let mut index = bench.open();
+    settle(&mut index);
+    // (line of the call, line of the definition)
+    let found = |index: &Index| -> Vec<(usize, usize)> {
+        let mut found: Vec<_> = confirmed(index.db()).unwrap().into_iter().filter(|(_, _, name, ..)| name == "show" || name == "is_empty").filter_map(|(_, line, .., at)| Some((line, at?.0))).collect();
+        found.sort();
+        found
+    };
+    // `few.is_empty()` is the vector's. What `Own` makes of the items is up to its `FromIterator`.
+    let mut wanted = [(11, 6), (13, 4), (15, 4), (17, 4), (17, 6), (20, 6), (22, 4), (22, 6), (23, 6), (24, 6), (24, 6)];
+    assert_eq!(found(&index), wanted);
+    let text = fs::read_to_string(&lib).unwrap();
+    fs::write(&lib, text.replace("leaves: Vec<Leaf>, pairs: Vec<(Key, Leaf)>", "leaves: Vec<Leaf>, pairs: Vec<(Leaf, Leaf)>")).unwrap();
+    bench.check(&mut index, &[lib], "the pairs hold something else");
+    (wanted[3], wanted[6]) = ((17, 6), (22, 6));
+    assert_eq!(found(&index), wanted);
+}
