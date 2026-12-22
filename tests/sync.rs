@@ -6008,6 +6008,17 @@ fn a_function_returning_its_own_type_parameter_returns_what_the_call_or_the_defa
     assert_eq!(callers_of(&index, "listen", "lib/app.ts"), [&["app/a.ts:4 confirmed", "app/a.ts:3 unconfirmed"][..], &rest].concat());
 }
 
+/// A Python file in the same index does not make a type parameter bound by an interface with ancestors a Python type variable: the call on the value still links.
+#[test]
+fn a_type_parameter_bound_by_an_interface_with_ancestors_is_followed_next_to_python_files() {
+    let bench = Bench::new("spare_next_to_python");
+    bench.write("lib/app.ts", "export interface Base { close(): void }\nexport interface App extends Base { listen(): void }\nexport class Module {\n app<T extends App = App>(name?: string): T { return null as any; }\n}\n");
+    bench.write("app/a.ts", "import { Module } from '../lib/app';\nexport function a(module: Module) {\n module.app().listen();\n}\n");
+    bench.write("tools/a.py", "class A:\n    def go(self):\n        return self\n\ndef a():\n    A().go()\n");
+    let index = bench.open();
+    assert_eq!(callers_of(&index, "listen", "lib/app.ts"), ["app/a.ts:3 confirmed"]);
+}
+
 /// Overloads returning different types are told apart by the fewest arguments they need: a call giving no more than that means one of those needing no more, and is followed when they agree.
 #[test]
 fn a_call_with_the_fewest_arguments_picks_the_overloads_that_need_no_more() {
