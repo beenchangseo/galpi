@@ -175,6 +175,8 @@ enum Role {
     /// Names bound by the same match are new variables that hide earlier bindings of the same name in the same scope from where they become visible (Rust's `let` shadowing).
     /// Without it, a name bound several times in one scope is one variable, bound where it is first visible (Go's `a, err :=` then `b, err :=`).
     LocalShadows,
+    /// A statement that may be left out of the build. The names it binds hide no earlier binding of the same name (Rust's `#[cfg(..)] let`)
+    LocalOptional,
     /// The object of a call through an object (`a.b` in `a.b.f()`).
     Receiver,
     /// One step of the object chain: the node reading a property or element, the side being read, and the property name. Without a property name it is an element (`a[i]`).
@@ -239,6 +241,8 @@ enum Role {
     ChainName,
     ChainSame,
     ChainOf,
+    /// A node whose value is its last child's (Rust's `{ let a = b(); a }`). Marking the child in the rule file would cost a match state per statement.
+    ChainLast,
     /// A call node and its first argument: T of new T(), or a single name.
     Arg,
     ArgNew,
@@ -509,6 +513,7 @@ impl Rules {
                 "local.declaration" => Role::Declaration,
                 "local.after" => Role::LocalAfter,
                 "local.shadows" => Role::LocalShadows,
+                "local.optional" => Role::LocalOptional,
                 "local.type" => Role::LocalType,
                 "receiver" => Role::Receiver,
                 "hop" => Role::Hop,
@@ -561,6 +566,7 @@ impl Rules {
                 "chain.name" => Role::ChainName,
                 "chain.same" => Role::ChainSame,
                 "chain.of" => Role::ChainOf,
+                "chain.last" => Role::ChainLast,
                 "arg" => Role::Arg,
                 "arg.new" => Role::ArgNew,
                 "arg.name" => Role::ArgName,
@@ -744,8 +750,8 @@ impl Extractor {
             }
             Imports::Types => return type_facts(read),
             Imports::Rust => {
-                let mut calls = read.calls;
-                crate::rust::drop_macro_names(&mut calls, &macro_names);
+                let (mut calls, mut called) = (read.calls, read.called);
+                crate::rust::drop_macro_names(&mut calls, &mut called, &macro_names);
                 let facts = Facts {
                     unreadable: read.broken,
                     symbols: read.symbols,
@@ -754,7 +760,7 @@ impl Extractor {
                     imports: Vec::new(),
                     exports: Vec::new(),
                 };
-                return crate::rust::enrich(facts, &tree, source);
+                return crate::rust::enrich(facts, &called, &tree, source);
             }
             Imports::ModuleRecord => read,
         };
@@ -867,6 +873,8 @@ fn span(node: Node) -> Span {
 struct Structure {
     symbols: Vec<Symbol>,
     calls: Vec<Call>,
+    /// Where the name of each call starts in the source.
+    called: Vec<usize>,
     typed: Vec<Typed>,
     /// Import statements read by the rule file (Python, Go).
     imports: Vec<Imported>,
@@ -954,7 +962,9 @@ fn structure<'a>(rules: &'a Rules, tree: &tree_sitter::Tree, source: &'a str, re
     // Position of a bound name -> where that name starts being visible. If absent, it is visible anywhere in the scope.
     let mut visible_from: HashMap<usize, usize> = HashMap::new();
     // Positions of bound names that hide earlier bindings of the same name in their scope (`Role::LocalShadows`).
-    let mut shadowing: HashSet<usize> = HashSet::new();
+    let mut shadowing: HashMap<usize, usize> = HashMap::new();
+    // Where the statements start that hide nothing (`Role::LocalOptional`).
+    let mut optional: HashSet<usize> = HashSet::new();
     let mut this_scopes: HashMap<Span, Option<(Span, Span)>> = HashMap::new();
     // Places where the type of this is written separately. If written as one name, that name.
     let mut this_typed: HashMap<Span, Option<&str>> = HashMap::new();
@@ -1119,7 +1129,7 @@ fn structure<'a>(rules: &'a Rules, tree: &tree_sitter::Tree, source: &'a str, re
         let (mut bounded, mut bound): (Option<Node>, Option<&str>) = (None, None);
         let (mut extends_arg, mut extends_list, mut generic_at) = (None, None, None);
         let (mut either, mut either_type) = (None, None);
-        let (bound_before, mut after, mut shadows) = (bindings.len(), None, false);
+        let (bound_before, mut after, mut shadows) = (bindings.len(), None, None);
         let (mut argument_typed, mut argument_written, mut declared, mut declared_type, mut bound_of, mut first_bound) = (None, None, None, None, None, None);
         for capture in found.captures() {
             let node = capture.node;
@@ -1135,7 +1145,10 @@ fn structure<'a>(rules: &'a Rules, tree: &tree_sitter::Tree, source: &'a str, re
                     bindings.push((crate::rust::strip_raw(node.utf8_text(text).unwrap_or("")), node.start_byte(), around));
                 }
                 Role::LocalAfter => after = Some(node.end_byte()),
-                Role::LocalShadows => shadows = true,
+                Role::LocalShadows => shadows = Some(node.start_byte()),
+                Role::LocalOptional => {
+                    optional.insert(node.start_byte());
+                }
                 Role::Receiver => receiver = Some(span(node)),
                 Role::Hop => hop = Some(span(node)),
                 Role::HopOf => hop_of = Some(span(node)),
@@ -1187,6 +1200,16 @@ fn structure<'a>(rules: &'a Rules, tree: &tree_sitter::Tree, source: &'a str, re
                 Role::ChainName => chain_name = Some(node),
                 Role::ChainSame => chain_same = Some(node),
                 Role::ChainOf => chain_of = Some(node),
+                Role::ChainLast => {
+                    let last = (0..node.named_child_count()).rev().filter_map(|at| node.named_child(at as u32)).find(|child| !child.is_extra());
+                    if let Some(last) = last {
+                        same.insert(span(node), span(last));
+                        // A name alone. A literal is no name in scope, so it starts nothing.
+                        if last.named_child_count() == 0 {
+                            starts.entry(span(last)).or_insert(Base::Name(crate::rust::strip_raw(last.utf8_text(text).unwrap_or("")), last.start_byte()));
+                        }
+                    }
+                }
                 Role::Arg => arg = Some(node),
                 Role::ArgNew => arg_new = node.utf8_text(text).ok(),
                 Role::ArgName => arg_name = Some(node),
@@ -1314,8 +1337,8 @@ fn structure<'a>(rules: &'a Rules, tree: &tree_sitter::Tree, source: &'a str, re
         if let Some(after) = after {
             visible_from.extend(bindings[bound_before..].iter().map(|&(_, name_at, _)| (name_at, after)));
         }
-        if shadows {
-            shadowing.extend(bindings[bound_before..].iter().map(|&(_, name_at, _)| name_at));
+        if let Some(statement) = shadows {
+            shadowing.extend(bindings[bound_before..].iter().map(|&(_, name_at, _)| (name_at, statement)));
         }
         if let Some(module) = import_module {
             // The statement is the first one met going up from the module node. An import with an alias (a.b as m) is one level deeper.
@@ -1535,7 +1558,7 @@ fn structure<'a>(rules: &'a Rules, tree: &tree_sitter::Tree, source: &'a str, re
     for (name, name_at, around) in bindings {
         let scope = scopes.around(around);
         let from = visible_from.get(&name_at).copied().unwrap_or(0);
-        if shadowing.contains(&name_at) {
+        if shadowing.get(&name_at).is_some_and(|statement| !optional.contains(statement)) {
             shadowed_by.entry((scope, name)).or_default().push((from, name_at));
         }
         match bound.entry((scope, name)) {
@@ -2220,6 +2243,7 @@ fn structure<'a>(rules: &'a Rules, tree: &tree_sitter::Tree, source: &'a str, re
     typed.dedup();
     // Name position -> that call's index. A producing call may come after the call using its value (when used inside a function written earlier). Linked after everything is read.
     let mut call_index: HashMap<usize, usize> = HashMap::new();
+    let mut called = Vec::new();
     let mut values: Vec<Option<usize>> = Vec::new();
     // Name position -> type of the first argument. What is created from a name bound again in an inner scope is an instance of something unknown.
     let arg_at: HashMap<usize, &str> = call_arg
@@ -3052,6 +3076,7 @@ fn structure<'a>(rules: &'a Rules, tree: &tree_sitter::Tree, source: &'a str, re
         }
         values.push(value);
         call_index.insert(reference.at, calls.len());
+        called.push(reference.at);
         calls.push(Call {
             name: reference.name.to_string(),
             line: reference.line,
@@ -3270,6 +3295,7 @@ fn structure<'a>(rules: &'a Rules, tree: &tree_sitter::Tree, source: &'a str, re
     }
     let ns_exports: Vec<(String, usize)> = ns_export_at.into_iter().filter_map(|(ns, at)| Some((ns.to_string(), *symbol_at.get(&at)?))).collect();
     Structure {
+        called,
         symbols,
         calls,
         typed,

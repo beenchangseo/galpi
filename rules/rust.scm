@@ -92,6 +92,8 @@
   (tuple_struct_pattern (mut_pattern (identifier) @local.definition))
   (tuple_struct_pattern (ref_pattern (identifier) @local.definition))
 ]) @local.after @local.shadows
+; A `let` under a `cfg` may not be in the build: it hides no other (`#[cfg(a)] let x = ..; #[cfg(not(a))] let x = ..;`).
+((attribute_item (attribute (identifier) @_cfg)) . (let_declaration) @local.optional (#eq? @_cfg "cfg"))
 (let_condition pattern: [
   (identifier) @local.definition
   (tuple_struct_pattern (identifier) @local.definition)
@@ -372,11 +374,24 @@
 (parenthesized_expression (identifier) @base.name)
 ((call_expression function: (field_expression value: (_) @chain.of field: (field_identifier) @_id)) @chain.same
   (#any-of? @_id "clone" "unwrap" "expect" "unwrap_or_default" "as_ref" "as_mut" "as_deref" "as_deref_mut" "deref" "deref_mut" "borrow" "borrow_mut" "to_owned" "into_inner" "lock" "read" "write" "copied" "cloned"))
+; `Arc::new(x)`, `Rc::clone(&x)` and `Box::pin(x)` are x: types are read without these too.
+((call_expression function: (scoped_identifier path: [(identifier) @_box (scoped_identifier name: (identifier) @_box)] name: (identifier) @_make) arguments: (arguments . (_) @chain.of .)) @chain.same
+  (#any-of? @_box "Arc" "Rc" "Box") (#any-of? @_make "new" "clone" "pin"))
+((call_expression function: (scoped_identifier path: [(identifier) @_box (scoped_identifier name: (identifier) @_box)] name: (identifier) @_make) arguments: (arguments . (identifier) @base.name .))
+  (#any-of? @_box "Arc" "Rc" "Box") (#any-of? @_make "new" "clone" "pin"))
 ((call_expression function: (field_expression value: (_) @keep.of field: (field_identifier) @_it)) @keep
   (#any-of? @_it "iter" "iter_mut" "into_iter" "rev" "skip" "take" "filter" "skip_while" "take_while" "peekable" "step_by" "fuse" "inspect" "by_ref" "cycle"))
+; The branches of a `match` or an `if` have one type, so a branch that is read gives it (`let m = match x { Some(m) => m, None => return };`). A block is its last expression.
+(match_expression body: (match_block (match_arm value: [(call_expression) (identifier) (self) (field_expression) (try_expression) (await_expression) (reference_expression) (unary_expression) (parenthesized_expression) (match_expression) (if_expression) (unsafe_block) (block)] @chain.of))) @chain.same
+(match_arm value: (identifier) @base.name)
+(match_arm value: (block) @chain.last)
+(if_expression consequence: (block) @chain.last @chain.of) @chain.same
+(let_declaration value: (block) @chain.last)
+(unsafe_block (block) @chain.last @chain.of) @chain.same
 (let_declaration value: (identifier) @base.name)
 (for_expression value: (identifier) @base.name)
 (let_condition value: (identifier) @base.name)
+(match_expression value: (identifier) @base.name)
 
 ; Value-producing calls (`Circle::unit().scaled(2.0).radius()`, `let c = Circle::new(2.0)`).
 (call_expression function: [

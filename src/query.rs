@@ -409,8 +409,8 @@ const RUST_CTES: &str = "rust_siblings(def_file, def_name, member, id, binding) 
           CROSS JOIN import j ON j.file = s.file AND j.local = s.container AND j.def_file IS NOT NULL AND j.def_file <> s.file
          WHERE {rust_like_f}
     ),
-    rust_impl_bases(def_file, def_name, file, type, rank) AS MATERIALIZED (
-        SELECT DISTINCT j.def_file, j.def_name, t.file, t.type, t.rank
+    rust_impl_bases(def_file, def_name, file, type, rank, holder) AS MATERIALIZED (
+        SELECT DISTINCT j.def_file, j.def_name, t.file, t.type, t.rank, t.holder
           FROM file f
           CROSS JOIN typed t ON t.file = f.id AND t.name = '' AND t.type <> ''
           CROSS JOIN import j ON j.file = t.file AND j.local = t.holder AND j.def_file IS NOT NULL AND j.def_file <> t.file
@@ -466,6 +466,7 @@ const RUST_WALK: &str = "\n        UNION
                     OR EXISTS (SELECT 1 FROM import j CROSS JOIN symbol s ON s.file = j.file AND s.name = w.member AND s.container = j.local AND s.binding IN ('member', 'shared') WHERE j.def_file = w.file AND j.def_name = w.name AND j.file <> w.file)
                     OR EXISTS (SELECT 1 FROM typed x WHERE x.file = w.file AND x.holder = w.name AND x.name = w.member)
                 ELSE EXISTS (SELECT 1 FROM typed x WHERE x.file = w.file AND x.holder = w.name AND x.name = {first}) END
+            AND NOT EXISTS (SELECT 1 FROM typed x WHERE x.file = rb.file AND x.holder = rb.holder AND x.name = w.member AND x.type = '')
         UNION
         SELECT c.id, c.name, CASE WHEN s.returns = '@this' THEN COALESCE(w.ofile, w.file) ELSE COALESCE(e.file, s.file) END, CASE WHEN s.returns = '@this' THEN COALESCE(w.oname, w.name) ELSE COALESCE(e.local, s.returns) END, c.field, NULL, NULL, w.far & 5, w.trail, CASE WHEN s.returns = '@this' THEN 1 ELSE {apart_of_returns} END
           FROM walk w

@@ -278,7 +278,7 @@ fn push_opened(found: &mut Vec<Opened>, source: &str, start: usize, name: Node, 
 }
 
 /// Removes the calls an opened `name!(..)` left for its own name (`open_macros`). A call holding one of them as its value loses that value.
-pub(crate) fn drop_macro_names(calls: &mut Vec<Call>, names: &[(usize, String)]) {
+pub(crate) fn drop_macro_names(calls: &mut Vec<Call>, called: &mut Vec<usize>, names: &[(usize, String)]) {
     if names.is_empty() {
         return;
     }
@@ -297,6 +297,8 @@ pub(crate) fn drop_macro_names(calls: &mut Vec<Call>, names: &[(usize, String)])
         at += 1;
         kept_at[at - 1].is_some()
     });
+    let mut kept = kept_at.iter();
+    called.retain(|_| kept.next().is_some_and(Option::is_some));
     for call in calls.iter_mut() {
         call.value = call.value.and_then(|value| kept_at[value]);
     }
@@ -304,7 +306,8 @@ pub(crate) fn drop_macro_names(calls: &mut Vec<Call>, names: &[(usize, String)])
 
 /// Enriches generic tree-sitter `Facts` with Rust-specific AST structure (`use`, `pub use`, `mod`, `#[path]`,
 /// `impl`/`trait`, `Self`, `<T as Tr>::f`, raw identifiers, macro-argument calls, and empty-spec scope rows).
-pub(crate) fn enrich(mut facts: Facts, tree: &Tree, source: &str) -> Facts {
+/// `called` is where the name of each call starts.
+pub(crate) fn enrich(mut facts: Facts, called: &[usize], tree: &Tree, source: &str) -> Facts {
     let text = source.as_bytes();
     let root = tree.root_node();
 
@@ -361,10 +364,10 @@ pub(crate) fn enrich(mut facts: Facts, tree: &Tree, source: &str) -> Facts {
     for (idx, s) in facts.symbols.iter().enumerate() {
         sym_by_span_name.entry((s.line, s.end_line, s.name.clone())).or_default().push(idx);
     }
-    // Index existing calls by (line, name, lexical) to avoid duplicates when adding macro-arg calls or polishing path calls.
-    let mut call_by_key: HashMap<(usize, String, bool), Vec<usize>> = HashMap::new();
+    // Index existing calls by line to avoid duplicates when adding macro-arg calls.
+    let mut calls_on: HashMap<usize, Vec<usize>> = HashMap::new();
     for (idx, c) in facts.calls.iter().enumerate() {
-        call_by_key.entry((c.line, c.name.clone(), c.lexical)).or_default().push(idx);
+        calls_on.entry(c.line).or_default().push(idx);
     }
 
     // Top-level symbols defined directly in this file.
@@ -400,7 +403,8 @@ pub(crate) fn enrich(mut facts: Facts, tree: &Tree, source: &str) -> Facts {
         text,
         facts: &mut facts,
         sym_by_span_name: &sym_by_span_name,
-        call_by_key: &mut call_by_key,
+        calls_on: &mut calls_on,
+        call_at: called.iter().enumerate().map(|(id, at)| (*at, id)).collect(),
         top_defs: &top_defs,
         top_types: &top_types,
         exports: &mut exports,
@@ -429,6 +433,10 @@ pub(crate) fn enrich(mut facts: Facts, tree: &Tree, source: &str) -> Facts {
         generic_fields: HashMap::new(),
         joined_bounds: HashSet::new(),
         open_variants: HashMap::new(),
+        macro_targets: HashSet::new(),
+        block: Default::default(),
+        block_uses: Vec::new(),
+        on_self: HashSet::new(),
         left_out: HashSet::new(),
         left_out_uses: Vec::new(),
         built_globs: HashSet::new(),
@@ -446,7 +454,11 @@ pub(crate) fn enrich(mut facts: Facts, tree: &Tree, source: &str) -> Facts {
     let bare_names = std::mem::take(&mut ctx.bare_names_to_scope);
     let (dereferenced, derived, wrapped_impls) = (std::mem::take(&mut ctx.dereferenced), std::mem::take(&mut ctx.derived), std::mem::take(&mut ctx.wrapped_impls));
     let left_out = std::mem::take(&mut ctx.left_out);
-    for local in std::mem::take(&mut ctx.block_locals) {
+    let (macro_targets, block_uses, on_self) = (std::mem::take(&mut ctx.macro_targets), std::mem::take(&mut ctx.block_uses), std::mem::take(&mut ctx.on_self));
+    let mut scoped_calls = scoped_calls;
+    let mut block_locals = std::mem::take(&mut ctx.block_locals);
+    follow_block_uses(&mut facts.calls, &block_uses, &on_self, &top_defs, &mut imports, &mut exports, &mut block_locals, &mut scoped_calls);
+    for local in block_locals {
         exports.push(Export { name: format!("@block_use:{local}"), local: None, from: None });
     }
 
@@ -461,7 +473,12 @@ pub(crate) fn enrich(mut facts: Facts, tree: &Tree, source: &str) -> Facts {
     // Move shadowed trait-impl methods to container `"{Type} as {Trait}"` so `val.method()` links
     // uniquely to the inherent method while `<Type as Trait>::method(&val)` and `find_symbol` still find the trait impl.
     for (idx, ty, tr, fname) in trait_impl_methods {
-        if inherent_methods.contains(&(ty.clone(), fname)) || wrapped_impls.contains(&(tr.clone(), ty.clone())) {
+        // `From` is implemented once per source type, and `impl_from!(A, B for Type)` hides further ones: the one seen here need not be the one called.
+        let hidden = matches!(tr.as_str(), "From" | "TryFrom") && macro_targets.contains(&ty);
+        if hidden {
+            facts.typed.push(Typed { holder: ty.clone(), name: "from()".to_string(), of: ty.clone(), rank: 0 });
+        }
+        if hidden || inherent_methods.contains(&(ty.clone(), fname)) || wrapped_impls.contains(&(tr.clone(), ty.clone())) {
             facts.symbols[idx].container = Some(format!("{ty} as {tr}"));
         }
     }
@@ -619,7 +636,9 @@ struct WalkCtx<'a> {
     above: Vec<&'a str>,
     facts: &'a mut Facts,
     sym_by_span_name: &'a HashMap<(usize, usize, String), Vec<usize>>,
-    call_by_key: &'a mut HashMap<(usize, String, bool), Vec<usize>>,
+    calls_on: &'a mut HashMap<usize, Vec<usize>>,
+    /// Where the name of a call starts -> the call. A line may call two things of one name (`Bag::new(Item::new())`).
+    call_at: HashMap<usize, usize>,
     top_defs: &'a HashMap<String, usize>,
     top_types: &'a HashMap<String, usize>,
     exports: &'a mut Vec<Export>,
@@ -665,6 +684,69 @@ struct WalkCtx<'a> {
     /// `use`s left out of that build (paths, `::` first, `pub`, the inline modules around), and the inline modules with a star import under a `#[cfg]` that holds.
     left_out_uses: Vec<LeftOutUse>,
     built_globs: HashSet<String>,
+    /// Types an item macro names after `for` (`impl_from!(A, B for Type)`).
+    macro_targets: HashSet<String>,
+    /// The lines of the block around the `use` being read, and the signatures of the functions around it.
+    block: ((usize, usize), String),
+    /// `use`s inside a block.
+    block_uses: Vec<BlockUse>,
+    /// Calls on `self` or a part of it.
+    on_self: HashSet<usize>,
+}
+
+/// A `use` inside a block: the name it binds, the path, and the lines of the block.
+struct BlockUse {
+    local: String,
+    spec: String,
+    lines: (usize, usize),
+    /// The path starts where the file is read from, and no function around the block writes the name in its signature with its outer meaning.
+    clear: bool,
+    /// The name of its export row.
+    row: String,
+}
+
+/// A name that a `use` in a block binds and that means something else in the rest of the file gets its path written out in the calls of the block, and is bound nowhere else.
+/// Import rows have no block, so without this such a name links nowhere in the file (`RustWorkspace::clashing`).
+#[allow(clippy::too_many_arguments)]
+fn follow_block_uses(
+    calls: &mut [Call],
+    uses: &[BlockUse],
+    on_self: &HashSet<usize>,
+    top_defs: &HashMap<String, usize>,
+    imports: &mut [Import],
+    exports: &mut Vec<Export>,
+    block_locals: &mut BTreeSet<String>,
+    scoped: &mut BTreeSet<(String, String)>,
+) {
+    let clashing: HashSet<&str> = uses.iter().filter(|one| top_defs.contains_key(&one.local) || imports.iter().any(|import| import.local == one.local && import.spec != one.spec)).map(|one| one.local.as_str()).collect();
+    for local in clashing {
+        let here: Vec<&BlockUse> = uses.iter().filter(|one| one.local == local).collect();
+        // A bare call has no place for a path.
+        if here.iter().any(|one| !one.clear) || calls.iter().any(|call| call.lexical && call.name == local) {
+            continue;
+        }
+        for one in here {
+            for (_, call) in calls.iter_mut().enumerate().filter(|(id, call)| (one.lines.0..=one.lines.1).contains(&call.line) && !on_self.contains(id)) {
+                for name in [&mut call.receiver, &mut call.via, &mut call.arg].into_iter().flatten() {
+                    if let Some(rest) = name.strip_prefix(local).filter(|rest| rest.is_empty() || rest.starts_with("::")) {
+                        *name = format!("{}{rest}", one.spec);
+                    }
+                }
+                if let Some(path) = call.receiver.as_ref().filter(|path| path.starts_with(&one.spec)) {
+                    scoped.insert((format!("{path}.{}", call.name), call.name.clone()));
+                    scoped.extend(path.rsplit("::").next().map(|last| (path.clone(), last.to_string())));
+                }
+            }
+            // The file still names the item, but binds nothing.
+            if let Some(import) = imports.iter_mut().find(|import| import.local == local && import.spec == one.spec) {
+                import.local = String::new();
+            }
+            if let Some(at) = exports.iter().position(|row| row.name == one.row && row.local.as_ref() == Some(&one.spec)) {
+                exports.remove(at);
+            }
+        }
+        block_locals.remove(local);
+    }
 }
 
 /// Whether a `cfg` predicate holds in the one build that is read (linux, no `--cfg` flags of its own, like the build Go files are read in). None if that depends on features, tests or the machine.
@@ -994,6 +1076,10 @@ impl<'a> WalkCtx<'a> {
                 return;
             }
             "use_declaration" => {
+                self.block = node.parent().filter(|up| up.kind() == "block").map_or_else(Default::default, |block| {
+                    let around = std::iter::successors(block.parent(), |up| up.parent()).filter(|up| up.kind() == "function_item").map(|up| self.text(up).split('{').next().unwrap_or("")).collect::<Vec<_>>();
+                    ((block.start_position().row + 1, block.end_position().row + 1), around.join(" "))
+                });
                 self.handle_use(node);
                 if pushed_scope {
                     self.local_types.pop();
@@ -1054,6 +1140,12 @@ impl<'a> WalkCtx<'a> {
                         || (p.kind() == "expression_statement" && p.parent().is_some_and(|gp| matches!(gp.kind(), "source_file" | "declaration_list")))
                 });
                 if at_item {
+                    let mut words = self.text(node).split(|c: char| !c.is_alphanumeric() && c != '_').filter(|word| !word.is_empty());
+                    // `ops!(impl Add for Type)` names its trait.
+                    let other = words.clone().any(|word| word == "impl") && !words.clone().any(|word| word == "From");
+                    while !other && words.any(|word| word == "for") {
+                        self.macro_targets.extend(words.clone().next().map(str::to_string));
+                    }
                     self.handle_item_macro(node);
                 }
                 // Always scan macro token trees for runtime call sites (including item-level macros like `lazy_static!`, `rgtest!`, `cfg_test!`).
@@ -1650,6 +1742,10 @@ impl<'a> WalkCtx<'a> {
                 };
                 if !local.is_empty() && !self.local_types.is_empty() {
                     self.block_locals.insert(local.clone());
+                    let (lines, around) = &self.block;
+                    let row = format!("@use:{}", mod_prefix.as_ref().map_or_else(|| local.clone(), |p| format!("{p}::{local}")));
+                    let clear = (mod_prefix.is_none() || !matches!(segments[0].as_str(), "self" | "super")) && !is_pub && lines.1 > 0 && !around.split(|c: char| !c.is_alphanumeric() && c != '_').any(|word| word == local);
+                    self.block_uses.push(BlockUse { local: local.clone(), spec: spec.clone(), lines: *lines, clear, row });
                 }
                 self.imports.push(Import { spec: spec.clone(), name: item.clone(), local: local.clone() });
                 if !local.is_empty() {
@@ -1695,6 +1791,26 @@ impl<'a> WalkCtx<'a> {
         if let (Some(tr), Some(outer)) = (&trait_name, node.child_by_field_name("type").filter(|t| t.kind() == "generic_type")) {
             if let Some(inner) = self.unwrapped(outer).filter(|inner| inner.id() != outer.id()).and_then(|t| self.type_name(t)) {
                 self.wrapped_impls.insert((tr.clone(), inner));
+            }
+        }
+        // `impl<N: Node> NodeExt for N {}`: whatever is a `Node` is a `NodeExt` too. With methods of its own the `impl` is what is called, not the trait.
+        let empty = node.child_by_field_name("body").is_none_or(|body| {
+            let mut w = body.walk();
+            let none = !body.named_children(&mut w).any(|item| item.kind() == "function_item");
+            none
+        });
+        if let (true, Some(tr), Some(param)) = (empty, &trait_name, node.child_by_field_name("type").filter(|t| t.kind() == "type_identifier" && self.impl_params(node).iter().any(|param| param == self.text(*t)))) {
+            for bound in self.all_bounds(node, self.text(param)) {
+                let Some(of) = self.type_name(bound).filter(|of| of != tr) else { continue };
+                for (name, written) in [(&of, Some(bound)), (tr, node.child_by_field_name("trait"))] {
+                    if !self.top_types.contains_key(name) {
+                        let path = written.and_then(|t| self.type_path(t)).unwrap_or_else(|| name.clone());
+                        self.external_holders.entry(name.clone()).or_insert(path);
+                    }
+                }
+                // An `Option` of a `Node` reads the same as a `Node`, so these stop here (`OPTION_OWN`).
+                self.facts.typed.extend(OPTION_OWN.iter().map(|name| Typed { holder: of.clone(), name: name.to_string(), of: String::new(), rank: 0 }));
+                self.facts.typed.push(Typed { holder: of, name: String::new(), of: tr.clone(), rank: 0 });
             }
         }
         if let Some(ref ty) = target_type {
@@ -1880,11 +1996,7 @@ impl<'a> WalkCtx<'a> {
                     }
                     _ => return None,
                 };
-                let key = (name.start_position().row + 1, self.clean_ident(name), func.kind() == "identifier");
-                match self.call_by_key.get(&key)?.as_slice() {
-                    [only] => Some(Made::Call(*only)),
-                    _ => None,
-                }
+                self.call_named(name).map(Made::Call)
             }
             _ => None,
         }
@@ -1918,11 +2030,11 @@ impl<'a> WalkCtx<'a> {
 
     /// `x.and_then(|y| y.part())`: a value of this call is what the closure returns, so calls on it follow the call that ends the closure.
     /// `map` is left out: a type of the repository may have its own, and a `?` after it does not tell them apart (it may return a `Result` of its own type).
-    fn record_closure_result(&mut self, node: Node, method: &str, line: usize) {
+    fn record_closure_result(&mut self, node: Node, method: &str, name: Node) {
         if !RESULT_OF_CLOSURE.contains(&method) {
             return;
         }
-        let Some(&[id]) = self.call_by_key.get(&(line, method.to_string(), false)).map(Vec::as_slice) else { return };
+        let Some(id) = self.call_named(name) else { return };
         let Some(made) = self.closure_result(node) else { return };
         // These give an iterator: only an element of it is what the closure returns.
         let whole = !matches!(method, "filter_map" | "map_while");
@@ -2081,7 +2193,7 @@ impl<'a> WalkCtx<'a> {
                         let method = func.child_by_field_name("name").map(|n| self.clean_ident(n))?;
                         let path = func.child_by_field_name("path")?;
                         let ty = self.type_name(path)?;
-                        if matches!(method.as_str(), "new" | "default" | "from" | "with_capacity") {
+                        if matches!(method.as_str(), "new" | "default" | "from" | "with_capacity") || method == "clone" && matches!(ty.as_str(), "Arc" | "Rc") {
                             return Some(ty);
                         }
                         None
@@ -2104,26 +2216,20 @@ impl<'a> WalkCtx<'a> {
             let Some(inner) = func.child_by_field_name("function") else { return };
             func = inner;
             let name = func.child_by_field_name("name").or_else(|| func.child_by_field_name("field")).unwrap_or(func);
-            let key = (name.start_position().row + 1, self.clean_ident(name), func.kind() == "identifier");
-            if let (Some(written), Some(ids)) = (written, self.call_by_key.get(&key)) {
-                for &id in ids {
-                    self.facts.calls[id].arg = Some(written.clone());
-                }
+            if let (Some(written), Some(id)) = (written, self.call_named(name)) {
+                self.facts.calls[id].arg = Some(written);
             }
         }
 
         match func.kind() {
             "identifier" => {
                 let name = self.clean_ident(func);
-                let line = func.start_position().row + 1;
                 // `Self(x)` inside `impl Type` links directly to `struct Type` in the same file.
                 if name == "Self" {
                     if let Some(ty) = self.impl_stack.last().map(|i| i.target_type.clone()) {
                         if let Some(&sym_idx) = self.top_types.get(&ty) {
-                            if let Some(ids) = self.call_by_key.get(&(line, "Self".to_string(), true)) {
-                                for &cid in ids {
-                                    self.facts.calls[cid].target = Some(sym_idx);
-                                }
+                            if let Some(id) = self.call_named(func) {
+                                self.facts.calls[id].target = Some(sym_idx);
                             }
                         }
                     }
@@ -2131,20 +2237,30 @@ impl<'a> WalkCtx<'a> {
             }
             "field_expression" => {
                 // Propagate element types into iterator-combinator closures: `items.iter().map(|s| s.area())`!
-                let method = func.child_by_field_name("field").map(|f| self.clean_ident(f)).unwrap_or_default();
-                let line = func.child_by_field_name("field").map(|f| f.start_position().row + 1).unwrap_or(0);
-                self.use_given(node, func, &method, line);
-                self.record_closure_result(node, &method, line);
+                let Some(field) = func.child_by_field_name("field") else { return };
+                let method = self.clean_ident(field);
+                self.use_given(node, func, &method, field);
+                self.record_closure_result(node, &method, field);
+                let value = func.child_by_field_name("value");
+                if let (Some(id), Some(value)) = (self.call_named(field), value) {
+                    // `Arc::new(x)` is read as x (rules/rust.scm), but cloning it is not the method of x.
+                    if method == "clone" && value.kind() == "identifier" && self.lookup_local_type(&self.clean_ident(value)).is_some_and(|of| matches!(of.as_str(), "Arc" | "Rc")) {
+                        let c = &mut self.facts.calls[id];
+                        (c.via, c.value, c.field) = (None, None, None);
+                        return;
+                    }
+                    if self.text[value.start_byte()..].iter().skip_while(|c| matches!(c, b'(' | b'*' | b'&')).take(4).eq(b"self") {
+                        self.on_self.insert(id);
+                    }
+                }
                 // If receiver is an `unwrap`/`expect`/`as_ref` chain, wire `via` from inferred type!
                 if let Some(recv) = func.child_by_field_name("value") {
                     if let Some(inferred) = self.infer_expr_type(recv) {
-                        if let Some(ids) = self.call_by_key.get(&(line, method.clone(), false)) {
-                            for &cid in ids {
-                                let c = &mut self.facts.calls[cid];
-                                if c.target.is_none() && c.via.is_none() && c.value.is_none() {
-                                    c.via = Some(inferred.clone());
-                                    c.receiver = None;
-                                }
+                        if let Some(id) = self.call_named(field) {
+                            let c = &mut self.facts.calls[id];
+                            if c.target.is_none() && c.via.is_none() && c.value.is_none() {
+                                c.via = Some(inferred);
+                                c.receiver = None;
                             }
                         }
                     }
@@ -2165,9 +2281,14 @@ impl<'a> WalkCtx<'a> {
                 let Some(name_node) = func.child_by_field_name("name") else { return };
                 let Some(path_node) = func.child_by_field_name("path") else { return };
                 let method = self.clean_ident(name_node);
-                let line = name_node.start_position().row + 1;
-                self.wire_scoped_call(path_node, &method, line);
-                if let (Some(arguments), Some(&[id])) = (node.child_by_field_name("arguments"), self.call_by_key.get(&(line, method.clone(), false)).map(Vec::as_slice)) {
+                self.wire_scoped_call(path_node, &method, name_node);
+                // `Type::from(x)` is a `Type` whichever `From` it is.
+                if let Some(id) = self.call_named(name_node).filter(|_| method == "from") {
+                    if let Some(of) = self.type_path(path_node).filter(|of| of != "Self" && of.rsplit("::").next().is_some_and(|last| last.starts_with(|c: char| c.is_ascii_uppercase()))) {
+                        self.closure_results.push((id, Made::Path(of, "from()".to_string()), true));
+                    }
+                }
+                if let (Some(arguments), Some(id)) = (node.child_by_field_name("arguments"), self.call_named(name_node)) {
                     self.hand_closures(arguments, id, &method, "=", false);
                 }
             }
@@ -2189,6 +2310,23 @@ impl<'a> WalkCtx<'a> {
                 });
                 if let (Some(name), Some(bound)) = (name, bound) {
                     found.entry(self.text(name).to_string()).or_insert(bound);
+                }
+            }
+        }
+        found
+    }
+
+    /// Every trait written as a bound of a type parameter (`<N: Node + Clone>`, `where N: Node`).
+    fn all_bounds<'t>(&self, item: Node<'t>, param: &str) -> Vec<Node<'t>> {
+        let mut found = Vec::new();
+        let mut w = item.walk();
+        for list in item.named_children(&mut w).filter(|child| matches!(child.kind(), "type_parameters" | "where_clause")) {
+            let mut lw = list.walk();
+            for one in list.named_children(&mut lw) {
+                let name = one.child_by_field_name(if list.kind() == "where_clause" { "left" } else { "name" });
+                if let Some(bounds) = one.child_by_field_name("bounds").filter(|_| name.is_some_and(|name| self.text(name) == param)) {
+                    let mut bw = bounds.walk();
+                    found.extend(bounds.named_children(&mut bw).filter(|bound| !matches!(bound.kind(), "lifetime" | "removed_trait_bound")));
                 }
             }
         }
@@ -2519,7 +2657,7 @@ impl<'a> WalkCtx<'a> {
     }
 
     /// The call `x.f.method()`, or closures handed to it, on names whose type a closure parameter or a pattern gives.
-    fn use_given(&mut self, call: Node, func: Node, method: &str, line: usize) {
+    fn use_given(&mut self, call: Node, func: Node, method: &str, field: Node) {
         let mut path = Vec::new();
         let mut at = func.child_by_field_name("value");
         while let Some(field) = at.filter(|node| node.kind() == "field_expression") {
@@ -2540,7 +2678,7 @@ impl<'a> WalkCtx<'a> {
         if given.is_none() && !of_self && !deref_self && arguments.is_none() {
             return;
         }
-        let Some(&[id]) = self.call_by_key.get(&(line, method.to_string(), false)).map(Vec::as_slice) else { return };
+        let Some(id) = self.call_named(field) else { return };
         if of_self {
             self.use_generic_field(id);
         }
@@ -2673,8 +2811,8 @@ impl<'a> WalkCtx<'a> {
         }
     }
 
-    fn wire_scoped_call(&mut self, path_node: Node, method: &str, line: usize) {
-        let Some(ids) = self.call_by_key.get(&(line, method.to_string(), false)).cloned() else { return };
+    fn wire_scoped_call(&mut self, path_node: Node, method: &str, name: Node) {
+        let Some(cid) = self.call_named(name) else { return };
         // `<Circle as Shape>::area(c)` -> bracketed_type
         if path_node.kind() == "bracketed_type" {
             let mut w = path_node.walk();
@@ -2682,16 +2820,14 @@ impl<'a> WalkCtx<'a> {
             if let Some(ty) = types.first() {
                 // If an inherent method shadowed the trait impl on `ty` (moved to `"{ty} as {tr}"`), target it directly.
                 let specific = types.get(1).and_then(|tr| self.find_member_in_file(&format!("{ty} as {tr}"), method));
-                for cid in ids {
-                    let c = &mut self.facts.calls[cid];
-                    if let Some(t) = specific {
-                        c.target = Some(t);
-                        c.via = None;
-                    } else {
-                        c.via = Some(ty.clone());
-                    }
-                    c.receiver = None;
+                let c = &mut self.facts.calls[cid];
+                if let Some(t) = specific {
+                    c.target = Some(t);
+                    c.via = None;
+                } else {
+                    c.via = Some(ty.clone());
                 }
+                c.receiver = None;
             }
             return;
         }
@@ -2702,10 +2838,8 @@ impl<'a> WalkCtx<'a> {
         if depth > 0 && segs.len() >= depth && segs.iter().take(depth).all(|seg| seg == "super") {
             segs.drain(..depth);
             if let (true, Some(&target)) = (segs.is_empty(), self.top_defs.get(method)) {
-                for cid in ids {
-                    let c = &mut self.facts.calls[cid];
-                    (c.target, c.receiver, c.via) = (Some(target), None, None);
-                }
+                let c = &mut self.facts.calls[cid];
+                (c.target, c.receiver, c.via) = (Some(target), None, None);
                 return;
             }
         }
@@ -2716,15 +2850,13 @@ impl<'a> WalkCtx<'a> {
         if segs.len() == 1 && segs[0] == "Self" {
             if let Some(ty) = self.impl_stack.last().map(|i| i.target_type.clone()) {
                 let same_file_target = self.find_member_in_file(&ty, method);
-                for cid in ids {
-                    let c = &mut self.facts.calls[cid];
-                    c.receiver = None;
-                    if let Some(t) = same_file_target {
-                        c.target = Some(t);
-                        c.via = None;
-                    } else {
-                        c.via = Some(ty.clone());
-                    }
+                let c = &mut self.facts.calls[cid];
+                c.receiver = None;
+                if let Some(t) = same_file_target {
+                    c.target = Some(t);
+                    c.via = None;
+                } else {
+                    c.via = Some(ty.clone());
                 }
             }
             return;
@@ -2732,37 +2864,33 @@ impl<'a> WalkCtx<'a> {
         // Single segment: `Circle::new()`, `Kind::Boxy()`, `Shape::name()`, `util::helper()`, `shape::circle_area()`
         if segs.len() == 1 {
             let head = &segs[0];
-            if self.top_types.contains_key(head) {
+            let line = path_node.start_position().row + 1;
+            let bound_here = self.block_uses.iter().any(|one| one.local == *head && (one.lines.0..=one.lines.1).contains(&line));
+            if self.top_types.contains_key(head) && !bound_here {
                 let same_file_target = self.find_member_in_file(head, method);
-                for cid in ids {
-                    let c = &mut self.facts.calls[cid];
-                    c.receiver = None;
-                    if let Some(t) = same_file_target {
-                        c.target = Some(t);
-                        c.via = None;
-                    } else {
-                        c.via = Some(head.clone());
-                    }
+                let c = &mut self.facts.calls[cid];
+                c.receiver = None;
+                if let Some(t) = same_file_target {
+                    c.target = Some(t);
+                    c.via = None;
+                } else {
+                    c.via = Some(head.clone());
                 }
                 return;
             }
             // Could be an imported type (`Circle::new`, `Kind::Boxy`, `Shape::name`) OR a module/crate (`util::helper`, `shape::circle_area`).
             // Set receiver = head; THROUGH_HOLDER handles imported types, and empty-spec `head.method` lets rust_scope + THROUGH_MODULE handle modules/crates!
-            for cid in ids {
-                let c = &mut self.facts.calls[cid];
-                c.receiver = Some(head.clone());
-                c.via = None;
-            }
+            let c = &mut self.facts.calls[cid];
+            c.receiver = Some(head.clone());
+            c.via = None;
             self.scoped_calls_to_resolve.insert((format!("{head}.{method}"), method.to_string()));
             return;
         }
         // Multi-segment path: `crate::area::circle_area()`, `shape::units::to_cm()`, `shape::solid::Cube::new()`, `super::foo::bar()`
         let joined = segs.join("::");
-        for cid in ids {
-            let c = &mut self.facts.calls[cid];
-            c.receiver = Some(joined.clone());
-            c.via = None;
-        }
+        let c = &mut self.facts.calls[cid];
+        c.receiver = Some(joined.clone());
+        c.via = None;
         self.scoped_calls_to_resolve.insert((format!("{joined}.{method}"), method.to_string()));
         // Also allow resolving `joined` as a type holder (`shape::solid::Cube::new()` -> THROUGH_HOLDER with receiver = "shape::solid::Cube")!
         if let Some(last) = segs.last() {
@@ -3031,14 +3159,18 @@ impl<'a> WalkCtx<'a> {
         if found.next().is_none() { Some(first) } else { None }
     }
 
+    /// The call whose name is this node.
+    fn call_named(&self, name: Node) -> Option<usize> {
+        self.call_at.get(&name.start_byte()).copied()
+    }
+
     fn push_macro_call(&mut self, call: Call) {
-        let key = (call.line, call.name.clone(), call.lexical);
-        if self.call_by_key.contains_key(&key) {
+        let on_line = self.calls_on.entry(call.line).or_default();
+        if on_line.iter().any(|&idx| self.facts.calls[idx].name == call.name && self.facts.calls[idx].lexical == call.lexical) {
             return;
         }
-        let idx = self.facts.calls.len();
+        on_line.push(self.facts.calls.len());
         self.facts.calls.push(call);
-        self.call_by_key.entry(key).or_default().push(idx);
     }
 }
 
@@ -3200,6 +3332,8 @@ pub(crate) struct RustWorkspace {
     /// Names already looked up from a crate root (`resolve_scope`), by crate root and name. Most names no `use` brings in repeat across the files of a crate.
     /// The workspace does not change once built, so an answer stays right.
     from_root: RefCell<HashMap<String, HashMap<String, Option<(i64, Option<String>)>>>>,
+    /// Modules looked up through the star imports of a file (`star_module`), by file and name.
+    from_stars: RefCell<HashMap<String, HashMap<String, Option<String>>>>,
 }
 
 impl RustWorkspace {
@@ -3854,9 +3988,33 @@ impl RustWorkspace {
                         }
                     }
                 }
+                // 7. A module a star import brings in, private ones of a parent too (`use super::*; paths::parse()`).
+                if !bound_here && !from_uses.is_empty() && head.starts_with(|c: char| c.is_ascii_lowercase()) {
+                    let known = self.from_stars.borrow().get(from).and_then(|heads| heads.get(head)).cloned();
+                    let module = known.unwrap_or_else(|| {
+                        let module = self.star_module(from, head, from_uses);
+                        self.from_stars.borrow_mut().entry(from.to_string()).or_default().insert(head.to_string(), module.clone());
+                        module
+                    });
+                    return module.map(|file| (file, 1, None));
+                }
                 None
             }
         }
+    }
+
+    /// The one module file of that name the star imports of `from` bring in.
+    fn star_module(&self, from: &str, name: &str, from_uses: &[(String, String, String)]) -> Option<String> {
+        let mut found: Vec<&str> = Vec::new();
+        for (glob, _, _) in from_uses.iter().filter(|(_, name, local)| name == "*" && !local.is_empty()) {
+            let origin = self.exports.get(from).and_then(|e| e.inline_uses.get(glob)).map(String::as_str);
+            let path = format!("{}::{name}", glob.strip_suffix("::*").unwrap_or(glob));
+            // Without the `use`s: a star import's own path does not start at a star import.
+            if let Some((id, Some(all))) = self.resolve_inner_opt(from, &path, &[], origin, true, 0, &mut HashSet::new()) {
+                found.extend(self.id_to_path(id).filter(|file| all == "*" && !found.contains(file)));
+            }
+        }
+        if let [only] = found[..] { Some(only.to_string()) } else { None }
     }
 
     fn id_to_path(&self, id: i64) -> Option<&str> {
