@@ -300,7 +300,7 @@ fn print_edges(index: &Index) -> Result<(), Error> {
 }
 
 /// Prints definitions and calls for every indexed file. Each call carries the definitions it is linked to as resolved. Used by the measurement that compares against a compiler's resolution.
-/// A definition is [name, first line, last line]; a call is [line, name, called by bare name, resolved definitions].
+/// A definition is [name, first line, last line]; a call is [line, name as written, called by bare name, resolved definitions].
 fn print_calls(index: &Index) -> Result<(), Error> {
     let db = index.db();
     let mut reached: HashMap<(String, usize, String, bool), Vec<serde_json::Value>> = HashMap::new();
@@ -308,20 +308,18 @@ fn print_calls(index: &Index) -> Result<(), Error> {
         reached.entry((file, line, name, lexical)).or_default().push(serde_json::json!([to_file, to_name, lines.map(|l| l.0), lines.map(|l| l.1)]));
     }
     let mut symbols = db.prepare("SELECT name, line, end_line FROM symbol WHERE file = ?1 ORDER BY line, name")?;
-    let mut calls = db.prepare("SELECT DISTINCT line, name, lexical FROM call WHERE file = ?1 ORDER BY 1, 2, 3")?;
+    // A call of a name an object pattern gives a property has that name after `=` (`HELD` in extract.rs).
+    let mut calls = db.prepare("SELECT DISTINCT line, name, lexical, CASE WHEN via GLOB '=?*' THEN substr(via, 2) ELSE name END FROM call WHERE file = ?1 ORDER BY 1, 4, 3")?;
     let files: Vec<(i64, String)> =
         db.prepare("SELECT id, path FROM file ORDER BY path")?.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?.collect::<Result<_, _>>()?;
     for (id, path) in files {
         let symbols: Vec<serde_json::Value> = symbols
             .query_map([id], |row| Ok(serde_json::json!([row.get::<_, String>(0)?, row.get::<_, usize>(1)?, row.get::<_, usize>(2)?])))?
             .collect::<Result<_, _>>()?;
-        let calls: Vec<(usize, String, bool)> = calls.query_map([id], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?.collect::<Result<_, _>>()?;
+        let calls: Vec<(usize, String, bool, String)> = calls.query_map([id], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)))?.collect::<Result<_, _>>()?;
         let calls: Vec<serde_json::Value> = calls
             .into_iter()
-            .map(|(line, name, lexical)| {
-                let to = reached.remove(&(path.clone(), line, name.clone(), lexical)).unwrap_or_default();
-                serde_json::json!([line, name, lexical, to])
-            })
+            .map(|(line, name, lexical, written)| serde_json::json!([line, written, lexical, reached.get(&(path.clone(), line, name, lexical)).map_or(&[][..], Vec::as_slice)]))
             .collect();
         println!("{}", serde_json::json!({ "file": path, "symbols": symbols, "calls": calls }));
     }

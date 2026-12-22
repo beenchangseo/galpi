@@ -288,6 +288,8 @@ struct Reader<'a, 't> {
     inside: Vec<Wanted>,
     /// Where declared names go: `Some("")` at the top of the file, `Some("NS.")` in a namespace, None in a function or block.
     space: Option<String>,
+    /// Whether what is being declared is not exported by its namespace: `NS.f~0`, a name no other place can write.
+    hidden: bool,
     whole: HashSet<&'t str>,
     counted: HashMap<String, usize>,
     /// Top-level names declared without a value, with the local that collects what they are given.
@@ -366,6 +368,11 @@ fn using(statement: Node) -> Option<Node> {
 fn token(node: Node, text: &str) -> bool {
     let mut cursor = node.walk();
     node.children(&mut cursor).any(|child| !child.is_named() && child.kind() == text)
+}
+
+/// A namespace written with `declare` exports everything in it.
+fn ambient(node: Node) -> bool {
+    std::iter::successors(node.parent(), |node| node.parent()).any(|node| node.kind() == "ambient_declaration")
 }
 
 /// The words and signs written in front of a member's name or a function.
@@ -556,6 +563,7 @@ pub(crate) fn read<'t>(root: Node<'t>, text: &'t str, names: &[&str], symbol_at:
         generators: Vec::new(),
         inside: Vec::new(),
         space: Some(String::new()),
+        hidden: false,
         whole: HashSet::new(),
         counted: HashMap::new(),
         given: HashMap::new(),
@@ -634,7 +642,7 @@ impl<'t> Reader<'_, 't> {
     }
 
     fn row(&self, name: &str) -> Option<String> {
-        self.space.as_ref().map(|space| format!("{space}{name}"))
+        self.space.as_ref().map(|space| format!("{space}{name}{}", if self.hidden { "~0" } else { "" }))
     }
 
     /// The row a type, class or function declared inside a function gets.
@@ -678,6 +686,7 @@ impl<'t> Reader<'_, 't> {
                 node = inner;
             }
             let named = node.child_by_field_name("name").map(|name| self.text(name));
+            self.hidden = statement.kind() != "export_statement" && self.space.as_ref().is_some_and(|space| !space.is_empty()) && !ambient(statement);
             match (node.kind(), named) {
                 ("assignment_expression", _) => {
                     if let Some(name) = node.child_by_field_name("left") {
@@ -723,6 +732,7 @@ impl<'t> Reader<'_, 't> {
                 _ => {}
             }
         }
+        self.hidden = false;
     }
 
     fn declare_pattern(&mut self, pattern: Node<'t>, constant: bool) {
@@ -2629,8 +2639,7 @@ impl<'t> Reader<'_, 't> {
                 }
                 "shorthand_property_identifier" => {
                     let value = self.expr(one, Wanted::Nothing);
-                    let definition = if let Value::Local(local) = &self.values[self.bare(value)] { self.locals[*local].definition } else { None };
-                    members.push(Held { how: '~', name: self.text(one).to_string(), value, definition });
+                    members.push(Held { how: '~', name: self.text(one).to_string(), value, definition: None });
                 }
                 "method_definition" => {
                     let Some(key) = one.child_by_field_name("name") else { continue };
@@ -3429,7 +3438,12 @@ impl<'t> Reader<'_, 't> {
                     if held.how != '*' {
                         write!(out, "{};", held.name).expect("a String");
                     }
-                    if let Some(nth) = held.definition {
+                    // `{ f }` gives the function f too, which may be declared further down.
+                    let named = match &self.values[self.bare(held.value)] {
+                        Value::Local(local) if held.how == '~' => self.locals[*local].definition,
+                        _ => held.definition,
+                    };
+                    if let Some(nth) = named {
                         write!(out, "#{nth};").expect("a String");
                     }
                     self.write(held.value, block, out);

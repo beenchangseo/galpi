@@ -623,11 +623,6 @@ pub(crate) struct Rules<'a> {
     empty: Rc<[Var]>,
 }
 
-/// The property a call is a call of: its name, or for a name an object pattern declares the one it takes.
-pub(crate) fn called<'t>(name: &'t str, expr: &'t str) -> &'t str {
-    expr.strip_prefix("=.").and_then(|rest| rest.split_once(';')).map_or(name, |(property, _)| property)
-}
-
 /// The definitions the calls refer to, for those these rules decide. `calls` are (call, its file, its name, what it is made on).
 pub(crate) fn links(db: &Connection, calls: &[(i64, i64, String, String)]) -> rusqlite::Result<Vec<(i64, Vec<i64>)>> {
     struct Lent<'a>(&'a Connection);
@@ -6016,7 +6011,7 @@ export type Partly<T> = { [P in keyof T]?: T[P] };
 export type Turned<T> = { [P in keyof T]: Box<T[P]> };
 export type Given<T> = T extends Box<infer U> ? U : never;
 export const lazy = <T,>(by: () => T) => ({ get value(): T { return by(); } });
-export namespace Space { export class In { r2() {} } export function open(): In { return null!; } }
+export namespace Space { export class In { r2() {} } export function open() { return shut(); } function shut(): In { return null!; } }
 export const stored = { getItem(key: string) { return null; } };
 import { Outside } from 'outside';
 export class Away<T extends Outside = Outside> extends Outside<T> { r() {} }
@@ -6153,6 +6148,8 @@ export async function use(r: R, s: S, q: Q, rs: R[], box: Box<R>, map: Map<strin
                 ("ids.two.three.q();", "q", "q() {}"),
                 ("all.ids.one.r();", "r", "r() {}"),
                 ("Space.open().r2();", "r2", "export namespace Space"),
+                ("Space.open();", "open", "export namespace Space"),
+                ("Space.shut();", "shut", ""),
                 ("(a as R).r();", "r", "r() {}"),
                 ("(<Q>a).q();", "q", "q() {}"),
                 ("(a satisfies R).r();", "r", ""),
@@ -6231,7 +6228,7 @@ export async function use(r: R, s: S, q: Q, rs: R[], box: Box<R>, map: Map<strin
                 ("const { nested: { deep } } = shape; deep.q();", "q", "q() {}"),
                 ("const { r: x, ...rest } = shape; rest.q.q();", "q", "q() {}"),
                 ("const { act } = shape; act();", "act", "export interface Shape"),
-                ("const { act: go } = shape; go();", "go", "export interface Shape"),
+                ("const { act: go } = shape; go();", "act", "export interface Shape"),
                 ("const f = ({ act = () => {} }: Shape) => act();", "act", "export interface Shape"),
                 ("new Away(a).r();", "r", "export class Away"),
                 ("(await away()).r();", "r", "export class Away"),
@@ -6505,6 +6502,194 @@ export async function use(r: R, s: S, q: Q, rs: R[], box: Box<R>, map: Map<strin
                 ("indexOf(box).q();", "q", "q() {}"),
             ],
         );
+    }
+
+    /// Whole files. A line's comment `//=` names what its calls link to, each with the line (`file:line` in another file). A line without one links nothing.
+    const FILES: [(&str, &str); 3] = [
+        (
+            "a.ts",
+            "import { sent, made } from './b';
+class Item { go() {} next() { return this; } static make() { return new Item(); } } //= Item 2
+class Host { part!: Item; run() {} }
+class Base { kept() {} static shared() {} }
+interface Port { stop(): void; page: () => Item; later: () => Item | null }
+type Props = { doc: Item; docs: Item[]; get(name: string): string; nested: { inner: Item } };
+type Handler = (one: Item, two: Host, three?: Port) => void;
+type Make = (host: Host) => Item;
+declare const outside: any;
+class Box extends Base {
+    items: Item[] = [];
+    held = this.items;
+    made = Item.make(); //= make 2
+    kind?: Item;
+    private static pool: Host;
+    constructor(private readonly one: Item, plain: Item) {
+        super();
+        plain.go(); //= go 2
+        this.one.go(); //= go 2
+    }
+    typed(this: Host) {
+        this.run(); //= run 3
+        this.part.go(); //= go 2
+    }
+    all(list: readonly Item[]) {
+        this.items[0].go(); //= go 2
+        list[1].next().go(); //= next 2, go 2
+        this.held[0].go(); //= go 2
+        this.made.go(); //= go 2
+        this.kind!.go(); //= go 2
+        this.items.push(this.one);
+        this.kept(); //= kept 4
+        super.kept(); //= kept 4
+        [1].forEach(() => this.all([])); //= all 25
+        (function (this: any) { this.all(); })();
+        const { kept } = this;
+        kept(); //= kept 4
+        for (const x of list) x.go(); //= go 2
+        for (const x of this.items) x.go(); //= go 2
+        list.forEach(x => x.go()); //= go 2
+        list.filter((x: Item) => x.go()); //= go 2
+        const copy = this.items.slice(); copy[0].go(); //= go 2
+        for (const x of (list.slice()).reverse()) x.go(); //= go 2
+        this.items.filter(x => x).forEach(x => x.go()); //= go 2
+    }
+    static build() {
+        this.shared(); //= shared 4
+        this.pool.run(); //= run 3
+        Box.shared(); //= shared 4
+    }
+}
+function start() {
+    const stop = () => {};
+    const plain = outside;
+    return { stop, hold: wait, plain, again() {}, later: () => {}, wait };
+    function wait() {}
+}
+const make = () => ({ start });
+function either(flag: boolean) {
+    if (flag) { const run = () => {}; return { run }; }
+    const run = () => {}; return { run };
+}
+function over(extra: { more: number }) { const f = () => {}; return { f, ...extra }; }
+function built() { const item = new Item(); return { item, n: 1 }; } //= Item 2
+const passed = () => { const { item } = built(); return { item }; }; //= built 64
+function written(): Port { return null!; }
+async function loaded(): Promise<Item> { return null!; }
+const cast = ((x: Host) => x.part) as Make;
+const handler: Handler = (one, two, three) => {
+    one.go(); //= go 2
+    two.run(); //= run 3
+    three!.stop(); //= stop 5
+};
+async function use({ doc, docs }: Props, { doc: other }: { doc: Item | null }, { nested: { inner } }: Props, p: Props, part: Pick<Props, 'doc'>, flag: boolean) {
+    doc.go(); //= go 2
+    docs[0].go(); //= go 2
+    other!.go(); //= go 2
+    inner.go(); //= go 2
+    p.get('a'); //= get 6
+    part.doc.go(); //= go 2
+    const { stop, hold, plain, again, later, wait } = start(); //= start 52
+    stop(); //= stop 53
+    hold();
+    plain();
+    again(); //= again 55
+    later(); //= later 55
+    wait(); //= wait 56
+    start().stop(); //= start 52, stop 53
+    const h = start(); h.hold(); //= start 52
+    make().start(); //= make 58, start 52
+    either(true).run(); //= either 59, run 60
+    over({ more: 1 }).f(); //= over 63, f 63
+    const { stop: end } = start(); //= start 52
+    end(); //= stop 53
+    written().stop(); //= written 66, stop 5
+    written().page().go(); //= written 66, go 2
+    written().later()!.go(); //= written 66, go 2
+    const { page, stop: last } = written(); //= written 66
+    page().go(); //= go 2
+    last(); //= stop 5
+    const { item } = passed(); //= passed 65
+    item.go(); //= go 2
+    cast(null!).go(); //= cast 68, go 2
+    const some = flag ? start() : null; some!.stop(); //= start 52, stop 53
+    const none = flag ? undefined : await loaded(); none!.go(); //= loaded 67, go 2
+    (outside as Item).go(); //= go 2
+    (outside as typeof Item).make(); //= make 2
+    const sum = p.docs.length + 1; sum.toFixed();
+    (await loaded()).go(); //= loaded 67, go 2
+    setTimeout(() => { late.go(); }); const late = built().item; //= built 64, go 2
+    sent.inner.act(); //= act b.ts:1
+    made.act(); //= act b.ts:1
+    outside.go();
+    far().go(); //= far 117, go 2
+    lost().go(); //= lost 120
+}
+function far() { return next(); } //= next 118
+function next() { return begin(); } //= begin 119
+function begin() { return new Item(); } //= Item 2
+function lost() { return outside(); } //= outside 9
+",
+        ),
+        (
+            "b.ts",
+            "class Doc { act() {} copy() { return new Doc(); } } //= Doc 1
+export const sent = { inner: new Doc() }; //= Doc 1
+const doc = new Doc(); //= Doc 1
+export const made = doc.copy(); //= copy 1
+",
+        ),
+        (
+            "c.js",
+            "import { made, sent } from './b';
+class C { f() {} }
+class B { b() {} }
+class A extends B {
+    x = new C(); //= C 2
+    m() {
+        this.x.f(); //= f 2
+        this.b(); //= b 3
+    }
+}
+const top = new A(); //= A 4
+top.m(); //= m 6
+export function button(props, flag, a, b) {
+    const { made } = props;
+    made.act();
+    const { sent } = flag ? a : b;
+    sent.inner.act();
+}
+export function plain() { made.act(); } //= act b.ts:1
+",
+        ),
+    ];
+
+    #[test]
+    fn whole_files_link_to_what_their_values_and_types_say() {
+        let dir = std::env::temp_dir().join(format!("galpi-ts-files-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        for (file, text) in FILES {
+            std::fs::write(dir.join(file), text).unwrap();
+        }
+        let mut index = Index::open(&dir, &dir.join("index.sqlite")).unwrap();
+        index.sync(Scan::Everything).unwrap();
+        while !index.settle(usize::MAX, SHARE).unwrap() {}
+        let mut links: std::collections::BTreeSet<(String, usize, String)> = std::collections::BTreeSet::new();
+        for (file, line, name, _, to, _, lines) in confirmed(index.db()).unwrap() {
+            let from = lines.map_or(0, |(from, _)| from);
+            links.insert((file.clone(), line, if to == file { format!("{name} {from}") } else { format!("{name} {to}:{from}") }));
+        }
+        let mut wanted = std::collections::BTreeSet::new();
+        for (file, text) in FILES {
+            for (at, line) in text.lines().enumerate() {
+                let Some((_, list)) = line.split_once("//= ") else { continue };
+                wanted.extend(list.split(", ").map(|link| (file.to_string(), at + 1, link.to_string())));
+            }
+        }
+        drop(index);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(links.difference(&wanted).collect::<Vec<_>>(), Vec::<&(String, usize, String)>::new(), "links nobody asked for");
+        assert_eq!(wanted.difference(&links).collect::<Vec<_>>(), Vec::<&(String, usize, String)>::new(), "links that are missing");
     }
 
     /// Shows how a call of an index is worked out. DB is the index, AT its file:line, NAME the called name, DEPTH how deep to go (12).

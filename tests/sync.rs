@@ -6117,20 +6117,20 @@ fn a_type_parameter_returned_by_an_ancestor_is_filled_from_the_extends_clauses_c
     );
     let mut index = bench.open();
     let at = |index: &Index, name: &str, file: &str| callers_of(index, name, file).into_iter().filter(|caller| caller.ends_with(" confirmed")).collect::<Vec<_>>();
-    // Docs passes Doc to Indexed, which passes its own T on to Store. Models passes Model straight to Store.
-    // A method's own type parameter (pick<T>) and a type argument written on a parameter's type (Store<Doc>) are not filled.
-    assert_eq!(at(&index, "publish", "lib/model.ts"), ["app/docs.ts:6 confirmed"]);
+    // Docs passes Doc to Indexed, which passes its own T on to Store. Models passes Model straight to Store, and the parameter store writes Doc itself.
+    // Nothing says what pick's own type parameter is.
+    assert_eq!(at(&index, "publish", "lib/model.ts"), ["app/docs.ts:6 confirmed", "app/docs.ts:8 confirmed"]);
     assert_eq!(at(&index, "save", "lib/model.ts"), ["app/docs.ts:7 confirmed", "app/docs.ts:8 confirmed"]);
     // Indexed now passes its second parameter, which Docs does not give.
     let edited = bench.write("lib/store.ts", &format!("{store}export abstract class Indexed<K, T extends Model = Model> extends Store<T> {{}}\n"));
     bench.check(&mut index, &[edited], "the type argument an intermediate class passes changed");
-    assert_eq!(at(&index, "publish", "lib/model.ts"), Vec::<String>::new());
-    assert_eq!(at(&index, "save", "lib/model.ts"), ["app/docs.ts:8 confirmed"]);
+    assert_eq!(at(&index, "publish", "lib/model.ts"), ["app/docs.ts:8 confirmed"]);
+    assert_eq!(at(&index, "save", "lib/model.ts"), ["app/docs.ts:7 confirmed", "app/docs.ts:8 confirmed"]);
 }
 
 /// A member called on a type alias naming several types is the definition all of them find, and nothing once one of them finds another.
 #[test]
-fn a_member_of_a_type_alias_naming_several_types_is_linked_only_while_they_agree() {
+fn a_member_of_a_type_alias_naming_several_types_is_linked_to_what_each_of_them_has() {
     let mut bench = Bench::new("either");
     bench.write("lib/ext.ts", "export class Ext { bind() {} }\n");
     let mark = |body: &str| format!("import {{ Ext }} from './ext';\nexport class Mark extends Ext {{ {body} }}\n");
@@ -6140,12 +6140,12 @@ fn a_member_of_a_type_alias_naming_several_types_is_linked_only_while_they_agree
     bench.write("app/use.ts", "import type { Any } from '../lib/types';\nexport function use(x: Any) {\n  x.bind();\n}\n");
     let mut index = bench.open();
     assert_eq!(callers_of(&index, "bind", "lib/ext.ts"), ["app/use.ts:3 confirmed"]);
-    // Mark now writes its own bind: the types disagree.
     let edited = bench.write("lib/mark.ts", &mark("bind() {}"));
     bench.check(&mut index, &[edited], "one of the types now writes the member itself");
-    assert_eq!(callers_of(&index, "bind", "lib/ext.ts"), ["app/use.ts:3 unconfirmed"]);
+    assert_eq!(callers_of(&index, "bind", "lib/ext.ts"), ["app/use.ts:3 confirmed"]);
+    assert_eq!(callers_of(&index, "bind", "lib/mark.ts"), ["app/use.ts:3 confirmed"]);
     let edited = bench.write("lib/mark.ts", &mark(""));
-    bench.check(&mut index, &[edited], "the types agree again");
+    bench.check(&mut index, &[edited], "all types have the same member again");
     assert_eq!(callers_of(&index, "bind", "lib/ext.ts"), ["app/use.ts:3 confirmed"]);
     // A type the engine cannot follow joins the alias.
     let edited = bench.write("lib/types.ts", "import { Ext } from './ext';\nimport { Mark } from './mark';\nexport type Any = Ext | Mark | string;\n");
@@ -6247,7 +6247,7 @@ fn a_class_merged_with_an_interface_of_its_name_is_followed() {
     assert_eq!(callers_of(&index, "get", "lib/router.ts"), ["app/a.ts:3 confirmed", "app/a.ts:4 confirmed"]);
     let edited = bench.write("lib/router.ts", &format!("export function f() {{ interface Router {{ a: string }} return {{}} as Router; }}\n{router}"));
     bench.check(&mut index, &[edited], "the interface moved into a function");
-    assert_eq!(callers_of(&index, "get", "lib/router.ts"), ["app/a.ts:3 unconfirmed", "app/a.ts:4 unconfirmed"]);
+    assert_eq!(callers_of(&index, "get", "lib/router.ts"), ["app/a.ts:3 confirmed", "app/a.ts:4 confirmed"]);
 }
 
 /// A function returning its own type parameter returns the type argument the call writes. Without one it returns the parameter's default type or bound, unless a parameter's type names it (then an argument sets it).
@@ -6269,14 +6269,14 @@ fn a_function_returning_its_own_type_parameter_returns_what_the_call_or_the_defa
          \x20module.of(from).listen();\n module.second<string, Special>().listen();\n module.app<{ listen(): void }>().listen();\n point.handle('a');\n}\n",
     );
     let mut index = bench.open();
-    let rest = ["app/a.ts:6 unconfirmed", "app/a.ts:7 unconfirmed", "app/a.ts:8 unconfirmed"];
-    assert_eq!(callers_of(&index, "listen", "lib/app.ts"), [&["app/a.ts:3 confirmed", "app/a.ts:4 confirmed"][..], &rest].concat());
+    // Line 8 calls the method its type argument writes there.
+    assert_eq!(callers_of(&index, "listen", "lib/app.ts"), ["app/a.ts:3 confirmed", "app/a.ts:4 confirmed", "app/a.ts:7 confirmed", "app/a.ts:6 unconfirmed"]);
     assert_eq!(callers_of(&index, "special", "lib/app.ts"), ["app/a.ts:5 confirmed"]);
     // A type argument written to a function that returns a type of its own changes nothing.
     assert_eq!(callers_of(&index, "handle", "lib/app.ts"), ["app/a.ts:9 confirmed"]);
     let edited = bench.write("lib/app.ts", &lib("Other"));
     bench.check(&mut index, &[edited], "the default type changed");
-    assert_eq!(callers_of(&index, "listen", "lib/app.ts"), [&["app/a.ts:4 confirmed", "app/a.ts:3 unconfirmed"][..], &rest].concat());
+    assert_eq!(callers_of(&index, "listen", "lib/app.ts"), ["app/a.ts:4 confirmed", "app/a.ts:7 confirmed", "app/a.ts:3 unconfirmed", "app/a.ts:6 unconfirmed"]);
 }
 
 /// A Python file in the same index does not make a type parameter bound by an interface with ancestors a Python type variable: the call on the value still links.
@@ -6296,11 +6296,12 @@ fn a_call_with_the_fewest_arguments_picks_the_overloads_that_need_no_more() {
     let mut bench = Bench::new("fewest");
     let lib = |second: &str| {
         format!(
-            "export interface App {{ listen(): void }}\nexport interface Special extends App {{ special(): void }}\ntype From<A> = A extends {{ app: infer X }} ? X : App;\n\
+            "import {{ Other }} from './other';\nexport interface App {{ listen(): void }}\nexport interface Special extends App {{ special(): void }}\ntype From<A> = A extends {{ app: infer X }} ? X : Other;\n\
              export class Factory {{\n create<A extends object, T extends App = From<A>>(module: string, {second}: A): Promise<T>;\n create<T extends App = App>(module: string, options?: object): Promise<T>;\n\
              \x20async create(module: string, options?: object): Promise<any> {{}}\n}}\nexport const factory = new Factory();\n"
         )
     };
+    bench.write("lib/other.ts", "export interface Other { listen(): void }\n");
     bench.write("lib/factory.ts", &lib("adapter"));
     bench.write(
         "app/a.ts",
@@ -6308,28 +6309,32 @@ fn a_call_with_the_fewest_arguments_picks_the_overloads_that_need_no_more() {
          \x20const written = await factory.create<Special>('m');\n written.special();\n const spread = await factory.create(...rest);\n spread.listen();\n}\n",
     );
     let mut index = bench.open();
-    assert_eq!(callers_of(&index, "listen", "lib/factory.ts"), ["app/a.ts:4 confirmed", "app/a.ts:6 unconfirmed", "app/a.ts:10 unconfirmed"]);
+    // How many arguments a spread gives is not read, so line 10 may call either overload.
+    assert_eq!(callers_of(&index, "listen", "lib/factory.ts"), ["app/a.ts:4 confirmed", "app/a.ts:10 unconfirmed"]);
+    assert_eq!(callers_of(&index, "listen", "lib/other.ts"), ["app/a.ts:6 confirmed", "app/a.ts:10 unconfirmed"]);
     assert_eq!(callers_of(&index, "special", "lib/factory.ts"), ["app/a.ts:8 confirmed"]);
     let edited = bench.write("lib/factory.ts", &lib("adapter?"));
     bench.check(&mut index, &[edited], "the first overload needs one argument too");
-    assert_eq!(callers_of(&index, "listen", "lib/factory.ts"), ["app/a.ts:4 unconfirmed", "app/a.ts:6 unconfirmed", "app/a.ts:10 unconfirmed"]);
+    assert_eq!(callers_of(&index, "listen", "lib/factory.ts"), ["app/a.ts:10 unconfirmed"]);
+    assert_eq!(callers_of(&index, "listen", "lib/other.ts"), ["app/a.ts:4 confirmed", "app/a.ts:6 confirmed", "app/a.ts:10 unconfirmed"]);
+    assert_eq!(callers_of(&index, "special", "lib/factory.ts"), ["app/a.ts:8 unconfirmed"]);
 }
 
 /// A method written in an object a function returns is a member of that function's value, called from another file too. One that a spread after it may overwrite is not.
 #[test]
 fn a_method_written_in_a_returned_object_is_followed_from_another_file() {
     let mut bench = Bench::new("returned_own");
-    let lib = |rest: &str| format!("export function makeBuffer(rest: object) {{\n return {{ push(item: string) {{}}, read: () => 1{rest} }};\n}}\n\
+    let lib = |rest: &str| format!("export function makeBuffer(rest: {{ push: number }}) {{\n return {{ push(item: string) {{}}, read: () => 1{rest} }};\n}}\n\
              export const typed: Outside = () => {{\n return {{ close() {{}} }};\n}};\n");
     bench.write("lib/buffer.ts", &lib(""));
-    bench.write("app/a.ts", "import { makeBuffer, typed } from '../lib/buffer';\nexport function a() {\n const buffer = makeBuffer({});\n buffer.push('a');\n buffer.read();\n typed().close();\n}\n");
+    bench.write("app/a.ts", "import { makeBuffer, typed } from '../lib/buffer';\nexport function a() {\n const buffer = makeBuffer({ push: 1 });\n buffer.push('a');\n buffer.read();\n typed().close();\n}\n");
     let mut index = bench.open();
     assert_eq!(callers_of(&index, "push", "lib/buffer.ts"), ["app/a.ts:4 confirmed"]);
     assert_eq!(callers_of(&index, "read", "lib/buffer.ts"), ["app/a.ts:5 confirmed"]);
     // The type written on the variable holding the function comes first.
     assert_eq!(callers_of(&index, "close", "lib/buffer.ts"), ["app/a.ts:6 unconfirmed"]);
     let edited = bench.write("lib/buffer.ts", &lib(", ...rest"));
-    bench.check(&mut index, &[edited], "a spread follows the methods");
+    bench.check(&mut index, &[edited], "a spread that has the property follows the methods");
     assert_eq!(callers_of(&index, "push", "lib/buffer.ts"), ["app/a.ts:4 unconfirmed"]);
 }
 
@@ -6354,7 +6359,7 @@ fn private_names_are_followed_like_other_members() {
 #[test]
 fn a_function_returning_an_instance_of_the_class_it_is_given_is_followed_to_that_class() {
     let mut bench = Bench::new("instance");
-    let repo = "export class Repo { find() {} }\nexport class Other { find() {} }\n";
+    let repo = "export class Repo { repo = 1; find() {} }\nexport class Other { other = 1; find() {} }\n";
     bench.write("lib/repo.ts", repo);
     bench.write("lib/held.ts", "import { Repo, Other } from './repo';\nexport const Picked = Math.random() ? Repo : Other;\n");
     let context = |gives: &str| {
@@ -6367,25 +6372,26 @@ fn a_function_returning_an_instance_of_the_class_it_is_given_is_followed_to_that
     bench.write("lib/context.ts", &context("InstanceType<T>"));
     bench.write(
         "app/a.ts",
-        "import { Context, build } from '../lib/context';\nimport { Repo } from '../lib/repo';\nimport { Picked } from '../lib/held';\nclass Own { find() {} }\nexport function a(ctx: Context, given: any) {\n\
+        "import { Context, build } from '../lib/context';\nimport { Repo } from '../lib/repo';\nimport { Picked } from '../lib/held';\nclass Own { own = 1; find() {} }\nexport function a(ctx: Context, given: any) {\n\
          \x20ctx.get(Repo).find();\n const repo = ctx.get(Repo);\n repo.find();\n build(Repo).find();\n ctx.get(Own).find();\n\
          \x20ctx.mock(Repo).find();\n ctx.wrapped(Repo).find();\n ctx.later('a', Repo).find();\n ctx.plain(Repo).find();\n ctx.get(given).find();\n ctx.get(Picked).find();\n const which = given ? Repo : Own;\n ctx.get(which).find();\n ctx.get(repo).find();\n}\n",
     );
     let mut index = bench.open();
-    let left = [11, 12, 13, 14, 15, 16, 18, 19];
+    let left = [11, 12, 14, 15, 19];
     let rest = |lines: &[u32]| lines.iter().map(|line| format!("app/a.ts:{line} unconfirmed")).collect::<Vec<_>>();
     let confirmed = |lines: &[u32]| lines.iter().map(|line| format!("app/a.ts:{line} confirmed")).collect::<Vec<_>>();
     let found = |index: &Index, path: &str| callers_of(index, "find", path).into_iter().filter(|line| line.ends_with(" confirmed")).collect::<Vec<_>>();
-    assert_eq!(found(&index, "lib/repo.ts"), confirmed(&[6, 8, 9]));
-    assert_eq!(found(&index, "app/a.ts"), confirmed(&[10]));
+    let all_of_them = confirmed(&[6, 8, 9, 13, 16, 18]);
+    assert_eq!(found(&index, "lib/repo.ts"), all_of_them);
+    assert_eq!(found(&index, "app/a.ts"), confirmed(&[10, 18]));
     let all = callers_of(&index, "find", "lib/repo.ts");
     assert!(rest(&left).iter().all(|line| all.contains(line)), "{all:?}");
-    let edited = bench.write("lib/repo.ts", "class Base { find() {} }\nexport const Repo = Base;\nexport class Other { find() {} }\n");
-    bench.check(&mut index, &[edited], "the name passed is a variable now");
-    assert_eq!(found(&index, "lib/repo.ts"), confirmed(&[]));
-    let edited = [bench.write("lib/repo.ts", repo), bench.write("lib/context.ts", &context("Partial<InstanceType<T>>"))];
-    bench.check(&mut index, &edited, "the method returns a wrapper now");
-    assert_eq!(found(&index, "lib/repo.ts"), confirmed(&[9]));
+    let edited = bench.write("lib/repo.ts", "class Base { base = 1; find() {} }\nexport const Repo = Base;\nexport class Other { other = 1; find() {} }\n");
+    bench.check(&mut index, &[edited], "the name passed is a variable holding the class now");
+    assert_eq!(found(&index, "lib/repo.ts"), all_of_them);
+    let edited = [bench.write("lib/repo.ts", repo), bench.write("lib/context.ts", &context("Mocked<InstanceType<T>>"))];
+    bench.check(&mut index, &edited, "the method returns a wrapper from outside now");
+    assert_eq!(found(&index, "lib/repo.ts"), confirmed(&[9, 13]));
 }
 
 /// A field written `InstanceType<S>`, S being its class's own type parameter, is an instance of the class the code passes for S: `extends Context<typeof Repo>`, or the first argument of a function that makes the class with it.
@@ -6451,13 +6457,13 @@ fn an_instance_of_a_class_a_function_returned_is_followed_to_the_type_the_class_
     );
     let mut index = bench.open();
     let found = |index: &Index| callers_of(index, "run", "lib/hook.ts").into_iter().filter(|line| line.ends_with(" confirmed")).collect::<Vec<_>>();
-    assert_eq!(found(&index), ["app/a.ts:4 confirmed", "app/a.ts:5 confirmed", "app/a.ts:6 confirmed"]);
+    assert_eq!(found(&index), ["app/a.ts:4 confirmed", "app/a.ts:5 confirmed", "app/a.ts:6 confirmed", "app/a.ts:9 confirmed"]);
     let edited = bench.write("lib/type.ts", &types("Other"));
     bench.check(&mut index, &[edited], "the construct signature makes another type");
     assert_eq!(found(&index), [""; 0]);
     let edited = [bench.write("lib/type.ts", &types("T")), bench.write("lib/mix.ts", &mix("Missing"))];
     bench.check(&mut index, &edited, "the function returns a class of another type");
-    assert_eq!(found(&index), ["app/a.ts:6 confirmed"]);
+    assert_eq!(found(&index), ["app/a.ts:6 confirmed", "app/a.ts:9 confirmed"]);
 }
 
 /// A function of an object written in a property of an object a top-level variable holds is called through the path of properties. A value spread after the property, or after the function, may overwrite it, and a variable
@@ -6467,7 +6473,7 @@ fn a_function_in_a_nested_object_is_called_through_its_path() {
     let mut bench = Bench::new("nested-objects");
     let lib = |tail: &str| {
         format!(
-            "const other = () => ({{}});\nexport const factory = {{\n errors: {{\n  invalid: () => 1,\n  deep: {{ worst() {{}} }},\n }},\n lost: {{ covered() {{}}, ...other(), kept() {{}} }}{tail}\n}};\n\
+            "const other = () => ({{ covered: 1, errors: 2, lost: 3 }});\nexport const factory = {{\n errors: {{\n  invalid: () => 1,\n  deep: {{ worst() {{}} }},\n }},\n lost: {{ covered() {{}}, ...other(), kept() {{}} }}{tail}\n}};\n\
              export const typed: Shape = {{ errors: {{ hidden() {{}} }} }};\n"
         )
     };
@@ -6890,7 +6896,6 @@ fn names_holding_values_and_array_elements_link_through_to_members() {
          }\n",
     );
     let index = bench.open();
-    // Only elements of what is written as an array are linked. Set elements (line 7) are not.
     assert_eq!(
         confirmed_edges(&index),
         [
@@ -6898,6 +6903,7 @@ fn names_holding_values_and_array_elements_link_through_to_members() {
             edge("app/main.ts", 4, "lib/model.ts", "on"),
             edge("app/main.ts", 5, "lib/model.ts", "on"),
             edge("app/main.ts", 6, "lib/model.ts", "on"),
+            edge("app/main.ts", 7, "lib/model.ts", "on"),
         ]
     );
 }
@@ -6977,8 +6983,9 @@ fn properties_of_an_object_a_function_returned_are_followed_from_another_file_to
             edge("app/spec.ts", 5, "lib/factory.ts", "newUser"),
             edge("app/spec.ts", 6, "lib/factory.ts", "newService"),
             edge("app/spec.ts", 6, "lib/factory.ts", "newUser"),
-            // A definition (stop) held in an object another file's function returned is not linked. Only in the same file is it linked.
             edge("app/spec.ts", 7, "lib/factory.ts", "helpers"),
+            // The property an object pattern takes is written as a name, which is this function.
+            edge("app/spec.ts", 7, "lib/factory.ts", "stop"),
             edge("lib/factory.ts", 2, "lib/factory.ts", "Context"),
         ]
     );
@@ -7044,7 +7051,7 @@ fn functions_returning_the_first_arguments_type_and_values_held_in_properties_li
             edge("app/main.ts", 4, "lib/emitter.ts", "Emitter"),
             edge("app/main.ts", 4, "lib/life.ts", "_register"),
             edge("app/main.ts", 5, "lib/life.ts", "Store"),
-            // A value passed a name with a declared type has that type too. A function returning the type of an argument other than the first (pick) is not followed.
+            // A value passed a name with a declared type has that type too, whichever argument it is (pick).
             edge("app/main.ts", 6, "lib/emitter.ts", "fire"),
             edge("app/main.ts", 6, "lib/life.ts", "add"),
             edge("app/main.ts", 6, "lib/life.ts", "pick"),
@@ -7061,7 +7068,7 @@ fn functions_returning_the_first_arguments_type_and_values_held_in_properties_li
     );
     assert_eq!(
         callers_of(&index, "fire", "lib/emitter.ts"),
-        ["app/main.ts:6 confirmed", "app/main.ts:8 confirmed", "app/main.ts:6 unconfirmed", "app/main.ts:7 unconfirmed"]
+        ["app/main.ts:6 confirmed", "app/main.ts:8 confirmed", "app/main.ts:7 unconfirmed"]
     );
 }
 
@@ -7184,11 +7191,11 @@ fn narrowed_widening_rejudges_only_affected_callers_across_ts_python_and_go() {
         assert!(stale_paths(&index).is_empty(), "adding unused export should settle inline without widening to importers");
         assert_eq!(index.dump().unwrap(), bench.rebuilt());
 
-        // Changing Hub.move()'s return type marks only hub.ts and mover.ts stale, not idle.ts / aliased.ts / via_barrel.ts.
+        // Changing Hub.move()'s return type marks the files that reach Hub (idle.ts and mover.ts), not aliased.ts / via_barrel.ts.
         let moved_method = with_extra.replace("move(): BoxA", "move(): BoxB");
         fs::write(&hub, &moved_method).unwrap();
         index.sync(Scan::Paths(&[hub.clone()])).unwrap();
-        assert_eq!(stale_paths(&index), ["hub.ts", "mover.ts"]);
+        assert_eq!(stale_paths(&index), ["hub.ts", "idle.ts", "mover.ts"]);
         settle(&mut index);
         assert_eq!(index.dump().unwrap(), bench.rebuilt());
 

@@ -611,9 +611,10 @@ fn try_initialize(db: &mut Connection, root: &Path, path: &Path) -> Result<(), E
     if current_format(&tx, path)? {
         return Ok(());
     }
-    tx.execute_batch("DROP TABLE IF EXISTS meta; DROP TABLE IF EXISTS file; DROP TABLE IF EXISTS symbol;
-        DROP TABLE IF EXISTS call; DROP TABLE IF EXISTS typed; DROP TABLE IF EXISTS export; DROP TABLE IF EXISTS import;
-        DROP TABLE IF EXISTS tied; DROP TABLE IF EXISTS loose; DROP TABLE IF EXISTS loose_file; DROP TABLE IF EXISTS stale; DROP TABLE IF EXISTS typescript_input;")?;
+    let old: Vec<String> = tx.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'")?.query_map([], |row| row.get(0))?.collect::<Result<_, _>>()?;
+    for table in old {
+        tx.execute_batch(&format!("DROP TABLE \"{table}\""))?;
+    }
     tx.execute_batch(SCHEMA)?;
     let instance = instance(root);
     for (key, value) in [("format", FORMAT), ("root", &root.to_string_lossy()), ("instance", &instance), ("counter", "0")] {

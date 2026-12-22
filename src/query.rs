@@ -689,15 +689,11 @@ fn through_type(db: &Connection, scope: Scope) -> rusqlite::Result<Vec<Typed>> {
             let many = db.prepare_cached(&format!("SELECT count(*) > {GATHER} FROM {CHUNK}"))?.query_row([], |row| row.get(0))?;
             (java_files, go_files, py_files, ts_files, rust_files, many)
         }
-        Scope::Everything => {
-            let rust_like = lang::sql_like("path", lang::Resolver::Rust);
-            let rust_files: bool = db.prepare_cached(&format!("SELECT EXISTS (SELECT 1 FROM file WHERE {rust_like})"))?.query_row([], |row| row.get(0))?;
-            (true, true, true, true, rust_files, true)
-        }
-        Scope::Named(_) => {
-            let rust_like = lang::sql_like("path", lang::Resolver::Rust);
-            let rust_files: bool = db.prepare_cached(&format!("SELECT EXISTS (SELECT 1 FROM file WHERE {rust_like})"))?.query_row([], |row| row.get(0))?;
-            (true, true, true, true, rust_files, false)
+        Scope::Everything | Scope::Named(_) => {
+            let has = |of| format!("EXISTS (SELECT 1 FROM file WHERE {})", lang::sql_like("path", of));
+            let [java, go, py, ts, rust] = [lang::Resolver::Java, lang::Resolver::Go, lang::Resolver::Python, lang::Resolver::Oxc, lang::Resolver::Rust].map(has);
+            db.prepare_cached(&format!("SELECT {java}, {go}, {py}, {ts}, {rust}"))?
+                .query_row([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, matches!(scope, Scope::Everything))))?
         }
     };
     // Rust calls are linked by the types the code writes (`rust_typed`). The walk below neither reads nor keeps them.
@@ -1195,13 +1191,12 @@ fn ts_typed(db: &Connection, scope: Scope) -> rusqlite::Result<Vec<Typed>> {
     // Only names the repository defines can link.
     let mut defined: HashMap<String, bool> = HashMap::new();
     let mut known = db.prepare_cached("SELECT EXISTS (SELECT 1 FROM symbol WHERE name = ?1)")?;
-    for (.., name, expr) in &rows {
-        let name = ts_types::called(name, expr);
+    for (.., name, _) in &rows {
         if !defined.contains_key(name) {
             defined.insert(name.to_string(), known.query_row([name], |row| row.get(0))?);
         }
     }
-    rows.retain(|(.., name, expr)| defined[ts_types::called(name, expr)]);
+    rows.retain(|(.., name, _)| defined[name]);
     // Calls other queries link through an imported name are theirs.
     let mut theirs = db.prepare_cached(&format!("SELECT {} FROM call c WHERE c.id = ?1", receiver_settled()))?;
     let mut out = Vec::new();
