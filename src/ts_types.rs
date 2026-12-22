@@ -297,6 +297,8 @@ struct Sig {
     free: Rc<[Var]>,
     /// Its types come from values, which may name any type parameter of its block.
     open: bool,
+    /// It is written as a method, not as a function a property holds.
+    method: bool,
 }
 
 struct Param {
@@ -1135,7 +1137,7 @@ impl<'a> Rules<'a> {
                     name = self.common.numbers;
                 }
             }
-            let what = if at.eat(b':') { What::Typed(self.read_node(block, at)) } else { What::Method(self.read_sig(block, at, Wanted::Nothing)) };
+            let what = if at.eat(b':') { What::Typed(self.read_node(block, at)) } else { What::Method(self.read_method(block, at)) };
             members.push(Member { name, optional, what, nth: Self::nth(at) });
             at.eat(b',');
         }
@@ -1203,8 +1205,16 @@ impl<'a> Rules<'a> {
         }
         free.retain(|var| !vars.contains(var));
         let free = self.sorted(free);
-        self.sigs.push(Rc::new(Sig { block, vars: Rc::from(vars), params, returns, wanted, free, open }));
+        self.sigs.push(Rc::new(Sig { block, vars: Rc::from(vars), params, returns, wanted, free, open, method: false }));
         self.sigs.len() as SigId - 1
+    }
+
+    fn read_method(&mut self, block: BlockId, at: &mut Cursor) -> SigId {
+        let sig = self.read_sig(block, at, Wanted::Nothing);
+        if let Some(read) = Rc::get_mut(&mut self.sigs[sig as usize]) {
+            read.method = true;
+        }
+        sig
     }
 
     fn read_values(&mut self, block: BlockId, at: &mut Cursor) -> Vec<ValueId> {
@@ -1383,8 +1393,16 @@ impl<'a> Rules<'a> {
             return Ok(known);
         }
         let Some(text) = self.row(file, &self.text(name))? else {
-            self.decl_at.insert((file, name), None);
-            return Ok(None);
+            // `namespace x { export class C } export = x`: the file exports C too.
+            let space = if file == GLOBAL || name == self.common.default { None } else { self.exported(file, self.common.default)? };
+            let mut found = None;
+            if let Some(space) = space.filter(|_| !self.text(name).contains(['.', '~', ' '])) {
+                let full = format!("{}.{}", self.text(space), self.text(name));
+                let full = self.name(&full);
+                found = self.decl(file, full)?;
+            }
+            self.decl_at.insert((file, name), found);
+            return Ok(found);
         };
         let id = self.decls.len() as DeclId;
         self.vars.push(VarInfo { home: Some(Home::Decl(id)), bound: None, default: None, this_of: Some(id) });
@@ -1510,7 +1528,7 @@ impl<'a> Rules<'a> {
                 at.next();
                 What::Get(self.read_sig(block, &mut at, Wanted::Nothing))
             }
-            b'(' | b'<' => What::Method(self.read_sig(block, &mut at, Wanted::Nothing)),
+            b'(' | b'<' => What::Method(self.read_method(block, &mut at)),
             _ => What::Body,
         };
         let member = Member { name, optional, what, nth: Self::nth(&mut at) };
@@ -4580,7 +4598,8 @@ impl<'a> Rules<'a> {
                 return Ok(self.ty(Type::Tuple(slots)));
             }
         }
-        self.arrayed(source)
+        // It stays a list of these items: what it is given to may take it for a tuple.
+        Ok(source)
     }
 
     fn infer_union(&mut self, list: &[Ty], source: Ty, var: Var, found: &mut Inferred, against: bool, depth: u8) -> Read<()> {
@@ -5438,7 +5457,9 @@ impl<'a> Rules<'a> {
                 }
                 return self.fits(bound, b, depth);
             }
-            (_, Type::Var(_) | Type::At(..) | Type::Keys(_) | Type::Awaited(_)) => return Ok(None),
+            // A type parameter of the code around may be anything within its bound.
+            (_, Type::Var(_)) => return Ok(Some(false)),
+            (_, Type::At(..) | Type::Keys(_) | Type::Awaited(_)) => return Ok(None),
             (Type::Text(_), Type::String) | (Type::Digits(_), Type::Number) | (Type::True | Type::False, Type::Boolean) => return Ok(Some(true)),
             (Type::Case(decl, _), Type::Enum(of)) if decl == of => return Ok(Some(true)),
             (Type::Case(..) | Type::Enum(_), Type::String | Type::Number) => return Ok(None),
@@ -5721,8 +5742,13 @@ impl<'a> Rules<'a> {
                 let (mine, theirs) = (self.replace(mine, any), self.replace(theirs, any));
                 match self.fits(theirs, mine, depth + 1)? {
                     Some(true) => {}
-                    Some(false) if self.fits(mine, theirs, depth + 1)? == Some(false) => return Ok(Some(false)),
-                    _ => whole = None,
+                    // What a method takes may also be a kind of what is wanted.
+                    Some(false) => match self.fits(mine, theirs, depth + 1)? {
+                        Some(true) if self.sigs[sig as usize].method => {}
+                        Some(false) => return Ok(Some(false)),
+                        _ => whole = None,
+                    },
+                    None => whole = None,
                 }
             }
         }
@@ -5872,10 +5898,16 @@ export declare function allOf(of: Required<{ one?: R; two: Q }>): R;
 export declare function allOf(of: any): Q;
 export declare function indexOf(of: { [key: string]: R }): R;
 export declare function indexOf(of: any): Q;
+export class Sum {
+    with(r: R): Sum { return this; }
+    sum() {}
+}
+export declare function onlyRead(of: readonly R[] | undefined): R;
+export declare function onlyRead(of: any): Q;
 ";
 
     const HEAD: &str = "import { R, S, Q, Box, Boxed, Id, Accessor, Maker, Emitter, Event, Shape, Any3, Face, Other, Tagged, Kind, Partly, Turned, Given, Shut, Reader, Writer, Closer } from './types';
-import { same, either, first, made, call, through, pick, isR, assertQ, over, handled, later, some, bare, pair, parted, ids, lazy, Space, Holder, Faced, stored, Away, parsed, owned, Model, away, plugs, each, mixed, told, listed, firstOf, someOf, bothOf, allOf, indexOf } from './types';
+import { same, either, first, made, call, through, pick, isR, assertQ, over, handled, later, some, bare, pair, parted, ids, lazy, Space, Holder, Faced, stored, Away, parsed, owned, Model, away, plugs, each, mixed, told, listed, firstOf, someOf, bothOf, allOf, indexOf, Sum, onlyRead } from './types';
 import * as all from './types';
 export async function use(r: R, s: S, q: Q, rs: R[], box: Box<R>, map: Map<string, Q>, id: Id<Q>, access: Accessor, maker: Maker, shape: Shape, one: Any3, emitter: Emitter<R>, on: Event<Q>, tagged: Tagged, u: unknown, a: any, maybe: R | undefined, yes: boolean, rq: R | Q, text: string, holder: Holder, shut: Shut, rwc: Reader | Writer | Closer) {
 ";
@@ -6135,6 +6167,21 @@ export async function use(r: R, s: S, q: Q, rs: R[], box: Box<R>, map: Map<strin
     }
 
     #[test]
+    fn a_namespace_a_file_exports_whole_gives_its_names() {
+        let dir = std::env::temp_dir().join(format!("galpi-ts-types-{}-whole", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("whole.ts"), "namespace all {\n  export class C {\n    c() {}\n  }\n}\nexport = all;\n").unwrap();
+        std::fs::write(dir.join("use.ts"), "import all, { C } from './whole';\nexport function use(one: C, two: all.C) {\n  one.c();\n  two.c();\n  new C().c();\n}\n").unwrap();
+        let mut index = Index::open(&dir, &dir.join("index.sqlite")).unwrap();
+        index.sync(Scan::Everything).unwrap();
+        while !index.settle(usize::MAX, SHARE).unwrap() {}
+        let found: Vec<_> = confirmed(index.db()).unwrap().into_iter().filter(|link| link.2 == "c").map(|link| (link.1, link.6.unwrap().0)).collect();
+        drop(index);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(found, [(3, 3), (4, 3), (5, 3)]);
+    }
+
+    #[test]
     fn operators_and_declarations_the_grammar_groups_otherwise() {
         check(
             "grouped",
@@ -6151,6 +6198,16 @@ export async function use(r: R, s: S, q: Q, rs: R[], box: Box<R>, map: Map<strin
                 ("const two = () => [r, q] as const; const [, y] = two(); y.q();", "q", "q() {}"),
                 ("const two = () => [r, q]; const [, y] = two(); y.q();", "q", ""),
                 ("const two = () => [r, [q]] as const; two()[1][0].q();", "q", "q() {}"),
+                ("const x = !shape.maybe!.self().toQ();", "self", "self(): this { return this; }"),
+                ("const x = 1 < shape.maybe!.toQ().q();", "q", "q() {}"),
+                ("const x = await same(r)!.toQ(); x.q();", "q", "q() {}"),
+                ("const x = shape.maybe && shape.maybe!.toQ(); x.q();", "q", "q() {}"),
+                ("if (!isR!(rq)) { rq.q(); }", "q", "q() {}"),
+                ("if (yes && isR!(rq)) { rq.r(); }", "r", "r() {}"),
+                ("const x = isR(rq) && rq!.toQ().q();", "q", "q() {}"),
+                ("let x: readonly R[] | undefined; onlyRead(x).r();", "r", "r() {}"),
+                ("Object.fromEntries(Object.entries({ a: r }).map(([id, x]) => [id, same(x)])).a.r();", "r", "r() {}"),
+                ("Object.values(rs).reduce((all, x) => all.with(x), new Sum()).sum();", "sum", "sum() {}"),
             ],
         );
     }
@@ -6201,11 +6258,13 @@ export async function use(r: R, s: S, q: Q, rs: R[], box: Box<R>, map: Map<strin
             tree.root_node().named_children(&mut walk).for_each(|node| println!("{}\n    {}", &text[node.byte_range()], node.to_sexp()));
             return;
         }
-        let (at, name) = (get("AT"), get("NAME"));
-        let (path, line) = at.rsplit_once(':').unwrap();
+        // LIST names a file with a call a line instead: `path:line name`.
+        let list = std::fs::read_to_string(get("LIST")).unwrap_or_else(|_| format!("{} {}", get("AT"), get("NAME")));
         let db = crate::index::reader(std::path::Path::new(&get("DB"))).unwrap();
         let work = || {
-            let mut rules = super::Rules::new(&db);
+          let mut rules = super::Rules::new(&db);
+          for (at, name) in list.lines().filter_map(|line| line.rsplit_once(' ')) {
+            let (path, line) = at.rsplit_once(':').unwrap();
             let mut calls = db.prepare("SELECT c.file, c.expr FROM call c JOIN file f ON f.id = c.file WHERE f.path = ?1 AND c.line = ?2 AND c.name = ?3").unwrap();
             let calls: Vec<(i64, Option<String>)> = calls.query_map(rusqlite::params![path, line.parse::<i64>().unwrap(), name], |row| Ok((row.get(0)?, row.get(1)?))).unwrap().map(Result::unwrap).collect();
             for (file, expr) in calls {
@@ -6218,8 +6277,9 @@ export async function use(r: R, s: S, q: Q, rs: R[], box: Box<R>, map: Map<strin
                     let ty = rules.value(value).unwrap_or(super::DARK);
                     rules.explain_type(ty, 1, 12);
                 }
-                println!("links {:?}, cost {}, height {}", rules.link(file, &name, &expr).unwrap(), rules.cost, rules.height);
+                println!("links {:?}, cost {}, height {}", rules.link(file, name, &expr).unwrap(), rules.cost, rules.height);
             }
+          }
         };
         struct Lent<T>(T);
         // SAFETY: this thread waits for the other.
@@ -6438,6 +6498,19 @@ impl Rules<'_> {
         println!("{pad}{kind}: {ty}");
         if depth == 0 {
             return;
+        }
+        if let (Value::Checked(..), Ok(ty), true) = (self.values[value as usize].clone(), self.value(value), std::env::var("TYPE").is_ok()) {
+            let shown = self.shown(ty).unwrap_or(DARK);
+            for one in self.members_of(shown) {
+                if let Type::Both(list) = self.types[one as usize].clone()
+                    && list.len() == 3
+                    && list[2] == DARK
+                {
+                    println!("{pad}  is it both?");
+                    self.explain_fits(list[0], list[1], 0, indent + 2);
+                    self.explain_fits(list[1], list[0], 0, indent + 2);
+                }
+            }
         }
         if let Value::Call(_) = self.values[value as usize] {
             let choice = match self.choice(value) {

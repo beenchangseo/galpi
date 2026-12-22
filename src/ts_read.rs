@@ -400,16 +400,46 @@ fn leaves(node: Node) -> bool {
     }
 }
 
-/// With type arguments after it the grammar takes `!f`, `await f` or `1 + f` for what is called: what goes around the call instead, the outermost first, and f.
-fn misread(call: Node) -> (Vec<Node>, Option<Node>) {
-    let (mut around, mut function) = (Vec::new(), call.child_by_field_name("function"));
-    if call.child_by_field_name("type_arguments").is_some() {
-        while let Some(part) = function.filter(|part| matches!(part.kind(), "await_expression" | "unary_expression" | "binary_expression")) {
+fn operator<'t>(node: Node<'t>) -> &'t str {
+    node.child_by_field_name("operator").map_or("", |operator| operator.kind())
+}
+
+/// The grammar takes `!f`, `await f` or `1 + f` for what `!f<T>()` calls and for what is not null in `!f!`: what goes around instead, the outermost first, and f.
+fn misread(node: Node) -> (Vec<Node>, Option<Node>) {
+    let mut inner = if node.kind() == "non_null_expression" { first(node) } else { node.child_by_field_name("function") };
+    let mut around = Vec::new();
+    if node.kind() == "non_null_expression" || node.child_by_field_name("type_arguments").is_some() {
+        while let Some(part) = inner.filter(|part| matches!(part.kind(), "await_expression" | "unary_expression" | "binary_expression")) {
             around.push(part);
-            function = if part.kind() == "binary_expression" { part.child_by_field_name("right") } else { first(part) };
+            inner = if part.kind() == "binary_expression" { part.child_by_field_name("right") } else { first(part) };
         }
     }
-    (around, function)
+    (around, inner)
+}
+
+/// What belongs around the outermost part of a chain like `!f<T>(x).y`, which the grammar reads as `((!f)<T>(x)).y`, the outermost first.
+fn around(node: Node) -> Vec<Node> {
+    let mut inner = node;
+    let around = loop {
+        let (around, next) = match inner.kind() {
+            "member_expression" | "subscript_expression" => (Vec::new(), inner.child_by_field_name("object")),
+            "call_expression" | "non_null_expression" => misread(inner),
+            _ => return Vec::new(),
+        };
+        if !around.is_empty() {
+            break around;
+        }
+        let Some(next) = next else { return around };
+        inner = next;
+    };
+    // A part of the chain leaves it to the whole.
+    let whole = node.parent().is_none_or(|parent| match parent.kind() {
+        "member_expression" | "subscript_expression" => parent.child_by_field_name("object") != Some(node),
+        "call_expression" => parent.child_by_field_name("function") != Some(node),
+        "non_null_expression" => false,
+        _ => true,
+    });
+    if whole { around } else { Vec::new() }
 }
 
 /// Whether a statement ends with a `break` of what is around it.
@@ -979,13 +1009,28 @@ impl<'t> Reader<'_, 't> {
                 out.push_str("Array");
                 self.list(children(node), "<", '>', out);
             }
-            "readonly_type" => match first(node) {
-                Some(inner) if inner.kind() == "array_type" => {
-                    out.push_str("ReadonlyArray");
-                    self.list(children(inner), "<", '>', out);
+            "readonly_type" => {
+                // The grammar reads `readonly T[] | U` as `readonly (T[] | U)`.
+                let Some(inner) = first(node) else { return out.push_str(UNKNOWN) };
+                let mut nodes = vec![inner];
+                if matches!(inner.kind(), "union_type" | "intersection_type") {
+                    nodes.clear();
+                    flat(inner, inner.kind(), &mut nodes);
                 }
-                inner => self.write_first(inner, out),
-            },
+                let rest = nodes.split_off(1);
+                if !rest.is_empty() {
+                    out.push_str(if inner.kind() == "union_type" { "|(" } else { "&(" });
+                }
+                if nodes[0].kind() == "array_type" {
+                    out.push_str("ReadonlyArray");
+                    self.list(children(nodes[0]), "<", '>', out);
+                } else {
+                    self.write_ty(nodes[0], out);
+                }
+                if !rest.is_empty() {
+                    self.list(rest, ",", ')', out);
+                }
+            }
             "parenthesized_type" | "type_annotation" | "adding_type_annotation" | "opting_type_annotation" | "omitting_type_annotation" | "optional_type" | "rest_type" | "flow_maybe_type" => self.write_first(first(node), out),
             "union_type" | "intersection_type" => {
                 let mut nodes = Vec::new();
@@ -2199,22 +2244,51 @@ impl<'t> Reader<'_, 't> {
             return UNREAD;
         }
         self.depth += 1;
-        let mut id = self.expr_at(node, wanted);
-        for part in self.around(node).into_iter().rev() {
-            id = match part.kind() {
-                "await_expression" => self.put(Value::Await(id)),
-                "unary_expression" => self.unary(part),
-                _ => {
-                    let one = part.child_by_field_name("left").map_or(UNREAD, |left| self.expr(left, Wanted::Nothing));
-                    self.binary(part.child_by_field_name("operator").map_or("", |operator| operator.kind()), one, id)
-                }
-            };
-        }
+        let id = self.within(&around(node), node, wanted);
         self.depth -= 1;
-        if self.keeping > 0 {
-            self.kept.insert(node.id(), id);
-        }
         id
+    }
+
+    /// The value of an expression within what the grammar took for a part of it (`around`).
+    fn within(&mut self, around: &[Node<'t>], node: Node<'t>, wanted: Wanted) -> Id {
+        let Some((part, rest)) = around.split_first() else {
+            let id = self.expr_at(node, wanted);
+            if self.keeping > 0 {
+                self.kept.insert(node.id(), id);
+            }
+            return id;
+        };
+        match (part.kind(), operator(*part), part.child_by_field_name("left")) {
+            ("await_expression", ..) => {
+                let of = self.within(rest, node, Wanted::Nothing);
+                self.put(Value::Await(of))
+            }
+            (_, "&&" | "||" | "??", Some(left)) => self.logical(operator(*part), left, wanted.clone(), |reader| reader.within(rest, node, wanted)),
+            (_, operator, Some(left)) => {
+                let (one, other) = (self.expr(left, Wanted::Nothing), self.within(rest, node, Wanted::Nothing));
+                self.binary(operator, one, other)
+            }
+            _ => {
+                self.within(rest, node, Wanted::Nothing);
+                self.unary(*part)
+            }
+        }
+    }
+
+    /// `left && right`, `||` or `??`. The right side is read as what the left one says.
+    fn logical(&mut self, operator: &str, left: Node<'t>, wanted: Wanted, right: impl FnOnce(&mut Self) -> Id) -> Id {
+        self.keeping += 1;
+        let one = self.expr(left, if operator == "&&" { Wanted::Nothing } else { wanted });
+        self.keeping -= 1;
+        let mut other = UNREAD;
+        let condition = Some(left).filter(|_| operator != "??");
+        let way = self.under(false, condition, operator == "&&", |reader| other = right(reader));
+        if !way.changed.is_empty() {
+            let beside = self.under(false, condition, operator != "&&", |_| {});
+            self.meet(vec![way, beside]);
+        }
+        self.done_checking();
+        self.put(if operator == "&&" { Value::And(one, other) } else { Value::Or(one, other) })
     }
 
     fn expr_at(&mut self, node: Node<'t>, wanted: Wanted) -> Id {
@@ -2256,7 +2330,8 @@ impl<'t> Reader<'_, 't> {
                 Some(this) => self.put(Value::Super(this)),
                 None => UNREAD,
             },
-            "parenthesized_expression" | "non_null_expression" => first(node).map_or(UNREAD, |inner| self.expr(inner, wanted)),
+            "parenthesized_expression" => first(node).map_or(UNREAD, |inner| self.expr(inner, wanted)),
+            "non_null_expression" => misread(node).1.map_or(UNREAD, |inner| self.expr(inner, wanted)),
             "member_expression" => {
                 let (Some(object), Some(name)) = (field("object"), field("property")) else { return UNREAD };
                 let of = self.expr(object, Wanted::Nothing);
@@ -2326,22 +2401,9 @@ impl<'t> Reader<'_, 't> {
             }
             "binary_expression" => {
                 let (Some(left), Some(right)) = (field("left"), field("right")) else { return UNREAD };
-                let operator = field("operator").map_or("", |operator| operator.kind());
+                let operator = operator(node);
                 match operator {
-                    "&&" | "||" | "??" => {
-                        self.keeping += 1;
-                        let one = self.expr(left, if operator == "&&" { Wanted::Nothing } else { wanted.clone() });
-                        self.keeping -= 1;
-                        let mut other = UNREAD;
-                        let condition = Some(left).filter(|_| operator != "??");
-                        let way = self.under(false, condition, operator == "&&", |reader| other = reader.expr(right, wanted));
-                        if !way.changed.is_empty() {
-                            let beside = self.under(false, condition, operator != "&&", |_| {});
-                            self.meet(vec![way, beside]);
-                        }
-                        self.done_checking();
-                        self.put(if operator == "&&" { Value::And(one, other) } else { Value::Or(one, other) })
-                    }
+                    "&&" | "||" | "??" => self.logical(operator, left, wanted.clone(), |reader| reader.expr(right, wanted)),
                     _ => {
                         let (one, other) = (self.expr(left, Wanted::Nothing), self.expr(right, Wanted::Nothing));
                         self.binary(operator, one, other)
@@ -2377,7 +2439,7 @@ impl<'t> Reader<'_, 't> {
                 let (Some(left), Some(right)) = (field("left"), field("right")) else { return UNREAD };
                 let into = self.expr(left, Wanted::Nothing);
                 let value = self.expr(right, Wanted::Like(self.bare(into)));
-                let operator = field("operator").map_or("", |operator| operator.kind());
+                let operator = operator(node);
                 if matches!(operator, "??=" | "||=") {
                     self.assign(self.text(left), value);
                     let either = self.put(Value::Or(into, value));
@@ -2540,40 +2602,12 @@ impl<'t> Reader<'_, 't> {
     }
 
     fn unary(&mut self, node: Node<'t>) -> Id {
-        self.typed(match node.child_by_field_name("operator").map_or("", |operator| operator.kind()) {
+        self.typed(match operator(node) {
             "typeof" => STRING,
             "-" | "+" | "~" => NUMBER,
             "void" => UNDEFINED,
             _ => BOOLEAN,
         })
-    }
-
-    /// The grammar reads `!f<T>(x).y` as `((!f)<T>(x)).y`. What belongs around the outermost part of such a chain, the outermost first.
-    fn around(&self, node: Node<'t>) -> Vec<Node<'t>> {
-        let mut inner = node;
-        let mut around = Vec::new();
-        loop {
-            let next = match inner.kind() {
-                "member_expression" | "subscript_expression" => inner.child_by_field_name("object"),
-                "non_null_expression" => first(inner),
-                "call_expression" => inner.child_by_field_name("function"),
-                _ => return around,
-            };
-            let Some(next) = next else { return around };
-            if inner.kind() == "call_expression" && matches!(next.kind(), "await_expression" | "unary_expression" | "binary_expression") {
-                around = misread(inner).0;
-                break;
-            }
-            inner = next;
-        }
-        // A part of a chain leaves it to the whole.
-        let whole = node.parent().is_none_or(|parent| match parent.kind() {
-            "member_expression" | "subscript_expression" => parent.child_by_field_name("object") != Some(node),
-            "call_expression" => parent.child_by_field_name("function") != Some(node),
-            "non_null_expression" => false,
-            _ => true,
-        });
-        if whole { around } else { Vec::new() }
     }
 
     fn call(&mut self, node: Node<'t>, new: bool) -> Id {
@@ -2767,7 +2801,19 @@ impl<'t> Reader<'_, 't> {
 
     fn assume(&mut self, condition: Option<Node<'t>>, holds: bool) {
         let Some(node) = condition else { return };
-        let operator = node.child_by_field_name("operator").map_or("", |operator| operator.kind());
+        let mut around = &around(node)[..];
+        let mut holds = holds;
+        while let Some((part, rest)) = around.split_first() {
+            around = rest;
+            match (operator(*part), part.child_by_field_name("left")) {
+                ("!", _) => holds = !holds,
+                ("&&", left) if holds => self.assume(left, true),
+                ("||", left) if !holds => self.assume(left, false),
+                // It says less than what it is a part of.
+                _ => return,
+            }
+        }
+        let operator = operator(node);
         match node.kind() {
             "parenthesized_expression" => self.assume(first(node), holds),
             "unary_expression" if operator == "!" => self.assume(node.child_by_field_name("argument"), !holds),
