@@ -1379,8 +1379,7 @@ fn shallowest(db: &Connection, origin: &(i64, String), member: &str, sibling: &s
 
 /// The definition that method `member`, called on an instance of type `origin`, refers to under Java's rules. None when it cannot be pinned to one.
 /// - The class chain (origin, its superclass, that one's superclass, ...) comes first, interfaces after. The superclass is the ancestor row with rank `SUPERCLASS`.
-/// - A class in the chain that the repository does not have means no link (the user's "chain" rule): it may have a same-named overload. Interfaces that cannot be read are skipped.
-///   Exception (the user's "only one" rule): a call starting at a class whose own superclass is unread links to that class's method when the class declares exactly one method of that name and it fits.
+/// - An ancestor that is not one type of the repository means no link here: it may have a same-named overload. `java_types.rs` knows the JDK's, and has the user's rules for the others.
 /// - Collect the methods of that name from the chain and the interfaces that fit the call's argument count `given` (the overload gate, `fits` in extract.rs).
 ///   Equal written parameter types (`params`) are overrides and count as one signature. Two or more fitting signatures: no link.
 ///   A method whose parameter list could not be read counts as a signature different from every other.
@@ -1392,8 +1391,8 @@ fn shallowest(db: &Connection, origin: &(i64, String), member: &str, sibling: &s
 /// - A name that is two or more types in one file is ambiguous: no link.
 /// Rows read from other files (ancestors, parameter types of same-named methods, kinds of types) are all part of `shape` in index.rs.
 /// - Calls it leaves unlinked, two or more fitting signatures among them, go to `java_types.rs`.
-/// Ancestor rows of a type as `inherited` reads them: (is superclass, the type read, is outside the repository).
-type Above = Vec<(bool, Option<(i64, String)>, bool)>;
+/// Ancestor rows of a type as `inherited` reads them: (is superclass, the type read).
+type Above = Vec<(bool, Option<(i64, String)>)>;
 
 thread_local! {
     /// What `inherited` read per type (its kind, its ancestor rows), kept on the thread until the next `through_type` starts.
@@ -1411,8 +1410,6 @@ fn inherited(db: &Connection, implicit: &[(&str, &str, i64)], origin: &(i64, Str
            LEFT JOIN import i ON i.file = t.file AND i.local = t.first
            LEFT JOIN export e ON e.file = i.def_file AND e.name = i.def_name AND e.from_name IS NULL AND e.local IS NOT NULL";
     const NESTED_IN: &str = "SELECT count(*) FROM symbol WHERE file = ?1 AND container = ?2 AND name = ?3 AND kind IN ('class', 'interface', 'enum', 'record', 'annotation')";
-    const ANYWHERE: &str = "SELECT EXISTS (SELECT 1 FROM symbol WHERE name = ?1 AND kind IN ('class', 'interface', 'enum', 'record', 'annotation'))";
-    const PACKAGE: &str = "SELECT EXISTS (SELECT 1 FROM export WHERE name = '' AND local = ?1)";
     const QUALIFIED: &str = "SELECT p.file FROM export p CROSS JOIN export t ON t.file = p.file AND t.name = ?2 AND t.from_name IS NULL WHERE p.name = '' AND p.local = ?1";
     const KINDS: &str = "SELECT kind FROM symbol WHERE file = ?1 AND name = ?2 AND kind IN ('class', 'interface', 'enum', 'record', 'annotation')";
     const METHODS: &str = "SELECT id, params, arity FROM symbol WHERE file = ?1 AND container = ?2 AND name = ?3 AND kind = 'method' AND binding IS NOT NULL";
@@ -1426,10 +1423,8 @@ fn inherited(db: &Connection, implicit: &[(&str, &str, i64)], origin: &(i64, Str
         READ.with(|read| read.borrow_mut().0.insert(at.clone(), found.clone()));
         Ok(found)
     };
-    // Per ancestor row: (is superclass, the type read, is outside the repository). A name resolving to two places, or a type that is not unique, is unread.
-    // An unread name is outside the repository (JDK, libraries) when no repository type has its last segment as its name; otherwise it may be in the repository.
-    // A package-qualified name (java.util.concurrent.Future) is outside the repository when the repository has no such package.
-    // ponytail: a first segment starting lowercase is taken as a package (Java naming convention). Code naming a lowercase class as an ancestor reads that class as outside the repository.
+    // Per ancestor row: (is superclass, the type read). A name resolving to two places, or a type that is not unique, is unread.
+    // ponytail: a first segment starting lowercase is taken as a package (Java naming convention).
     let above = |at: &(i64, String)| -> rusqlite::Result<Above> {
         if let Some(known) = READ.with(|read| read.borrow().1.get(at).cloned()) {
             return Ok(known);
@@ -1465,14 +1460,7 @@ fn inherited(db: &Connection, implicit: &[(&str, &str, i64)], origin: &(i64, Str
                 Some(to) if to.0 == at.0 && rest.is_empty() && !first.starts_with(|c: char| c.is_ascii_lowercase()) => inherited_type(db, at, first)?,
                 _ => None,
             };
-            let last = rest.rsplit('.').next().filter(|last| !last.is_empty()).unwrap_or(first);
-            let package = format!("{first}.{rest}").rsplit_once('.').map(|(package, _)| package.to_string()).filter(|_| !rest.is_empty() && first.starts_with(|c: char| c.is_ascii_lowercase()));
-            let outside = to.is_none()
-                && match package {
-                    Some(package) => !db.prepare_cached(PACKAGE)?.query_row([package], |row| row.get::<_, bool>(0))?,
-                    None => !db.prepare_cached(ANYWHERE)?.query_row([last], |row| row.get::<_, bool>(0))?,
-                };
-            out.push((*rank == SUPERCLASS, to, outside));
+            out.push((*rank == SUPERCLASS, to));
         }
         READ.with(|read| read.borrow_mut().1.insert(at.clone(), out.clone()));
         Ok(out)
@@ -1485,17 +1473,8 @@ fn inherited(db: &Connection, implicit: &[(&str, &str, i64)], origin: &(i64, Str
         let parents: Vec<_> = above(chain.last().unwrap_or(origin))?.into_iter().filter(|(class, ..)| *class).collect();
         match &parents[..] {
             [] => break,
-            [(_, Some(parent), _)] if seen.insert(parent.clone()) => chain.push(parent.clone()),
-            [(_, Some(_), _)] => break,
-            // The user's "only one" exception: a call, bare or through a receiver whose type is this class, links to the method the class declares when it declares exactly one method of that name
-            // and it fits the argument count, even though the class's superclass is unread. A same-named overload there is the known risk (netty `Log4J2Logger.isEnabled`).
-            [(_, None, _)] if chain.len() == 1 => {
-                let own: Vec<(i64, Option<String>, Option<i64>)> = db.prepare_cached(METHODS)?.query_map(params![origin.0, origin.1, member], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?.collect::<Result<_, _>>()?;
-                return Ok(match own[..] {
-                    [(id, _, arity)] if fits(arity, given) => Some(id),
-                    _ => None,
-                });
-            }
+            [(_, Some(parent))] if seen.insert(parent.clone()) => chain.push(parent.clone()),
+            [(_, Some(_))] => break,
             _ => return Ok(None),
         }
     }
@@ -1504,17 +1483,11 @@ fn inherited(db: &Connection, implicit: &[(&str, &str, i64)], origin: &(i64, Str
     let mut parents: HashMap<(i64, String), Vec<(i64, String)>> = HashMap::new();
     let mut todo: std::collections::VecDeque<(i64, String)> = chain.iter().cloned().collect();
     while let Some(at) = todo.pop_front() {
-        for (class, to, outside) in above(&at)? {
+        for (class, to) in above(&at)? {
             if class {
                 continue;
             }
-            // An unread interface that may be in the repository may have the name; unknown.
-            let Some(to) = to else {
-                if outside {
-                    continue;
-                }
-                return Ok(None);
-            };
+            let Some(to) = to else { return Ok(None) };
             parents.entry(at.clone()).or_default().push(to.clone());
             if seen.insert(to.clone()) {
                 interfaces.push(to.clone());

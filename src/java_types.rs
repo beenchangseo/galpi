@@ -5,7 +5,8 @@
 //! - Every relation between types is true, false or unknown. When an unknown one could change the answer, no method is chosen and the value has no known type.
 //! - Types outside the repository are known when `rules/java-library.txt` lists them (the JDK's public API). Any other outside type has unknown members.
 //! - Methods are chosen as JLS 15.12.2 does: strict, then loose, then variable arity; then the most specific.
-//! - A link follows the user's rules in `inherited` (query.rs): no link when the class chain leaves the repository, unless the class at its start declares the only method of that name.
+//! - A link follows the user's rules in `inherited` (query.rs): no link when the class chain reaches a class nothing here knows, unless the class at its start declares the only method of that name.
+//!   A class `rules/java-library.txt` lists is known: its public and protected methods are all there, and no others can be called.
 //!
 //! These read only rows `shape` (index.rs) covers, so the answer does not depend on which calls are judged together.
 use std::collections::{HashMap, HashSet};
@@ -190,7 +191,7 @@ struct Info {
 struct Lineage {
     chain: Vec<(Id, Args)>,
     interfaces: Vec<(Id, Args)>,
-    /// The first class of the chain that is outside the repository (other than Object, Enum and Record): its position.
+    /// The class of the chain that is outside the repository and not in `LIBRARY`: its position. It is the last one read.
     leaves: Option<usize>,
     /// An ancestor whose members are unknown: a class, an interface, one that may be in the repository.
     unread_class: bool,
@@ -227,8 +228,6 @@ struct Members {
     candidates: Vec<Candidate>,
     /// A type has a method of that name, whatever its count.
     named: bool,
-    /// The class chain leaves the repository.
-    leaves: bool,
     /// Members were not all read.
     unread: bool,
 }
@@ -810,7 +809,6 @@ impl<'a> Rules<'a> {
         let own: Args = info.vars.iter().map(|(name, _)| Ty::Variable('%', name.clone(), None)).collect();
         let mut out = Lineage { chain: vec![(id.clone(), own)], ..Lineage::default() };
         let mut seen: HashSet<Id> = HashSet::from([id.clone()]);
-        let ends = |id: &Id| matches!(id, Id::Library(at) if matches!(library().types[*at].name, "java.lang.Object" | "java.lang.Enum" | "java.lang.Record"));
         loop {
             let (at, args) = out.chain[out.chain.len() - 1].clone();
             let Some(info) = self.info(&at)? else {
@@ -821,7 +819,7 @@ impl<'a> Rules<'a> {
             let Some(up) = &info.superclass else { break };
             match filled(up, &given(&info.vars, &args)) {
                 Ty::Class(up, args) if seen.insert(up.clone()) => {
-                    if out.leaves.is_none() && !matches!(up, Id::Repo(..)) && !ends(&up) {
+                    if let Id::Outside(_) = up {
                         out.leaves = Some(out.chain.len());
                     }
                     out.chain.push((up, args));
@@ -1081,7 +1079,7 @@ impl<'a> Rules<'a> {
     fn members(&mut self, id: &Id, args: &Args, name: &str, file: i64) -> Read<Members> {
         let lineage = self.lineage(id)?;
         let info = self.info(id)?;
-        let mut out = Members { candidates: Vec::new(), named: false, leaves: lineage.leaves.is_some(), unread: lineage.unread_class || lineage.unread_here };
+        let mut out = Members { candidates: Vec::new(), named: false, unread: lineage.unread_class || lineage.unread_here };
         let Some(info) = info else { return Ok(out) };
         let own = given(&info.vars, args);
         let interface = matches!(info.kind.as_str(), "interface" | "annotation");
@@ -1330,6 +1328,10 @@ impl<'a> Rules<'a> {
                         None => Ty::Unknown,
                     }
                 }
+            }),
+            'x' if parts.len() == 2 => value(match (self.value(row, parts[0], true)?, self.value(row, parts[1], true)?) {
+                (Ty::Class(id, args), Ty::Class(to, _)) => self.seen_as(&id, &args, &to)?.0.map_or(Ty::Unknown, |args| Ty::Class(to, args)),
+                _ => Ty::Unknown,
             }),
             'x' => value(match self.value(row, inner, true)? {
                 Ty::Class(id, args) => {
@@ -1823,24 +1825,20 @@ impl<'a> Rules<'a> {
 
     /// Chooses among the members of the type the lookup starts from, under the user's rules for class chains that leave the repository (`inherited` in query.rs).
     fn choose_in(&mut self, row: &Row, id: &Id, members: Members, arguments: &[&str], named: bool) -> Read<Option<Choice>> {
-        let start = if let Id::Repo(..) = id { self.lineage(id)?.leaves } else { None };
-        let outside = start.is_some();
-        if outside || members.unread {
+        if members.unread {
             // The one method of that name the class declares, when the class's own superclass is the one outside.
             let own: Vec<&Candidate> = members.candidates.iter().filter(|one| one.owner == *id).collect();
-            if let ([only], Some(1)) = (&own[..], start) {
+            if let ([only], Some(1)) = (&own[..], self.lineage(id)?.leaves) {
                 if fits(only, arguments.len()) {
                     let candidate = (*only).clone();
                     let link = candidate.method.id;
                     return Ok(Some(Choice { candidate, link }));
                 }
             }
-            if members.unread {
-                return Ok(None);
-            }
+            return Ok(None);
         }
         let Some(candidate) = self.pick(row, members.candidates, arguments)? else { return Ok(None) };
-        let link = candidate.method.id.filter(|_| !outside && !candidate.doubled && (!named || candidate.method.fixed));
+        let link = candidate.method.id.filter(|_| !candidate.doubled && (!named || candidate.method.fixed));
         Ok(Some(Choice { candidate, link }))
     }
 
@@ -1873,8 +1871,8 @@ impl<'a> Rules<'a> {
                 }
                 return self.choose_in(row, &id, members, arguments, false);
             }
-            // A class outside the repository on the way may have the name. The list says so of its own.
-            if members.unread || members.leaves && matches!(id, Id::Repo(..)) {
+            // A class outside the repository on the way may have the name.
+            if members.unread {
                 return Ok(None);
             }
         }
@@ -2252,6 +2250,7 @@ class F {
     void own() {}
 }
 class Far extends org.ext.Base { void only() {} void two() {} void two(int x) {} }
+class Listed extends Thread { void two() {} void two(int x) {} void setName(R r) {} }
 record Pair(R left, List<Q> right) {}
 enum Kind { ONE; void k() {} }
 interface Has { static void fixed() {} default void given() {} }
@@ -2463,6 +2462,17 @@ class Near { void lone() {} void pair() {} void pair(int x) {} }
     }
 
     #[test]
+    fn a_qualified_super_is_the_superclass_of_a_class_around_or_an_interface_of_this_one() {
+        check(
+            "super",
+            &[
+                ("class In extends Box<R> implements Has { In() { super(null); } void in() { Runnable by = new Runnable() { public void run() { In.super.get().r(); } }; } }", "r", "class R "),
+                ("class Of extends R implements Has { void given() {} void of() { Has.super.given(); } }", "given", "interface Has "),
+            ],
+        );
+    }
+
+    #[test]
     fn past_an_anonymous_class_of_an_outside_type_only_a_method_declared_alone_is_linked() {
         let within = |of: &str| format!("new Near() {{ void in() {{ new {of}() {{ void go() {{ lone(); pair(); }} }}; }} }};");
         check("alone", &[(&within("org.ext.Task"), "lone", "class Near "), (&within("org.ext.Task"), "pair", ""), (&within("Runnable"), "pair", "class Near ")]);
@@ -2496,9 +2506,13 @@ class Near { void lone() {} void pair() {} void pair(int x) {} }
         check(
             "rules",
             &[
-                // The class chain leaves the repository: only the one method of that name the class declares.
+                // The class chain reaches a class nothing knows: only the one method of that name the class declares.
                 ("new Far().only();", "only", "class Far "),
                 ("new Far().two();", "two", ""),
+                // Every method of a class the library list has is known.
+                ("new Listed().two();", "two", "class Listed "),
+                ("new Listed().setName(r);", "setName", "class Listed "),
+                ("new Listed().setName(\"a\");", "setName", ""),
                 ("F.own();", "own", ""),
                 ("new Uses().given();", "given", "interface Has "),
                 ("Uses.fixed();", "fixed", ""),

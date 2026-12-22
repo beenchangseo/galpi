@@ -10,7 +10,7 @@
 //! `Call::expr` is what the call is made on, then `|` and one piece per argument (after a `<A,B>` piece when type arguments are written). What it is made on is an expression, `b(LEVELS)` for a bare call,
 //! or `k(Type)` for a constructor. LEVELS are the classes around the place, innermost first, that may have the name: `C:Name`, `A:Type` for an anonymous class of Type, `R:Type` when an anonymous class
 //! declares a method of that name returning Type. An expression is one of:
-//! - `t(Type)` a value, `s(Type)` a type name, `c(N)` the value of the file's Nth call, `f(E;name)` a field, `a(E)` an array's element, `e(E)` what a for loop takes from E, `x(E)` E's superclass (super)
+//! - `t(Type)` a value, `s(Type)` a type name, `c(N)` the value of the file's Nth call, `f(E;name)` a field, `a(E)` an array's element, `e(E)` what a for loop takes from E, `x(E)` E's superclass (super), `x(E;I)` E's interface I (I.super)
 //! - `n(name;LEVELS;E)` a name no scope around declares, looked up in LEVELS first and then E if there is one
 //! - `l(KIND;COUNT;i|x;E...)` a lambda: v returns nothing, r returns a value, b fits both; its parameter count; parameters without types (i) or with; the values it returns
 //! - `m(E;name)` a method reference, `q(E;E)` a conditional, `o(+|-;E;E)` an operator, `p(N;I;J)` parameter J of the lambda that is argument I of call N, `z(E;J)` parameter J of a lambda made for type E, `u()` not read
@@ -736,11 +736,16 @@ impl<'t> Reader<'_, 't> {
         let mut cursor = node.walk();
         let above = node.children(&mut cursor).any(|part| part.kind() == "super");
         let mut out = match object {
-            // super.f(), and T.super.f(), which is not read.
             Some(object) if above => match self.levels.last() {
                 Some(level) if object.kind() == "super" && level.anonymous => format!("t({})", level.of),
                 Some(_) if object.kind() == "super" => format!("x(t({}))", self.this(None).unwrap_or_default()),
-                _ => NONE.to_string(),
+                // T.super.f(): the superclass of the class T around, else this class's interface T (JLS 15.12.1).
+                Some(_) => match (self.this(Some(self.text(object))), self.this(None)) {
+                    (Some(of), _) => format!("x(t({of}))"),
+                    (None, Some(this)) => format!("x(t({this});t({}))", self.ty(object, false)),
+                    _ => NONE.to_string(),
+                },
+                None => NONE.to_string(),
             },
             // An anonymous class's own method is not found through its type.
             Some(object) if object.kind() == "this" && self.levels.last().is_some_and(|level| level.anonymous && level.methods.contains_key(called)) => NONE.to_string(),
