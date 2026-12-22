@@ -28,7 +28,7 @@ use serde_json::{Value, json};
 use crate::{
     index::{Error, Index, SETTLE, SHARE, Scan, ignore_matcher, reader},
     lang,
-    query::{self, DEFAULT_LIMIT, MIN_REPLY_LINES, Pending, Request, SEVERAL},
+    query::{self, DEFAULT_LIMIT, MIN_REPLY_LINES, Pending, Request, SEVERAL, Show},
 };
 
 /// When change notifications stay quiet this long, apply what has been collected.
@@ -76,15 +76,16 @@ pub fn tool_schema(fixed: Option<usize>) -> Value {
         ),
     };
     let file = format!(
-        "Path from the worktree root. A name defined in up to {SEVERAL} files gets one part per file, sharing the line limit; `file` picks one file in full. Alone, lists that file's definitions."
+        "File or folder, from the worktree root. A name defined in up to {SEVERAL} files gets one part per file, sharing the line limit; `file` picks one file in full. Alone: a file's definitions, or what is in a folder, most used first (`.` for the top)."
     );
     json!({
         "type": "object",
         "properties": {
-            "name": { "type": "string", "description": "Name of a function, method, class, interface, type or enum. May be qualified: `Class.method`." },
+            "name": { "type": "string", "description": "Name of a function, method, class, interface, type or enum. May be qualified: `Class.method`. Several share the limit: `A, B`. How one reaches another through calls: `A -> B`. Name not known: words of it in any order, `date parse`." },
             "file": { "type": "string", "description": file },
+            "show": { "type": "string", "enum": Show::ALL.map(|(name, _)| name), "description": "What to tell about `name`, or about a `file` alone. `callers` (default): source and callers. `calls`: where everything it calls is defined, with signatures. `impact`: callers of callers, before changing it. `tests`: test files that reach it." },
             "limit": { "type": "integer", "minimum": 1, "description": limit },
-            "cursor": { "type": "string", "description": "Continue the previous answer using the same name and file. A cursor printed after `file <path>` goes back with that `file`." },
+            "cursor": { "type": "string", "description": "Continue the previous answer using the same arguments. A cursor printed after `name <name>` or `file <path>` goes back with those." },
             "source": { "type": "boolean", "description": "False skips the definition's source; use false for caller sweeps or long definitions. Default true." },
             "snippets": { "type": "boolean", "description": "False lists call sites without their source line. Default true." },
         },
@@ -113,7 +114,11 @@ pub fn request(arguments: &JsonObject, fixed: Option<usize>) -> Result<Request, 
     if name.is_none() && file.is_none() {
         return Err("`name` or `file` is required".to_string());
     }
-    Ok(Request { name, file, limit, cursor: text("cursor")?, source: flag("source")?, snippets: flag("snippets")? })
+    let show = match text("show")? {
+        None => Show::default(),
+        Some(asked) => Show::ALL.iter().find(|(name, _)| *name == asked).map(|(_, show)| *show).ok_or_else(|| format!("`show` must be one of {}", Show::ALL.map(|(name, _)| name).join(", ")))?,
+    };
+    Ok(Request { name, file, limit, cursor: text("cursor")?, source: flag("source")?, snippets: flag("snippets")?, show })
 }
 
 struct Bound {

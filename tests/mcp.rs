@@ -2,6 +2,7 @@
 //!
 //! JSON lines are exchanged directly instead of using an MCP library, because a library that is wrong the same way on both sides would hide the error.
 use std::{
+    collections::BTreeSet,
     fs,
     io::{BufRead, BufReader, Write},
     path::{Path, PathBuf},
@@ -838,7 +839,7 @@ fn an_unknown_name_gets_similar_names() {
     assert_eq!(body(&elsewhere), ["no definition named \"other\" in src/b.ts", "similar names:", "other function src/a.ts:6"]);
 
     // The searched name's characters are matched literally.
-    for name in ["rend_r", "%"] {
+    for name in ["r_nder", "%"] {
         let (failed, none) = client.find(json!({ "name": name }));
         assert!(!failed && body(&none) == [format!("no definition named \"{name}\"")], "{none}");
     }
@@ -852,7 +853,7 @@ fn a_file_without_a_name_gets_that_files_definitions_in_line_order() {
     committed(&dir, &[("src/shape.ts", text)]);
     let mut client = Client::handshake(&dir, &[]);
     let whole = client.find_settled(json!({ "file": "src/shape.ts" }));
-    assert_eq!(body(&whole), ["src/shape.ts: 4 definitions", "1-3 function zoom", "4-8 class Shape", "5-7 method Shape.area", "9-11 function make"]);
+    assert_eq!(body(&whole), ["src/shape.ts: 4 definitions; imported or called by no indexed file", "1-3 function zoom", "4-8 class Shape", "5-7 method Shape.area", "9-11 function make"]);
 
     let (_, first) = client.find(json!({ "file": "src/shape.ts", "limit": 3 }));
     let (omitted, cursor) = more(&first).unwrap_or_else(|| panic!("{first}"));
@@ -1033,7 +1034,7 @@ fn the_first_page_of_four_sections_carries_resolved_calls_per_section() {
             }
         }
         let index = Connection::open(default_db(&root).unwrap()).unwrap();
-        let request = Request { name: Some("hop".into()), file: None, limit: 20, cursor: None, source: true, snippets: true };
+        let request = Request { name: Some("hop".into()), file: None, limit: 20, cursor: None, source: true, snippets: true, ..Default::default() };
         let pending = Pending { all: true, ..Pending::default() };
         let answer = render(&find(&index, &root, &request, &pending, || {}).unwrap());
         assert!(refreshing(&answer) && answer.lines().count() <= 20, "{answer}");
@@ -1193,5 +1194,275 @@ fn unindexed_language_file_and_empty_worktree_state_why_nothing_was_found() {
     // Unknown symbol in a supported language keeps the clean concise reply.
     let missing_ts = client.find_settled(json!({ "name": "missingSymbol" }));
     assert_eq!(body(&missing_ts), ["no definition named \"missingSymbol\""]);
+    let _ = fs::remove_dir_all(dir);
+}
+
+/// The answer's lines after the first one that starts with `from`, that one included.
+fn after<'a>(answer: &'a str, from: &str) -> Vec<&'a str> {
+    answer.lines().skip_while(|line| !line.starts_with(from)).collect()
+}
+
+/// An agent that read a definition goes on to what it calls. The answer says where that is, what is not certain, and leaves out what no indexed file defines.
+#[test]
+fn what_a_definition_calls_follows_its_source_and_can_be_listed_in_full() {
+    let dir = scratch("callees");
+    committed(
+        &dir,
+        &[
+            ("src/store.ts", "export class Store {\n  save(a: string) { return a; }\n  @log\n  load = (\n    key: string,\n  ) => key;\n}\nexport class Cache {\n  save(a: string) { return a; }\n}\n"),
+            (
+                "src/main.ts",
+                "import { readFileSync } from 'fs';\nimport { Store, Cache } from './store';\nfunction local() { return 1; }\n\
+                 export function run(store: Store, cache: Cache, other: any) {\n  store.save('a'); cache.save('a');\n  store.load('b');\n  local();\n  other.save('c');\n  other.save('d');\n  readFileSync('d');\n  other.nowhere();\n}\n\
+                 export function quiet() { return 1; }\n",
+            ),
+        ],
+    );
+    let mut client = Client::handshake(&dir, &[]);
+    let whole = client.find_settled(json!({ "name": "run" }));
+    // Two holders of one file have a member save, and one line calls both.
+    assert_eq!(after(&whole, "12| ")[1..], ["calls: src/store.ts Store.save:2, Cache.save:9, Store.load:3; here local:3; 1 unconfirmed", "callers: 0 confirmed, 0 unconfirmed"], "{whole}");
+    let (_, saved) = client.find(json!({ "name": "save", "file": "src/store.ts", "source": false }));
+    assert_eq!((totals(&saved), lines_of(&saved)), ((1, 2), ["src/main.ts:5", "src/main.ts:8", "src/main.ts:9"].map(String::from).to_vec()), "a line that calls both is one call site of the name: {saved}");
+    let (_, saved) = client.find(json!({ "name": "Cache.save", "source": false }));
+    assert_eq!((totals(&saved), &lines_of(&saved)[..1]), ((1, 2), &["src/main.ts:5".to_string()][..]), "{saved}");
+    // Nothing is said of a definition that calls nothing, or when only callers are asked.
+    for arguments in [json!({ "name": "quiet" }), json!({ "name": "run", "source": false })] {
+        let (_, answer) = client.find(arguments);
+        assert!(!answer.contains("calls: "), "{answer}");
+    }
+
+    let (_, listed) = client.find(json!({ "name": "run", "show": "calls" }));
+    let want = [
+        "src/main.ts:4-12 function run",
+        "calls: 4 confirmed, 1 unconfirmed",
+        "src/store.ts",
+        "  2-2 Store.save | save(a: string) { return a; }",
+        "  9-9 Cache.save | save(a: string) { return a; }",
+        // The line with the name, not the decorator above it.
+        "  3-6 Store.load | load = (",
+        "src/main.ts",
+        "  3-3 local | function local() { return 1; }",
+        "unconfirmed: which of the definitions of that name is called is not known",
+        "  save at 8, 9 (2 definitions)",
+    ];
+    assert_eq!(body(&listed), want);
+    // Pages joined give the same items, and a page's cursor belongs to the question it was given for.
+    let items = |answer: &str| after(answer, "calls: ").iter().filter(|line| line.starts_with("  ")).map(|line| line.to_string()).collect::<Vec<_>>();
+    let (mut joined, mut cursor) = (Vec::new(), None);
+    loop {
+        let (failed, page) = client.find(json!({ "name": "run", "show": "calls", "limit": 2, "cursor": cursor }));
+        assert!(!failed, "{page}");
+        joined.extend(items(&page));
+        let Some((_, next)) = more(&page) else { break };
+        let (_, other) = client.find(json!({ "name": "run", "cursor": next }));
+        assert_eq!(error(&other), Some("bad_cursor"), "{other}");
+        cursor = Some(next.to_string());
+    }
+    assert_eq!(joined, items(&listed));
+    let _ = fs::remove_dir_all(dir);
+}
+
+/// Before changing a definition an agent asks what else it reaches and which tests to run. Callers of callers are followed over confirmed calls only, and what was not followed is said.
+#[test]
+fn a_change_is_followed_to_indirect_callers_and_to_the_tests_that_reach_it() {
+    let dir = scratch("impact");
+    committed(
+        &dir,
+        &[
+            ("src/db.ts", "export function query(sql: string) { return sql; }\n"),
+            // A constructor runs when its class is called, and a local function as part of the function around it.
+            ("src/repo.ts", "import { query } from './db';\nexport class Repo {\n  constructor() { query('init'); }\n  load(id: string) { return query(id); }\n}\n"),
+            ("src/service.ts", "import { Repo } from './repo';\nexport function service(repo: Repo) {\n  const inner = () => repo.load('a');\n  return inner;\n}\n"),
+            ("src/app.ts", "import { Repo } from './repo';\nimport { service } from './service';\nservice(new Repo());\n"),
+            ("src/loose.ts", "import { query } from './db';\nexport const kept = [query];\nexport function loose(some: any) { some.load('b'); }\n"),
+            ("src/service.test.ts", "import { service } from './service';\nit('one', () => { service(null as any); });\nit('two', () => { service(null as any); });\n"),
+            ("src/db.test.ts", "import { query } from './db';\nit.each([query])('is a function', () => {});\n"),
+            ("job.py", "class Job:\n    def __init__(self):\n        connect()\n\ndef connect():\n    pass\n\ndef main():\n    Job()\n"),
+            ("test_job.py", "from job import main\n\ndef test_main():\n    main()\n"),
+        ],
+    );
+    let mut client = Client::handshake(&dir, &[]);
+    let impact = client.find_settled(json!({ "name": "query", "show": "impact" }));
+    let want = [
+        "src/db.ts:1-1 function query",
+        "impact: 2 direct and 2 indirect callers in 3 files, and 1 test files; 1 more import query",
+        "not followed: unconfirmed calls of load (1)",
+        "directly",
+        "  src/repo.ts Repo:3, Repo.load:4",
+        "2 calls away",
+        "  src/app.ts 3 > Repo",
+        "  src/service.ts service.inner:3 > Repo.load",
+        "import query, no call found",
+        "  src/loose.ts",
+    ];
+    assert_eq!(body(&impact), want);
+    let (_, tests) = client.find(json!({ "name": "query", "show": "tests" }));
+    let want = ["tests: 1 files reach it by calls; 1 more import query", "not followed: unconfirmed calls of load (1)", "3 calls away", "  src/service.test.ts 2, 3 > service", "import query, no call found", "  src/db.test.ts"];
+    assert_eq!(body(&tests)[1..], want);
+    let (_, tests) = client.find(json!({ "name": "connect", "show": "tests" }));
+    assert_eq!(body(&tests)[1..], ["tests: 1 files reach it by calls", "3 calls away", "  test_job.py test_main:4 > main"]);
+
+    // The usual answer says where the nearest test is if it does not show one among the callers.
+    let (_, answer) = client.find(json!({ "name": "connect" }));
+    assert!(answer.contains("\ntests: test_job.py (3 calls away)\ncallers: 1 confirmed"), "{answer}");
+    let (_, answer) = client.find(json!({ "name": "main" }));
+    assert!(!answer.contains("\ntests: "), "{answer}");
+    // Pages join without a gap here too, and a kind of answer there is not is refused with those there are.
+    let (_, first) = client.find(json!({ "name": "query", "show": "impact", "limit": 2 }));
+    let (_, next) = client.find(json!({ "name": "query", "show": "impact", "limit": 100, "cursor": more(&first).unwrap().1 }));
+    let items = |answer: &str| body(answer).into_iter().filter(|line| line.starts_with("  ")).map(String::from).collect::<Vec<_>>();
+    assert_eq!([items(&first), items(&next)].concat(), items(&impact));
+    let refused = client.request("tools/call", json!({ "name": "find_symbol", "arguments": { "name": "query", "show": "everything" } }));
+    assert!(refused["error"]["message"].as_str().is_some_and(|message| message.contains("callers, calls, impact, tests")), "{refused}");
+    let _ = fs::remove_dir_all(dir);
+}
+
+/// One question can take several names, which share its lines, and one can ask how a definition reaches another. Asking for each step in turn costs an agent a turn per call.
+#[test]
+fn several_names_share_an_answer_and_the_way_between_two_is_shown_call_by_call() {
+    let dir = scratch("several");
+    let long = format!("export function write(text: string) {{\n{}}}\n", "  text += 'x';\n".repeat(40));
+    let callers: String = (0..30).map(|at| format!("write('{at}');\n")).collect();
+    committed(
+        &dir,
+        &[
+            ("src/steps.ts", "import { Store } from './store';\nexport function start() { return middle(); }\nexport function middle() { return new Store().save(); }\nexport function loose(some: any) { some.save(); }\n"),
+            ("src/store.ts", "import { write } from './write';\nexport class Store {\n  save() { return write('x'); }\n}\n"),
+            ("src/write.ts", &long),
+            ("src/many.ts", &format!("import {{ write }} from './write';\n{callers}")),
+        ],
+    );
+    let mut client = Client::handshake(&dir, &[]);
+    let way = client.find_settled(json!({ "name": "start -> write" }));
+    let want = [
+        "path: start reaches write in 3 calls",
+        "  src/steps.ts:2 start | export function start() { return middle(); }",
+        "  src/steps.ts:3 middle | export function middle() { return new Store().save(); }",
+        "  src/store.ts:3 Store.save | save() { return write('x'); }",
+        "  src/write.ts:1-42 function write",
+    ];
+    assert_eq!(body(&way), want);
+    let mut asked = |name: &str| client.find(json!({ "name": name })).1;
+    assert_eq!(body(&asked("write->start"))[0], "path: no confirmed calls lead from write to start; start reaches write in 3 calls");
+    // A type stands for what is in it.
+    assert_eq!(body(&asked("Store -> write"))[..2], ["path: Store reaches write in 1 call", "  src/store.ts:3 Store.save | save() { return write('x'); }"]);
+    // No way over calls that were followed is not "no way": what was not followed is said.
+    assert_eq!(body(&asked("loose -> write")), ["path: no confirmed calls lead from loose to write or back", "not followed: unconfirmed calls of save (1)"]);
+    assert_eq!(body(&asked("start -> Stor"))[..3], ["no definition named \"Stor\"", "similar names:", "Store class src/store.ts:2"]);
+
+    let answer = asked("write, Store.save, Stor");
+    assert!(answer.lines().count() <= 60, "{answer}");
+    let at = |line: &str| answer.lines().position(|have| have == line).unwrap_or_else(|| panic!("no {line} in {answer}"));
+    let order = [at("src/write.ts:1-42 function write"), at("src/store.ts:3-3 method Store.save"), at("no definition named \"Stor\"")];
+    assert!(order.is_sorted(), "{answer}");
+    // What a short definition leaves over goes to a long one, and the cursor of a part says which name it goes with.
+    assert!(answer.contains("\n  40|   text += 'x';\n") || answer.contains("\n40|   text += 'x';\n"), "{answer}");
+    let cursor = answer.lines().find_map(|line| Some(line.strip_prefix("more: ")?.split_once("; name write cursor ")?.1)).unwrap_or_else(|| panic!("{answer}"));
+    let (_, next) = client.find(json!({ "name": "write", "cursor": cursor }));
+    let top_level = |answer: &str| answer.matches(" - | write('").count();
+    assert_eq!((top_level(&answer) + top_level(&next), next.contains("\n42| }\n"), more(&next)), (30, true, None), "{answer}{next}");
+    let (_, few) = client.find(json!({ "name": "write, start, middle, Store, save, loose", "limit": 20 }));
+    assert!(few.lines().count() <= 20 && few.ends_with("left out for lack of lines: Store, save, loose\n"), "{few}");
+    let _ = fs::remove_dir_all(dir);
+}
+
+/// Before reading a part of the code an agent asks what is in it and who depends on it: a folder's files with their names, most used first, and how many files import a file.
+#[test]
+fn a_folder_tells_what_is_in_it_and_a_file_who_uses_it() {
+    let dir = scratch("overview");
+    committed(
+        &dir,
+        &[
+            ("src/lib/index.ts", "export * from './dates';\nexport * from './deep/money';\n"),
+            ("src/lib/dates.ts", "type Props = { at: Date };\nfunction inner(props: Props) { return props.at; }\nexport function format(at: Date) { return inner({ at }); }\nexport function parse(text: string) { return new Date(text); }\n"),
+            ("src/lib/deep/money.ts", "const cents = (n: number) => n * 100;\nexport default cents;\n"),
+            ("src/lib/dates.test.ts", "import { format } from './dates';\nformat(new Date());\n"),
+            ("src/lib/unused.ts", "export function unused() {}\n"),
+            ("src/app.ts", "import { parse } from './lib';\nimport money from './lib/deep/money';\nexport function app() { return parse('1') && money(1); }\n"),
+            ("src/page.ts", "import { parse } from './lib/dates';\nimport { app } from './app';\nexport function page() { return parse('2') && app(); }\n"),
+            ("rules/rules.go", "package rules\n\ntype Limits struct{}\n\nfunc Load() Limits { return Limits{} }\n"),
+            ("cmd/main.go", "package main\n\nimport \"example.org/x/rules\"\n\nfunc show(l rules.Limits) {}\n"),
+            ("go.mod", "module example.org/x\n\ngo 1.22\n"),
+        ],
+    );
+    let mut client = Client::handshake(&dir, &[]);
+    let folder = client.find_settled(json!({ "file": "src/lib/" }));
+    let want = [
+        "src/lib: 5 files, 1 of them tests",
+        "imported or called from outside by 2 files (src/app.ts, src/page.ts)",
+        "(how many other files import or call it, tests not counted)",
+        "  deep/ 1 files (2) cents",
+        // `parse` has two users and comes before `format`; what only the file itself can use is counted.
+        "  dates.ts (3) parse, format; 2 more",
+        "  index.ts (1) exports from dates.ts, deep/money.ts",
+        "  unused.ts (0) unused",
+    ];
+    assert_eq!(body(&folder), want);
+    let mut asked = |arguments: Value| client.find(arguments).1;
+    assert_eq!(body(&asked(json!({ "file": "." })))[0], ".: 9 files, 1 of them tests");
+    assert_eq!(body(&asked(json!({ "file": "src/missing" }))), ["src/missing is not in the index"]);
+    // A Go file imports a package, and may name a type of it without a call.
+    assert_eq!(body(&asked(json!({ "file": "rules" })))[1], "imported or called from outside by 1 file (cmd/main.go)");
+
+    assert_eq!(body(&asked(json!({ "file": "src/lib/dates.ts" })))[0], "src/lib/dates.ts: 4 definitions; imported or called by 3 files and 1 test file");
+    assert_eq!(body(&asked(json!({ "file": "src/lib/unused.ts" })))[0], "src/lib/unused.ts: 1 definitions; imported or called by no indexed file");
+    assert_eq!(body(&asked(json!({ "file": "src/lib/dates.test.ts" })))[0], "src/lib/dates.test.ts: 0 definitions");
+    let impact = asked(json!({ "file": "src/lib/dates.ts", "show": "impact" }));
+    let want = [
+        "src/lib/dates.ts: impact: 2 direct and 0 indirect callers in 2 files, and 1 test files; 1 more import it",
+        "directly",
+        "  src/app.ts app:3",
+        "  src/page.ts page:3",
+        "import it, no call found",
+        "  src/lib/index.ts",
+    ];
+    assert_eq!(body(&impact), want);
+    assert_eq!(body(&asked(json!({ "file": "src/page.ts", "show": "calls" }))), ["src/page.ts: calls: 2 confirmed, 0 unconfirmed", "src/lib/dates.ts", "  4-4 parse | export function parse(text: string) { return new Date(text); }", "src/app.ts", "  3-3 app | export function app() { return parse('1') && money(1); }"]);
+    // A folder also narrows a name down.
+    assert_eq!(body(&asked(json!({ "name": "app", "file": "src" })))[0], "src/app.ts:3-3 function app");
+    assert_eq!(body(&asked(json!({ "name": "app", "file": "src/lib" })))[0], "no definition named \"app\" in src/lib");
+    let _ = fs::remove_dir_all(dir);
+}
+
+/// An agent that does not know a name has words for it. Names are split at case and underscore, the words may come in any order, and what holds a definition and where it is count too.
+#[test]
+fn words_find_names_in_any_order_best_match_first() {
+    let dir = scratch("words");
+    let many: String = (0..40).map(|at| format!("export function defaultThing{at}() {{}}\n")).collect();
+    committed(
+        &dir,
+        &[
+            ("src/config.ts", "export const DEFAULT_LIMIT = () => 60;\nexport function limitRate() {}\nexport function onError() {}\nexport function error() {}\n"),
+            ("src/users/model.ts", "export class User {\n  load() {}\n  ids() {}\n}\nexport class Team {\n  load() {}\n}\nexport function getUserIdFromToken(token: string) { return token; }\n"),
+            ("src/socket.ts", "export class WebSocketServer {}\n"),
+            ("src/many.ts", &many),
+            ("lib/text.py", "def parse_date(text):\n    return text\n\ndef parse(text):\n    return text\n"),
+            ("lib/dates.test.ts", "function parseDates() {}\n"),
+        ],
+    );
+    let mut client = Client::handshake(&dir, &[]);
+    let found = client.find_settled(json!({ "name": "limit default" }));
+    // A name with only the rarer word is still worth listing, the forty with only the common one are not.
+    assert_eq!(body(&found), ["no definition named \"limit default\"; names that match its words, best first", "  DEFAULT_LIMIT function src/config.ts:1", "  limitRate function src/config.ts:2"]);
+    // A page of names is short unless a limit is given, and goes on.
+    let (_, many) = client.find(json!({ "name": "thing default" }));
+    let (_, rest) = client.find(json!({ "name": "thing default", "limit": 100, "cursor": more(&many).unwrap().1 }));
+    let listed: BTreeSet<&str> = body(&many)[1..16].iter().chain(&body(&rest)[1..]).copied().collect();
+    assert_eq!((body(&many).len(), more(&many).unwrap().0, listed.len()), (17, 25, 40), "{many}{rest}");
+    let mut first = |name: &str| body(&client.find(json!({ "name": name })).1)[1].to_string();
+    // A word can be another form of the one in the name, or run across its parts.
+    assert_eq!(first("tokens users"), "  getUserIdFromToken function src/users/model.ts:8");
+    assert_eq!(first("websocket servers"), "  WebSocketServer class src/socket.ts:1");
+    // What is in a test comes after what is not, and small words only decide between names that are alike otherwise.
+    assert_eq!(first("dates parsing"), "  parse_date function lib/text.py:1");
+    assert_eq!(first("error on"), "  onError function src/config.ts:3");
+    assert_eq!(first("where is the error"), "  error function src/config.ts:4");
+    // The holder tells definitions of one name apart.
+    assert_eq!(first("team load"), "  load method src/users/model.ts:6 in Team; method src/users/model.ts:2 in User");
+    // A name that is not there is looked for by its words when no name has it as a part.
+    assert_eq!(first("fetchUserIdByToken"), "  getUserIdFromToken function src/users/model.ts:8");
+    let (_, inside) = client.find(json!({ "name": "parse date", "file": "src" }));
+    assert_eq!(body(&inside), ["no definition named \"parse date\" in src"]);
     let _ = fs::remove_dir_all(dir);
 }

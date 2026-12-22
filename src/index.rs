@@ -19,14 +19,14 @@ use rusqlite::{Connection, ErrorCode, OpenFlags, OptionalExtension, Transaction,
 use crate::{
     extract::{Binding, Extractor, Facts, Import, MADE, NAMED},
     lang::{self, Lang},
-    query::judge,
+    query::{Judged, judge},
     rust_read::IMPL,
     rust::RustWorkspace,
     typescript::TypeScriptImports,
 };
 
 /// Raise this when the storage format changes. If it differs, the index is discarded and rebuilt.
-pub const FORMAT: &str = "25";
+pub const FORMAT: &str = "26";
 /// Number of calls the server tries to sort out in one `settle`. It cuts at file boundaries, so one file with many calls can exceed it. A long run delays applying edits that arrive meanwhile.
 pub const SETTLE: usize = 4000;
 /// Number of calls one worker takes when sorting in parallel. Workers open new connections and drop what they read after each write, so with little work not splitting is faster.
@@ -113,7 +113,7 @@ CREATE INDEX typed_by_holder ON typed (file, holder, name);
 --   A member type whose simple name no other type in the file has is a row too: name is its path from the top-level type ('Outer.Inner'), local its simple name.
 CREATE TABLE export (file INTEGER NOT NULL, name TEXT NOT NULL, local TEXT, from_spec TEXT, from_file INTEGER, from_other TEXT, from_name TEXT);
 CREATE INDEX export_by_file ON export (file, name);
-CREATE INDEX export_by_from ON export (from_file);
+CREATE INDEX export_by_from ON export (from_file, file);
 CREATE INDEX export_by_other ON export (from_other) WHERE from_other IS NOT NULL;
 -- Imported names. target, other are the file the import string points to; def_file, def_name the definition at the end of the re-export chain.
 -- A member called through a whole-module import name (ns.f()) is one row too. name is f, local is 'ns.f'.
@@ -136,8 +136,8 @@ CREATE INDEX export_by_other ON export (from_other) WHERE from_other IS NOT NULL
 CREATE TABLE import (file INTEGER NOT NULL, spec TEXT NOT NULL, name TEXT NOT NULL, local TEXT NOT NULL,
     target INTEGER, other TEXT, def_file INTEGER, def_name TEXT);
 CREATE INDEX import_by_file ON import (file, local);
-CREATE INDEX import_by_target ON import (target);
-CREATE INDEX import_by_def ON import (def_file, def_name);
+CREATE INDEX import_by_target ON import (target, file);
+CREATE INDEX import_by_def ON import (def_file, def_name, file);
 CREATE INDEX import_by_other ON import (other) WHERE other IS NOT NULL;
 -- The empty-spec rows alone, with every column the walk reads from them (SIBLING, SIBLINGS, BRIDGE and RENAMED in query.rs). Each judging connection collects them once per chunk;
 -- without this index that read scans the whole table (vscode: 330,194 rows, 16 of them empty-spec, read by every worker of every chunk).
@@ -146,9 +146,11 @@ CREATE INDEX import_by_package ON import (def_file, def_name, file, local, name)
 CREATE TABLE typescript_input (path TEXT PRIMARY KEY) WITHOUT ROWID;
 -- Calls through an object, sorted ahead by which way the query answers them. Call call of file file called name name.
 -- tied are calls confirmed as members of file def by following written types; loose are unconfirmed calls that could not be settled anywhere.
+-- holder is the container of the definition a tied call reaches ('' for none), which tells same-named members of one file apart.
 -- Calls of the same name on the same file, line and enclosing definition keep one row. That is how the query's answer counts them.
+-- A tied line that reaches several holders of one file has a row for each, numbered by again from 0. So the rows with again 0 count the lines that reach the name.
 -- loose_file is the number of loose rows per name and file. Common names have many unconfirmed calls, so they are not counted per query but read in path order, the order of the answer.
-CREATE TABLE tied (def INTEGER NOT NULL, name TEXT NOT NULL, file INTEGER NOT NULL, call INTEGER NOT NULL, PRIMARY KEY (def, name, file, call)) WITHOUT ROWID;
+CREATE TABLE tied (def INTEGER NOT NULL, name TEXT NOT NULL, file INTEGER NOT NULL, call INTEGER NOT NULL, again INTEGER NOT NULL, holder TEXT NOT NULL, PRIMARY KEY (def, name, file, call, again)) WITHOUT ROWID;
 CREATE INDEX tied_by_file ON tied (file);
 CREATE TABLE loose (name TEXT NOT NULL, file INTEGER NOT NULL, call INTEGER NOT NULL, PRIMARY KEY (name, file, call)) WITHOUT ROWID;
 CREATE TABLE loose_file (name TEXT NOT NULL, path TEXT NOT NULL, file INTEGER NOT NULL, n INTEGER NOT NULL, PRIMARY KEY (name, path)) WITHOUT ROWID;
@@ -1167,9 +1169,10 @@ impl Index {
                 path("d", "i.def_file")
             ),
             // Sorted calls. Which call remained as the representative is not written. Same line and same enclosing definition mean the same row.
-            "SELECT 'tied', h.name, f.path, CASE WHEN f.id IS NULL OR c.id IS NULL OR d.id IS NULL THEN '!broken' END, c.line, k.container, k.name, d.path
+            "SELECT 'tied', h.name, f.path, CASE WHEN f.id IS NULL OR c.id IS NULL OR d.id IS NULL OR s.id IS NULL THEN '!broken' END, c.line, k.container, k.name, d.path, h.holder, h.again
                FROM tied h LEFT JOIN file f ON f.id = h.file LEFT JOIN call c ON c.id = h.call AND c.file = h.file AND c.name = h.name
-               LEFT JOIN symbol k ON k.id = c.caller LEFT JOIN file d ON d.id = h.def"
+               LEFT JOIN symbol k ON k.id = c.caller LEFT JOIN file d ON d.id = h.def
+               LEFT JOIN symbol s ON s.id = (SELECT min(id) FROM symbol WHERE file = h.def AND name = h.name AND COALESCE(container, '') = h.holder)"
                 .to_string(),
             "SELECT 'loose', h.name, f.path, CASE WHEN f.id IS NULL OR c.id IS NULL THEN '!broken' END, c.line, k.container, k.name
                FROM loose h LEFT JOIN file f ON f.id = h.file LEFT JOIN call c ON c.id = h.call AND c.file = h.file AND c.name = h.name
@@ -1719,13 +1722,13 @@ fn settle_some(tx: &Connection, calls: usize, share: usize) -> rusqlite::Result<
         }),
     };
     {
-        let mut tie = tx.prepare_cached("INSERT INTO tied (def, name, file, call) VALUES (?1, ?2, ?3, ?4)")?;
+        let mut tie = tx.prepare_cached("INSERT INTO tied (def, name, file, call, again, holder) VALUES (?1, ?2, ?3, ?4, ?5, ?6)")?;
         let mut loosen = tx.prepare_cached("INSERT INTO loose (name, file, call) VALUES (?1, ?2, ?3)")?;
         let mut count = tx.prepare_cached("INSERT INTO loose_file (name, path, file, n) SELECT ?1, path, id, ?3 FROM file WHERE id = ?2")?;
         let mut totals: BTreeMap<(String, i64), usize> = BTreeMap::new();
         for (name, file, call, def) in judged.into_iter().collect::<Result<Vec<_>, _>>()?.into_iter().flatten() {
             match def {
-                Some(def) => drop(tie.execute(params![def, name, file, call])?),
+                Some((def, again, holder)) => drop(tie.execute(params![def, name, file, call, again, holder])?),
                 None => {
                     loosen.execute(params![name, file, call])?;
                     *totals.entry((name, file)).or_default() += 1;
@@ -1742,6 +1745,12 @@ fn settle_some(tx: &Connection, calls: usize, share: usize) -> rusqlite::Result<
     }
     let done = !tx.query_row("SELECT EXISTS (SELECT 1 FROM stale)", [], |row| row.get::<_, bool>(0))?;
     Ok(done)
+}
+
+/// Files whose sorted calls may be from before the last edits, those that widening would still add included.
+pub(crate) fn waiting(db: &Connection) -> rusqlite::Result<BTreeSet<i64>> {
+    let widen = widen_sql();
+    db.prepare_cached(&format!("WITH RECURSIVE hit(file) AS (SELECT file FROM stale WHERE seed = 1 {widen}) SELECT file FROM stale UNION SELECT file FROM hit"))?.query_map([], |row| row.get(0))?.collect()
 }
 
 /// The recursive part of widening (`settle_some`): from the files in `hit`, the files whose walk goes through them.
@@ -1942,7 +1951,7 @@ fn narrow_moved(tx: &Connection, file: i64, before: &Read, exports_changed: bool
 const JUDGE_CACHE: &str = "PRAGMA cache_size = -16384;";
 
 /// Sorts out the calls of a few files.
-fn judge_some<'a>(db: &Connection, files: impl Iterator<Item = &'a i64>) -> rusqlite::Result<Vec<(String, i64, i64, Option<i64>)>> {
+pub(crate) fn judge_some<'a>(db: &Connection, files: impl Iterator<Item = &'a i64>) -> rusqlite::Result<Vec<Judged>> {
     db.execute_batch(
         "CREATE TEMP TABLE IF NOT EXISTS chunk (file INTEGER PRIMARY KEY);
          CREATE TEMP TABLE IF NOT EXISTS started (call INTEGER, member TEXT, file INTEGER, name TEXT, field TEXT, ofile INTEGER, oname TEXT, far INTEGER, trail TEXT, apart INTEGER);",
