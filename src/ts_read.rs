@@ -1593,12 +1593,6 @@ impl<'t> Reader<'_, 't> {
         }
     }
 
-    fn done_checking(&mut self) {
-        if self.keeping == 0 {
-            self.kept.clear();
-        }
-    }
-
     fn statement_at(&mut self, node: Node<'t>) {
         let field = |name: &str| node.child_by_field_name(name);
         match node.kind() {
@@ -1711,7 +1705,6 @@ impl<'t> Reader<'_, 't> {
                     if self.asserts(one) {
                         self.condition(Some(one));
                         self.asserted(one);
-                        self.done_checking();
                     } else {
                         self.expr(one, Wanted::Nothing);
                     }
@@ -1723,20 +1716,17 @@ impl<'t> Reader<'_, 't> {
                 let one = self.under(yes.is_some_and(leaves), condition, true, |reader| yes.into_iter().for_each(|yes| reader.nested(yes)));
                 let other = self.under(no.is_some_and(leaves), condition, false, |reader| no.into_iter().for_each(|no| reader.nested(no)));
                 self.meet(vec![one, other]);
-                self.done_checking();
             }
             "while_statement" => {
                 let condition = field("condition");
                 self.loosen(node);
                 self.condition(condition);
                 self.repeated(condition, field("body"));
-                self.done_checking();
             }
             "do_statement" => {
                 self.loosen(node);
                 self.repeated(None, field("body"));
                 self.condition(field("condition"));
-                self.done_checking();
             }
             "for_statement" => self.scoped(|reader| {
                 if let Some(start) = field("initializer") {
@@ -1750,7 +1740,6 @@ impl<'t> Reader<'_, 't> {
                     reader.expr(step, Wanted::Nothing);
                 }
                 reader.repeated(condition, field("body"));
-                reader.done_checking();
             }),
             "for_in_statement" => {
                 let from = field("right").map_or(UNREAD, |right| self.expr(right, Wanted::Nothing));
@@ -1835,7 +1824,6 @@ impl<'t> Reader<'_, 't> {
                     reader.meet(ways);
                     past.iter().flatten().for_each(|place| reader.drop_facts(place));
                 });
-                self.done_checking();
             }
             "try_statement" => {
                 let body = field("body");
@@ -2098,7 +2086,6 @@ impl<'t> Reader<'_, 't> {
             self.truths = false;
             self.facts.split_off(from)
         });
-        self.done_checking();
         if let Some(only) = &mut self.only {
             (only.yes, only.no) = (std::mem::take(&mut said[0]), std::mem::take(&mut said[1]));
         }
@@ -2367,7 +2354,6 @@ impl<'t> Reader<'_, 't> {
             let beside = self.under(false, condition, operator != "&&", |_| {});
             self.meet(vec![way, beside]);
         }
-        self.done_checking();
         self.put(if operator == "&&" { Value::And(one, other) } else { Value::Or(one, other) })
     }
 
@@ -2476,7 +2462,6 @@ impl<'t> Reader<'_, 't> {
                     ways.push(self.under(false, condition, holds, |reader| values.push(reader.expr(part, wanted))));
                 }
                 self.meet(ways);
-                self.done_checking();
                 self.put(Value::Either(values))
             }
             "binary_expression" => {

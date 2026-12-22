@@ -4612,23 +4612,20 @@ impl<'a> Rules<'a> {
                     self.infer(*one, source, var, found, against, depth + 1)?;
                 }
             }
-            Type::Instance(decl, args) => {
-                if let Type::Union(sources) = self.types[source as usize].clone() {
-                    for one in sources.iter().filter(|one| **one != UNDEFINED) {
-                        self.infer(shown, *one, var, found, against, depth + 1)?;
-                    }
-                    return Ok(());
-                }
-                match self.seen_as(source, decl)? {
-                    Seen::Yes(given) => {
-                        for (arg, given) in args.iter().zip(given.iter()) {
-                            self.infer(*arg, *given, var, found, against, depth + 1)?;
-                        }
-                    }
-                    Seen::Dark => found.given.push((found.rank, against, DARK)),
-                    Seen::No => self.infer_members(shown, source, var, found, against, depth)?,
+            Type::Instance(..) | Type::Shape(..) | Type::Fn(..) | Type::New(..) | Type::Tuple(_) if let Type::Union(sources) = self.types[source as usize].clone() => {
+                for one in sources.iter().filter(|one| **one != UNDEFINED) {
+                    self.infer(shown, *one, var, found, against, depth + 1)?;
                 }
             }
+            Type::Instance(decl, args) => match self.seen_as(source, decl)? {
+                Seen::Yes(given) => {
+                    for (arg, given) in args.iter().zip(given.iter()) {
+                        self.infer(*arg, *given, var, found, against, depth + 1)?;
+                    }
+                }
+                Seen::Dark => found.given.push((found.rank, against, DARK)),
+                Seen::No => self.infer_members(shown, source, var, found, against, depth)?,
+            },
             Type::Shape(..) => self.infer_members(shown, source, var, found, against, depth)?,
             Type::Fn(..) | Type::New(..) => self.infer_calls(shown, source, var, found, against, depth)?,
             Type::Tuple(slots) => match self.types[source as usize].clone() {
@@ -5385,18 +5382,21 @@ impl<'a> Rules<'a> {
             return Ok(self.unite(rest));
         }
         if whole {
-            // None is: the value is both.
-            let left: Vec<Ty> = self.members_of(shown).into_iter().filter(|one| *one != UNDEFINED).collect();
-            for one in left {
-                kept.push(match (self.is_part(to_shown, one)?, self.is_part(one, to_shown)?) {
-                    (Some(true), _) => to,
-                    (Some(false), Some(true)) => one,
-                    (Some(false), Some(false)) => self.ty(Type::Both(Rc::from([one, to]))),
-                    _ => self.unsure(one, to),
-                });
+            // None is. The value is the one of the two that may be given for the other, or else both.
+            let list = self.members_of(shown);
+            let (mut all, mut any) = (Some(true), Some(false));
+            for &one in &list {
+                let (given, taken) = if one == UNDEFINED { (Some(to_shown == UNDEFINED), Some(false)) } else { (self.fits(one, to_shown, 0)?, self.fits(to_shown, one, 0)?) };
+                all = if all == Some(false) || given == Some(false) { Some(false) } else { all.and(given) };
+                any = if any == Some(true) || taken == Some(true) { Some(true) } else { any.and(taken) };
             }
-            if kept.len() > 1 && kept.contains(&to) {
-                return Ok(to);
+            match (all, any) {
+                (Some(true), _) => return Ok(of),
+                (Some(false), Some(true)) => return Ok(to),
+                _ => {}
+            }
+            for one in list.into_iter().filter(|one| *one != UNDEFINED) {
+                kept.push(if (all, any) == (Some(false), Some(false)) { self.ty(Type::Both(Rc::from([one, to]))) } else { self.unsure(one, to) });
             }
         }
         Ok(self.unite(kept))
@@ -5430,14 +5430,21 @@ impl<'a> Rules<'a> {
         if sure == Some(false) {
             return Ok(sure);
         }
-        // What `other` always has and `one` may not.
+        // What `other` always has and `one` may not. Only an object or list written in place may do without what `other` may have.
         let Some(names) = self.names_of(other)? else { return Ok(sure) };
+        let written = matches!(self.types[one as usize], Type::Made(..) | Type::Tuple(_) | Type::Listed(_));
         for name in names.iter() {
             let wanted = self.find(other, *name)?;
-            if wanted.optional || wanted.there != Some(true) {
+            if wanted.there != Some(true) || wanted.optional && (written || self.is_index(*name)) {
                 continue;
             }
             let given = self.find(one, *name)?;
+            if wanted.optional {
+                if given.there == Some(false) {
+                    return Ok(Some(false));
+                }
+                continue;
+            }
             if given.defs == wanted.defs && given.ty == wanted.ty || given.there != Some(true) {
                 continue;
             }
@@ -5813,6 +5820,7 @@ impl<'a> Rules<'a> {
             let given = self.find(one, *name)?;
             // An index signature does not make up for a member.
             match given.there.map(|there| there && given.by != By::Index) {
+                Some(true) if given.optional && !wanted.optional => return Ok(Some(false)),
                 Some(true) => {
                     shared = true;
                     match self.fits(given.ty, wanted.ty, depth + 1)? {
@@ -6074,6 +6082,13 @@ export interface Wide {
     take(of: S, other?: R): void; wide: true;
 }
 export function isWide(of: unknown): of is Wide { return true; }
+export interface Store { read?(): R; write?(): R; }
+export interface Saves extends Store { write(): R; save?(): R; }
+export interface Reads extends Store { read(): R; write(): R; }
+export interface Opens extends Store { open(): R; }
+export function saves(of: Store): of is Saves { return true; }
+export declare function reading(of: { read(): R }): R;
+export declare function reading(of: any): Q;
 export type Lead<T extends any[]> = T extends [] ? [] : T extends [...infer F, Q] ? Lead<F> : T;
 export type Last<T extends any[]> = T extends [...any[], infer L] ? L : never;
 export type Middle<T extends any[]> = T extends [any, ...infer M, any] ? M : never;
@@ -6085,7 +6100,7 @@ export declare function create<C extends new (...args: any[]) => unknown, I exte
 ";
 
     const HEAD: &str = "import { R, S, Q, Box, Boxed, Id, Accessor, Maker, Emitter, Event, Shape, Any3, Face, Other, Tagged, Kind, Partly, Turned, Given, Shut, Reader, Writer, Closer } from './types';
-import { same, either, first, made, call, through, pick, isR, assertQ, over, handled, later, some, bare, pair, parted, ids, lazy, Space, Holder, Faced, stored, Away, parsed, owned, Model, away, plugs, each, mixed, told, listed, firstOf, someOf, bothOf, allOf, indexOf, Sum, onlyRead, tellsR, isIt, isWide, Plain, Lead, Last, Middle, Needs, create } from './types';
+import { same, either, first, made, call, through, pick, isR, assertQ, over, handled, later, some, bare, pair, parted, ids, lazy, Space, Holder, Faced, stored, Away, parsed, owned, Model, away, plugs, each, mixed, told, listed, firstOf, someOf, bothOf, allOf, indexOf, Sum, onlyRead, tellsR, isIt, isWide, Plain, Lead, Last, Middle, Needs, create, Store, Reads, Opens, saves, reading } from './types';
 import * as all from './types';
 export async function use(r: R, s: S, q: Q, rs: R[], box: Box<R>, map: Map<string, Q>, id: Id<Q>, access: Accessor, maker: Maker, shape: Shape, one: Any3, emitter: Emitter<R>, on: Event<Q>, tagged: Tagged, u: unknown, a: any, maybe: R | undefined, yes: boolean, rq: R | Q, text: string, holder: Holder, shut: Shut, rwc: Reader | Writer | Closer) {
 ";
@@ -6267,6 +6282,12 @@ export async function use(r: R, s: S, q: Q, rs: R[], box: Box<R>, map: Map<strin
                 ("const x: R[] | 'a' = a; if (Array.isArray(x)) x[0].r();", "r", "r() {}"),
                 ("const x: Plain | undefined = a; if (isWide(x)) x.take(a);", "take", "take(of: S, other?: R): void; wide"),
                 ("const x: Plain | R = a; if (isWide(x)) x.take(a);", "take", "take(of: S, other?: R): void; wide"),
+                ("const x: Reads | Opens = a; if (saves(x)) x.save?.();", "save", "export interface Saves"),
+                ("const x: Reads = a; if (saves(x)) x.save?.();", "save", ""),
+                ("const x: Store = a; if (saves(x)) x.save?.();", "save", "export interface Saves"),
+                ("const x: R | 'a' | 'b' = a; if (typeof x === 'string') { return x === 'a' ? 1 : 2; } x.r();", "r", "r() {}"),
+                ("const x: R | 'a' | 'b' = a; if (typeof x === 'string') { if (text) x.at(1); return; } try { if (text) return; } finally { x.r(); }", "r", "r() {}"),
+                ("const x: R | 'a' | 'b' = a; const y = typeof x === 'string' ? (yes ? 1 : 2) : x.r();", "r", "r() {}"),
             ],
         );
     }
@@ -6286,6 +6307,9 @@ export async function use(r: R, s: S, q: Q, rs: R[], box: Box<R>, map: Map<strin
                 ("const x: R[] | Q[] = a; x.map(x => x instanceof R && x.r());", "r", "r() {}"),
                 ("const x: Face[] | Other[] = a; x.forEach(x => x.kind === 'face' ? x.face() : x.other());", "other", "export interface Other"),
                 ("const x: Map<string, R[]> | Map<string, Q[]> = a; x.forEach(x => x.forEach(x => x instanceof Q && x.q()));", "q", "q() {}"),
+                ("new Map([['a', new R()], ['b', new R()]]).get('a')?.r();", "r", "r() {}"),
+                ("const x: Store = a; reading(x).q();", "q", "q() {}"),
+                ("const x: Reads = a; reading(x).r();", "r", "r() {}"),
             ],
         );
     }
