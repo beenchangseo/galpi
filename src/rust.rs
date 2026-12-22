@@ -46,6 +46,167 @@ const UNWRAP_METHODS: &[&str] = &["unwrap", "expect", "as_ref", "as_mut", "deref
 const ITER_METHODS: &[&str] = &["iter", "iter_mut", "into_iter"];
 const CLOSURE_ELEM_METHODS: &[&str] = &["map", "filter", "filter_map", "flat_map", "for_each", "any", "all", "find", "find_map", "position", "inspect", "partition", "take_while", "skip_while"];
 
+/// Macros whose first argument is an expression and the rest a pattern. Only the expression is opened; the pattern is blanked out, since a pattern holds no call sites.
+const PATTERN_MACROS: &[&str] = &["matches", "assert_matches", "debug_assert_matches"];
+
+/// One macro call `open_macros` opens: where its path starts, its `!`, where it ends, whether it is bracketed, the line and name of the macro, and the bytes blanked out (a pattern).
+#[derive(Clone)]
+struct Opened {
+    start: usize,
+    bang: usize,
+    end: usize,
+    bracketed: bool,
+    line: usize,
+    name: String,
+    blank: Option<(usize, usize)>,
+}
+
+/// The source with expression-position macro calls opened, so the rules read their arguments as ordinary expressions (`assert_eq!(a.f(), 1)` becomes `assert_eq (a.f(), 1)`, `vec![x.g()]` becomes `     [x.g()]`).
+/// Bytes are only replaced with spaces, so lines and byte positions stay. Macros inside macro arguments (`assert!(matches!(..))`) open with the outer one.
+/// A macro whose opened text does not parse as one call or array expression (a pattern, a DSL, an item-level macro) is left as written, and `scan_token_tree` reads its arguments as before.
+/// Returns the text (None if nothing was opened), its tree, and the (line, name) of each opened `name!(..)`, whose own call `drop_macro_names` removes (a macro call is not a call site).
+/// None if the source does not parse.
+pub(crate) fn open_macros(parser: &mut Parser, source: &str) -> Option<(Option<String>, Tree, Vec<(usize, String)>)> {
+    let original = parser.parse(source, None)?;
+    let mut candidates = macros_to_open(&original, source);
+    // Bytes are replaced in place, so positions do not move: each replaced range is told to the parser as an edit of equal length, and it parses again only around them.
+    let line_starts: Vec<usize> = std::iter::once(0).chain(source.match_indices('\n').map(|(at, _)| at + 1)).collect();
+    let point = |at: usize| {
+        let row = line_starts.partition_point(|&start| start <= at) - 1;
+        tree_sitter::Point { row, column: at - line_starts[row] }
+    };
+    let ranges = |m: &Opened| [Some((if m.bracketed { m.start } else { m.bang }, m.bang + 1)), m.blank].into_iter().flatten();
+    // Keep a macro only if the opened text is one call (`name (..)`) or array (`[..]`) node spanning it without errors.
+    let parsed = |tree: &Tree, m: &Opened| {
+        let from = if m.bracketed { m.bang + 1 + source[m.bang + 1..].find('[').unwrap_or(0) } else { m.start };
+        tree.root_node().descendant_for_byte_range(from, m.end).is_some_and(|node| {
+            node.start_byte() == from && node.end_byte() == m.end && !node.has_error() && node.kind() == if m.bracketed { "array_expression" } else { "call_expression" }
+        })
+    };
+    // Dropping a macro that did not parse can change how others parse, so this repeats until all left parse.
+    for _ in 0..3 {
+        if candidates.is_empty() {
+            break;
+        }
+        let (mut bytes, mut edited) = (source.as_bytes().to_vec(), original.clone());
+        for (from, to) in candidates.iter().flat_map(ranges) {
+            bytes[from..to].iter_mut().filter(|b| **b != b'\n').for_each(|b| *b = b' ');
+            edited.edit(&tree_sitter::InputEdit { start_byte: from, old_end_byte: to, new_end_byte: to, start_position: point(from), old_end_position: point(to), new_end_position: point(to) });
+        }
+        let text = String::from_utf8(bytes).ok()?;
+        let tree = parser.parse(&text, Some(&edited))?;
+        let before = candidates.len();
+        candidates.retain(|m| parsed(&tree, m));
+        if candidates.len() == before {
+            let names = candidates.into_iter().filter(|m| !m.bracketed).map(|m| (m.line, m.name)).collect();
+            return Some((Some(text), tree, names));
+        }
+    }
+    Some((None, original, Vec::new()))
+}
+
+/// The macro calls in expression position that `open_macros` may open: macro nodes, and inside the arguments of those that open the `path ! (..)` tokens of macros they hold.
+/// The walk keeps the kinds of the nodes above it and reads token lists in order, since asking a node for its parent or previous sibling walks the tree again.
+fn macros_to_open(tree: &Tree, source: &str) -> Vec<Opened> {
+    let mut found = Vec::new();
+    let mut cursor = tree.walk();
+    let mut above: Vec<&str> = Vec::new();
+    let mut down = true;
+    loop {
+        let node = cursor.node();
+        if down && node.kind() == "macro_invocation" && !matches!(above.last(), Some(&("source_file" | "declaration_list"))) {
+            let path = node.child_by_field_name("macro");
+            let name = path.and_then(|path| if path.kind() == "scoped_identifier" { path.child_by_field_name("name") } else { Some(path) });
+            let args = node.named_children(&mut node.walk()).find(|child| child.kind() == "token_tree");
+            if let (Some(path), Some(name), Some(args)) = (path, name, args) {
+                if push_opened(&mut found, source, path.start_byte(), name, args) {
+                    nested_macros(&mut found, source, args);
+                }
+            }
+        }
+        // Token trees hold no macro nodes: `nested_macros` reads the ones that open.
+        if down && node.kind() != "token_tree" && cursor.goto_first_child() {
+            above.push(node.kind());
+            continue;
+        }
+        if cursor.goto_next_sibling() {
+            down = true;
+            continue;
+        }
+        if !cursor.goto_parent() {
+            break;
+        }
+        above.pop();
+        down = false;
+    }
+    found
+}
+
+/// Macros written as `path ! (..)` among the tokens of an opened macro's arguments, through groups (`((matches!(..)))`), and those they hold.
+fn nested_macros(found: &mut Vec<Opened>, source: &str, tokens: Node) {
+    let tokens: Vec<Node> = tokens.children(&mut tokens.walk()).collect();
+    for (at, group) in tokens.iter().enumerate().filter(|(_, token)| token.kind() == "token_tree") {
+        let name = at.checked_sub(2).map(|before| (tokens[before], tokens[before + 1])).filter(|(name, bang)| name.kind() == "identifier" && bang.kind() == "!").map(|(name, _)| name);
+        let Some(name) = name else {
+            nested_macros(found, source, *group);
+            continue;
+        };
+        let mut start = at - 2;
+        while start >= 2 && tokens[start - 1].kind() == "::" && tokens[start - 2].kind() == "identifier" {
+            start -= 2;
+        }
+        if push_opened(found, source, tokens[start].start_byte(), name, *group) {
+            nested_macros(found, source, *group);
+        }
+    }
+}
+
+/// Adds the macro named `name` with arguments `args` if it may open. A pattern macro opens only with a pattern after its first comma and no guard: calls in a guard are call sites.
+fn push_opened(found: &mut Vec<Opened>, source: &str, start: usize, name: Node, args: Node) -> bool {
+    let word = strip_raw(name.utf8_text(source.as_bytes()).unwrap_or(""));
+    let open = source.as_bytes()[args.start_byte()];
+    let blank = PATTERN_MACROS.contains(&word).then(|| {
+        let tokens: Vec<Node> = args.children(&mut args.walk()).collect();
+        let comma = tokens.iter().position(|t| t.kind() == ",")?;
+        let guarded = tokens[comma..].iter().any(|t| t.kind() == "if");
+        (!guarded && comma + 2 < tokens.len()).then(|| (tokens[comma].start_byte(), tokens[tokens.len() - 1].start_byte()))
+    });
+    if SKIP_MACROS.contains(&word) || blank == Some(None) || !matches!(open, b'(' | b'[') || args.named_child_count() == 0 {
+        return false;
+    }
+    let Some(bang) = source[..args.start_byte()].rfind('!').filter(|&at| at >= name.end_byte()) else {
+        return false;
+    };
+    let (end, bracketed, line, name) = (args.end_byte(), open == b'[', name.start_position().row + 1, word.to_string());
+    found.push(Opened { start, bang, end, bracketed, line, name, blank: blank.flatten() });
+    true
+}
+
+/// Removes the calls an opened `name!(..)` left for its own name (`open_macros`). A call holding one of them as its value loses that value.
+pub(crate) fn drop_macro_names(calls: &mut Vec<Call>, names: &[(usize, String)]) {
+    if names.is_empty() {
+        return;
+    }
+    let names: HashSet<(usize, &str)> = names.iter().map(|(line, name)| (*line, name.as_str())).collect();
+    let mut kept_at: Vec<Option<usize>> = Vec::with_capacity(calls.len());
+    let mut next = 0;
+    for call in calls.iter() {
+        let dropped = names.contains(&(call.line, strip_raw(&call.name)));
+        kept_at.push((!dropped).then(|| {
+            next += 1;
+            next - 1
+        }));
+    }
+    let mut at = 0;
+    calls.retain(|_| {
+        at += 1;
+        kept_at[at - 1].is_some()
+    });
+    for call in calls.iter_mut() {
+        call.value = call.value.and_then(|value| kept_at[value]);
+    }
+}
+
 /// Enriches generic tree-sitter `Facts` with Rust-specific AST structure (`use`, `pub use`, `mod`, `#[path]`,
 /// `impl`/`trait`, `Self`, `<T as Tr>::f`, raw identifiers, macro-argument calls, and empty-spec scope rows).
 pub(crate) fn enrich(mut facts: Facts, tree: &Tree, source: &str) -> Facts {
@@ -2691,6 +2852,22 @@ impl r#type {
         assert!(facts.exports.iter().any(|e| e.name == "@pub_extern:helper_crate" && e.local.as_deref() == Some("helper_crate") && e.from.is_none()));
         assert!(facts.exports.iter().any(|e| e.name == "@inline_use:super::*" && e.local.as_deref() == Some("inline_mod")));
         assert!(facts.exports.iter().any(|e| e.name == "@use_glob:inline_mod::*" && e.local.as_deref() == Some("super::*")));
+    }
+
+    #[test]
+    fn opened_macros_are_not_calls_and_item_level_or_guarded_pattern_macros_stay_closed() {
+        let src = "thread_local! { static X: u8 = 0; }\nmake_items!(A, B);\nfn f(a: A) -> String {\n    assert_eq!(a.get(), 1);\n    let v = vec![a.get()];\n    if matches!(a.kind(), Kind::Round(_)\n        | Kind::Flat(_)) {}\n    log::info!(\"{}\", a.name());\n    format!(\"{}\", v.len()).len().to_string()\n}\nfn g(a: A) -> bool {\n    matches!(a.kind(), Some(k) if k.ok())\n}\n";
+        let facts = extract_rs(src);
+        let names: Vec<(usize, &str)> = facts.calls.iter().map(|c| (c.line, c.name.as_str())).collect();
+        for (line, name) in [(4, "get"), (5, "get"), (6, "kind"), (8, "name"), (9, "len"), (9, "to_string"), (12, "kind"), (12, "ok")] {
+            assert!(names.contains(&(line, name)), "{name} at {line} in {names:?}");
+        }
+        for name in ["assert_eq", "vec", "matches", "info", "format", "make_items", "thread_local", "Round", "Flat"] {
+            assert!(!names.iter().any(|(_, n)| *n == name), "{name} is a macro, not a call: {names:?}");
+        }
+        // The call after an opened macro's value no longer points at the dropped macro call.
+        let len = facts.calls.iter().filter(|c| c.line == 9 && c.name == "len").find_map(|c| c.value);
+        assert!(len.is_none_or(|v| facts.calls[v].name != "format"));
     }
 
     #[test]

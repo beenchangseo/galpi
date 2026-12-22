@@ -6566,3 +6566,53 @@ fn a_rust_alias_bound_differently_in_two_functions_links_to_neither() {
     assert_eq!(callers_of(&index, "one", "src/lib.rs"), ["src/lib.rs:15 confirmed"]);
     assert_eq!(callers_of(&index, "two", "src/lib.rs"), ["src/lib.rs:15 confirmed"]);
 }
+
+/// Method calls on a closure parameter and a `match`/`if let` binding link through types another file writes.
+#[test]
+fn rust_receivers_bound_by_closures_patterns_and_iterators_link_across_files() {
+    let bench = Bench::new("rust-receivers");
+    bench.write("Cargo.toml", "[package]\nname = \"p\"\nversion = \"0.1.0\"\nedition = \"2021\"\n");
+    bench.write(
+        "src/shape.rs",
+        "pub struct Circle;\n\
+         impl Circle {\n    pub fn radius(&self) -> f64 { 1.0 }\n}\n\
+         pub struct Bag {\n    pub items: Vec<Circle>,\n    pub one: Option<Circle>,\n}\n\
+         impl Bag {\n    pub fn first(&self) -> Option<Circle> { None }\n}\n",
+    );
+    bench.write(
+        "src/lib.rs",
+        "pub mod shape;\nuse shape::Bag;\n\
+         pub fn each(bag: &Bag) -> f64 {\n    bag.items.iter().map(|c| c.radius()).sum()\n}\n\
+         pub fn option(bag: &Bag) -> bool {\n    bag.first().is_some_and(|c| c.radius() > 0.0)\n}\n\
+         pub fn arm(bag: &Bag) -> f64 {\n    match bag.first() {\n        Some(c) => c.radius(),\n        None => 0.0,\n    }\n}\n\
+         pub fn by_ref(bag: &Bag) -> f64 {\n    if let Some(ref c) = bag.one { c.radius() } else { 0.0 }\n}\n",
+    );
+    let index = bench.open();
+    assert_eq!(
+        callers_of(&index, "radius", "src/shape.rs"),
+        ["src/lib.rs:4 confirmed", "src/lib.rs:7 confirmed", "src/lib.rs:11 confirmed", "src/lib.rs:16 confirmed"]
+    );
+}
+
+/// Calls written inside expression macros (`assert_eq!`, `format!`, `vec!`) link like calls outside them.
+#[test]
+fn rust_calls_inside_expression_macros_link_like_other_calls() {
+    let bench = Bench::new("rust-macro-args");
+    bench.write("Cargo.toml", "[package]\nname = \"p\"\nversion = \"0.1.0\"\nedition = \"2021\"\n");
+    bench.write(
+        "src/shape.rs",
+        "pub enum Kind {\n    Round(u8),\n}\npub struct Circle;\n\
+         impl Circle {\n    pub fn radius(&self) -> f64 { 1.0 }\n    pub fn kind(&self) -> Kind { Kind::Round(1) }\n}\n\
+         pub struct Bag {\n    pub one: Circle,\n}\n\
+         impl Bag {\n    pub fn first(&self) -> Circle { Circle }\n}\n",
+    );
+    bench.write(
+        "src/lib.rs",
+        "pub mod shape;\nuse shape::{Bag, Kind};\n\
+         pub fn check(bag: &Bag) -> String {\n    assert_eq!(bag.one.radius(), 1.0);\n    let c = bag.first();\n    let v = vec![c.radius()];\n\
+             assert!(matches!(c.kind(), Kind::Round(_)));\n    format!(\"{} {}\", c.radius(), v.len())\n}\n",
+    );
+    let index = bench.open();
+    assert_eq!(callers_of(&index, "radius", "src/shape.rs"), ["src/lib.rs:4 confirmed", "src/lib.rs:6 confirmed", "src/lib.rs:8 confirmed"]);
+    assert_eq!(callers_of(&index, "kind", "src/shape.rs"), ["src/lib.rs:7 confirmed"]);
+}

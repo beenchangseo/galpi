@@ -631,7 +631,17 @@ impl Extractor {
             self.rules.push((grammar, compile(grammar)));
             self.rules.len() - 1
         });
-        let Some(tree) = self.rules[at].1.parser.parse(source, None) else {
+        // Rust reads expression-position macro arguments as expressions (`rust::open_macros`).
+        let parser = &mut self.rules[at].1.parser;
+        let (opened, tree, macro_names) = match lang.imports {
+            Imports::Rust => match crate::rust::open_macros(parser, source) {
+                Some((opened, tree, names)) => (opened, Some(tree), names),
+                None => (None, None, Vec::new()),
+            },
+            _ => (None, parser.parse(source, None), Vec::new()),
+        };
+        let source = opened.as_deref().unwrap_or(source);
+        let Some(tree) = tree else {
             return Facts { unreadable: true, ..Facts::default() };
         };
         let read = structure(&self.rules[at].1, &tree, source, lang.receiver_type, lang.implicit);
@@ -644,10 +654,12 @@ impl Extractor {
             }
             Imports::Types => return type_facts(read),
             Imports::Rust => {
+                let mut calls = read.calls;
+                crate::rust::drop_macro_names(&mut calls, &macro_names);
                 let facts = Facts {
                     unreadable: read.broken,
                     symbols: read.symbols,
-                    calls: read.calls,
+                    calls,
                     typed: read.typed,
                     imports: Vec::new(),
                     exports: Vec::new(),
@@ -1936,7 +1948,8 @@ fn structure<'a>(rules: &'a Rules, tree: &tree_sitter::Tree, source: &'a str, re
                 }
                 _ => break,
             };
-            let (inner_start, inner_held, mut inner) = chain(Some(value), element || (hop.is_none() && key.is_none() && steps.get(skip) == Some(&None)));
+            // An element taken through `EACH` (Rust's `for x in xs.iter()`) skips calls that return the container as is, like an element read with `[]`.
+            let (inner_start, inner_held, mut inner) = chain(Some(value), element || key == Some(EACH) || (hop.is_none() && key.is_none() && steps.get(skip) == Some(&None)));
             inner.extend(element.then_some(None));
             inner.extend(hop.map(Some));
             inner.extend(key.map(Some));
