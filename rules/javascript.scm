@@ -165,6 +165,10 @@
 ; Definitions directly under this node are members. The owner is the definition that has this node as its body or value (classes, variables holding objects).
 ; Variables holding objects are written per language (javascript-only.scm, typescript.scm).
 (class_body) @members
+; A property written as a name alone in such an object (const factory = { asset }) is what that name is: factory.asset() calls asset. A value spread in the object gives it that value's members.
+(variable_declarator value: (object (shorthand_property_identifier) @member.named))
+(variable_declarator value: (object (spread_element (identifier) @member.from)))
+(variable_declarator value: (object (spread_element) @member.over))
 ; Members marked static are called directly on the class name, not on instances. this inside them is the class.
 [(method_definition "static") (class_static_block)] @static
 ; Static members are inherited: a subclass's name reaches its ancestors' static members, and so does this inside a static member.

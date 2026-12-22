@@ -230,6 +230,7 @@ const THROUGH_TYPE: &str = "WITH RECURSIVE {bridge}, {need}
           FROM walk w
           JOIN typed t ON t.file = w.file AND t.holder = w.name AND t.name IN ({first}, '') AND ((t.name = {first} AND t.type <> '') OR (t.name = '' AND t.type <> '' AND (t.rank <> {either} OR w.field IS NULL AND w.ofile IS NULL) AND NOT CASE
                 WHEN w.field IS NULL AND (w.far & 8) <> 0 THEN EXISTS (SELECT 1 FROM symbol s WHERE s.file = w.file AND s.name = w.member AND s.container = w.name AND s.binding = 'static')
+                    OR EXISTS (SELECT 1 FROM typed x WHERE x.file = w.file AND x.holder = w.name AND x.name = ':' || w.member)
                 WHEN w.field IS NULL THEN EXISTS (SELECT 1 FROM symbol s WHERE s.file = w.file AND s.name = w.member AND s.container = w.name AND s.binding IN ('member', 'shared'))
                     OR EXISTS (SELECT 1 FROM typed x WHERE x.file = w.file AND x.holder = w.name AND x.name = w.member){elsewhere}{rust_elsewhere}
                 ELSE EXISTS (SELECT 1 FROM typed x WHERE x.file = w.file AND x.holder = w.name AND x.name = {first}){method_stop} END))
@@ -262,7 +263,7 @@ const THROUGH_TYPE: &str = "WITH RECURSIVE {bridge}, {need}
             AND CASE WHEN (w.far & 8) <> 0 THEN s.binding = 'static' ELSE s.binding IN ('member', 'shared') OR s.binding = 'static' AND EXISTS (SELECT 1 FROM export g WHERE g.file = s.file AND g.name = '') END
       CROSS JOIN call c ON c.id = w.call
       CROSS JOIN file f ON f.id = c.file CROSS JOIN file d ON d.id = s.file LEFT JOIN symbol k ON k.id = c.caller
-     WHERE w.field IS NULL AND w.apart{asked}{cross_select}{rust_select}";
+     WHERE w.field IS NULL AND w.apart{asked}{named_select}{cross_select}{rust_select}";
 
 /// Python `super()` / `super(Cls, obj)` seed branch in `THROUGH_TYPE` (omitted completely on non-Python chunks).
 const PY_SUPER: &str = "\n        UNION
@@ -296,13 +297,28 @@ const PY_CLASS: &str = "\n        UNION
 /// or an imported one (`climbs` in extract.rs). Only classes of files whose language marks classes this way (TypeScript, JavaScript) are taken; omitted on chunks without such files.
 /// The class's own static member is linked through its holder (THROUGH_HOLDER, or in the same file at index time), so the branch starts only where the class lacks it.
 /// A call through a static property (`C.p.f()`) goes to the static side with the property written as static rows are (':p', extract.rs), so the class and its ancestors are looked up for it.
+/// A variable holding an object with properties written as names alone (`const factory = { ...common, asset }`, `Role::MemberNamed` in extract.rs) has a static side too: its rows are
+/// (factory, ':asset', '.asset'), which goes on at the top-level name asset of that file (HELD_PATH, or NAMED_SELECT where asset itself is called), and (factory, '', common) for the spread, climbed like an ancestor.
 const STATIC_CLASS: &str = "\n        UNION
         SELECT w.call, w.member, w.file, s.name, CASE instr(w.field, '.') WHEN 0 THEN NULL ELSE ':' || substr(w.field, instr(w.field, '.') + 1) END, NULL, NULL, w.far | 8, w.trail, {apart_of_static}
           FROM walk w
-          CROSS JOIN symbol s ON s.file = w.file AND s.name = {first} AND s.kind = 'class' AND s.binding = 'module'
+          CROSS JOIN symbol s ON s.file = w.file AND s.name = {first} AND s.binding = 'module'
+                AND (s.kind = 'class' OR s.kind = 'variable' AND EXISTS (SELECT 1 FROM typed v WHERE v.file = s.file AND v.holder = s.name))
           CROSS JOIN file sf ON sf.id = s.file AND {oxc_like_sf}
          WHERE w.name = '' AND (instr(w.field, '.') > 0
            OR NOT EXISTS (SELECT 1 FROM symbol m WHERE m.file = s.file AND m.container = s.name AND m.name = w.member AND m.binding = 'static'))";
+
+/// A call of a property written as a name alone (`factory.asset()` with `const factory = { asset }`): the top-level definition that name is in the file of the object, or the one it imports. See STATIC_CLASS.
+const NAMED_SELECT: &str = "\n    UNION ALL
+    SELECT c.id, s.id, f.path, c.line, k.container, k.name, c.name, d.path, s.name, s.line, s.end_line, c.lexical, c.file, s.file, w.ofile, w.oname, w.name, w.far, w.trail, c.arity, c.args
+      FROM walk w
+      CROSS JOIN typed t ON t.file = w.file AND t.holder = w.name AND t.name = ':' || w.member AND t.type = '.' || w.member
+      CROSS JOIN symbol s ON s.id IN (SELECT n.id FROM symbol n WHERE n.file = t.file AND n.name = w.member AND n.binding = 'module'
+            UNION ALL SELECT n.id FROM import i CROSS JOIN export e ON e.file = i.def_file AND e.name = i.def_name AND e.from_name IS NULL
+            CROSS JOIN symbol n ON n.file = e.file AND n.name = e.local AND n.binding = 'module' WHERE i.file = t.file AND i.local = w.member) AND s.kind NOT IN ('interface', 'type')
+      CROSS JOIN call c ON c.id = w.call
+      CROSS JOIN file f ON f.id = c.file CROSS JOIN file d ON d.id = s.file LEFT JOIN symbol k ON k.id = c.caller
+     WHERE w.field IS NULL AND (w.far & 8) <> 0{asked}";
 
 /// A member that returns its class's type parameter at position k returns '<k>' (`FILLED` in extract.rs). Reached by climbing from a subclass (the step's origin, ofile and oname),
 /// the type is what the classes on the way pass there: from the origin up, each class's extends row names its parent and its '<k>' rows the type arguments it passes,
@@ -348,10 +364,10 @@ const HELD_PATH: &str = "\n        UNION
                substr(t.type, instr(t.type, '.') + 1) || CASE instr(w.field, '.') WHEN 0 THEN '' ELSE substr(w.field, instr(w.field, '.')) END,
                NULL, NULL, w.far & 5, w.trail, CASE WHEN substr(t.type, 1, 1) = '.' THEN 1 ELSE {apart_of_held} END
           FROM walk w
-          CROSS JOIN typed t ON t.file = w.file AND t.holder = '' AND t.name = {first} AND t.type LIKE '%()'
+          CROSS JOIN typed t ON t.file = w.file AND t.holder = w.name AND t.name = {first} AND (t.type LIKE '%()' OR t.type LIKE '.%')
           LEFT JOIN import i ON i.file = t.file AND i.local = substr(t.type, 1, instr(t.type, '.') - 1)
           LEFT JOIN export e ON e.file = i.def_file AND e.name = i.def_name AND e.from_name IS NULL AND e.local IS NOT NULL
-         WHERE w.name = ''
+         WHERE w.field IS NOT NULL
         UNION
         SELECT w.call, w.member, CASE WHEN s.returns = '@this' THEN COALESCE(w.ofile, w.file) ELSE COALESCE(e.file, s.file) END, CASE WHEN s.returns = '@this' THEN COALESCE(w.oname, w.name) ELSE COALESCE(e.local, s.returns) END,
                CASE instr(w.field, '.') WHEN 0 THEN NULL ELSE substr(w.field, instr(w.field, '.') + 1) END, NULL, NULL, w.far & 5, w.trail, CASE WHEN s.returns = '@this' THEN 1 ELSE {apart_of_returns} END
@@ -737,6 +753,7 @@ fn through_type(db: &Connection, scope: Scope) -> rusqlite::Result<Vec<Typed>> {
     let py_dotted_star = if has_dotted_star { PY_DOTTED_STAR } else { "" };
     let (passing_seed, passing_walk) = if passing { (PASSING_SEED, PASSING_WALK) } else { ("", "") };
     let static_class = if ts_files { STATIC_CLASS.replace("{oxc_like_sf}", &lang::sql_like("sf.path", lang::Resolver::Oxc)) } else { String::new() };
+    let named_select = if ts_files { NAMED_SELECT } else { "" };
     let (cross_walk, cross_select) = if cross_file { (CROSS_WALK, CROSS_SELECT) } else { ("", "") };
     let made_seed = if cross_file { MADE_SEED.replace("{made}", &MADE.to_string()) } else { String::new() };
     let rust_like_f = lang::sql_like("f.path", lang::Resolver::Rust);
@@ -794,6 +811,7 @@ fn through_type(db: &Connection, scope: Scope) -> rusqlite::Result<Vec<Typed>> {
         .replace("{made_seed}", &made_seed)
         .replace("{passing_walk}", passing_walk)
         .replace("{cross_walk}", cross_walk)
+        .replace("{named_select}", named_select)
         .replace("{cross_select}", cross_select)
         .replace("{rust_made}", rust_made)
         .replace("{rust_type}", &rust_type)

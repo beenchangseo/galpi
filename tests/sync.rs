@@ -5886,6 +5886,33 @@ fn an_imported_variable_made_by_a_call_is_followed_through_that_call() {
     assert_eq!(callers_of(&index, "save", "lib/model.ts"), ["app/use.ts:2 unconfirmed"]);
 }
 
+/// A property written as a name alone in an exported object (`const factory = { ...common, asset }`) is called as what that name is, through the object and through an object spreading it.
+#[test]
+fn a_property_written_as_a_name_in_an_exported_object_links_to_what_the_name_is() {
+    let mut bench = Bench::new("named-members");
+    bench.write("lib/tag.ts", "export const tag = () => 1;\n");
+    let common = |tail: &str| format!("import {{ tag }} from './tag';\nconst asset = () => 1;\nfunction user() {{}}\nclass Rng {{ next() {{}} }}\nconst rng = new Rng();\nexport const factory = {{ asset, user, tag, rng{tail} }};\n");
+    bench.write("lib/common.ts", &common(""));
+    bench.write("lib/unit.ts", "import { factory as common } from './common';\nconst user = () => 2;\nexport const factory = { ...common, user };\n");
+    bench.write("app/a.ts", "import { factory } from '../lib/common';\nexport function a() {\n factory.asset();\n factory.user();\n factory.tag();\n factory.rng.next();\n}\n");
+    bench.write("app/b.ts", "import { factory } from '../lib/unit';\nexport function b() {\n factory.asset();\n factory.user();\n}\n");
+    let mut index = bench.open();
+    let at = |index: &Index, name: &str, file: &str| callers_of(index, name, file);
+    assert_eq!(at(&index, "asset", "lib/common.ts"), ["app/a.ts:3 confirmed", "app/b.ts:3 confirmed"]);
+    assert_eq!(at(&index, "user", "lib/common.ts"), ["app/a.ts:4 confirmed"], "unit.ts writes its own user after the spread");
+    assert_eq!(at(&index, "user", "lib/unit.ts"), ["app/b.ts:4 confirmed"]);
+    assert_eq!(at(&index, "tag", "lib/tag.ts"), ["app/a.ts:5 confirmed"]);
+    assert_eq!(at(&index, "next", "lib/common.ts"), ["app/a.ts:6 confirmed"]);
+    // A value spread after a property may overwrite it.
+    let edited = bench.write("lib/common.ts", &common(", ...other()"));
+    bench.check(&mut index, &[edited], "a spread now follows the properties");
+    assert_eq!(at(&index, "asset", "lib/common.ts"), ["app/a.ts:3 unconfirmed", "app/b.ts:3 unconfirmed"]);
+    // The name leaves the file while the object still writes it.
+    let edited = bench.write("lib/common.ts", &common("").replace("const asset = () => 1;\n", ""));
+    bench.check(&mut index, &[edited], "the definition of the name is gone");
+    assert_eq!(at(&index, "user", "lib/common.ts"), ["app/a.ts:4 confirmed"]);
+}
+
 /// When the receiver is a value a function returned, the member is looked up in the return type of the definition the producing call linked to, and confirmed.
 #[test]
 fn python_imports_and_types_are_followed_through_to_members() {

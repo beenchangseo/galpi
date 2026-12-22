@@ -349,6 +349,12 @@ enum Role {
     MembersThrough,
     /// A node whose direct child definitions are members called directly on the holder's name.
     MembersStatic,
+    /// A property written as a name alone in an object whose members are called on the holder's name (`{ asset }` in `const factory = { asset }`): the holder's member is what that name is.
+    /// `MemberOver` is a value spread in that object, which may overwrite properties written before it, and `MemberFrom` its name when it is a single name (`...common`).
+    /// Its row is (holder, ':asset', '.asset'), a property leading on at a top-level name of the file, and for a spread name (holder, '', name) as for an ancestor (STATIC_CLASS, NAMED_SELECT in query.rs).
+    MemberNamed,
+    MemberOver,
+    MemberFrom,
     /// A member called directly on the holder's name.
     Static,
     /// A class whose static members its subclasses also have. A call on its name, or on this inside its static member, that the class itself does not answer is looked up
@@ -627,6 +633,9 @@ impl Rules {
                 "export.ns.member" => Role::ExportNsMember,
                 "members" => Role::Members,
                 "members.static" => Role::MembersStatic,
+                "member.named" => Role::MemberNamed,
+                "member.over" => Role::MemberOver,
+                "member.from" => Role::MemberFrom,
                 "static" => Role::Static,
                 "static.inherited" => Role::StaticInherited,
                 "member.of" => Role::MemberOf,
@@ -1065,6 +1074,9 @@ fn structure<'a>(rules: &'a Rules, tree: &tree_sitter::Tree, source: &'a str, re
     let mut either_lists: Vec<Node> = Vec::new();
     let mut either_named: HashMap<Span, &str> = HashMap::new();
     let mut either_none: HashSet<Span> = HashSet::new();
+    // Names that are properties of an object held in a variable (`Role::MemberNamed`), or spread in it (`Role::MemberFrom`, true). Where each object starts -> where the values spread in it start.
+    let mut member_names: Vec<(Node, bool)> = Vec::new();
+    let mut member_over: HashMap<usize, BTreeSet<usize>> = HashMap::new();
     // Counted list → (count, has a syntax error). Lists with varargs, and per list the number of parameters not counted.
     let mut lists: HashMap<Span, (usize, bool)> = HashMap::new();
     // Argument types (Java, `Call::args`): argument list → its arguments; argument → a literal's type, a written type (new T(), a cast), a name.
@@ -1207,6 +1219,9 @@ fn structure<'a>(rules: &'a Rules, tree: &tree_sitter::Tree, source: &'a str, re
                 Role::Either => either = Some(node),
                 Role::EitherType => either_type = node.utf8_text(text).ok(),
                 Role::EitherNone => drop(either_none.insert(span(node))),
+                Role::MemberNamed => member_names.push((node, false)),
+                Role::MemberFrom => member_names.push((node, true)),
+                Role::MemberOver => drop(member_over.entry(node.parent().map_or(0, |object| object.start_byte())).or_default().insert(node.start_byte())),
                 Role::GenericScope => generic_scope = Some(node),
                 Role::Bounded => bounded = Some(node),
                 Role::Bound => bound = node.utf8_text(text).ok(),
@@ -1684,6 +1699,24 @@ fn structure<'a>(rules: &'a Rules, tree: &tree_sitter::Tree, source: &'a str, re
             inner = false;
         }
     };
+    // Properties written as names alone (`Role::MemberNamed`) of objects held in variables: (holder, name, whether it is a spread name). In this file the property is the definition of that name.
+    // One written before a spread value may be overwritten by it. Of the spread names, only an object's single spread is read.
+    let mut named_members: Vec<(usize, &str, bool)> = Vec::new();
+    for &(node, from) in &member_names {
+        let object = std::iter::successors(node.parent(), |node| node.parent()).take(2).find(|node| members.contains(&span(*node)));
+        let Some((object, holder)) = object.and_then(|object| Some((object, *first_at.get(&span(object.parent()?))?))) else { continue };
+        let over = member_over.get(&object.start_byte());
+        let kept = if from { over.is_some_and(|over| over.len() == 1) } else { over.is_none_or(|over| over.iter().all(|&at| at < node.start_byte())) };
+        let Some(name) = node.utf8_text(text).ok().filter(|_| kept) else { continue };
+        let at = bound_at(name, span(node));
+        if let Some(&definition) = at.and_then(|at| symbol_at.get(&at)).filter(|_| !from) {
+            member.entry((holder, true, name)).or_insert(definition);
+        }
+        // Other files read the name at this file's top level, so it is the one bound there or not bound in this file (imported).
+        if scope_of.get(&definitions[holder].name_at) == Some(&None) && at.is_none_or(|at| scope_of.get(&at) == Some(&None)) {
+            named_members.push((holder, name, from));
+        }
+    }
     // T in func f[T I](x T) is not the package's T. If a type name is bound there to a type name of an inner scope, that type is not read.
     // Does nothing in languages whose rule files do not mark names that bind types.
     // A type written as a container is judged by the name reached by following its elements. Containers whose elements cannot be read are not read (`[]byte`, `[]func()`).
@@ -1990,6 +2023,12 @@ fn structure<'a>(rules: &'a Rules, tree: &tree_sitter::Tree, source: &'a str, re
         }
         for name in names.into_iter().filter(|_| whole) {
             write(definitions[alias].name, "", name, EITHER);
+        }
+    }
+    for &(holder, name, from) in &named_members {
+        match from {
+            true => write(definitions[holder].name, "", name, 0),
+            false => write(definitions[holder].name, &format!(":{name}"), &format!(".{name}"), 0),
         }
     }
     // Local class/interface definitions that share their name with another class/interface in this file (rejected by APART at query time).

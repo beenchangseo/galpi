@@ -1800,6 +1800,7 @@ fn narrow_moved(tx: &Connection, file: i64, before: &Read, exports_changed: bool
         .map(|row| text(&row[0]))
         .chain(before[1].iter().flat_map(|row| [text(&row[0]), text(&row[1])]))
         .chain(before[1].iter().filter(made).map(|row| text(&row[2])))
+        .chain(before[1].iter().filter_map(|row| led(text(&row[2]))))
         .filter(|name| !name.is_empty())
         .collect();
 
@@ -1929,6 +1930,11 @@ fn hosts(tx: &Connection, file: i64) -> rusqlite::Result<Vec<i64>> {
     .collect()
 }
 
+/// The top-level name of the file that a written path leads on at (`.x.p.m()`, `.asset`; HELD_PATH and STATIC_CLASS in query.rs). Walks from other files reach it whether or not it is exported.
+fn led(of: &str) -> Option<&str> {
+    of.strip_prefix('.')?.split('.').next().map(|name| name.trim_end_matches("()"))
+}
+
 /// Fingerprint of the rows read from this file when sorting other files' calls. Holds only what walks that follow types (THROUGH_TYPE, RECEIVER_SETTLED in `query.rs`) read from other files.
 /// - Exported names. Read when turning an imported name into a name inside this file.
 /// - Holder, name and return type of members (member, static), and whether they return their first argument's type.
@@ -1940,7 +1946,7 @@ fn hosts(tx: &Connection, file: i64) -> rusqlite::Result<Vec<i64>> {
 ///
 /// Line numbers, calls, inner definitions and top-level definitions that are not exported are not included. Walks do not read them from other files. If walks read more, add it here too. If something is left out, an edit is taken as body-only and passed over, and unedited files' sorted rows go stale.
 fn shape(facts: &Facts) -> i64 {
-    let exported: HashSet<&str> = facts.exports.iter().filter_map(|export| export.local.as_deref()).collect();
+    let exported: HashSet<&str> = facts.exports.iter().filter_map(|export| export.local.as_deref()).chain(facts.typed.iter().filter_map(|typed| led(&typed.of))).collect();
     let mut seen: Vec<(u8, Option<&str>, &str, Option<&str>, Option<&str>, u32)> = Vec::new();
     for export in &facts.exports {
         let (spec, there) = export.from.as_ref().map_or((None, None), |(spec, there)| (Some(spec.as_str()), Some(there.as_str())));
@@ -1973,6 +1979,11 @@ fn shape(facts: &Facts) -> i64 {
     // A top-level class elsewhere: walks go from a call on its name to its static side (STATIC_CLASS in query.rs).
     for symbol in facts.symbols.iter().filter(|symbol| symbol.kind == "record" || (packaged && matches!(symbol.kind.as_str(), "enum" | "class" | "annotation")) || (symbol.kind == "class" && symbol.binding == Some(Binding::Module))) {
         seen.push((8, symbol.container.as_deref(), &symbol.name, Some(symbol.kind.as_str()), None, 0));
+    }
+    // Names written paths lead on at: whether each is a definition here, and of which kind (NAMED_SELECT in query.rs).
+    let led_to: HashSet<&str> = facts.typed.iter().filter_map(|typed| led(&typed.of)).collect();
+    for symbol in facts.symbols.iter().filter(|symbol| symbol.binding == Some(Binding::Module) && led_to.contains(symbol.name.as_str())) {
+        seen.push((9, None, &symbol.name, Some(symbol.kind.as_str()), None, 0));
     }
     for typed in &facts.typed {
         // Ancestors also record their written order. A changed order changes which class's member is picked.
@@ -2248,7 +2259,7 @@ impl Work<'_> {
                 // Java: choosing overloads by argument type also reads parameter types (`Symbol::accepts`) through this file's imports (`overload.rs`).
                 let accepts = facts.symbols.iter().filter_map(|symbol| symbol.accepts.as_deref()).flat_map(|list| list.split(|c: char| !(c.is_alphanumeric() || c == '_' || c == '$')));
                 // A path a top-level variable's value was made by (`T.m()`, `.x.m()`) starts at a type or name resolved the same way.
-                let paths = facts.typed.iter().filter_map(|typed| typed.of.strip_suffix("()")?.trim_start_matches('.').split('.').next().map(str::to_string));
+                let paths = facts.typed.iter().filter_map(|typed| led(&typed.of).or_else(|| typed.of.strip_suffix("()")?.split('.').next()).map(str::to_string));
                 let names: HashSet<String> = facts.typed.iter().map(|typed| typed.of.clone()).chain(paths).chain(returns).chain(accepts.filter(|name| !name.is_empty()).map(str::to_string)).collect();
                 let links = self.links(id, &names)?;
                 Some((names, links))
