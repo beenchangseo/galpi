@@ -1684,7 +1684,7 @@ impl<'a> Rules<'a> {
         if let Some(of) = self.common(call)? {
             return Ok(of);
         }
-        let Some(choice) = self.choose(call)? else { return Ok(self.undecided.remove(&call).unwrap_or(Ty::Unknown)) };
+        let Some(choice) = self.choose(call)? else { return Ok(self.undecided.get(&call).cloned().unwrap_or(Ty::Unknown)) };
         let candidate = &choice.candidate;
         if !mentions(&candidate.returns) {
             return Ok(upper(&candidate.returns));
@@ -2134,9 +2134,16 @@ impl<'a> Rules<'a> {
                     best.push(one);
                 }
             }
-            // An unknown one does not matter when the most specific of all surely applies.
+            // An unknown one does not matter when the most specific of all surely applies, or does wherever any other does: one of them must.
             if let [only] = best[..] {
-                if sure || applies[only][phase] == Some(true) {
+                let mut surely = sure || applies[only][phase] == Some(true);
+                if !surely && possible == applicable {
+                    surely = true;
+                    for &other in applicable.iter().filter(|&&other| other != only) {
+                        surely = surely && self.follows(row, &candidates[only], &candidates[other], &read, phase)?;
+                    }
+                }
+                if surely {
                     return Ok(Some(candidates.swap_remove(only)));
                 }
             }
@@ -2275,8 +2282,39 @@ impl<'a> Rules<'a> {
         })
     }
 
+    /// Whether `one` takes every argument that `other` does, as far as the type arguments no one knows decide it.
+    fn follows(&mut self, row: &Row, one: &Candidate, other: &Candidate, arguments: &[Argument], phase: usize) -> Read<bool> {
+        let (one, other) = (alike(one, other), alike(other, one));
+        for (index, argument) in arguments.iter().enumerate() {
+            let of = |one: &Candidate| if phase < 2 { one.params.get(index).cloned() } else { taken_apart(one, index) };
+            let (Some(mine), Some(theirs)) = (of(&one), of(&other)) else { return Ok(false) };
+            let (mine, theirs) = (self.open(&mine, &one.vars, 0), self.open(&theirs, &other.vars, 0));
+            if mine == theirs || self.accepts(row, argument, &mine, phase > 0)? == Some(true) {
+                continue;
+            }
+            // A `mine` hands all its type arguments on to `theirs`, and the argument is some `mine`: it is a `theirs` with those arguments only as this `mine`.
+            let (Argument::Value(Ty::Class(of, args)), Ty::Class(mine, with), Ty::Class(theirs, wanted)) = (argument, &mine, &theirs) else { return Ok(false) };
+            let Some(info) = self.info(mine)? else { return Ok(false) };
+            let vars: Args = info.vars.iter().map(|(name, _)| Ty::Variable('%', name.clone(), None)).collect();
+            let handed = self.seen_as(mine, &vars, theirs)?.0;
+            if self.seen_as(of, args, mine)?.0.is_none() || !handed.is_some_and(|handed| vars.iter().all(|var| handed.contains(var))) || self.seen_as(mine, with, theirs)?.0.as_ref() != Some(wanted) {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
     /// Whether `one` is more specific than `other` for the arguments (JLS 15.12.2.5).
     fn specific(&mut self, row: &Row, one: &Candidate, other: &Candidate, arguments: &[Argument], rest: bool) -> Read<Option<bool>> {
+        let found = self.specific_as(row, one, other, arguments, rest)?;
+        if found.is_some() || one.owner != other.owner {
+            return Ok(found);
+        }
+        // What holds for the class's own type variables holds for whatever they stand for.
+        Ok(self.specific_as(row, &alike(one, other), &alike(other, one), arguments, rest)?.filter(|is| *is))
+    }
+
+    fn specific_as(&mut self, row: &Row, one: &Candidate, other: &Candidate, arguments: &[Argument], rest: bool) -> Read<Option<bool>> {
         let count = if rest { arguments.len().max(one.params.len()).max(other.params.len()) } else { arguments.len() };
         let mut each = Vec::new();
         for index in 0..count {
@@ -2300,10 +2338,12 @@ impl<'a> Rules<'a> {
                     Some(Argument::Value(Ty::Unknown)) | None => None,
                     Some(_) => Some(!matches!(mine, Ty::Primitive(_))),
                 },
+                // `theirs` takes the argument, whose type is `mine`.
+                _ if matches!(arguments.get(index), Some(Argument::Value(of)) if *of == mine) => Some(true),
                 _ => self.sub(&mine, &theirs)?,
             };
             if let (Some(argument @ (Argument::Lambda { .. } | Argument::Reference { .. })), false) = (arguments.get(index), found == Some(true)) {
-                found = self.closer(row, argument, &mine, &theirs)?;
+                found = if self.sub(&theirs, &mine)? == Some(true) { Some(false) } else { self.closer(row, argument, &mine, &theirs)? };
             }
             each.push(found);
         }
@@ -2341,6 +2381,11 @@ impl<'a> Rules<'a> {
             _ => self.sub(&mine, &theirs)?,
         })
     }
+}
+
+/// `one` with the parameter types as its class writes them, when `other` is of the same class: then a type variable is one type in both.
+fn alike(one: &Candidate, other: &Candidate) -> Candidate {
+    if one.owner == other.owner { Candidate { params: one.method.params.clone(), vars: one.method.vars.clone(), ..one.clone() } } else { one.clone() }
 }
 
 /// Whether a method takes this many arguments.
@@ -2431,6 +2476,22 @@ interface Built { void b(); }
 class Near { void lone() {} void pair() {} void pair(int x) {} }
 class Nest { static class In { In() {} In(int x) {} } class Held { void h() {} } static class Own { Own(Function<R, Q> by) {} } interface Face {} }
 class Kid extends Nest {}
+interface Sub<T> { void on(T t); }
+interface FastSub<T> extends Sub<T> {}
+interface PairSub<T, U> extends Sub<T> {}
+class Taken<T, U> implements FastSub<T>, PairSub<T, U> { Taken(T t, U u) {} public void on(T t) {} }
+class Source<T> {
+    void to(Sub<? super T> by) {}
+    void to(FastSub<? super T> by) {}
+    void to(Runnable by) {}
+    void two(Sub<? super T> by) {}
+    void two(PairSub<? super T, R> by) {}
+    void made(Built by, Sub<T> of) {}
+    void made(FastBuilt by, Sub<T> of) {}
+    static void out(org.ext.A a, int x) {}
+    static void out(org.ext.B b, int x) {}
+}
+interface FastBuilt extends Built {}
 class Rest { static R rest(@Deprecated Object x, final R @p.Mark ... all) { return all[0]; } static Q rest(Object x) { return null; } }
 ";
 
@@ -2811,6 +2872,22 @@ class Use {
         check("unimported", &with(""));
         // Assert's members are known, so its star import leaves `same` to M.
         check_with("import static org.junit.Assert.*;import static p.M.*;", "assert", &[("same(r).r();", "r", "class R "), ("assertThrows(Error.class, null).getMessage();", "assertThrows", "")]);
+    }
+
+    #[test]
+    fn an_unknown_type_argument_does_not_hide_the_most_specific_method_when_it_cannot_decide() {
+        check(
+            "unsure",
+            &[
+                ("Source<R> source = null; source.to(new Taken<>(null, null));", "to", "void to(FastSub<"),
+                ("new Source<>().to(new Taken<>(null, null));", "to", "void to(FastSub<"),
+                // Only U tells whether the PairSub fits.
+                ("Source<R> source = null; source.two(new Taken<>(null, null));", "two", ""),
+                ("Source<R> source = null; source.made(() -> {}, new Taken<>(null, null));", "made", "void made(FastBuilt"),
+                ("org.ext.A a = null; Source.out(a, 1);", "out", "static void out(org.ext.A"),
+                ("org.ext.C c = null; Source.out(c, 1);", "out", ""),
+            ],
+        );
     }
 
     #[test]
