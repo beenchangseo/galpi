@@ -290,6 +290,54 @@ fn when_a_type_in_another_file_changes_calls_through_that_type_are_judged_again(
     assert_eq!(callers_of(&index, "run", "lib/kind.ts"), [] as [&str; 0]);
 }
 
+/// "file:line kinds" of every use that is not a call.
+fn uses_of(index: &Index, name: &str, file: &str) -> Vec<String> {
+    let request = Request { name: Some(name.to_string()), file: Some(file.to_string()), limit: 50, show: Show::Uses, ..Default::default() };
+    let answer = find(index.db(), index.root(), &request, &Pending::default(), || {}).unwrap();
+    let (mut path, mut uses) = ("", Vec::new());
+    for line in answer["lines"].as_array().unwrap_or_else(|| panic!("no other uses: {answer}")).iter().skip(1).map(|line| line.as_str().unwrap()) {
+        match line.strip_prefix("  ") {
+            Some(used) => uses.push(format!("{path}:{}", used.splitn(3, ' ').take(2).collect::<Vec<_>>().join(" "))),
+            None => path = line,
+        }
+    }
+    uses
+}
+
+/// The file that uses the name is never edited: what it means changes in another file.
+#[test]
+fn uses_that_are_not_calls_follow_a_definition_that_moves_to_another_file() {
+    let mut bench = Bench::new("uses-move");
+    let barrel = bench.write("ts/index.ts", "export { LIMIT, Shape } from './a';\n");
+    bench.write("ts/a.ts", "export const LIMIT = 1;\nexport interface Shape {}\n");
+    bench.write("ts/b.ts", "export const LIMIT = 2;\nexport interface Shape {}\n");
+    bench.write("ts/use.ts", "import { LIMIT, type Shape } from './index';\nexport const most = LIMIT;\nexport class Circle implements Shape {}\n");
+    bench.write("go.mod", "module example.com/app\n");
+    let go = [bench.write("base/a.go", "package base\n\nconst Limit = 1\n"), bench.write("base/b.go", "package base\n")];
+    bench.write("use.go", "package app\n\nimport \"example.com/app/base\"\n\nvar most = base.Limit\n");
+    bench.write("base/use.go", "package base\n\nvar most = Limit\n");
+    let java = [bench.write("java/base/A.java", "package base;\n\npublic interface Shape {}\n"), bench.write("java/base/B.java", "package base;\n")];
+    bench.write("java/base/Circle.java", "package base;\n\nclass Circle implements Shape {}\n");
+    let mut index = bench.open();
+    assert_eq!(uses_of(&index, "LIMIT", "ts/a.ts"), ["ts/index.ts:1 export", "ts/use.ts:1 import", "ts/use.ts:2 read"]);
+    assert_eq!(uses_of(&index, "LIMIT", "ts/b.ts"), [] as [&str; 0]);
+    assert_eq!(uses_of(&index, "Limit", "base/a.go"), ["base/use.go:3 read", "use.go:5 read"]);
+    assert_eq!(uses_of(&index, "Shape", "java/base/A.java"), ["java/base/Circle.java:3 implements"]);
+
+    fs::write(&barrel, "export { LIMIT, Shape } from './b';\n").unwrap();
+    bench.check(&mut index, &[barrel], "re-export target changed");
+    assert_eq!(uses_of(&index, "Shape", "ts/b.ts"), ["ts/index.ts:1 export", "ts/use.ts:1 import", "ts/use.ts:3 implements"]);
+    assert_eq!(uses_of(&index, "LIMIT", "ts/a.ts"), [] as [&str; 0]);
+
+    fs::write(&go[0], "package base\n").unwrap();
+    fs::write(&go[1], "package base\n\nconst Limit = 1\n").unwrap();
+    fs::write(&java[0], "package base;\n").unwrap();
+    fs::write(&java[1], "package base;\n\npublic interface Shape {}\n").unwrap();
+    bench.check(&mut index, &[&go[..], &java[..]].concat(), "definitions moved within a package");
+    assert_eq!(uses_of(&index, "Limit", "base/b.go"), ["base/use.go:3 read", "use.go:5 read"]);
+    assert_eq!(uses_of(&index, "Shape", "java/base/B.java"), ["java/base/Circle.java:3 implements"]);
+}
+
 /// A file whose body alone changed has only its own calls judged again. With few calls it is judged inside the refresh, and no files to judge again remain when the refresh ends.
 /// Widening to the files that go through a file happens only when lines other files read from it changed.
 /// Whether widening can be skipped is checked by the graph equalling the re-indexed graph (`check`). Whether it was skipped is checked by the marks left when the refresh ends.
@@ -628,7 +676,7 @@ fn java_imports_are_resolved_again_when_a_file_declaring_the_type_is_added_moved
     let pointed = |index: &Index| -> Vec<String> {
         let mut read = index
             .db()
-            .prepare("SELECT i.spec || '>' || COALESCE(t.path, i.other, '') FROM import i JOIN file f ON f.id = i.file LEFT JOIN file t ON t.id = i.target WHERE f.path = 'app/src/x/Main.java' ORDER BY 1")
+            .prepare("SELECT DISTINCT i.spec || '>' || COALESCE(t.path, i.other, '') FROM import i JOIN file f ON f.id = i.file LEFT JOIN file t ON t.id = i.target WHERE f.path = 'app/src/x/Main.java' ORDER BY 1")
             .unwrap();
         read.query_map([], |row| row.get(0)).unwrap().collect::<Result<_, _>>().unwrap()
     };
@@ -4162,6 +4210,7 @@ fn linked_by_package(index: &Index, what: &str) -> Vec<String> {
     let through = "EXISTS (SELECT 1 FROM call c WHERE c.file = i.file AND c.via = i.local)";
     let uncalled = format!(
         "SELECT COUNT(*) FROM import i WHERE i.spec = '' AND i.name NOT IN ('{}') AND NOT {owner} AND NOT ({named}) AND NOT {through}
+            AND NOT EXISTS (SELECT 1 FROM use u WHERE u.file = i.file AND u.name = i.local AND u.def = 0)
             AND NOT EXISTS (SELECT 1 FROM call c WHERE {asks} AND (({unbound} AND i.local = c.name) OR i.local = c.receiver || '.' || c.name))",
         type_names.join("', '")
     );
@@ -4207,6 +4256,15 @@ fn linked_by_package(index: &Index, what: &str) -> Vec<String> {
         "" => other.as_ref().is_some_and(|folder| importable(folder).is_some_and(|clause| clause == through)),
         alias => alias == through,
     };
+    // Lines only a use that is not a call asks for: (file, name as written). Where such names stand is not worked out from source, but what the lines point to is compared.
+    let used: HashSet<(String, String)> = rows(&format!(
+        "SELECT f.path, i.local, NULL, NULL, NULL FROM import i JOIN file f ON f.id = i.file
+          WHERE i.spec = '' AND EXISTS (SELECT 1 FROM use u WHERE u.file = i.file AND u.name = i.local AND u.def = 0)
+            AND NOT EXISTS (SELECT 1 FROM call c WHERE {asks} AND (({unbound} AND i.local = c.name) OR i.local = c.receiver || '.' || c.name))"
+    ))
+    .into_iter()
+    .map(|row| (row.0, row.1))
+    .collect();
     // Lines asking to look up a type name in the package: (file, name called in this file, defining file)
     let mut typed_rows: BTreeSet<(String, String, Option<String>)> = BTreeSet::new();
     // (calling file, through a receiver, name, defining file)
@@ -4255,7 +4313,8 @@ fn linked_by_package(index: &Index, what: &str) -> Vec<String> {
         let want = if let [one] = found { Some(one.clone()) } else { None };
         assert_eq!(got, want, "{what}: the file defining {name}, called as {local} by {path}, is {found:?} ({kind})");
         kinds.insert(kind);
-        pointed.extend(got.map(|to| (path, through.is_some(), name, to)));
+        let called = !used.contains(&(path.clone(), local.clone()));
+        pointed.extend(got.filter(|_| called).map(|to| (path, through.is_some(), name, to)));
     }
     let mut across: HashSet<(String, bool, String, String)> = HashSet::new();
     // Calls linked to methods are checked separately below.
@@ -4578,6 +4637,7 @@ fn linked_by_package(index: &Index, what: &str) -> Vec<String> {
             kinds.insert(kind);
         }
     }
+    typed_rows.retain(|row| rows.contains(row) || !used.contains(&(row.0.clone(), row.1.clone())));
     assert_eq!(typed_rows, rows, "{what}: lines asking for type name lookups differ from those worked out from source");
     let through_types: BTreeSet<_> = confirmed(index.db()).unwrap().into_iter().filter(|link| member(&link.2)).map(|(file, line, name, _, to, ..)| (file, line, name, to)).collect();
     // If they differ, show the line the call is written on too.
@@ -5502,8 +5562,8 @@ fn an_update_finished_after_the_snapshot_check_is_not_visible_to_that_read() {
     let stale = find(&db, &root, &ask(100, None), &idle, || {}).unwrap();
     assert!(stale["source"][0].get("text").is_none() && stale["source"][0].get("unavailable").is_some(), "{stale}");
     let shown = render(&stale);
-    assert_eq!(shown.lines().skip(1).collect::<Vec<_>>(), ["lib.ts:1-3 function target", "1-3 unavailable: the file changed after it was indexed", "callers: 0 confirmed, 0 unconfirmed"]);
-    assert!(shown.ends_with("unconfirmed\n"), "every line ends with a newline and there are no blank lines: {shown:?}");
+    assert_eq!(shown.lines().skip(1).collect::<Vec<_>>(), ["lib.ts:1-3 function target", "1-3 unavailable: the file changed after it was indexed", "callers: 0 confirmed, 0 unconfirmed; other uses: 0"]);
+    assert!(shown.ends_with("other uses: 0\n"), "every line ends with a newline and there are no blank lines: {shown:?}");
 
     // The range where the update has not finished is stated.
     let refreshing = |pending: &Pending| {
@@ -5549,7 +5609,7 @@ fn a_name_in_a_few_files_is_answered_per_file_and_in_many_files_asks_to_pick() {
             "\"run\" is defined in 2 files",
             "a.ts:1-1 function run",
             "1| export function run() {}",
-            "callers: 1 confirmed, 1 unconfirmed",
+            "callers: 1 confirmed, 1 unconfirmed; other uses: 1 import",
             "c.ts",
             &format!("  {call}"),
             "more: 1 omitted; file a.ts",
@@ -5557,7 +5617,7 @@ fn a_name_in_a_few_files_is_answered_per_file_and_in_many_files_asks_to_pick() {
             "b.ts:2-2 method Job.run",
             "1| export function run() {}",
             "2| export class Job { run() { return run(); } }",
-            "callers: 2 confirmed, 1 unconfirmed",
+            "callers: 2 confirmed, 1 unconfirmed; other uses: 0",
             "b.ts",
             "  2 Job.run | export class Job { run() { return run(); } }",
             "c.ts",
@@ -5589,7 +5649,7 @@ fn a_name_in_a_few_files_is_answered_per_file_and_in_many_files_asks_to_pick() {
     assert_eq!(
         render(&a).lines().skip(3).collect::<Vec<_>>(),
         [
-            "callers: 1 confirmed, 1 unconfirmed",
+            "callers: 1 confirmed, 1 unconfirmed; other uses: 1 import",
             "c.ts",
             &format!("  {call}"),
             "unconfirmed: the receiver's type is unknown; 3 definitions are named run",
@@ -5639,7 +5699,7 @@ fn lines_of_files_changed_after_indexing_are_not_listed_in_call_sites() {
     assert_eq!(texts(&answer), [("edited.ts:2".to_string(), None), ("kept.ts:3".to_string(), Some("return target();".to_string())), ("long.ts:2".to_string(), Some(cut.clone()))]);
     assert_eq!(
         render(&answer).lines().skip(2).collect::<Vec<_>>(),
-        ["callers: 3 confirmed, 0 unconfirmed", "edited.ts (changed since indexed)", "  2 edited", "kept.ts", "  3 kept | return target();", "long.ts", &format!("  2 long | {cut}")]
+        ["callers: 3 confirmed, 0 unconfirmed; other uses: 3 import", "edited.ts (changed since indexed)", "  2 edited", "kept.ts", "  3 kept | return target();", "long.ts", &format!("  2 long | {cut}")]
     );
 
     // Without line source, the calling file is not read. Whether it changed is not stated either.
@@ -8456,6 +8516,51 @@ fn rust_star_imports_through_the_same_use_are_all_followed() {
     assert_eq!(callers("Add"), ["src/prec/tests.rs:4 confirmed"]);
     assert_eq!(callers("kept"), ["src/prec/tests.rs:5 confirmed"]);
     assert_eq!(callers("made"), [] as [&str; 0], "`use outside::made` hides the star import's");
+}
+
+/// A name used without a call gets an import row of its own. That row says nothing new about calls: a variant is no type, a star import does not hide `String`, `Outer.Item` imports no `Item`.
+#[test]
+fn names_used_without_a_call_do_not_move_call_links() {
+    let bench = Bench::new("uses-links");
+    bench.write("Cargo.toml", "[package]\nname = \"p\"\nversion = \"0.1.0\"\nedition = \"2021\"\n");
+    bench.write("src/lib.rs", "mod found;\nmod shape;\nuse shape::Shape;\nfn run(sides: Option<u8>) {\n    let round = Shape::Round(1);\n    round.area();\n    sides.map(Shape::Round);\n}\n");
+    bench.write(
+        "src/shape.rs",
+        "pub enum Shape { Round(u8) }\nimpl Shape {\n    pub fn area(&self) {}\n}\npub struct Round;\nimpl Round {\n    pub fn area(&self) {}\n}\n\
+         pub struct String;\nimpl String {\n    pub fn copy(&self) {}\n}\n",
+    );
+    bench.write("src/found.rs", "const _: () = {\n    use crate::shape::*;\n};\nstruct Found { text: String }\nfn run(found: Found) {\n    found.text.copy();\n}\n");
+    bench.write("src/main.rs", "mod held {\n    struct Held;\n    impl Held {\n        fn with(&self) {}\n        fn kept(&self) {}\n    }\n    thread_local! {\n        static HELD: Held = const { Held };\n    }\n    fn run() {\n        HELD.with(|held| held.kept());\n    }\n}\n");
+    bench.write("java/a/Outer.java", "package a;\n\npublic class Outer {\n    public static class Item {}\n}\n");
+    bench.write("java/b/Use.java", "package b;\n\nimport a.Outer;\nimport outside.Item;\n\nclass Use {\n    Outer.Item kept;\n    Object made() { return new Item(); }\n}\n");
+    let index = bench.open();
+    let confirmed = |name: &str, file: &str| callers_of(&index, name, file).into_iter().filter(|site| site.ends_with(" confirmed")).collect::<Vec<_>>();
+    assert_eq!(confirmed("Shape.area", "src/shape.rs"), ["src/lib.rs:6 confirmed"]);
+    assert_eq!(confirmed("Round.area", "src/shape.rs"), [] as [&str; 0], "`Shape::Round` is no type");
+    assert_eq!(confirmed("String.copy", "src/shape.rs"), [] as [&str; 0], "`String` is the prelude's");
+    assert_eq!(confirmed("Held.with", "src/main.rs"), [] as [&str; 0], "`with` is LocalKey's");
+    assert_eq!(confirmed("Held.kept", "src/main.rs"), ["src/main.rs:11 confirmed"]);
+    assert_eq!(confirmed("Outer.Item", "java/a/Outer.java"), [] as [&str; 0], "`Item` is imported from outside");
+}
+
+/// A file can use the package's type and hold another type of that name. What it writes in its own type is no member of the package's.
+#[test]
+fn members_of_a_nested_type_are_not_those_of_the_packages_type_of_that_name() {
+    let bench = Bench::new("same-name");
+    bench.write("java/p/Beta.java", "package p;\n\ninterface Beta {\n    void own();\n}\n");
+    bench.write(
+        "java/p/Wrap.java",
+        "package p;\n\nclass Wrap implements Beta {\n    static class Beta extends Base {\n        void delta() {}\n        void own() {}\n        void run() { own(); }\n    }\n    public void own() {}\n}\nclass Other {\n    Beta kept;\n}\n",
+    );
+    bench.write("java/p/Base.java", "package p;\n\nclass Base {}\n");
+    bench.write("java/p/Use.java", "package p;\n\nclass Use {\n    void use(Beta beta) {\n        beta.delta();\n        beta.own();\n    }\n}\n");
+    // Opening compares the answers judged while indexing with those judged when asked.
+    let index = bench.open();
+    assert_eq!(callers_of(&index, "Beta.delta", "java/p/Wrap.java"), ["java/p/Use.java:5 unconfirmed"]);
+    assert_eq!(callers_of(&index, "Beta.own", "java/p/Wrap.java"), ["java/p/Wrap.java:7 confirmed"]);
+    assert_eq!(callers_of(&index, "Beta.own", "java/p/Beta.java"), ["java/p/Use.java:6 confirmed"]);
+    // The package's type is used by the class that has it as an ancestor and by the field of the other class.
+    assert_eq!(uses_of(&index, "Beta", "java/p/Beta.java"), ["java/p/Use.java:4 type", "java/p/Wrap.java:3 implements", "java/p/Wrap.java:12 type"]);
 }
 
 /// A path starts at a module `use super::*` brings in, and a blanket `impl` gives its trait to whatever has the bound.

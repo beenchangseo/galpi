@@ -1,5 +1,6 @@
 use std::{
     collections::HashMap,
+    io::Write,
     path::PathBuf,
     process::{Command, ExitCode},
     time::Instant,
@@ -9,7 +10,7 @@ use galpi::{
     index::{self, Error, Index, Scan, default_db},
     install,
     query::{self, Pending},
-    serve,
+    serve, uses,
 };
 
 const USAGE: &str = "usage:
@@ -19,6 +20,7 @@ const USAGE: &str = "usage:
   galpi status [--root <dir>] [--db <file>] [--json] show index and agent registration status without modifying anything
   galpi edges [--root <dir>] [--db <file>]         print each file's import edges, one JSON object per line
   galpi calls [--root <dir>] [--db <file>]         print each file's definitions and calls, one JSON object per line
+  galpi uses [--root <dir>] [--db <file>]          print each linked use that is not a call, one JSON array per line
   galpi install [--agent <name>[,<name>]]          register this server with the agents found here, then ask it a first query
   galpi uninstall [--agent <name>[,<name>]]        remove that registration
   galpi --version                                  print the version
@@ -83,7 +85,7 @@ fn run() -> Result<(), Error> {
         }
         return install::run(command == "install", root.as_deref(), only.as_deref());
     }
-    if !matches!(command.as_str(), "index" | "find" | "edges" | "calls") {
+    if !matches!(command.as_str(), "index" | "find" | "edges" | "calls" | "uses") {
         return Err(USAGE.into());
     }
     // If the folder to bind to is unknown, do not guess.
@@ -141,6 +143,7 @@ fn run() -> Result<(), Error> {
         }
         "edges" if args.is_empty() => print_edges(&index)?,
         "calls" if args.is_empty() => print_calls(&index)?,
+        "uses" if args.is_empty() => print_uses(&index)?,
         _ => return Err(USAGE.into()),
     }
     Ok(())
@@ -324,6 +327,15 @@ fn print_calls(index: &Index) -> Result<(), Error> {
             })
             .collect();
         println!("{}", serde_json::json!({ "file": path, "symbols": symbols, "calls": calls }));
+    }
+    Ok(())
+}
+
+/// Prints the uses the index links outside calls. Measurements against compiler answers read this.
+fn print_uses(index: &Index) -> Result<(), Error> {
+    let mut out = std::io::BufWriter::new(std::io::stdout().lock());
+    for found in uses::linked(index.db())? {
+        writeln!(out, "{}", serde_json::json!(found))?;
     }
     Ok(())
 }

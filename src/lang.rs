@@ -49,6 +49,8 @@ pub struct Build {
     pub machines: &'static [&'static str],
     /// Import paths of packages missing from this build. A file that imports one is left out of the build.
     pub absent: &'static [&'static str],
+    /// First parts of the standard library's import paths. What a file uses of these packages is in no repository, so it is not kept.
+    pub library: &'static [&'static str],
 }
 
 impl Build {
@@ -193,6 +195,8 @@ pub struct Grammar {
     pub language: fn() -> Language,
     /// Concatenated and compiled in the order written.
     pub rules: &'static [Rule],
+    /// The rules for uses that are not calls (`uses.rs`), compiled apart. In the order written: the last rule that captures a name decides.
+    pub uses: &'static [Rule],
 }
 
 /// (name, content) of one rule. The name is used to report a broken rule.
@@ -263,14 +267,22 @@ const PYTHON: Rule = rule!("python.scm");
 const GO: Rule = rule!("go.scm");
 const JAVA: Rule = rule!("java.scm");
 const RUST: Rule = rule!("rust.scm");
+const SHARED_USES: Rule = rule!("uses/javascript.scm");
+const JAVASCRIPT_USES: Rule = rule!("uses/javascript-only.scm");
+const TYPESCRIPT_USES: Rule = rule!("uses/typescript.scm");
+const JSX_USES: Rule = rule!("uses/jsx.scm");
+const PYTHON_USES: Rule = rule!("uses/python.scm");
+const GO_USES: Rule = rule!("uses/go.scm");
+const JAVA_USES: Rule = rule!("uses/java.scm");
+const RUST_USES: Rule = rule!("uses/rust.scm");
 
 pub static LANGS: &[Lang] = &[
     // JavaScript and TypeScript. They import each other and resolve with the same config, so they are one language. Only the grammar differs by extension.
     Lang {
         grammars: &[
-            Grammar { extensions: &["ts", "mts", "cts"], language: || ts::LANGUAGE_TYPESCRIPT.into(), rules: &[JS_LOCALS, TS_LOCALS, JS_TAGS, TS_TAGS, SHARED, TYPESCRIPT] },
-            Grammar { extensions: &["tsx"], language: || ts::LANGUAGE_TSX.into(), rules: &[JS_LOCALS, TS_LOCALS, JS_TAGS, TS_TAGS, SHARED, TYPESCRIPT, JSX] },
-            Grammar { extensions: &["js", "jsx", "mjs", "cjs"], language: || js::LANGUAGE.into(), rules: &[JS_LOCALS, JS_TAGS, SHARED, JAVASCRIPT, JSX] },
+            Grammar { extensions: &["ts", "mts", "cts"], language: || ts::LANGUAGE_TYPESCRIPT.into(), rules: &[JS_LOCALS, TS_LOCALS, JS_TAGS, TS_TAGS, SHARED, TYPESCRIPT], uses: &[SHARED_USES, TYPESCRIPT_USES] },
+            Grammar { extensions: &["tsx"], language: || ts::LANGUAGE_TSX.into(), rules: &[JS_LOCALS, TS_LOCALS, JS_TAGS, TS_TAGS, SHARED, TYPESCRIPT, JSX], uses: &[SHARED_USES, TYPESCRIPT_USES, JSX_USES] },
+            Grammar { extensions: &["js", "jsx", "mjs", "cjs"], language: || js::LANGUAGE.into(), rules: &[JS_LOCALS, JS_TAGS, SHARED, JAVASCRIPT, JSX], uses: &[SHARED_USES, JAVASCRIPT_USES, JSX_USES] },
         ],
         skip_suffixes: &[".d.ts", ".d.mts", ".d.cts"],
         skip_dirs: &["node_modules"],
@@ -287,7 +299,7 @@ pub static LANGS: &[Lang] = &[
     },
     // Python.
     Lang {
-        grammars: &[Grammar { extensions: &["py"], language: || tree_sitter_python::LANGUAGE.into(), rules: &[PYTHON] }],
+        grammars: &[Grammar { extensions: &["py"], language: || tree_sitter_python::LANGUAGE.into(), rules: &[PYTHON], uses: &[PYTHON_USES] }],
         skip_suffixes: &[],
         skip_dirs: &[],
         config: &[],
@@ -305,7 +317,7 @@ pub static LANGS: &[Lang] = &[
     // Go. Reads definitions, call sites and import statements, and resolves imports to folders in the repository. Names bind only within a file. Across files, links go only through package top-level names (`scope` in `index.rs`). Method calls are linked by the types written on receivers, parameters and variables declared inside functions, and by the type of the first value a call returns (SIBLING in `query.rs`).
     Lang {
         // The rules shipped with the grammar library (tags.scm) are not used. They count differently from the call-site contract (measure/truth-go/main.go).
-        grammars: &[Grammar { extensions: &["go"], language: || tree_sitter_go::LANGUAGE.into(), rules: &[GO] }],
+        grammars: &[Grammar { extensions: &["go"], language: || tree_sitter_go::LANGUAGE.into(), rules: &[GO], uses: &[GO_USES] }],
         skip_suffixes: &[],
         // vendor is not listed. Skipped folders apply to every language, so other languages' vendor folders would drop out of the index too.
         skip_dirs: &[],
@@ -337,12 +349,17 @@ pub static LANGS: &[Lang] = &[
             ],
             // cgo is off, so files that import C are left out.
             absent: &["C"],
+            library: &[
+                "archive", "bufio", "bytes", "cmp", "compress", "container", "context", "crypto", "database", "debug", "embed", "encoding", "errors", "expvar", "flag", "fmt", "go", "hash", "html",
+                "image", "index", "io", "iter", "log", "maps", "math", "mime", "net", "os", "path", "plugin", "reflect", "regexp", "runtime", "slices", "sort", "strconv", "strings", "structs", "sync",
+                "syscall", "testing", "text", "time", "unicode", "unique", "unsafe", "weak",
+            ],
         }),
     },
     // Java. Reads definitions, call sites, package and import statements, and resolves imports to the repository file that declares the type, or to a package (`JavaTypes` in `index.rs`). Calls link to enclosing types, ancestors, type names, the written types of receivers and static imports; the argument count picks among same-named methods (`rules/java.scm`).
     Lang {
         // The rules shipped with the grammar library (tags.scm) are not used. They count differently from the call-site contract (measure/truth-java/Truth.java).
-        grammars: &[Grammar { extensions: &["java"], language: || tree_sitter_java::LANGUAGE.into(), rules: &[JAVA] }],
+        grammars: &[Grammar { extensions: &["java"], language: || tree_sitter_java::LANGUAGE.into(), rules: &[JAVA], uses: &[JAVA_USES] }],
         skip_suffixes: &[],
         skip_dirs: &[],
         // Build files (pom.xml, build.gradle) are not read. Source roots and packages are found from the package clause each file declares.
@@ -384,7 +401,7 @@ pub static LANGS: &[Lang] = &[
     // Rust. Reads definitions, call sites (including calls inside macro arguments), `mod`/`#[path]`/`use`/`pub use` trees, `impl` blocks, traits, and types.
     // Resolves imports through Cargo.toml workspaces, crate roots, module trees, and `pub use` re-exports (`rust.rs`).
     Lang {
-        grammars: &[Grammar { extensions: &["rs"], language: || tree_sitter_rust::LANGUAGE.into(), rules: &[RUST] }],
+        grammars: &[Grammar { extensions: &["rs"], language: || tree_sitter_rust::LANGUAGE.into(), rules: &[RUST], uses: &[RUST_USES] }],
         skip_suffixes: &[],
         skip_dirs: &[],
         config: &["Cargo.toml"],

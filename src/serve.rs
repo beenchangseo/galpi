@@ -81,9 +81,9 @@ pub fn tool_schema(fixed: Option<usize>) -> Value {
     json!({
         "type": "object",
         "properties": {
-            "name": { "type": "string", "description": "Name of a function, method, class, interface, type or enum. May be qualified: `Class.method`. Several share the limit: `A, B`. How one reaches another through calls: `A -> B`. Name not known: words of it in any order, `date parse`." },
+            "name": { "type": "string", "description": "Name of a function, method, class, interface, type, enum or constant. May be qualified: `Class.method`. Several share the limit: `A, B`. How one reaches another through calls: `A -> B`. Name not known: words of it in any order, `date parse`." },
             "file": { "type": "string", "description": file },
-            "show": { "type": "string", "enum": Show::ALL.map(|(name, _)| name), "description": "What to tell about `name`, or about a `file` alone. `callers` (default): source and callers. `calls`: where everything it calls is defined, with signatures. `impact`: callers of callers, before changing it. `tests`: test files that reach it." },
+            "show": { "type": "string", "enum": Show::ALL.map(|(name, _)| name), "description": "What to tell about `name`, or about a `file` alone. `callers` (default): source and callers. `calls`: where everything it calls is defined, with signatures. `impact`: callers of callers, before changing it. `tests`: test files that reach it. `uses`: where it is named without a call: types, reads, writes, imports." },
             "limit": { "type": "integer", "minimum": 1, "description": limit },
             "cursor": { "type": "string", "description": "Continue the previous answer using the same arguments. A cursor printed after `name <name>` or `file <path>` goes back with those." },
             "source": { "type": "boolean", "description": "False skips the definition's source; use false for caller sweeps or long definitions. Default true." },
@@ -118,6 +118,9 @@ pub fn request(arguments: &JsonObject, fixed: Option<usize>) -> Result<Request, 
         None => Show::default(),
         Some(asked) => Show::ALL.iter().find(|(name, _)| *name == asked).map(|(_, show)| *show).ok_or_else(|| format!("`show` must be one of {}", Show::ALL.map(|(name, _)| name).join(", ")))?,
     };
+    if name.is_none() && show == Show::Uses {
+        return Err("`show: \"uses\"` needs a `name`".to_string());
+    }
     Ok(Request { name, file, limit, cursor: text("cursor")?, source: flag("source")?, snippets: flag("snippets")?, show })
 }
 
@@ -137,7 +140,7 @@ impl ServerHandler for Server {
     fn get_info(&self) -> ServerConfig {
         let about = match &self.bound {
             Some(bound) => format!(
-                "Use `find_symbol` before grep/rg for TypeScript, JavaScript, Python, Go, Java, and Rust symbol definitions, callers, refactoring impact, and file outlines in worktree: {}. \
+                "Use `find_symbol` before grep/rg for TypeScript, JavaScript, Python, Go, Java, and Rust symbol definitions, callers, other uses (types, constants, imports), refactoring impact, and file outlines in worktree: {}. \
                  Use grep/read instead for literal strings, env vars, config files, or other languages. \
                  Every answer starts with the worktree and graph revision; `unconfirmed:` sites may call another same-named definition; `refreshing:` means edits are not indexed yet; cursors are tied to their revision.",
                 bound.root.display()

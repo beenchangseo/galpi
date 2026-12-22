@@ -14,6 +14,7 @@ use tree_sitter::{Node, Parser, Tree};
 use crate::{
     extract::{Binding, Call, Export, Facts, Import, Typed},
     lang::{RUST_BUILD, RUST_EXT, RUST_LIB, RUST_MAIN, RUST_MAIN_FILE, RUST_MOD},
+    uses::Kind,
 };
 
 /// Drops a Rust raw identifier prefix (`r#match` -> `match`).
@@ -587,6 +588,23 @@ pub(crate) fn enrich(mut facts: Facts, called: &[usize], tree: &Tree, source: &s
     for of in wanted.into_iter().filter(|of| !of.starts_with("std::") && !top_types.contains_key(of) && !explicit_locals.contains(of) && (has_glob && !PRELUDE.contains(&of.as_str()) || of.contains("::"))) {
         imports.push(Import { spec: String::new(), name: of.rsplit("::").next().unwrap_or(&of).to_string(), local: of });
     }
+
+    // Uses that are not calls: a name an import names, a path, or with a star import any name this file does not define.
+    facts.uses.retain_mut(|found| {
+        if found.target.is_some() || found.at.iter().all(|&(_, kind)| kind == Kind::Import) {
+            return true;
+        }
+        found.name = strip_raw(&found.name).to_string();
+        let path = found.name.contains("::");
+        if explicit_locals.contains(&found.name) {
+            return true;
+        }
+        if ["std::", "core::", "alloc::", "Self::"].iter().any(|outside| found.name.starts_with(outside)) || !path && (!has_glob || PRELUDE.contains(&found.name.as_str())) {
+            return false;
+        }
+        imports.push(Import { spec: String::new(), name: found.name.rsplit("::").next().unwrap_or(&found.name).to_string(), local: found.name.clone() });
+        true
+    });
 
     // Keep explicit imports before empty-spec scope rows (so `put_imports` sees explicit/glob rows first, matching Go/Java).
     imports.sort_by(|a, b| a.spec.is_empty().cmp(&b.spec.is_empty()).then_with(|| a.cmp(b)));

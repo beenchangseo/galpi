@@ -26,7 +26,7 @@ use crate::{
 };
 
 /// Raise this when the storage format changes. If it differs, the index is discarded and rebuilt.
-pub const FORMAT: &str = "26";
+pub const FORMAT: &str = "27";
 /// Number of calls the server tries to sort out in one `settle`. It cuts at file boundaries, so one file with many calls can exceed it. A long run delays applying edits that arrive meanwhile.
 pub const SETTLE: usize = 4000;
 /// Number of calls one worker takes when sorting in parallel. Workers open new connections and drop what they read after each write, so with little work not splitting is faster.
@@ -136,12 +136,15 @@ CREATE INDEX export_by_other ON export (from_other) WHERE from_other IS NOT NULL
 CREATE TABLE import (file INTEGER NOT NULL, spec TEXT NOT NULL, name TEXT NOT NULL, local TEXT NOT NULL,
     target INTEGER, other TEXT, def_file INTEGER, def_name TEXT);
 CREATE INDEX import_by_file ON import (file, local);
-CREATE INDEX import_by_target ON import (target, file);
-CREATE INDEX import_by_def ON import (def_file, def_name, file);
+CREATE INDEX import_by_target ON import (target, file) WHERE target IS NOT NULL;
+CREATE INDEX import_by_def ON import (def_file, def_name, file) WHERE def_file IS NOT NULL;
 CREATE INDEX import_by_other ON import (other) WHERE other IS NOT NULL;
 -- The empty-spec rows alone, with every column the walk reads from them (SIBLING, SIBLINGS, BRIDGE and RENAMED in query.rs). Each judging connection collects them once per chunk;
 -- without this index that read scans the whole table (vscode: 330,194 rows, 16 of them empty-spec, read by every worker of every chunk).
 CREATE INDEX import_by_package ON import (def_file, def_name, file, local, name) WHERE spec = '';
+-- Uses that are not calls (`uses.rs`): one row per file and name, at holds the lines and kinds packed. def is the definition of the same file the name means,
+-- 0 for a name linked at query time through this file's import row of that local name. '>X' is the name X that a re-export statement gives other files (the export row X).
+CREATE TABLE use (file INTEGER NOT NULL, name TEXT NOT NULL, def INTEGER NOT NULL, at BLOB NOT NULL, PRIMARY KEY (file, name, def)) WITHOUT ROWID;
 -- Config read while resolving TypeScript and JavaScript imports and re-exports. Connections that receive notifications differently read the same config again.
 CREATE TABLE typescript_input (path TEXT PRIMARY KEY) WITHOUT ROWID;
 -- Calls through an object, sorted ahead by which way the query answers them. Call call of file file called name name.
@@ -612,7 +615,7 @@ fn try_initialize(db: &mut Connection, root: &Path, path: &Path) -> Result<(), E
     }
     tx.execute_batch("DROP TABLE IF EXISTS meta; DROP TABLE IF EXISTS file; DROP TABLE IF EXISTS symbol;
         DROP TABLE IF EXISTS call; DROP TABLE IF EXISTS typed; DROP TABLE IF EXISTS export; DROP TABLE IF EXISTS import;
-        DROP TABLE IF EXISTS tied; DROP TABLE IF EXISTS loose; DROP TABLE IF EXISTS loose_file; DROP TABLE IF EXISTS stale; DROP TABLE IF EXISTS typescript_input;")?;
+        DROP TABLE IF EXISTS tied; DROP TABLE IF EXISTS loose; DROP TABLE IF EXISTS loose_file; DROP TABLE IF EXISTS stale; DROP TABLE IF EXISTS typescript_input; DROP TABLE IF EXISTS use;")?;
     tx.execute_batch(SCHEMA)?;
     let instance = instance(root);
     for (key, value) in [("format", FORMAT), ("root", &root.to_string_lossy()), ("instance", &instance), ("counter", "0")] {
@@ -817,7 +820,7 @@ impl Index {
             }
             forget(&tx, *id)?;
             tx.execute("DELETE FROM stale WHERE file = ?1", [id])?;
-            for table in ["symbol", "call", "typed", "export", "import"] {
+            for table in ["symbol", "call", "typed", "export", "import", "use"] {
                 tx.execute(&format!("DELETE FROM {table} WHERE file = ?1"), [id])?;
             }
             tx.execute("DELETE FROM file WHERE id = ?1", [id])?;
@@ -1168,6 +1171,9 @@ impl Index {
                 path("t", "i.target"),
                 path("d", "i.def_file")
             ),
+            "SELECT 'use', f.path, u.name, CASE WHEN u.def <> 0 AND s.id IS NULL THEN '!broken' ELSE s.name END, s.line, hex(u.at)
+               FROM use u JOIN file f ON f.id = u.file LEFT JOIN symbol s ON s.id = u.def"
+                .to_string(),
             // Sorted calls. Which call remained as the representative is not written. Same line and same enclosing definition mean the same row.
             "SELECT 'tied', h.name, f.path, CASE WHEN f.id IS NULL OR c.id IS NULL OR d.id IS NULL OR s.id IS NULL THEN '!broken' END, c.line, k.container, k.name, d.path, h.holder, h.again
                FROM tied h LEFT JOIN file f ON f.id = h.file LEFT JOIN call c ON c.id = h.call AND c.file = h.file AND c.name = h.name
@@ -2386,7 +2392,7 @@ impl Work<'_> {
             false => None,
         };
         forget(tx, id)?;
-        for table in ["symbol", "call", "typed", "export", "import"] {
+        for table in ["symbol", "call", "typed", "export", "import", "use"] {
             tx.prepare_cached(&format!("DELETE FROM {table} WHERE file = ?1"))?.execute([id])?;
         }
         tx.prepare_cached("UPDATE file SET hash = ?2, unreadable = ?3, shape = ?4 WHERE id = ?1")?.execute(params![id, hash, facts.unreadable, shape])?;
@@ -2438,6 +2444,10 @@ impl Work<'_> {
             };
             let (from_file, from_other) = target.columns();
             insert.execute(params![id, export.name, export.local, spec, from_file, from_other, there])?;
+        }
+        let mut insert = tx.prepare_cached("INSERT INTO use (file, name, def, at) VALUES (?1, ?2, ?3, ?4)")?;
+        for found in &facts.uses {
+            insert.execute(params![id, found.name, found.target.map_or(0, |i| ids[i]), crate::uses::pack(&found.at)])?;
         }
         if is_rust {
             return Ok((false, kept, hosts, Some(before)));

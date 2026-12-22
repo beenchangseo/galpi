@@ -1,6 +1,8 @@
 ; Declarations that exist only in TypeScript.
 
 (function_signature name: (identifier) @local.declaration)
+; The default value of a parameter is a use of a name, not a name being bound.
+(required_parameter value: (identifier) @local.not)
 (abstract_class_declaration name: (type_identifier) @local.declaration)
 
 (type_alias_declaration name: (type_identifier) @name) @definition.type

@@ -14,5 +14,6 @@ mod rust_types;
 pub mod serve;
 mod several;
 mod typescript;
+pub mod uses;
 mod walk;
 mod words;

@@ -186,10 +186,11 @@ fn source(answer: &str) -> Vec<&str> {
     answer.lines().take_while(|line| !line.starts_with("callers: ")).filter(numbered).collect()
 }
 
-/// The two numbers of the "callers: <resolved> confirmed, <unresolved> unconfirmed" line.
+/// The two numbers of the "callers: <resolved> confirmed, <unresolved> unconfirmed" line. The counts of other uses may follow them.
 fn totals(answer: &str) -> (usize, usize) {
     let read = || {
         let line = answer.lines().find_map(|line| line.strip_prefix("callers: "))?;
+        let line = line.split("; other uses: ").next()?;
         let (confirmed, unconfirmed) = line.strip_suffix(" unconfirmed")?.split_once(" confirmed, ")?;
         Some((confirmed.parse().ok()?, unconfirmed.parse().ok()?))
     };
@@ -200,7 +201,12 @@ fn totals(answer: &str) -> (usize, usize) {
 fn sites(answer: &str) -> Vec<(String, Option<String>)> {
     let mut file = "";
     let mut found = Vec::new();
+    let mut other = false;
     for line in answer.lines().skip_while(|line| !line.starts_with("callers: ")).skip(1) {
+        other = line.starts_with("other uses") || other && !line.starts_with("unconfirmed: ");
+        if other {
+            continue;
+        }
         match line.strip_prefix("  ") {
             Some(site) if site.starts_with("call ") || site.starts_with(|first: char| first.is_ascii_digit()) => {
                 let inline = site.strip_prefix("call ");
@@ -214,6 +220,20 @@ fn sites(answer: &str) -> Vec<(String, Option<String>)> {
             Some(_) => {}
             None if line.starts_with("unconfirmed: ") || line.starts_with("more: ") => {}
             None => file = line.strip_suffix(" (changed since indexed)").unwrap_or(line),
+        }
+    }
+    found
+}
+
+/// The other uses listed: "file:line kinds [enclosing definition]", without the source line. Call sites are those outside this list.
+fn uses(answer: &str) -> Vec<String> {
+    let mut file = "";
+    let mut found = Vec::new();
+    let listed = answer.lines().skip_while(|line| !line.starts_with("other uses")).skip(1);
+    for line in listed.take_while(|line| !line.starts_with("unconfirmed: ") && !line.starts_with("more: ")) {
+        match line.strip_prefix("  ") {
+            Some(site) => found.push(format!("{file}:{}", site.split(" | ").next().unwrap())),
+            None => file = line,
         }
     }
     found
@@ -1197,6 +1217,144 @@ fn unindexed_language_file_and_empty_worktree_state_why_nothing_was_found() {
     let _ = fs::remove_dir_all(dir);
 }
 
+/// The line that counts the callers and the other uses.
+fn counted(answer: &str) -> &str {
+    answer.lines().find(|line| line.starts_with("callers: ")).unwrap_or_else(|| panic!("no counts: {answer}"))
+}
+
+/// Writes the files, indexes them and answers about one name.
+fn asked(name: &str, files: &[(&str, &str)], arguments: Value) -> String {
+    let dir = scratch(name);
+    committed(&dir, files);
+    let answer = Client::handshake(&dir, &[]).find_settled(arguments);
+    let _ = fs::remove_dir_all(&dir);
+    answer
+}
+
+#[test]
+fn uses_that_are_not_calls_follow_the_callers_with_the_kind_of_each() {
+    let files = [
+        ("src/base.ts", "export const LIMIT = 5;\nexport let count = 0;\nexport interface Shape { area(): number }\nexport class Base {}\nexport function run() { return LIMIT; }\nexport type Alias = Shape;\n"),
+        ("src/all.ts", "export { LIMIT as MOST, run } from './base';\n"),
+        (
+            "src/app.ts",
+            "import { LIMIT, count as total, type Shape, Base, run } from './base';\nimport * as base from './base';\nimport { MOST } from './all';\n\n\
+             export class Circle extends Base implements Shape { area() { return LIMIT; } }\n\
+             export function use(shape: Shape, limit = LIMIT) {\n  [1].map(run);\n  run();\n  return total +\n    base.LIMIT +\n    MOST;\n}\n\
+             export function own(LIMIT: number) { return LIMIT; }\nexport const other = { LIMIT: 1 };\n",
+        ),
+    ];
+    let limit = asked("uses-const", &files, json!({ "name": "LIMIT" }));
+    assert_eq!(counted(&limit), "callers: 0 confirmed, 0 unconfirmed; other uses: 5 read, 2 import, 1 export", "{limit}");
+    // The parameter, the key and the names the import statements bind are no reads.
+    assert_eq!(uses(&limit), ["src/app.ts:5 read Circle.area", "src/app.ts:6 read use", "src/app.ts:10 read use", "src/app.ts:11 read use", "src/base.ts:5 read run"], "{limit}");
+    let shape = asked("uses-type", &files, json!({ "name": "Shape" }));
+    assert_eq!(counted(&shape), "callers: 0 confirmed, 0 unconfirmed; other uses: 1 implements, 2 type, 1 import", "{shape}");
+    // The type that has the ancestor, not the method written on the same line.
+    assert_eq!(uses(&shape), ["src/app.ts:5 implements Circle", "src/app.ts:6 type use", "src/base.ts:6 type Alias"], "{shape}");
+    let run = asked("uses-function", &files, json!({ "name": "run" }));
+    assert_eq!(counted(&run), "callers: 1 confirmed, 0 unconfirmed; other uses: 1 value, 1 import, 1 export", "{run}");
+    assert_eq!((lines_of(&run), uses(&run)), (vec!["src/app.ts:8".to_string()], vec!["src/app.ts:7 value use".to_string()]), "{run}");
+}
+
+#[test]
+fn every_language_counts_the_uses_of_a_constant_a_type_and_a_function_passed_on() {
+    let projects: [(&str, &[(&str, &str)], [(&str, &str); 3]); 5] = [
+        (
+            "js",
+            &[
+                ("base.js", "export const LIMIT = 5;\nexport class Base {}\nexport function run() {}\n"),
+                ("app.js", "import { LIMIT, Base, run } from './base.js';\nexport class App extends Base {}\nexport const steps = [run, LIMIT];\n"),
+            ],
+            [("LIMIT", "1 read, 1 import"), ("Base", "1 extends, 1 import"), ("run", "1 value, 1 import")],
+        ),
+        (
+            "python",
+            &[
+                ("pkg/__init__.py", ""),
+                ("pkg/base.py", "LIMIT = 5\n\n\nclass Base:\n    pass\n\n\ndef run():\n    return LIMIT\n\n\nclass Kept[Base]:\n    pass\n"),
+                (
+                    "pkg/app.py",
+                    "from pkg import base\nfrom pkg.base import LIMIT, Base, run as go\n\n\nclass App(Base):\n    pass\n\n\n\
+                     def use(item: \"Base\", limit=LIMIT) -> Base:\n    LIMIT_OF = {1: go}\n    return base.LIMIT\n",
+                ),
+            ],
+            [("LIMIT", "3 read, 1 import"), ("Base", "1 extends, 1 type, 1 import"), ("run", "1 value, 1 import")],
+        ),
+        (
+            "go",
+            &[
+                ("go.mod", "module example.com/app\n"),
+                ("base/base.go", "package base\n\nconst Limit = 5\n\ntype Base struct{}\n\nfunc Run() {}\n"),
+                ("base/other.go", "package base\n\nvar most = Limit\n"),
+                (
+                    "app.go",
+                    "package app\n\nimport \"example.com/app/base\"\n\ntype App struct {\n\tbase.Base\n}\n\n\
+                     func use(base base.Base) int {\n\treturn 1\n}\n\nfunc make() (base.Base, func(), int) {\n\treturn base.Base{}, base.Run, base.Limit\n}\n",
+                ),
+            ],
+            [("Limit", "2 read"), ("Base", "1 extends, 1 new, 2 type"), ("Run", "1 value")],
+        ),
+        (
+            "java",
+            &[
+                ("src/base/Base.java", "package base;\n\npublic class Base {\n    public static final int LIMIT = 5;\n}\n"),
+                ("src/base/Shape.java", "package base;\n\npublic interface Shape {\n    Base base();\n}\n"),
+                (
+                    "src/app/App.java",
+                    "package app;\n\nimport base.Base;\nimport base.Shape;\n\npublic class App extends Base implements Shape {\n    \
+                     public Base base() {\n        return null;\n    }\n\n    int limit() {\n        return Base.LIMIT;\n    }\n}\n",
+                ),
+            ],
+            [("Base", "1 extends, 2 type, 1 value, 1 import"), ("Shape", "1 implements, 1 import"), ("App", "0")],
+        ),
+        (
+            "rust",
+            &[
+                ("Cargo.toml", "[package]\nname = \"app\"\nversion = \"0.1.0\"\n"),
+                ("src/lib.rs", "pub mod base;\npub mod app;\n"),
+                ("src/base.rs", "pub const LIMIT: u32 = 5;\npub trait Shape {}\npub enum Side {\n    Left,\n    Right,\n}\npub fn run() {}\n"),
+                (
+                    "src/app.rs",
+                    "use crate::base::{self, LIMIT, Shape, Side};\npub struct App {\n    pub side: Side,\n}\nimpl Shape for App {}\n\
+                     pub fn use_all(shape: &dyn Shape) -> App {\n    let _ = Some(1).map(|_| base::run).map(|_| LIMIT + base::LIMIT);\n    App { side: Side::Left }\n}\n",
+                ),
+            ],
+            [("LIMIT", "1 read, 1 import"), ("Shape", "1 implements, 1 type, 1 import"), ("run", "1 value")],
+        ),
+    ];
+    for (language, files, expected) in projects {
+        for (name, counts) in expected {
+            let answer = asked(&format!("uses-{language}-{name}"), files, json!({ "name": name }));
+            assert_eq!(counted(&answer), format!("callers: 0 confirmed, 0 unconfirmed; other uses: {counts}"), "{language}: {answer}");
+        }
+    }
+}
+
+#[test]
+fn all_other_uses_are_listed_on_request_and_continue_with_the_cursor() {
+    let reads: String = (0..30).map(|n| format!("export const v{n} = LIMIT;\n")).collect();
+    let app = format!("import {{ LIMIT }} from './base';\nexport const f = () => LIMIT();\n{reads}");
+    let dir = scratch("uses-all");
+    committed(&dir, &[("src/base.ts", "export const LIMIT: any = 5;\n"), ("src/app.ts", &app)]);
+    let mut client = Client::handshake(&dir, &[]);
+    let first = client.find_settled(json!({ "name": "LIMIT", "limit": 10 }));
+    assert_eq!((totals(&first), uses(&first).len(), more(&first)), ((1, 0), 5, None), "{first}");
+    assert!(first.contains("other uses (5 of 31 lines; `show: \"uses\"` lists all):"), "{first}");
+    let (mut seen, mut answer) = (Vec::new(), client.find_settled(json!({ "name": "LIMIT", "limit": 20, "show": "uses" })));
+    assert!(answer.contains("other uses: 30 read, 1 import; in 1 file\n"), "{answer}");
+    loop {
+        seen.extend(uses(&answer));
+        let Some((left, cursor)) = more(&answer) else { break };
+        assert_eq!(seen.len() + left, 31, "{answer}");
+        assert!(answer.lines().count() <= 20 + 1, "{answer}");
+        answer = client.find(json!({ "name": "LIMIT", "limit": 20, "show": "uses", "cursor": cursor })).1;
+    }
+    let expected: Vec<String> = std::iter::once("src/app.ts:1 import -".to_string()).chain((0..30).map(|n| format!("src/app.ts:{} read v{n}", n + 3))).collect();
+    assert_eq!(seen, expected);
+    let _ = fs::remove_dir_all(&dir);
+}
+
 /// The answer's lines after the first one that starts with `from`, that one included.
 fn after<'a>(answer: &'a str, from: &str) -> Vec<&'a str> {
     answer.lines().skip_while(|line| !line.starts_with(from)).collect()
@@ -1221,7 +1379,7 @@ fn what_a_definition_calls_follows_its_source_and_can_be_listed_in_full() {
     let mut client = Client::handshake(&dir, &[]);
     let whole = client.find_settled(json!({ "name": "run" }));
     // Two holders of one file have a member save, and one line calls both.
-    assert_eq!(after(&whole, "12| ")[1..], ["calls: src/store.ts Store.save:2, Cache.save:9, Store.load:3; here local:3; 1 unconfirmed", "callers: 0 confirmed, 0 unconfirmed"], "{whole}");
+    assert_eq!(after(&whole, "12| ")[1..], ["calls: src/store.ts Store.save:2, Cache.save:9, Store.load:3; here local:3; 1 unconfirmed", "callers: 0 confirmed, 0 unconfirmed; other uses: 0"], "{whole}");
     let (_, saved) = client.find(json!({ "name": "save", "file": "src/store.ts", "source": false }));
     assert_eq!((totals(&saved), lines_of(&saved)), ((1, 2), ["src/main.ts:5", "src/main.ts:8", "src/main.ts:9"].map(String::from).to_vec()), "a line that calls both is one call site of the name: {saved}");
     let (_, saved) = client.find(json!({ "name": "Cache.save", "source": false }));
