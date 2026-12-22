@@ -9,4 +9,5 @@ pub(crate) mod rust;
 mod rust_read;
 mod rust_types;
 pub mod serve;
+mod ts_read;
 mod typescript;

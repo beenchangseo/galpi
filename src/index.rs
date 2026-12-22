@@ -26,7 +26,7 @@ use crate::{
 };
 
 /// Raise this when the storage format changes. If it differs, the index is discarded and rebuilt.
-pub const FORMAT: &str = "25";
+pub const FORMAT: &str = "26";
 /// Number of calls the server tries to sort out in one `settle`. It cuts at file boundaries, so one file with many calls can exceed it. A long run delays applying edits that arrive meanwhile.
 pub const SETTLE: usize = 4000;
 /// Number of calls one worker takes when sorting in parallel. Workers open new connections and drop what they read after each write, so with little work not splitting is faster.
@@ -83,7 +83,7 @@ CREATE INDEX symbol_by_name ON symbol (name);
 -- free is 1 for a Java bare method call when no enclosing or outer type declares that name and none can hold members the engine does not read; otherwise NULL.
 --   Only these calls link to statically imported methods (STATIC_IMPORTED in query.rs).
 -- outer is 'super' for a Python call through super(), whose via is the class the walk starts after; otherwise NULL.
--- expr is what a Java or Rust call is made on and its arguments (`java.rs`, `rust_read.rs`); NULL for other languages.
+-- expr is what a call is made on: with its arguments for Java and Rust (`java.rs`, `rust_read.rs`), for a call through an object in TypeScript and JavaScript as `ts_read.rs` describes. NULL for other languages.
 CREATE TABLE call (id INTEGER PRIMARY KEY, file INTEGER NOT NULL, line INTEGER NOT NULL, name TEXT NOT NULL, lexical INTEGER NOT NULL,
     caller INTEGER, target INTEGER, receiver TEXT, via TEXT, field TEXT, value INTEGER, arg TEXT, arity INTEGER, free INTEGER, outer TEXT, expr TEXT);
 CREATE INDEX call_by_file ON call (file, name);
@@ -105,6 +105,9 @@ CREATE INDEX call_by_reference ON call (file) WHERE instr(expr, 'm(') > 0;
 -- rank is the order in which an ancestor (name '') is named. Written from 1 only in languages that look up members in order (Python); otherwise 0.
 CREATE TABLE typed (file INTEGER NOT NULL, holder TEXT NOT NULL, name TEXT NOT NULL, type TEXT NOT NULL, rank INTEGER NOT NULL);
 CREATE INDEX typed_by_holder ON typed (file, holder, name);
+-- What each name a TypeScript or JavaScript file declares is: a class with its members, an interface, an alias, a function, a variable, an enum. text is as `ts_read.rs` describes.
+-- 'NS.f' is what namespace NS declares, 'C~0' the first C declared inside a function. The row named '' holds the values the expr of the file's calls share.
+CREATE TABLE typing (file INTEGER NOT NULL, name TEXT NOT NULL, text TEXT NOT NULL, PRIMARY KEY (file, name)) WITHOUT ROWID;
 -- Exported names. With local, defined in this file; with from_name, a re-export. name '*' is export * from.
 -- from_file is an indexed file; from_other is the path of a non-indexed file in the repository (declaration files, json, ...) or of a Python namespace package (a folder without __init__.py).
 -- A Go file writes one row with name '' holding its package name as local. Files in the same folder with the same such name form one package.
@@ -815,7 +818,7 @@ impl Index {
             }
             forget(&tx, *id)?;
             tx.execute("DELETE FROM stale WHERE file = ?1", [id])?;
-            for table in ["symbol", "call", "typed", "export", "import"] {
+            for table in ["symbol", "call", "typed", "typing", "export", "import"] {
                 tx.execute(&format!("DELETE FROM {table} WHERE file = ?1"), [id])?;
             }
             tx.execute("DELETE FROM file WHERE id = ?1", [id])?;
@@ -1155,6 +1158,7 @@ impl Index {
                LEFT JOIN call v ON v.id = c.value"
                 .to_string(),
             "SELECT 'typed', f.path, t.holder, t.name, t.type FROM typed t JOIN file f ON f.id = t.file".to_string(),
+            "SELECT 'typing', f.path, t.name, t.text FROM typing t JOIN file f ON f.id = t.file".to_string(),
             format!(
                 "SELECT 'export', f.path, e.name, e.local, e.from_spec, {}, e.from_other, e.from_name
                    FROM export e JOIN file f ON f.id = e.file LEFT JOIN file g ON g.id = e.from_file",
@@ -2377,7 +2381,7 @@ impl Work<'_> {
             false => None,
         };
         forget(tx, id)?;
-        for table in ["symbol", "call", "typed", "export", "import"] {
+        for table in ["symbol", "call", "typed", "typing", "export", "import"] {
             tx.prepare_cached(&format!("DELETE FROM {table} WHERE file = ?1"))?.execute([id])?;
         }
         tx.prepare_cached("UPDATE file SET hash = ?2, unreadable = ?3, shape = ?4 WHERE id = ?1")?.execute(params![id, hash, facts.unreadable, shape])?;
@@ -2417,6 +2421,10 @@ impl Work<'_> {
         let mut insert = tx.prepare_cached("INSERT INTO typed (file, holder, name, type, rank) VALUES (?1, ?2, ?3, ?4, ?5)")?;
         for typed in &facts.typed {
             insert.execute(params![id, typed.holder, typed.name, typed.of, typed.rank])?;
+        }
+        let mut insert = tx.prepare_cached("INSERT INTO typing (file, name, text) VALUES (?1, ?2, ?3)")?;
+        for (name, text) in &facts.typing {
+            insert.execute(params![id, name, text])?;
         }
         let mut insert = tx.prepare_cached(
             "INSERT INTO export (file, name, local, from_spec, from_file, from_other, from_name) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",

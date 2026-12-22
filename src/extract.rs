@@ -25,6 +25,8 @@ pub struct Facts {
     pub typed: Vec<Typed>,
     pub imports: Vec<Import>,
     pub exports: Vec<Export>,
+    /// What each declared name of a TypeScript or JavaScript file is, and under '' what its code shares (`ts_read.rs`): (name, text).
+    pub typing: Vec<(String, String)>,
 }
 
 /// One definition.
@@ -850,7 +852,7 @@ impl Extractor {
             return Facts { unreadable: true, ..Facts::default() };
         };
         let mut read = structure(&self.rules[at].1, &tree, source, lang.receiver_type, lang.implicit);
-        let Structure { mut symbols, calls, typed, imports: ts_imports, export_equals, export_aliases, ns_exports, .. } = match lang.imports {
+        let Structure { mut symbols, mut calls, typed, imports: ts_imports, export_equals, export_aliases, ns_exports, named_at, .. } = match lang.imports {
             Imports::Captures => return python_facts(read),
             Imports::Packages => {
                 let file = path.file_name().and_then(|file| file.to_str()).unwrap_or_default();
@@ -874,8 +876,7 @@ impl Extractor {
                     symbols: read.symbols,
                     calls,
                     typed: read.typed,
-                    imports: Vec::new(),
-                    exports: Vec::new(),
+                    ..Facts::default()
                 };
                 return crate::rust::enrich(facts, &called, &tree, source, original);
             }
@@ -916,8 +917,15 @@ impl Extractor {
             exports.sort();
             exports.dedup();
         }
+        let written = {
+            let names: Vec<&str> = symbols.iter().map(|symbol| symbol.name.as_str()).collect();
+            crate::ts_read::read(tree.root_node(), source, &names, &named_at.0, &named_at.1, &|call| calls[call].target.is_none())
+        };
+        for (call, of) in written.calls {
+            calls[call].expr = Some(of);
+        }
         // A call through a whole-module import name (`ns.f()`) is recorded as importing f under the name `ns.f`. Then the import link follows through to the definition.
-        let through: Vec<Import> = calls
+        let mut through: Vec<Import> = calls
             .iter()
             .filter_map(|call| {
                 let receiver = call.receiver.as_ref()?;
@@ -925,6 +933,12 @@ impl Extractor {
                 Some(Import { spec: whole.spec.clone(), name: call.name.clone(), local: format!("{receiver}.{}", call.name) })
             })
             .collect();
+        // So is every other member the types and values of the file read through one (`ns.T`), and those of a module imported where it is used (`(await import('./m')).f`).
+        through.extend(written.through.into_iter().filter_map(|(space, member)| {
+            let whole = imports.iter().find(|import| import.name == "*" && import.local == space)?;
+            Some(Import { spec: whole.spec.clone(), local: format!("{space}.{member}"), name: member })
+        }));
+        through.extend(written.placed.into_iter().map(|(spec, member)| Import { local: format!("{IMPORTED} {spec}.{member}"), spec, name: member }));
         if !through.is_empty() || !imports.is_empty() {
             imports.extend(through);
             imports.sort();
@@ -934,9 +948,12 @@ impl Extractor {
             exports.sort();
             exports.dedup();
         }
-        Facts { unreadable, symbols, calls, typed, imports, exports }
+        Facts { unreadable, symbols, calls, typed, imports, exports, typing: written.rows }
     }
 }
+
+/// The local name of a member read of a module imported where it is used starts with this and a space.
+pub(crate) const IMPORTED: &str = "import";
 
 /// A span: [start, end) in byte positions.
 type Span = (usize, usize);
@@ -3735,7 +3752,7 @@ fn python_facts(read: Structure) -> Facts {
     imports.dedup();
     exports.sort();
     exports.dedup();
-    Facts { unreadable: broken, symbols, calls, typed, imports, exports }
+    Facts { unreadable: broken, symbols, calls, typed, imports, exports, ..Facts::default() }
 }
 
 /// One export row per definition bound at the file's top level.
@@ -3825,7 +3842,7 @@ fn package_facts(read: Structure, aside: bool) -> Facts {
     let mut exports: Vec<Export> = package.map(|package| Export { name: String::new(), local: Some(package), from: None }).into_iter().chain(outermost(&symbols).filter(|_| !aside)).collect();
     exports.sort();
     exports.dedup();
-    Facts { unreadable: broken, symbols, calls, typed, imports, exports }
+    Facts { unreadable: broken, symbols, calls, typed, imports, exports, ..Facts::default() }
 }
 
 /// Turns what was read from one file of a language where one import brings in one type or one package (Java) into the form that goes into the graph.
@@ -3926,7 +3943,7 @@ fn type_facts(read: Structure) -> Facts {
     let mut exports: Vec<Export> = package.map(|package| Export { name: String::new(), local: Some(package), from: None }).into_iter().chain(outer).chain(members).collect();
     exports.sort();
     exports.dedup();
-    Facts { unreadable: broken, symbols, calls, typed, imports, exports }
+    Facts { unreadable: broken, symbols, calls, typed, imports, exports, ..Facts::default() }
 }
 
 /// Reads imports and exports. Returns (whether there was a syntax error, imports, exports).
