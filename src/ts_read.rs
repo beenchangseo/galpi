@@ -135,7 +135,7 @@ enum Wanted {
     Attribute(Id, String),
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 enum Guard {
     Instance(Id, bool),
     TypeOf(String, bool),
@@ -149,6 +149,20 @@ enum Guard {
     Given(Id),
     /// What one of these lists says holds.
     Any(Vec<Vec<Guard>>),
+}
+
+/// One way the code may go.
+struct Way {
+    /// How many places had been given a value before it.
+    from: usize,
+    /// It does not come to what follows.
+    leaves: bool,
+    /// What was found out on it.
+    facts: Vec<(String, Guard)>,
+    /// Facts from before it that no longer hold at its end.
+    void: Vec<usize>,
+    /// Places it gave a value.
+    changed: Vec<String>,
 }
 
 #[derive(Default)]
@@ -250,6 +264,12 @@ struct Reader<'a, 't> {
     scopes: Vec<HashMap<&'t str, Bound>>,
     types: Vec<(&'t str, TypeName)>,
     facts: Vec<(String, Guard)>,
+    /// Facts made void, by their place in `facts` and the name they had, for `way` to take back.
+    void: Vec<(usize, String)>,
+    /// Places given a new value, in order.
+    changed: Vec<String>,
+    /// Per loop (None) or `switch` around: where `changed` was when its case began, and what each `break` in it had changed by then.
+    breaks: Vec<Option<(usize, Vec<Vec<String>>)>>,
     returns: Vec<Vec<Id>>,
     /// Whether each function around is a generator: it gives what it yields, not what it returns.
     generators: Vec<bool>,
@@ -369,6 +389,20 @@ fn leaves(node: Node) -> bool {
     }
 }
 
+/// Whether a statement ends with a `break` of what is around it.
+fn breaks_off(node: Node) -> bool {
+    match node.kind() {
+        "break_statement" => first(node).is_none(),
+        "statement_block" => children(node).last().is_some_and(|last| breaks_off(*last)),
+        _ => false,
+    }
+}
+
+/// How many checks these lists hold.
+fn weight(lists: &[Vec<Guard>]) -> usize {
+    lists.iter().flatten().map(|guard| if let Guard::Any(inner) = guard { 1 + weight(inner) } else { 1 }).sum()
+}
+
 fn case_statements<'t>(case: Node<'t>) -> Vec<Node<'t>> {
     let mut cursor = case.walk();
     case.children_by_field_name("body", &mut cursor).filter(|one| one.is_named() && !one.is_extra()).collect()
@@ -384,7 +418,6 @@ fn inferred<'t>(node: Option<Node<'t>>, out: &mut Vec<Node<'t>>) {
     }
 }
 
-/// The nodes of a union or intersection, which the grammar nests to the left.
 /// Whether a type may have several alternatives beside undefined: a union, or a name that may stand for one.
 fn alternatives(ty: &str) -> bool {
     let Some(union) = ty.strip_prefix("|(") else { return ty.starts_with(|first: char| first.is_alphabetic() || matches!(first, '_' | '$')) };
@@ -439,6 +472,9 @@ pub(crate) fn read<'t>(root: Node<'t>, text: &'t str, names: &[&str], symbol_at:
         scopes: vec![HashMap::new()],
         types: Vec::new(),
         facts: Vec::new(),
+        void: Vec::new(),
+        changed: Vec::new(),
+        breaks: Vec::new(),
         returns: Vec::new(),
         generators: Vec::new(),
         inside: Vec::new(),
@@ -741,8 +777,16 @@ impl<'t> Reader<'_, 't> {
     /// `[a, b] = x`, `({ a } = x)`: names declared without a value learn from it.
     fn take_assigned(&mut self, pattern: Node<'t>, from: Id) {
         match pattern.kind() {
-            "identifier" | "shorthand_property_identifier_pattern" => self.assign(self.text(pattern), from),
-            "member_expression" => self.assign_field(pattern, from),
+            "identifier" | "shorthand_property_identifier_pattern" => {
+                self.assign(self.text(pattern), from);
+                let into = self.named(self.text(pattern));
+                self.give(into, Some(from));
+            }
+            "member_expression" => {
+                let into = self.expr(pattern, Wanted::Nothing);
+                self.assign_field(pattern, from);
+                self.give(into, Some(from));
+            }
             "object_pattern" => {
                 for one in children(pattern) {
                     let (key, value) = match one.kind() {
@@ -1263,21 +1307,158 @@ impl<'t> Reader<'_, 't> {
 
     /// Reads code whose declarations are its own.
     fn scoped(&mut self, work: impl FnOnce(&mut Self)) {
-        let (types, facts, space) = (self.types.len(), self.facts.len(), self.space.take());
+        let (types, space) = (self.types.len(), self.space.take());
         self.scopes.push(HashMap::new());
         work(self);
         self.scopes.pop();
         self.types.truncate(types);
-        self.facts.truncate(facts);
         self.space = space;
     }
 
     fn statements(&mut self, statements: Vec<Node<'t>>) {
-        let facts = self.facts.len();
         for statement in statements {
             self.statement(statement);
         }
-        self.facts.truncate(facts);
+    }
+
+    // --- the ways code goes ---
+
+    /// Reads one way the code may go, from what holds now. What it finds out is taken back, for `meet`.
+    fn way(&mut self, leaves: bool, work: impl FnOnce(&mut Self)) -> Way {
+        let (start, before, changed) = (self.facts.len(), std::mem::take(&mut self.void), self.changed.len());
+        work(self);
+        let mut facts = self.facts.split_off(start);
+        facts.retain(|(path, _)| !path.is_empty());
+        let mut void = Vec::new();
+        for (at, path) in std::mem::replace(&mut self.void, before) {
+            if at < start {
+                self.facts[at].0 = path;
+                void.push(at);
+            }
+        }
+        Way { from: changed, leaves, facts, void, changed: self.changed[changed..].to_vec() }
+    }
+
+    /// What holds after the code went one of these ways: of a place given a value on some of them, what each says of it at its end.
+    fn meet(&mut self, ways: Vec<Way>) {
+        let from = ways.first().map_or(0, |way| way.from);
+        let mut ends: Vec<Way> = ways.into_iter().filter(|way| !way.leaves).collect();
+        if ends.len() == 1 {
+            let Way { facts, void, .. } = ends.remove(0);
+            for at in void {
+                let path = std::mem::take(&mut self.facts[at].0);
+                self.void.push((at, path));
+            }
+            self.facts.extend(facts);
+            return;
+        }
+        let places: BTreeSet<String> = ends.iter().flat_map(|way| way.changed.iter().cloned()).collect();
+        for place in places {
+            let mut lists: Vec<Vec<Guard>> = Vec::new();
+            for way in &ends {
+                let before = self.facts.iter().enumerate().filter(|(at, _)| !way.void.contains(at)).map(|(_, fact)| fact);
+                let list: Vec<Guard> = before.chain(&way.facts).filter(|(path, _)| *path == place).map(|(_, guard)| guard.clone()).collect();
+                match &list[..] {
+                    // What several ways say already.
+                    [Guard::Any(inner)] => inner.iter().for_each(|list| if !lists.contains(list) { lists.push(list.clone()) }),
+                    _ if lists.contains(&list) => {}
+                    _ => lists.push(list),
+                }
+            }
+            self.drop_facts(&place);
+            // A name declared with no value is undefined on a way that gives it none.
+            if self.unsaid(&place) && !self.changed[..from].contains(&place) {
+                lists.retain(|list| !list.is_empty());
+            }
+            // A way that says nothing of it leaves all it is declared to be.
+            if lists.iter().any(Vec::is_empty) || weight(&lists) > MOST_CHECKS / 2 {
+                continue;
+            }
+            let guards = if lists.len() == 1 { lists.remove(0) } else { vec![Guard::Any(lists)] };
+            self.facts.extend(guards.into_iter().map(|guard| (place.clone(), guard)));
+        }
+    }
+
+    /// Whatever was known of a place, or of what it holds, no longer holds.
+    fn drop_facts(&mut self, place: &str) {
+        for (at, (of, _)) in self.facts.iter_mut().enumerate() {
+            if of.strip_prefix(place).is_some_and(|rest| rest.is_empty() || rest.starts_with('.')) {
+                self.void.push((at, std::mem::take(of)));
+            }
+        }
+    }
+
+    /// A place given a new value. None: one that says nothing.
+    fn give(&mut self, place: Id, value: Option<Id>) {
+        let Some(path) = self.path(place) else { return };
+        self.drop_facts(&path);
+        // A value whose type comes from where it is given tells nothing of that.
+        if let Some(value) = value.filter(|value| self.unsaid(&path) || self.tells(*value)) {
+            self.facts.push((path.clone(), Guard::Given(value)));
+        }
+        self.changed.push(path);
+    }
+
+    /// Whether a path is a name declared with neither a type nor a value.
+    fn unsaid(&self, path: &str) -> bool {
+        match (path.strip_prefix('L').map(str::parse::<usize>), path.strip_prefix('N')) {
+            (Some(Ok(local)), _) => self.locals[local].ty.is_none() && self.locals[local].value.is_none(),
+            (_, Some(name)) => self.given.contains_key(name),
+            _ => false,
+        }
+    }
+
+    /// Before a loop: what is given a value in it may have that one from the start.
+    fn loosen(&mut self, node: Node<'t>) {
+        if self.facts.iter().all(|(path, _)| path.is_empty()) {
+            return;
+        }
+        let mut waiting = vec![node];
+        while let Some(node) = waiting.pop() {
+            match node.kind() {
+                "arrow_function" | "function_expression" | "generator_function" | "function_declaration" | "generator_function_declaration" | "class" | "class_declaration" => continue,
+                "assignment_expression" | "augmented_assignment_expression" => {
+                    if let Some(left) = node.child_by_field_name("left") {
+                        self.loosen_places(left);
+                    }
+                }
+                "for_in_statement" if node.child_by_field_name("kind").is_none() => {
+                    if let Some(left) = node.child_by_field_name("left") {
+                        self.loosen_places(left);
+                    }
+                }
+                _ => {}
+            }
+            waiting.extend(children(node));
+        }
+    }
+
+    fn loosen_places(&mut self, node: Node<'t>) {
+        match self.place(node) {
+            Some(path) => {
+                self.drop_facts(&path);
+                self.changed.push(path);
+            }
+            None => {
+                for one in children(node) {
+                    self.loosen_places(one.child_by_field_name("value").unwrap_or(one));
+                }
+            }
+        }
+    }
+
+    /// The path of a name or a member of one, as `path` gives it.
+    fn place(&self, node: Node<'t>) -> Option<String> {
+        match node.kind() {
+            "identifier" | "shorthand_property_identifier_pattern" => Some(match self.bound(self.text(node)) {
+                Some(Bound::Local(local)) => format!("L{local}"),
+                Some(Bound::Row(row)) => format!("N{row}"),
+                None => format!("N{}", self.text(node)),
+            }),
+            "this" => self.this.last().map(|this| format!("T{this}")),
+            "member_expression" => Some(format!("{}.{}", self.place(node.child_by_field_name("object")?)?, self.text(node.child_by_field_name("property")?))),
+            _ => None,
+        }
     }
 
     /// A block, or a statement in the place of one.
@@ -1425,26 +1606,21 @@ impl<'t> Reader<'_, 't> {
             "if_statement" => {
                 let (condition, yes, no) = (field("condition"), field("consequence"), field("alternative").and_then(first));
                 self.condition(condition);
-                self.under(condition, true, |reader| yes.into_iter().for_each(|yes| reader.nested(yes)));
-                self.under(condition, false, |reader| no.into_iter().for_each(|no| reader.nested(no)));
-                // What held in the branch that goes on holds after the statement.
-                match (yes.is_some_and(leaves), no.is_some_and(leaves)) {
-                    (true, false) => self.assume(condition, false),
-                    (false, true) => self.assume(condition, true),
-                    _ => {}
-                }
+                let one = self.under(yes.is_some_and(leaves), condition, true, |reader| yes.into_iter().for_each(|yes| reader.nested(yes)));
+                let other = self.under(no.is_some_and(leaves), condition, false, |reader| no.into_iter().for_each(|no| reader.nested(no)));
+                self.meet(vec![one, other]);
                 self.done_checking();
             }
             "while_statement" => {
                 let condition = field("condition");
+                self.loosen(node);
                 self.condition(condition);
-                self.under(condition, true, |reader| field("body").into_iter().for_each(|body| reader.nested(body)));
+                self.repeated(condition, field("body"));
                 self.done_checking();
             }
             "do_statement" => {
-                if let Some(body) = field("body") {
-                    self.nested(body);
-                }
+                self.loosen(node);
+                self.repeated(None, field("body"));
                 self.condition(field("condition"));
                 self.done_checking();
             }
@@ -1454,16 +1630,19 @@ impl<'t> Reader<'_, 't> {
                     reader.statement(start);
                 }
                 let condition = field("condition").filter(|condition| condition.is_named());
+                [condition, field("increment"), field("body")].into_iter().flatten().for_each(|part| reader.loosen(part));
                 reader.condition(condition);
                 if let Some(step) = field("increment") {
                     reader.expr(step, Wanted::Nothing);
                 }
-                reader.under(condition, true, |reader| field("body").into_iter().for_each(|body| reader.nested(body)));
+                reader.repeated(condition, field("body"));
                 reader.done_checking();
             }),
             "for_in_statement" => {
                 let from = field("right").map_or(UNREAD, |right| self.expr(right, Wanted::Nothing));
-                self.scoped(|reader| {
+                self.loosen(node);
+                self.breaks.push(None);
+                let way = self.way(false, |reader| reader.scoped(|reader| {
                     if let Some(left) = field("left") {
                         let mut each = if field("operator").is_some_and(|operator| operator.kind() == "of") { reader.put(Value::Each(from)) } else { reader.typed(STRING) };
                         if token(node, "await") {
@@ -1479,7 +1658,9 @@ impl<'t> Reader<'_, 't> {
                     if let Some(body) = field("body") {
                         reader.nested(body);
                     }
-                });
+                }));
+                self.breaks.pop();
+                way.changed.iter().for_each(|place| self.drop_facts(place));
             }
             "switch_statement" => {
                 let value = field("value").and_then(first);
@@ -1490,6 +1671,9 @@ impl<'t> Reader<'_, 't> {
                     reader.declare(&inner);
                     // A case that does not leave goes on into the next.
                     let (mut labels, mut all): (Vec<Node>, Vec<Node>) = (Vec::new(), Vec::new());
+                    let (mut ways, mut open): (Vec<Way>, Vec<String>) = (Vec::new(), Vec::new());
+                    let (mut whole, mut fell) = (false, false);
+                    reader.breaks.push(Some((reader.changed.len(), Vec::new())));
                     for case in cases {
                         if let Some(label) = case.child_by_field_name("value") {
                             reader.condition(Some(label));
@@ -1497,42 +1681,82 @@ impl<'t> Reader<'_, 't> {
                             labels.push(label);
                         }
                         let statements = case_statements(case);
-                        let facts = reader.facts.len();
-                        match value {
-                            Some(value) if case.kind() == "switch_case" => reader.matches(value, &labels, true),
-                            Some(value) => reader.matches(value, &all, false),
-                            None => {}
+                        let last = statements.last().copied();
+                        let (falls, breaks) = (!last.is_some_and(leaves), last.is_some_and(breaks_off));
+                        whole |= case.kind() != "switch_case";
+                        if let Some(Some((from, _))) = reader.breaks.last_mut() {
+                            *from = reader.changed.len();
                         }
-                        if statements.last().is_some_and(|last| leaves(*last)) {
+                        let way = reader.way(!breaks, |reader| {
+                            for place in &open {
+                                reader.drop_facts(place);
+                                reader.changed.push(place.clone());
+                            }
+                            match value {
+                                Some(value) if case.kind() == "switch_case" => reader.matches(value, &labels, true),
+                                Some(value) => reader.matches(value, &all, false),
+                                None => {}
+                            }
+                            reader.statements(statements);
+                        });
+                        // That one is where the way ends.
+                        if breaks && let Some(Some((_, past))) = reader.breaks.last_mut() {
+                            past.pop();
+                        }
+                        open = if falls { way.changed.clone() } else { Vec::new() };
+                        if !falls {
                             labels.clear();
                         }
-                        for statement in statements {
-                            reader.statement(statement);
-                        }
-                        reader.facts.truncate(facts);
+                        ways.push(way);
+                        fell = falls;
                     }
+                    let past = reader.breaks.pop().flatten().map_or(Vec::new(), |(_, past)| past);
+                    // The last case comes to the end by itself.
+                    if let Some(last) = ways.last_mut().filter(|_| fell) {
+                        last.leaves = false;
+                    }
+                    if !whole {
+                        ways.push(reader.way(false, |reader| value.into_iter().for_each(|value| reader.matches(value, &all, false))));
+                    }
+                    reader.meet(ways);
+                    past.iter().flatten().for_each(|place| reader.drop_facts(place));
                 });
                 self.done_checking();
             }
             "try_statement" => {
-                if let Some(body) = field("body") {
-                    self.nested(body);
-                }
+                let body = field("body");
+                let from = self.changed.len();
+                let mut ways = vec![self.way(body.is_some_and(leaves), |reader| body.into_iter().for_each(|body| reader.nested(body)))];
                 if let Some(handler) = field("handler") {
-                    self.scoped(|reader| {
-                        if let Some(name) = handler.child_by_field_name("parameter") {
-                            let ty = reader.annotation(handler.child_by_field_name("type"));
-                            reader.declare_pattern(name, true);
-                            let from = reader.typed(ANY);
-                            reader.take(name, from, ty);
+                    let body = handler.child_by_field_name("body");
+                    let tried = ways[0].changed.clone();
+                    ways.push(self.way(body.is_some_and(leaves), |reader| {
+                        // It may start after any statement of what is tried.
+                        for place in tried {
+                            reader.drop_facts(&place);
+                            reader.changed.push(place);
                         }
-                        if let Some(body) = handler.child_by_field_name("body") {
-                            reader.nested(body);
-                        }
-                    });
+                        reader.scoped(|reader| {
+                            if let Some(name) = handler.child_by_field_name("parameter") {
+                                let ty = reader.annotation(handler.child_by_field_name("type"));
+                                reader.declare_pattern(name, true);
+                                let from = reader.typed(ANY);
+                                reader.take(name, from, ty);
+                            }
+                            body.into_iter().for_each(|body| reader.nested(body));
+                        });
+                    }));
                 }
                 if let Some(body) = field("finalizer").and_then(|last| last.child_by_field_name("body").or_else(|| first(last))) {
-                    self.nested(body);
+                    let before = self.changed[from..].to_vec();
+                    let last = self.way(false, |reader| {
+                        before.iter().for_each(|place| reader.drop_facts(place));
+                        reader.nested(body);
+                    });
+                    self.meet(ways);
+                    last.changed.iter().for_each(|place| self.drop_facts(place));
+                } else {
+                    self.meet(ways);
                 }
             }
             "return_statement" => {
@@ -1549,11 +1773,23 @@ impl<'t> Reader<'_, 't> {
             }
             "statement_block" => self.nested(node),
             "labeled_statement" => {
+                let from = self.changed.len();
                 if let Some(body) = field("body") {
                     self.nested(body);
                 }
+                // A `break` with the label may leave it anywhere.
+                for place in self.changed[from..].to_vec() {
+                    self.drop_facts(&place);
+                }
             }
-            "import_statement" | "empty_statement" | "break_statement" | "continue_statement" | "debugger_statement" => {}
+            "break_statement" => {
+                if first(node).is_none()
+                    && let Some(Some((from, past))) = self.breaks.last_mut()
+                {
+                    past.push(self.changed[*from..].to_vec());
+                }
+            }
+            "import_statement" | "empty_statement" | "continue_statement" | "debugger_statement" => {}
             "with_statement" | "throw_statement" => self.visit(node),
             _ => drop(self.expr(node, Wanted::Nothing)),
         }
@@ -1590,6 +1826,9 @@ impl<'t> Reader<'_, 't> {
         match self.bound(self.text(name)).cloned() {
             Some(Bound::Local(local)) => {
                 let definition = self.held(value).and_then(|_| self.definition(name));
+                if let Some(value) = value.filter(|value| !self.locals[local].constant && ty.as_deref().is_some_and(alternatives) && self.tells(*value)) {
+                    self.facts.push((format!("L{local}"), Guard::Given(value)));
+                }
                 let known = &mut self.locals[local];
                 known.ty = known.ty.take().or(ty);
                 known.value = known.value.or(value.filter(|_| !empty));
@@ -1650,6 +1889,7 @@ impl<'t> Reader<'_, 't> {
         // A check outside still holds inside for names that are not assigned again.
         let facts = std::mem::take(&mut self.facts);
         self.facts = facts.iter().filter(|(path, _)| self.steady(path)).cloned().collect();
+        let (void, breaks, changed) = (std::mem::take(&mut self.void), std::mem::take(&mut self.breaks), self.changed.len());
         self.scopes.push(HashMap::new());
         let mut at = 0;
         if let Some(one) = node.child_by_field_name("parameter") {
@@ -1706,7 +1946,8 @@ impl<'t> Reader<'_, 't> {
             self.this.pop();
         }
         self.scopes.pop();
-        self.facts = facts;
+        (self.facts, self.void, self.breaks) = (facts, void, breaks);
+        self.changed.truncate(changed);
         (self.space, self.kept, self.keeping) = (space, kept, keeping);
         self.types.truncate(types);
         let flags = match (marks.asynchronous, generator) {
@@ -2023,12 +2264,13 @@ impl<'t> Reader<'_, 't> {
             "ternary_expression" => {
                 let condition = field("condition");
                 self.condition(condition);
-                let mut values = Vec::new();
+                let (mut values, mut ways) = (Vec::new(), Vec::new());
                 for (part, holds) in [("consequence", true), ("alternative", false)] {
                     let Some(part) = field(part) else { continue };
                     let wanted = wanted.clone();
-                    self.under(condition, holds, |reader| values.push(reader.expr(part, wanted)));
+                    ways.push(self.under(false, condition, holds, |reader| values.push(reader.expr(part, wanted))));
                 }
+                self.meet(ways);
                 self.done_checking();
                 self.put(Value::Either(values))
             }
@@ -2041,7 +2283,12 @@ impl<'t> Reader<'_, 't> {
                         let one = self.expr(left, if operator == "&&" { Wanted::Nothing } else { wanted.clone() });
                         self.keeping -= 1;
                         let mut other = UNREAD;
-                        self.under(Some(left).filter(|_| operator != "??"), operator == "&&", |reader| other = reader.expr(right, wanted));
+                        let condition = Some(left).filter(|_| operator != "??");
+                        let way = self.under(false, condition, operator == "&&", |reader| other = reader.expr(right, wanted));
+                        if !way.changed.is_empty() {
+                            let beside = self.under(false, condition, operator != "&&", |_| {});
+                            self.meet(vec![way, beside]);
+                        }
                         self.done_checking();
                         self.put(if operator == "&&" { Value::And(one, other) } else { Value::Or(one, other) })
                     }
@@ -2084,19 +2331,22 @@ impl<'t> Reader<'_, 't> {
                     "member_expression" => self.assign_field(left, value),
                     _ => {}
                 }
-                self.forget(into);
+                self.give(into, Some(value));
                 value
             }
             "augmented_assignment_expression" => {
                 let (Some(left), Some(right)) = (field("left"), field("right")) else { return UNREAD };
                 let into = self.expr(left, Wanted::Nothing);
                 let value = self.expr(right, Wanted::Like(self.bare(into)));
-                self.forget(into);
-                match field("operator").map_or("", |operator| operator.kind()) {
-                    "??=" | "||=" => {
-                        self.assign(self.text(left), value);
-                        self.put(Value::Or(into, value))
-                    }
+                let operator = field("operator").map_or("", |operator| operator.kind());
+                if matches!(operator, "??=" | "||=") {
+                    self.assign(self.text(left), value);
+                    let either = self.put(Value::Or(into, value));
+                    self.give(into, Some(either));
+                    return either;
+                }
+                self.give(into, None);
+                match operator {
                     "&&=" => value,
                     "+=" => self.typed(STRING),
                     _ => self.typed(NUMBER),
@@ -2411,21 +2661,20 @@ impl<'t> Reader<'_, 't> {
         }
     }
 
-    fn under(&mut self, condition: Option<Node<'t>>, holds: bool, work: impl FnOnce(&mut Self)) {
-        let facts = self.facts.len();
-        self.assume(condition, holds);
-        work(self);
-        self.facts.truncate(facts);
+    /// The way the code goes when a condition holds, or when it does not.
+    fn under(&mut self, leaves: bool, condition: Option<Node<'t>>, holds: bool, work: impl FnOnce(&mut Self)) -> Way {
+        self.way(leaves, |reader| {
+            reader.assume(condition, holds);
+            work(reader);
+        })
     }
 
-    /// What a place given a new value was checked for no longer holds. The facts stay in their places, for `truncate`.
-    fn forget(&mut self, place: Id) {
-        let Some(path) = self.path(place) else { return };
-        for (of, _) in &mut self.facts {
-            if of.strip_prefix(&path).is_some_and(|rest| rest.is_empty() || rest.starts_with('.')) {
-                of.clear();
-            }
-        }
+    /// The body of a loop, which runs any number of times.
+    fn repeated(&mut self, condition: Option<Node<'t>>, body: Option<Node<'t>>) {
+        self.breaks.push(None);
+        let way = self.under(false, condition, true, |reader| body.into_iter().for_each(|body| reader.nested(body)));
+        self.breaks.pop();
+        way.changed.iter().for_each(|place| self.drop_facts(place));
     }
 
     fn fact(&mut self, id: Id, guard: Guard) {
@@ -2883,11 +3132,36 @@ impl<'t> Reader<'_, 't> {
             Value::Module(spec) => write!(out, "i{spec};").expect("a String"),
             Value::Param(func, at) => write!(out, "P{};{at};", block.share(Shared::Value(*func))).expect("a String"),
             Value::Checked(of, guards) => {
+                if self.path(*of).is_some_and(|path| self.unsaid(&path)) && self.write_last(guards, block, out) {
+                    return;
+                }
                 self.write_guards(guards, block, out);
                 self.write(*of, block, out);
             }
             Value::Call(_) | Value::Object(_) | Value::List(_) | Value::Func(_) | Value::Either(_) => write!(out, "L{};", block.share(Shared::Value(id))).expect("a String"),
         }
+    }
+
+    /// Writes what a name declared with neither a type nor a value was given last. False when that is not known.
+    fn write_last(&self, guards: &[Guard], block: &mut Block, out: &mut String) -> bool {
+        let Some((first, rest)) = guards.split_first() else { return false };
+        let mut text = String::new();
+        if !rest.is_empty() {
+            self.write_guards(rest, block, &mut text);
+        }
+        match first {
+            Guard::Given(value) => self.write(*value, block, &mut text),
+            Guard::Any(lists) => {
+                text.push('|');
+                if !lists.iter().all(|list| self.write_last(list, block, &mut text)) {
+                    return false;
+                }
+                text.push(')');
+            }
+            _ => return false,
+        }
+        out.push_str(&text);
+        true
     }
 
     fn write_guards(&self, guards: &[Guard], block: &mut Block, out: &mut String) {

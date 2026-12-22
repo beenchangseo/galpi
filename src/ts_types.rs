@@ -5658,7 +5658,8 @@ export async function use(r: R, s: S, q: Q, rs: R[], box: Box<R>, map: Map<strin
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("types.ts"), TYPES).unwrap();
-        let body: String = cases.iter().map(|(statement, ..)| format!("    {{ {statement} }}\n")).collect();
+        // What one says of a value must not hold for the next.
+        let body: String = cases.iter().map(|(statement, ..)| format!("    if (yes) {{ {statement} }}\n")).collect();
         std::fs::write(dir.join("use.ts"), format!("{HEAD}{body}}}\n")).unwrap();
         let mut index = Index::open(&dir, &dir.join("index.sqlite")).unwrap();
         index.sync(Scan::Everything).unwrap();
@@ -5869,6 +5870,38 @@ export async function use(r: R, s: S, q: Q, rs: R[], box: Box<R>, map: Map<strin
                 ("(maybe || s).r();", "r", "r() {}"),
                 ("(yes && r || s).r();", "r", "r() {}"),
                 ("(yes ? localStorage : stored).getItem('a');", "getItem", "export const stored"),
+            ],
+        );
+    }
+
+    #[test]
+    fn a_name_is_what_it_was_given_last() {
+        check(
+            "given",
+            &[
+                ("let x; if (yes) { x = r; x.r(); } x = q; x.q();", "r", "r() {}"),
+                ("let x; if (yes) { x = r; x.r(); } x = q; x.q();", "q", "q() {}"),
+                ("let x; if (yes) x = r; x?.r(); x = q;", "r", "r() {}"),
+                ("let x; for (const y of rs) { x?.r(); x = y; }", "r", "r() {}"),
+                ("let x; try { x = r; } finally { yes; } x.r(); x = q;", "r", "r() {}"),
+                ("let x: R | Q = a; x = r; x.r();", "r", "r() {}"),
+                ("let x: R | Q = a; if (yes) { x = r; } else { x = new R(); } x.r();", "r", "r() {}"),
+                ("let x: R | Q = a; if (yes) { x = r; } x.r();", "r", ""),
+                ("let x: R | Q = q; if (yes) { x = r; } else { return; } x.r();", "r", "r() {}"),
+                ("let x: R | Q = r; while (yes) { x.r(); x = q; }", "r", ""),
+                ("let x: R | Q = q; while (yes) { x = r; x.r(); }", "r", "r() {}"),
+                ("let x: R | Q = r; if (yes) { x = q; } else { x.r(); }", "r", "r() {}"),
+                ("let x: R | Q = a; switch (text) { case 'a': x = r; break; case 'b': { x = new R(); break; } default: return; } x.r();", "r", "r() {}"),
+                ("let x: R | Q = a; switch (text) { case 'a': x = r; break; case 'b': if (yes) { x = q; break; } x = r; break; default: return; } x.r();", "r", ""),
+                ("let x: R | Q = q; switch (text) { case 'a': x = r; default: x.r(); }", "r", ""),
+                ("let x: R | Q = r; switch (text) { case 'a': x = q; break; } x.r();", "r", ""),
+                ("let x: R | Q = r; try { x = q; } catch { return; } x.q();", "q", "q() {}"),
+                ("let x: R | Q = r; try { x = q; } catch { yes; } x.q();", "q", ""),
+                ("let x: R | Q = q; yes && (x = r); x.q();", "q", ""),
+                ("let x: R | Q = q; x = yes ? r : new R(); x.r();", "r", "r() {}"),
+                ("let x: R | Q = r; [x] = [q]; x.q();", "q", "q() {}"),
+                ("class C { one: R | Q = a; f() { this.one = new R(); this.one.r(); } }", "r", "r() {}"),
+                ("class C { one: R | Q = a; f(c: C) { this.one = new R(); c.one.r(); } }", "r", ""),
             ],
         );
     }
