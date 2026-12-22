@@ -6,7 +6,7 @@
 
 Claude Code와 Codex에서 지금 작업 중인 Git 워크트리의 함수 정의와 확정 호출 위치를 로컬 색인으로 찾습니다.
 
-<a href="#조회-예시"><img src="docs/find-symbol.gif" width="780" alt="Greeter.greet의 정의, 확정 호출 1건, 미확정 호출 1건의 후보를 보여 주는 Galpi 조회 결과"></a>
+<a href="#조회-예시"><img src="docs/galpi-teaser.gif" width="780" alt="Greeter.greet의 정의, 확정 호출 한 건, 미확정 호출의 후보 두 개를 보여 주는 Galpi 데모"></a>
 
 [빠른 시작](#빠른-시작) &nbsp; [벤치마크](measure/README.md) &nbsp; [English](README.md)
 
@@ -56,7 +56,7 @@ codex mcp get galpi
 
 ## 조회 예시
 
-`greetUser`의 호출은 `Greeter.greet`로 이어집니다. `greetUnknown`은 리시버 타입을 알 수 없어 정의 후보 두 개를 표시합니다. [파일 두 개로 예시 재현하기](docs/reference.md#try-the-example) (영문)
+`greetUser`의 호출은 `Greeter.greet`로 이어집니다. `greetUnknown`은 리시버 타입을 알 수 없어 정의 후보 두 개를 표시합니다. [파일 두 개로 예시 재현하기](docs/reference.md#try-the-example) (영문) · [실제 터미널 녹화 보기](docs/find-symbol.gif)
 
 <details>
 <summary>터미널 출력 전체 보기</summary>

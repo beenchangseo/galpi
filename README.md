@@ -6,7 +6,7 @@
 
 Find function definitions and confirmed callers in Claude Code and Codex, using a local index of your Git worktree.
 
-<a href="#example"><img src="docs/find-symbol.gif" width="780" alt="Galpi looks up Greeter.greet and shows its definition, one confirmed caller, and the candidates for one unresolved call."></a>
+<a href="#example"><img src="docs/galpi-teaser.gif" width="780" alt="Galpi demo showing the definition of Greeter.greet, one confirmed caller, and two candidates for one unresolved call."></a>
 
 [Quick start](#quick-start) &nbsp; [Benchmarks](measure/README.md) &nbsp; [한국어](README.ko.md)
 
@@ -56,7 +56,7 @@ If the entry is missing, [register Galpi with Codex](docs/installation.md#regist
 
 ## Example
 
-The typed receiver in `greetUser` links to `Greeter.greet`. The untyped receiver in `greetUnknown` leaves two candidate definitions. [Try the two-file example](docs/reference.md#try-the-example).
+The typed receiver in `greetUser` links to `Greeter.greet`. The untyped receiver in `greetUnknown` leaves two candidate definitions. [Try the two-file example](docs/reference.md#try-the-example) · [Watch the terminal recording](docs/find-symbol.gif)
 
 <details>
 <summary>Full terminal output</summary>
