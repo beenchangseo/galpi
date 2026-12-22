@@ -3967,7 +3967,16 @@ impl RustWorkspace {
             }
             // 5. Check direct items (functions, structs, enums, traits, inline mods, enum variants, macro-generated types) in `cur_file`.
             if let Some(exps) = exports {
-                if exps.direct.contains_key(&mod_key) || exps.impl_types.contains(&mod_key) {
+                // A type known only by its `impl` is one a macro makes, unless a star import of the module brings it in (`use leaf_types::*; impl Leaf { .. }`).
+                let is_made = || {
+                    let gkey = inline_prefix.as_deref().unwrap_or("");
+                    let mut globs = [exps.globs.get(gkey), exps.private_globs.get(gkey)].into_iter().flatten().flatten();
+                    !globs.any(|star| {
+                        let candidate = format!("{}::{seg}", star.strip_suffix("::*").unwrap_or(star));
+                        self.starred(|| self.resolve_inner_opt(&cur_file, &candidate, &[], inline_prefix.as_deref(), true, depth + 1, &mut visited.clone())).is_some()
+                    })
+                };
+                if exps.direct.contains_key(&mod_key) || exps.impl_types.contains(&mod_key) && is_made() {
                     if is_last {
                         let id = *self.path_to_id.get(&cur_file)?;
                         return Some((id, Some(if is_glob { "*".to_string() } else { mod_key })));
@@ -3997,7 +4006,7 @@ impl RustWorkspace {
                             if let Some(found) = self.starred(|| self.resolve_inner_opt(&cur_file, &candidate, &[], inline_prefix.as_deref(), true, depth + 1, visited)) {
                                 return Some(found);
                             }
-                            }
+                        }
                     }
                 }
             }
@@ -4070,7 +4079,9 @@ impl RustWorkspace {
                     return Some((child.clone(), 1, None));
                 }
                 // 5. Check direct inline mod, enum, re-export, or private `use` in `from` (e.g. `use Kind::*`, `use CharCategory::Eol`).
-                if self.exports.get(from).is_some_and(|e| e.direct.contains_key(head) || e.reexports.contains_key(head) || e.private_uses.contains_key(head)) {
+                //    `pub use ropey::{self}` gives on the crate `ropey`, not something of `from`.
+                let leads = |spec: &String| spec.trim_start_matches("::") != head;
+                if self.exports.get(from).is_some_and(|e| e.direct.contains_key(head) || e.reexports.get(head).is_some_and(|specs| specs.iter().any(leads)) || e.private_uses.get(head).is_some_and(leads)) {
                     return Some((from.to_string(), 0, None));
                 }
                 // 6. Check if `head` was imported by another `use` in `from` (e.g. `use shape::solid; solid::Cube::new()`).

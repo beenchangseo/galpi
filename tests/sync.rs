@@ -8126,3 +8126,38 @@ fn rust_traits_for_what_has_another_crates_trait() {
     bench.check(&mut index, &[ext], "and back");
     assert_eq!(callers_of(&index, "next", "src/ext.rs"), next);
 }
+
+/// `pub use ropey::{self, Rope}` gives on a crate under its own name, and an `impl` for a star-imported type does not define that type where it stands.
+#[test]
+fn rust_names_given_on_beside_their_own_crate_and_impls() {
+    let bench = Bench::new("rust-given-on");
+    bench.write("Cargo.toml", "[package]\nname = \"p\"\nversion = \"0.1.0\"\nedition = \"2021\"\n");
+    bench.write(
+        "src/lib.rs",
+        "mod user;\n\
+         mod leaf;\n\
+         pub use ropey::{self, Rope};\n\
+         pub use self::shown::*;\n\
+         pub use self::leaf::*;\n\
+         mod shown {\n\
+         \x20   use crate::leaf::*;\n\
+         \x20   impl Leaf { pub fn span(&self) {} }\n\
+         }\n",
+    );
+    bench.write("src/leaf.rs", "pub struct Leaf;\nimpl Leaf { pub fn text(&self) {} }\n");
+    bench.write(
+        "src/user.rs",
+        "use crate::Leaf;\n\
+         pub trait Lines { fn lines_of(&self); }\n\
+         impl Lines for crate::Rope { fn lines_of(&self) {} }\n\
+         fn run(rope: ropey::Rope, other: ropey::RopeSlice, leaf: Leaf) {\n\
+         \x20   rope.lines_of();\n\
+         \x20   other.lines_of();\n\
+         \x20   leaf.text();\n\
+         }\n",
+    );
+    let mut index = bench.open();
+    settle(&mut index);
+    assert_eq!(callers_of(&index, "lines_of", "src/user.rs"), ["src/user.rs:5 confirmed", "src/user.rs:6 unconfirmed"]);
+    assert_eq!(callers_of(&index, "text", "src/leaf.rs"), ["src/user.rs:7 confirmed"]);
+}
