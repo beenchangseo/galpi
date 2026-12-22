@@ -16,7 +16,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
 
 use crate::{
-    extract::{NESTED, SUPERCLASS, fits},
+    extract::{MADE, NESTED, SUPERCLASS, fits},
     index::{View, fingerprint, view},
     lang, overload,
 };
@@ -210,7 +210,7 @@ const THROUGH_TYPE: &str = "WITH RECURSIVE {bridge}, {need}
           CROSS JOIN symbol s ON s.id = m.symbol
           LEFT JOIN import i ON i.file = s.file AND i.local = s.returns
           LEFT JOIN export e ON e.file = i.def_file AND e.name = i.def_name AND e.from_name IS NULL AND e.local IS NOT NULL
-         WHERE s.returns IS NOT NULL AND (s.returns <> '@this' OR s.container IS NOT NULL) AND c.target IS NULL{multi_ret_ok}{passing_seed}
+         WHERE s.returns IS NOT NULL AND (s.returns <> '@this' OR s.container IS NOT NULL) AND c.target IS NULL{multi_ret_ok}{passing_seed}{made_seed}
         UNION
         SELECT w.call, w.member, e.file, '', CASE instr(w.field, '.') WHEN 0 THEN e.local ELSE e.local || substr(w.field, instr(w.field, '.')) END, NULL, NULL, w.far, w.trail, 1
           FROM walk w
@@ -307,6 +307,25 @@ const PASSING_WALK: &str = "\n        UNION
           LEFT JOIN import i ON i.file = k.file AND i.local = k.arg
           LEFT JOIN export e ON e.file = i.def_file AND e.name = i.def_name AND e.from_name IS NULL AND e.local IS NOT NULL
          WHERE w.field IS NULL AND w.apart AND s.passes = 1 AND k.arg IS NOT NULL AND c.target IS NULL{onward}";
+
+/// Go calls through a top-level name of another file that holds a call's value (`var x = p.F()`, a row of rank `MADE` in `extract.rs`). Not a step: such a name is reached only from the call's own object.
+/// The object is the receiver (`x.m()`), the first segment of the path after an empty via (`x.f.m()`), or another package's name moved to via (`p.X.m()`, `package_facts`). Its import row points to the defining file.
+/// The row there names the called name as written in that file. It is that file's top-level definition, or the definition that file's import row of that name points to.
+/// The step starts at that definition's return type with the rest of the path.
+/// Only on chunks with Go files and an index with package rows (`cross_file`), like the other Go branches.
+const MADE_SEED: &str = "\n        UNION
+        SELECT c.id, c.name, COALESCE(e.file, s.file), COALESCE(e.local, s.returns), CASE WHEN c.receiver IS NOT NULL OR c.via <> '' THEN c.field WHEN instr(c.field, '.') > 0 THEN substr(c.field, instr(c.field, '.') + 1) END, NULL, NULL, 0, '', {apart_of_returns}
+          FROM {calls}
+          CROSS JOIN import i ON i.file = c.file AND i.spec = '' AND i.def_file IS NOT NULL
+                AND i.local = CASE WHEN c.receiver IS NOT NULL THEN c.receiver WHEN c.via <> '' THEN c.via WHEN instr(c.field, '.') > 0 THEN substr(c.field, 1, instr(c.field, '.') - 1) ELSE c.field END
+          CROSS JOIN export x ON x.file = i.def_file AND x.name = i.def_name AND x.from_name IS NULL
+          CROSS JOIN typed t ON t.file = x.file AND t.holder = '' AND t.name = x.local AND t.rank = {made}
+          CROSS JOIN symbol s ON s.id IN (SELECT d.id FROM symbol d WHERE d.file = t.file AND d.name = t.type AND d.binding = 'module'
+                UNION ALL SELECT d.id FROM import k CROSS JOIN export y ON y.file = k.def_file AND y.name = k.def_name AND y.from_name IS NULL
+                CROSS JOIN symbol d ON d.file = y.file AND d.name = y.local AND d.binding = 'module' WHERE k.file = t.file AND k.local = t.type)
+          LEFT JOIN import ri ON ri.file = s.file AND ri.local = s.returns
+          LEFT JOIN export e ON e.file = ri.def_file AND e.name = ri.def_name AND e.from_name IS NULL AND e.local IS NOT NULL
+         WHERE (c.receiver IS NOT NULL OR c.via IS NOT NULL) AND c.target IS NULL AND c.lexical = 0 AND s.returns IS NOT NULL";
 
 /// Rust cross-file `impl Type` methods, cross-file `impl Trait for Type` ancestors, and scoped exports (omitted completely on non-Rust chunks).
 const RUST_CTES: &str = "rust_siblings(def_file, def_name, member, id, binding) AS MATERIALIZED (
@@ -634,6 +653,7 @@ fn through_type(db: &Connection, scope: Scope) -> rusqlite::Result<Vec<Typed>> {
     let py_dotted_star = if has_dotted_star { PY_DOTTED_STAR } else { "" };
     let (passing_seed, passing_walk) = if passing { (PASSING_SEED, PASSING_WALK) } else { ("", "") };
     let (cross_walk, cross_select) = if cross_file { (CROSS_WALK, CROSS_SELECT) } else { ("", "") };
+    let made_seed = if cross_file { MADE_SEED.replace("{made}", &MADE.to_string()) } else { String::new() };
     let rust_like_f = lang::sql_like("f.path", lang::Resolver::Rust);
     let rust_like_rf = lang::sql_like("rf.path", lang::Resolver::Rust);
     let (rust_ctes, rust_made, rust_type, rust_elsewhere, rust_walk, rust_select) = if rust_files {
@@ -664,6 +684,7 @@ fn through_type(db: &Connection, scope: Scope) -> rusqlite::Result<Vec<Typed>> {
         .replace("{py_dotted_star}", py_dotted_star)
         .replace("{py_class}", &py_class)
         .replace("{passing_seed}", passing_seed)
+        .replace("{made_seed}", &made_seed)
         .replace("{passing_walk}", passing_walk)
         .replace("{cross_walk}", cross_walk)
         .replace("{cross_select}", cross_select)

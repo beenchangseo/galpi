@@ -130,6 +130,9 @@ pub const SAME: u32 = u32::MAX - 1;
 /// Rank of the superclass a class names with extends. Interfaces (implements, an interface's extends) have rank 0.
 /// Used by languages that look up members in the class chain (class, superclass, ...) before interfaces (Java; `inherited` in query.rs).
 pub const SUPERCLASS: u32 = u32::MAX - 2;
+/// Rank of a row whose type is not a type but the name a call was written with: the top-level name `name` holds the value of that call (Go's package variable `var x = p.F()`).
+/// The name is as written in this file and resolves through this file's definitions and imports. Walks that reach `name` from other files go on from the return type of the definition it links to (MADE_SEED in `query.rs`).
+pub const MADE: u32 = u32::MAX - 3;
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Import {
@@ -255,6 +258,9 @@ enum Role {
     /// A type written as a container, and the step that takes an element out of it (`EACH`, `SENT`). The element's type is `Type` or `TypeHeld`.
     TypeOf(&'static str),
     TypeKey,
+    /// The name a call was written with (`p.F` in `var x = p.F()`), standing for that call's value. The name `Typed` marks at a file's top level gets a row of rank `MADE` with this text, not a written type.
+    /// It is not the type of calls through that name in the same file; those follow the value as `Valued` does.
+    TypeMade,
     /// One entry of a list of values taken by position (a Go function's results). The list is the `TypeOf` node, and the entry's position in it is the step (`NTH`).
     TypeNth,
     /// One chain step that takes out an element. Its text stands in the property name slot (`xs[i]` is the value through `EACH` from xs).
@@ -491,6 +497,7 @@ impl Rules {
                 "type.part" => Role::TypeOf(""),
                 "type.key" => Role::TypeKey,
                 "type.nth" => Role::TypeNth,
+                "type.made" => Role::TypeMade,
                 "value" => Role::Value,
                 "returns" => Role::Returns,
                 "returns.self" => Role::ReturnsSelf,
@@ -900,6 +907,8 @@ fn structure<'a>(rules: &'a Rules, tree: &tree_sitter::Tree, source: &'a str, re
     let mut statics: HashSet<Span> = HashSet::new();
     // Variables and parameters with written types: name position -> type name
     let mut typed_at: HashMap<usize, &str> = HashMap::new();
+    // Name position → the name the call it holds the value of was written with (`TypeMade`). Only top-level names write rows from it.
+    let mut made_at: HashMap<usize, &str> = HashMap::new();
     // Variables assigned from uppercase calls (`x = T()`, `x = m.T()`): name position -> written call target
     let mut constructed_at: HashMap<usize, &str> = HashMap::new();
     // Methods whose `__enter__`/`__aenter__` returns `@this` (overrides plain `call_fields` on the same name).
@@ -1031,7 +1040,7 @@ fn structure<'a>(rules: &'a Rules, tree: &tree_sitter::Tree, source: &'a str, re
         let (mut split, mut split_hop, mut split_key, mut split_from, mut this_typed_at) = (None, None, None, None, None);
         let (mut export_eq, mut export_alias, mut export_from, mut export_member, mut export_ns, mut export_ns_member) = (None, None, None, None, None, None);
         let (mut element, mut element_typed, mut field_call, mut field_call_self) = (None, None, None, None);
-        let (mut wraps, mut part, mut nth_at): (Option<(Node, &str)>, Option<&str>, Option<Node>) = (None, None, None);
+        let (mut wraps, mut part, mut nth_at, mut made): (Option<(Node, &str)>, Option<&str>, Option<Node>, bool) = (None, None, None, false);
         let (mut handed, mut handed_own, mut handed_in, mut handed_spread) = (None, None, None, None);
         let (mut import_module, mut import_name, mut import_alias) = (None, None, None);
         let mut member_of: Option<&str> = None;
@@ -1129,6 +1138,7 @@ fn structure<'a>(rules: &'a Rules, tree: &tree_sitter::Tree, source: &'a str, re
                 Role::TypeOf(step) => wraps = Some((node, *step)),
                 Role::TypeKey => part = node.utf8_text(text).ok(),
                 Role::TypeNth => nth_at = Some(node),
+                Role::TypeMade => (written, made) = (node.utf8_text(text).ok(), true),
                 Role::HopBy(key) => (hop, hop_key) = (Some(span(node)), Some(*key)),
                 Role::Typed => typed = Some(node),
                 Role::TypedConstructed => constructed = Some(node),
@@ -1272,7 +1282,10 @@ fn structure<'a>(rules: &'a Rules, tree: &tree_sitter::Tree, source: &'a str, re
             known.1 = written.unwrap_or(known.1);
         }
         if let Some(of) = written {
-            typed.map(|node| typed_at.insert(node.start_byte(), of));
+            match made {
+                true => typed.map(|node| made_at.insert(node.start_byte(), of)),
+                false => typed.map(|node| typed_at.insert(node.start_byte(), of)),
+            };
             constructed.map(|node| constructed_at.insert(node.start_byte(), of));
         }
         if let (Some(name), Some(here)) = (narrowed, narrowed_at) {
@@ -1853,10 +1866,12 @@ fn structure<'a>(rules: &'a Rules, tree: &tree_sitter::Tree, source: &'a str, re
             write(definitions[holder].name, &at.to_string(), of, 0);
         }
     }
-    // Types written on top-level variables.
+    // Types written on top-level variables, and the called names whose values top-level variables hold (`MADE`).
     for d in definitions.iter().filter(|d| scope_of.get(&d.name_at) == Some(&None)) {
         if let Some(of) = typed_at.get(&d.name_at) {
             write("", d.name, of, 0);
+        } else if let Some(of) = made_at.get(&d.name_at) {
+            write("", d.name, of, MADE);
         }
     }
     // Properties whose type could not be read: (holder, name) -> name position. this.x.f() in the same class finds the value held in x.
@@ -3251,7 +3266,8 @@ fn package_facts(read: Structure, aside: bool) -> Facts {
     let Structure { mut symbols, mut calls, typed, imports: read, package, broken, .. } = read;
     // The type written on a variable is not the type of the value of calling that variable. The value of calling a variable of a named function type (type F func() *T) is T, not F.
     // What is left on variables without written types was read separately by the rules as the type of the called value, so it stays (@returns.imported in rules).
-    let annotated: HashSet<&str> = typed.iter().filter(|row| row.holder.is_empty()).map(|row| row.name.as_str()).collect();
+    // A row of rank MADE is not a written type: the value of calling a variable declared from a call is still read (sync.OnceValue).
+    let annotated: HashSet<&str> = typed.iter().filter(|row| row.holder.is_empty() && row.rank != MADE).map(|row| row.name.as_str()).collect();
     symbols.iter_mut().filter(|symbol| symbol.kind == "variable" && annotated.contains(symbol.name.as_str())).for_each(|symbol| symbol.returns = None);
     // Names that look like names of packages this file imports: the alias, or without one, the last path segment. If the last segment is a version (v2), the segment before it.
     let named: HashSet<String> = read
@@ -5457,12 +5473,17 @@ func more(c *Box[int], i int) {
             let source = format!("package p\n\n{form}{user}");
             assert_eq!((go_typed(&source), via(&source)), (vec![], (None, None, None)), "{form}");
         }
-        // A variable declared from one call is, in the same file, the value that call returned. No type row is written, so other files cannot follow it.
-        for form in ["var x = mk()", "var x, err = mk()", "var (\n\tx = q.Mk()\n)"] {
+        // A variable declared from one call is, in the same file, the value that call returned. For other files, a row of rank MADE records the name the call was written with.
+        // Only for a single name and a call of a name or a package's name without type arguments.
+        let made = |of: &str| vec![("".to_string(), "x".to_string(), of.to_string(), MADE)];
+        for (form, rows) in [("var x = mk()", made("mk")), ("var (\n\tx = q.Mk()\n)", made("q.Mk")), ("var x = mk(y.f())", made("mk")), ("var x, err = mk()", vec![]), ("var x = mk[int]()", vec![]), ("var x = a.b.Mk()", vec![])] {
             let (calls, _) = go_calls(&format!("package p\n\n{form}{user}"));
             assert_eq!(calls.last().map(|call| (call.1.clone(), call.2.is_some())), Some((None, true)), "{form}");
-            assert_eq!(go_typed(&format!("package p\n\n{form}{user}")), [], "{form}");
+            assert_eq!(go_typed(&format!("package p\n\n{form}{user}")), rows, "{form}");
         }
+        // Not in functions, and not for new and make, whose argument is a type.
+        assert_eq!(go_typed(&format!("package p\n\nfunc g() {{\n\tvar x = mk()\n\tx.Do()\n}}\n")), []);
+        assert_eq!(go_typed("package p\n\nvar x = make(T)\n"), []);
         // The type written on a variable is not the type of the value of calling that variable. Values of calling variables of named function types are not followed.
         let called = read("a.go", "package p\n\ntype F func() *T\n\nfunc (F) Do() {}\n\nvar cb F\nvar mk = F(nil)\n\nfunc f() {\n\tcb().Do()\n\tx := cb()\n\tx.Do()\n}\n");
         assert!(called.symbols.iter().all(|symbol| symbol.returns.is_none() || symbol.name == "F"));

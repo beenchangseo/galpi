@@ -1989,6 +1989,71 @@ fn go_calls_through_a_value_a_call_returned_are_judged_again_when_the_return_typ
     assert_eq!(confirmed_edges(&index), linked(g_at, true, m_at, None, None));
 }
 
+/// In Go, a package variable declared from a call (`var Shared = mk()`) holds the value that call returns, in the files of its package and in other packages (`p.Shared`).
+/// The calling files (use.go, q.go) look up only the variable. Changing the function's return type in its own file (mk.go) judges them again without editing them or the variable's file.
+#[test]
+fn go_calls_through_a_package_variable_declared_from_a_call_are_judged_again_when_the_call_changes() {
+    const MK: &str = "package p\n\nfunc mk() *T { return nil }\n";
+    const HELD: &str = "package p\n\nvar Shared = mk()\n";
+    let mut bench = Bench::new("go-made");
+    bench.write("go.mod", "module example.com/m\n");
+    bench.write("p/t.go", "package p\n\ntype T struct{}\n\nfunc (t *T) Do() {}\n");
+    bench.write("p/u.go", "package p\n\ntype U struct{}\n\nfunc (u *U) Do() {}\n");
+    let mk = bench.write("p/mk.go", MK);
+    let held = bench.write("p/v.go", HELD);
+    bench.write("p/use.go", "package p\n\nfunc use() {\n\tShared.Do()\n}\n");
+    bench.write("q/q.go", "package q\n\nimport \"example.com/m/p\"\n\nfunc Q() {\n\tp.Shared.Do()\n}\n");
+    let mut index = bench.open();
+    // The confirmed links when the file defining mk is `made` and Do is the method of the file `to`.
+    let linked = |made: Option<&str>, to: Option<&str>| -> Vec<Edge> {
+        let mut edges: Vec<Edge> = made.into_iter().map(|made| edge("p/v.go", 3, made, "mk")).collect();
+        edges.extend(to.into_iter().flat_map(|to| [edge("p/use.go", 4, to, "Do"), edge("q/q.go", 6, to, "Do")]));
+        edges.sort();
+        edges
+    };
+    let (at, t, u) = (Some("p/mk.go"), Some("p/t.go"), Some("p/u.go"));
+    let first = linked(at, t);
+    assert_eq!(confirmed_edges(&index), first);
+
+    fs::write(&mk, MK.replace("*T", "*U")).unwrap();
+    bench.check(&mut index, &[mk.clone()], "type the function returns changed");
+    assert_eq!(confirmed_edges(&index), linked(at, u));
+    // With several results, the variable is not declared from one value. A single name takes the first.
+    fs::write(&mk, MK.replace("*T", "(*U, error)")).unwrap();
+    bench.check(&mut index, &[mk.clone()], "the function returns several values");
+    assert_eq!(confirmed_edges(&index), linked(at, u));
+    fs::write(&mk, MK.replace("*T", "[]T")).unwrap();
+    bench.check(&mut index, &[mk.clone()], "the function returns a slice");
+    assert_eq!(confirmed_edges(&index), linked(at, None));
+    fs::write(&mk, MK).unwrap();
+    bench.check(&mut index, &[mk.clone()], "return type restored");
+    assert_eq!(confirmed_edges(&index), first);
+
+    // The variable's value changes. A call of a name no file defines gives no type.
+    fs::write(&held, HELD.replace("mk()", "other()")).unwrap();
+    bench.check(&mut index, &[held.clone()], "variable declared from another call");
+    assert_eq!(confirmed_edges(&index), linked(None, None));
+    fs::write(&held, HELD.replace("Shared", "Shared, err")).unwrap();
+    bench.check(&mut index, &[held.clone()], "variable declared with a second name");
+    assert_eq!(confirmed_edges(&index), linked(at, None));
+    fs::write(&held, HELD).unwrap();
+    bench.check(&mut index, &[held.clone()], "variable restored");
+    assert_eq!(confirmed_edges(&index), first);
+
+    // Move the function to another file, then define it in two files.
+    let moved = bench.repo.join("p/mk_moved.go");
+    fs::write(&mk, "package p\n").unwrap();
+    fs::write(&moved, MK.replace("*T", "*U")).unwrap();
+    bench.check(&mut index, &[mk.clone(), moved.clone()], "function moved to another file returning another type");
+    assert_eq!(confirmed_edges(&index), linked(Some("p/mk_moved.go"), u));
+    fs::write(&mk, MK).unwrap();
+    bench.check(&mut index, &[mk.clone()], "same function defined again returning another type");
+    assert_eq!(confirmed_edges(&index), linked(None, None));
+    fs::remove_file(&moved).unwrap();
+    bench.check(&mut index, &[moved], "function moved back");
+    assert_eq!(confirmed_edges(&index), first);
+}
+
 /// In Go, a call through the value of calling a function value follows the type of the first result written in that function type. Editing the file declaring that type (decl.go) judges it again without editing the calling file.
 /// One file holds a field with a function type, a named function type, a variable holding a function literal, and a variable declared with sync.OnceValue; the same package and another package call them.
 #[test]
@@ -4048,8 +4113,8 @@ fn linked_by_package(index: &Index, what: &str) -> Vec<String> {
     };
     // Where the value starts and, for an unbound name, where that name's variable was found. For the value of a function call, the return type is looked up in the file defining that function.
     // A bare call to a function this file defines linked to the definition written first; otherwise it is the definition in the file found in the package.
-    // An unbound name follows the declaration if this file declares the variable. Otherwise it is looked up in the same package when it does not look like an imported package's name. Another file's variable has only its declared type read.
-    // A name written after an imported package's name (e3.G0) is looked up by the same line as a type name. If a variable is found, the walk goes up to the type written as that variable's ancestor.
+    // An unbound name follows the declaration if this file declares the variable. Otherwise it is looked up in the same package when it does not look like an imported package's name. Another file's variable has its declared type read, or the value of the call it was declared from.
+    // A name written after an imported package's name (e3.G0) is looked up by the same line as a type name. If a variable is found, the walk goes up to the type written as that variable's ancestor, or starts at what the call it was declared from returns.
     let start = |path: &str, origin: &Origin| -> (BTreeSet<Stand>, &'static str) {
         let made = |file: &str, called: &str| -> Vec<&Option<String>> { sources[file].2.funcs.iter().filter(|made| made.0 == called.rsplit('.').next().unwrap()).map(|made| &made.1).collect() };
         let from = |file: &str, origin: &Origin| -> Option<(String, String)> {
@@ -4069,7 +4134,7 @@ fn linked_by_package(index: &Index, what: &str) -> Vec<String> {
                 (None, None) if read.named.contains(written.as_str()) => (None, "whose name an import binds"),
                 (None, None) => match reach(path, written) {
                     Some(file) => {
-                        let declared = sources[&file].2.vars.iter().find(|held| held.0 == *written).map(|held| &held.1).filter(|origin| matches!(origin, Origin::Written(_)));
+                        let declared = sources[&file].2.vars.iter().find(|held| held.0 == *written).map(|held| &held.1).filter(|origin| !matches!(origin, Origin::Held(_)));
                         (declared.and_then(|origin| from(&file, origin)), if folder(&file) == folder(path) { "in a sibling file" } else { "in a package imported with a dot" })
                     }
                     None if typed_in.get(&(folder(path), clause.clone(), written.clone())).is_some_and(|files| files.len() > 1) => (None, "in several files"),
@@ -4077,8 +4142,12 @@ fn linked_by_package(index: &Index, what: &str) -> Vec<String> {
                 },
                 (Some((through, _)), _) if !read.named.contains(through) => (None, "behind a name no import carries"),
                 (Some((_, name)), _) => {
-                    let found = reach(path, written).map(|file| sources[&file].2.vars.iter().any(|held| held.0 == name));
-                    (Some((path.to_string(), written.clone())), [Some("in another package"), Some("named like a type of another package"), None][found.map_or(2, |held| !held as usize)].unwrap_or("in no package"))
+                    let file = reach(path, written);
+                    match file.as_ref().and_then(|file| sources[file].2.vars.iter().find(|held| held.0 == name)).map(|held| &held.1) {
+                        // A variable declared from a call starts at what that call returns, looked up in the variable's file.
+                        Some(origin @ Origin::Made(_)) => (from(file.as_ref().unwrap(), origin), "in another package, declared from a call"),
+                        found => (Some((path.to_string(), written.clone())), [Some("in another package"), Some("named like a type of another package"), None][file.map_or(2, |_| found.is_none() as usize)].unwrap_or("in no package")),
+                    }
                 }
             },
             origin => (from(path, origin), ""),

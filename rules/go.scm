@@ -465,7 +465,13 @@
 ((short_var_declaration left: (expression_list (identifier) @valued.nth) @_left right: (expression_list . (call_expression) @value .)) (#match? @_left ","))
 ((var_declaration (var_spec . name: (identifier) @valued !type value: (expression_list . (call_expression) @value .))) @_in (#has-parent? @_in "statement_list"))
 ((var_declaration (var_spec_list (var_spec . name: (identifier) @valued !type value: (expression_list . (call_expression) @value .)))) @_in (#has-parent? @_in "statement_list"))
-; Package-level variables declared from a single call (var x = f()) work the same way. Only calls through that name in the same file are followed; no type is written for other files to read.
+; Package-level variables declared from a single call (var x = f()) work the same way in the same file.
+; For other files of the package and other packages (p.X), the name the call was written with is recorded on the variable's row (@type.made). A walk reaching the variable goes on from the return type of the definition that name links to in this file.
+; Only calls of a name or of a package's name (f(), p.F()) without type arguments. new and make take a type, not a value, and are read by the rules above.
+((var_declaration [
+  (var_spec . name: (identifier) @typed . value: (expression_list . (call_expression function: [(identifier) (selector_expression operand: (identifier) field: (field_identifier))] @type.made !type_arguments) .) !type)
+  (var_spec_list (var_spec . name: (identifier) @typed . value: (expression_list . (call_expression function: [(identifier) (selector_expression operand: (identifier) field: (field_identifier))] @type.made !type_arguments) .) !type))
+]) @_in (#not-any-of? @type.made "new" "make") (#has-parent? @_in "source_file"))
 ((var_declaration [
   (var_spec . name: (identifier) @valued !type value: (expression_list . (call_expression) @value .))
   (var_spec_list (var_spec . name: (identifier) @valued !type value: (expression_list . (call_expression) @value .)))
