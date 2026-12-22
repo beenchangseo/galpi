@@ -811,11 +811,12 @@ fn through_type(db: &Connection, scope: Scope) -> rusqlite::Result<Vec<Typed>> {
     // APART is evaluated once per step row for that row's type (apart). Evaluating it per branch costs as many times as there are branches for every step row.
     let apart_of = |file: &str, name: &str| APART.replace("w.file", file).replace("w.name", name);
     let apart_of_filled = apart_of("fg.file", "fg.name");
-    // A chunk mixing in a few scripts (Django's admin) would pay the path branches on every step of its Python calls, so they are added only when some script holds such a path.
+    // A chunk mixing in a few scripts (Django's admin) would pay the path branches on every step of its Python calls, so they are added only when some script holds such a path:
+    // a variable's call (`T.p.m()`) or an object's property written as a name alone (`.x`, Role::MemberNamed).
     let has_held_path = ts_files
         && (named_scope
             || db
-                .prepare_cached(&format!("SELECT EXISTS (SELECT 1 FROM file f CROSS JOIN typed t ON t.file = f.id AND t.holder = '' AND t.type LIKE '%()' WHERE {})", lang::sql_like("f.path", lang::Resolver::Oxc)))?
+                .prepare_cached(&format!("SELECT EXISTS (SELECT 1 FROM file f CROSS JOIN typed t ON t.file = f.id AND (t.holder = '' AND t.type LIKE '%()' OR t.type LIKE '.%') WHERE {})", lang::sql_like("f.path", lang::Resolver::Oxc)))?
                 .query_row([], |row| row.get::<_, bool>(0))?);
     let (held_path, method_stop) = if has_held_path {
         (
