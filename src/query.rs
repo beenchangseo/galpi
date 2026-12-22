@@ -207,7 +207,7 @@ const THROUGH_TYPE: &str = "WITH RECURSIVE {bridge}, {need}
         UNION
         SELECT c.id, c.name, c.file, '', c.receiver, NULL, NULL, 0, '', 1 FROM {calls} WHERE c.receiver IS NOT NULL AND c.target IS NULL AND c.lexical = 0
         UNION
-        SELECT c.id, c.name, CASE WHEN s.returns = '@this' OR (s.kind = 'class' AND s.returns = s.name) THEN s.file ELSE COALESCE(e.file, s.file) END, CASE WHEN s.returns = '@this' THEN s.container WHEN s.kind = 'class' AND s.returns = s.name THEN s.name ELSE COALESCE(e.local, s.returns) END, c.field, {held_from_seed}, {multi_ret}, '', CASE WHEN s.returns = '@this' THEN 1 WHEN s.kind = 'class' AND s.returns = s.name THEN {apart_of_self_class} ELSE {apart_of_returns} END
+        SELECT c.id, c.name, CASE WHEN s.returns = '@this' OR (s.kind = 'class' AND s.returns = s.name) THEN s.file ELSE COALESCE(e.file, s.file) END, CASE WHEN s.returns = '@this' THEN s.container WHEN s.kind = 'class' AND s.returns = s.name THEN s.name ELSE COALESCE(e.local, s.returns) END, {made_field}, {held_from_seed}, {multi_ret}, '', CASE WHEN s.returns = '@this' THEN 1 WHEN s.kind = 'class' AND s.returns = s.name THEN {apart_of_self_class} ELSE {apart_of_returns} END
           FROM made m
           CROSS JOIN call c ON c.id = m.call
           CROSS JOIN symbol s ON s.id = m.symbol
@@ -238,13 +238,13 @@ const THROUGH_TYPE: &str = "WITH RECURSIVE {bridge}, {need}
           LEFT JOIN export e ON e.file = i.def_file AND e.name = i.def_name AND e.from_name IS NULL AND e.local IS NOT NULL
          WHERE (w.apart OR (t.name = '' AND {agreed}))
         UNION
-        SELECT c.id, c.name, CASE {filled_file}WHEN s.returns = '@this' THEN COALESCE(w.ofile, w.file) ELSE COALESCE(e.file, s.file) END, CASE {filled_name}WHEN s.returns = '@this' THEN COALESCE(w.oname, w.name) ELSE COALESCE(e.local, s.returns) END, c.field, {held_from_walk}, (w.far & 5) | {multi_ret}, {took}s.id || ';' END, CASE {filled_apart}WHEN s.returns = '@this' THEN 1 ELSE {apart_of_returns} END
+        SELECT c.id, c.name, CASE {filled_file}WHEN s.returns = '@this' THEN COALESCE(w.ofile, w.file) ELSE COALESCE(e.file, {gives_file}) END, CASE {filled_name}WHEN s.returns = '@this' THEN COALESCE(w.oname, w.name) ELSE COALESCE(e.local, {gives}) END, c.field, {held_from_walk}, (w.far & 5) | {multi_ret}, {took}s.id || ';' END, CASE {filled_apart}WHEN s.returns = '@this' THEN 1 ELSE {apart_of_gives} END
           FROM walk w
-          CROSS JOIN symbol s ON s.file = w.file AND s.name = w.member AND s.container = w.name AND CASE WHEN (w.far & 8) <> 0 THEN s.binding = 'static' ELSE s.binding IN ('member', 'shared') END
+          CROSS JOIN symbol s ON s.file = w.file AND s.name = w.member AND s.container = w.name AND CASE WHEN (w.far & 8) <> 0 THEN s.binding = 'static' ELSE s.binding IN ('member', 'shared'){rust_static} END
           CROSS JOIN call c ON c.value = w.call
-          LEFT JOIN import i ON i.file = s.file AND i.local = s.returns
+          LEFT JOIN import i ON i.file = {gives_file} AND i.local = {gives}
           LEFT JOIN export e ON e.file = i.def_file AND e.name = i.def_name AND e.from_name IS NULL AND e.local IS NOT NULL{filled_join}
-         WHERE w.field IS NULL AND w.apart AND (w.far & 16) = 0 AND s.returns IS NOT NULL AND c.target IS NULL{filled_ok}{given_ok}{multi_ret_ok}{onward}{cross_walk}
+         WHERE w.field IS NULL AND w.apart AND (w.far & 16) = 0 AND {gives} IS NOT NULL AND c.target IS NULL{filled_ok}{given_ok}{multi_ret_ok}{onward}{cross_walk}
         UNION
         SELECT c.id, c.name, CASE WHEN t.type = '@this' THEN COALESCE(w.ofile, w.file) ELSE COALESCE(e.file, t.file) END, CASE WHEN t.type = '@this' THEN COALESCE(w.oname, w.name) ELSE COALESCE(e.local, t.type) END, c.field, NULL, NULL, w.far, w.trail, CASE WHEN t.type = '@this' THEN 1 ELSE {apart_of_type} END
           FROM walk w
@@ -260,7 +260,7 @@ const THROUGH_TYPE: &str = "WITH RECURSIVE {bridge}, {need}
       -- Java calls static methods on instances too (inherited f(), x.f()). Among languages with package rows, only Java has static (Go has none).
       -- The walk does not stop at a static method. A same-named method above it has a different signature (javac rejects an equal one), so `inherited` sees an overload and does not link.
       CROSS JOIN symbol s ON s.file = w.file AND s.name = w.member AND s.container = w.name
-            AND CASE WHEN (w.far & 8) <> 0 THEN s.binding = 'static' ELSE s.binding IN ('member', 'shared') OR s.binding = 'static' AND EXISTS (SELECT 1 FROM export g WHERE g.file = s.file AND g.name = '') END
+            AND CASE WHEN (w.far & 8) <> 0 THEN s.binding = 'static' ELSE s.binding IN ('member', 'shared') OR s.binding = 'static' AND EXISTS (SELECT 1 FROM export g WHERE g.file = s.file AND g.name = ''){rust_static} END
       CROSS JOIN call c ON c.id = w.call
       CROSS JOIN file f ON f.id = c.file CROSS JOIN file d ON d.id = s.file LEFT JOIN symbol k ON k.id = c.caller
      WHERE w.field IS NULL AND w.apart{asked}{named_select}{cross_select}{rust_select}{opened}";
@@ -520,8 +520,8 @@ const RUST_CTES: &str = "rust_siblings(def_file, def_name, member, id, binding) 
           CROSS JOIN import j ON j.file = s.file AND j.local = s.container AND j.def_file IS NOT NULL AND j.def_file <> s.file
          WHERE {rust_like_f}
     ),
-    rust_impl_bases(def_file, def_name, file, type, rank) AS MATERIALIZED (
-        SELECT DISTINCT j.def_file, j.def_name, t.file, t.type, t.rank
+    rust_impl_bases(def_file, def_name, file, type, rank, holder) AS MATERIALIZED (
+        SELECT DISTINCT j.def_file, j.def_name, t.file, t.type, t.rank, t.holder
           FROM file f
           CROSS JOIN typed t ON t.file = f.id AND t.name = '' AND t.type <> ''
           CROSS JOIN import j ON j.file = t.file AND j.local = t.holder AND j.def_file IS NOT NULL AND j.def_file <> t.file
@@ -545,6 +545,17 @@ const RUST_MADE: &str = "\n        UNION
           CROSS JOIN rust_siblings rs ON rs.def_file = e.file AND rs.def_name = e.local AND rs.member = k.name AND rs.binding IN ('static', 'shared')
          WHERE c.value IS NOT NULL AND k.target IS NULL AND k.lexical = 0";
 
+/// A value made by a function given by its path (`and_then(ast::Expr::cast)`): the call holds the type (via) and `cast()` (field). A seed, not a step: such a path only starts a walk.
+const RUST_PATH_MADE: &str = "\n        UNION
+        SELECT c.id, s.id
+          FROM {calls}
+          LEFT JOIN import i ON i.file = c.file AND i.local = c.via
+          LEFT JOIN export e ON e.file = i.def_file AND e.name = i.def_name AND e.from_name IS NULL AND e.local IS NOT NULL
+          CROSS JOIN symbol s ON s.id IN (
+                SELECT o.id FROM symbol o WHERE o.file = COALESCE(e.file, c.file) AND o.container = COALESCE(e.local, c.via) AND o.name = substr(c.field, 1, length(c.field) - 2)
+                UNION ALL SELECT rs.id FROM rust_siblings rs WHERE rs.def_file = COALESCE(e.file, c.file) AND rs.def_name = COALESCE(e.local, c.via) AND rs.member = substr(c.field, 1, length(c.field) - 2))
+         WHERE c.via IS NOT NULL AND c.field LIKE '%()' AND c.target IS NULL";
+
 const RUST_TYPE: &str = "\n        UNION
         SELECT w.call, w.member, w.file, {first}, NULL, NULL, NULL, w.far, w.trail, {apart_of_class}
           FROM walk w
@@ -566,6 +577,7 @@ const RUST_WALK: &str = "\n        UNION
                     OR EXISTS (SELECT 1 FROM import j CROSS JOIN symbol s ON s.file = j.file AND s.name = w.member AND s.container = j.local AND s.binding IN ('member', 'shared') WHERE j.def_file = w.file AND j.def_name = w.name AND j.file <> w.file)
                     OR EXISTS (SELECT 1 FROM typed x WHERE x.file = w.file AND x.holder = w.name AND x.name = w.member)
                 ELSE EXISTS (SELECT 1 FROM typed x WHERE x.file = w.file AND x.holder = w.name AND x.name = {first}) END
+            AND NOT EXISTS (SELECT 1 FROM typed x WHERE x.file = rb.file AND x.holder = rb.holder AND x.name = w.member AND x.type = '')
         UNION
         SELECT c.id, c.name, CASE WHEN s.returns = '@this' THEN COALESCE(w.ofile, w.file) ELSE COALESCE(e.file, s.file) END, CASE WHEN s.returns = '@this' THEN COALESCE(w.oname, w.name) ELSE COALESCE(e.local, s.returns) END, c.field, NULL, NULL, w.far & 5, w.trail, CASE WHEN s.returns = '@this' THEN 1 ELSE {apart_of_returns} END
           FROM walk w
@@ -574,7 +586,12 @@ const RUST_WALK: &str = "\n        UNION
           CROSS JOIN symbol s ON s.id = rs.id
           LEFT JOIN import i ON i.file = s.file AND i.local = s.returns
           LEFT JOIN export e ON e.file = i.def_file AND e.name = i.def_name AND e.from_name IS NULL AND e.local IS NOT NULL
-         WHERE w.field IS NULL AND w.apart AND s.returns IS NOT NULL AND c.target IS NULL{onward}";
+         WHERE w.field IS NULL AND w.apart AND s.returns IS NOT NULL AND c.target IS NULL AND {rust_yields}{onward}";
+
+/// A method written in another file (`rust_siblings`) that may be a trait's (the file has an `impl Trait for Type`) counts only where the type's own file has none of that name:
+/// an extension trait's method yields to the type's own. Without such an `impl` it is the type's own method too, and neither is picked.
+const RUST_YIELDS: &str = "NOT (EXISTS (SELECT 1 FROM symbol o WHERE o.file = rs.def_file AND o.container = rs.def_name AND o.name = rs.member AND o.binding IN ('member', 'shared'))
+                    AND EXISTS (SELECT 1 FROM typed rt WHERE rt.file = s.file AND rt.holder = s.container AND rt.name = '' AND rt.type <> ''))";
 
 const RUST_SELECT: &str = "\n    UNION ALL
     SELECT c.id, s.id, f.path, c.line, k.container, k.name, c.name, d.path, s.name, s.line, s.end_line, c.lexical, c.file, s.file, w.ofile, w.oname, w.name, w.far, w.trail, c.arity, c.args
@@ -583,7 +600,7 @@ const RUST_SELECT: &str = "\n    UNION ALL
       CROSS JOIN symbol s ON s.id = rs.id
       CROSS JOIN call c ON c.id = w.call
       CROSS JOIN file f ON f.id = c.file CROSS JOIN file d ON d.id = s.file LEFT JOIN symbol k ON k.id = c.caller
-     WHERE w.field IS NULL AND w.apart AND (rs.binding IN ('member', 'shared') OR (rs.binding = 'static' AND c.receiver IS NOT NULL AND c.via IS NULL AND c.value IS NULL)){asked}";
+     WHERE w.field IS NULL AND w.apart AND (rs.binding IN ('member', 'shared') OR (rs.binding = 'static' AND c.receiver IS NOT NULL AND c.via IS NULL AND c.value IS NULL)) AND {rust_yields}{asked}";
 
 /// Go cross-file method and type-alias branches (omitted completely on non-Go chunks).
 const CROSS_WALK: &str = "\n        UNION
@@ -761,7 +778,7 @@ fn through_type(db: &Connection, scope: Scope) -> rusqlite::Result<Vec<Typed>> {
         }
     };
     let java = java && java_files;
-    let passing = passes > 0 && ts_files;
+    let passing = passes > 0 && (ts_files || rust_files);
     let cross_file = packaged && go_files;
     // Only pay for Python multi-return `@overload` checks, dotted wildcard imports, and uppercase factory functions when present.
     // On single-symbol queries (`Scope::Named`), skip whole-table scans and use inline/NOT MATERIALIZED lookups over the small `need` set instead.
@@ -860,9 +877,15 @@ fn through_type(db: &Connection, scope: Scope) -> rusqlite::Result<Vec<Typed>> {
         ("", "", String::new())
     };
     let py_dotted_star = if has_dotted_star { PY_DOTTED_STAR } else { "" };
-    let (passing_seed, passing_walk) = if passing { (PASSING_SEED, PASSING_WALK) } else { ("", "") };
-    let (given_seed, given_walk) = if passing && passes == 6 { (GIVEN_SEED, GIVEN_WALK) } else { ("", "") };
+    let (passing_seed, passing_walk) = if passing { (PASSING_SEED, if ts_files { PASSING_WALK } else { "" }) } else { ("", "") };
+    let (given_seed, given_walk) = if passing && ts_files && passes == 6 { (GIVEN_SEED, GIVEN_WALK) } else { ("", "") };
     let given_ok = if passing { GIVEN_OK } else { "" };
+    // Rust writes that type in the call (`x.find::<T>()`), and the step through what a member returned takes it from there: one more branch is paid on every step.
+    let (gives_file, gives) = if passing && !ts_files {
+        ("CASE WHEN s.passes = 1 THEN c.file ELSE s.file END", "CASE WHEN s.passes = 1 THEN (SELECT k.arg FROM call k WHERE k.id = w.call) ELSE s.returns END")
+    } else {
+        ("s.file", "s.returns")
+    };
     let static_class = if ts_files { STATIC_CLASS.replace("{oxc_like_sf}", &lang::sql_like("sf.path", lang::Resolver::Oxc)) } else { String::new() };
     let named_select = if ts_files { NAMED_SELECT } else { "" };
     let (cross_walk, cross_select) = if cross_file { (CROSS_WALK, CROSS_SELECT) } else { ("", "") };
@@ -872,14 +895,14 @@ fn through_type(db: &Connection, scope: Scope) -> rusqlite::Result<Vec<Typed>> {
     let (rust_ctes, rust_made, rust_type, rust_elsewhere, rust_walk, rust_select) = if rust_files {
         (
             RUST_CTES.replace("{rust_like_f}", &rust_like_f),
-            RUST_MADE,
+            format!("{RUST_MADE}{RUST_PATH_MADE}"),
             RUST_TYPE.replace("{rust_like_rf}", &rust_like_rf),
             RUST_ELSEWHERE.replace("{rust_like_rf}", &rust_like_rf),
-            RUST_WALK,
-            RUST_SELECT,
+            RUST_WALK.replace("{rust_yields}", RUST_YIELDS),
+            RUST_SELECT.replace("{rust_yields}", RUST_YIELDS),
         )
     } else {
-        (String::new(), "", String::new(), String::new(), "", "")
+        (String::new(), String::new(), String::new(), String::new(), String::new(), String::new())
     };
     let (wide, held) = (WIDE.replace("{nested}", &NESTED.to_string()), TOOK.replace("{name}", "t.name"));
     // APART is evaluated once per step row for that row's type (apart). Evaluating it per branch costs as many times as there are branches for every step row.
@@ -955,11 +978,14 @@ fn through_type(db: &Connection, scope: Scope) -> rusqlite::Result<Vec<Typed>> {
         .replace("{cross_walk}", cross_walk)
         .replace("{named_select}", named_select)
         .replace("{cross_select}", cross_select)
-        .replace("{rust_made}", rust_made)
+        .replace("{rust_made}", &rust_made)
+        // `Alias::new()` climbs from the alias to the type that has the function. Only for a call written on a name: a value's method is never a static one.
+        .replace("{rust_static}", &if rust_files { format!(" OR s.binding = 'static' AND EXISTS (SELECT 1 FROM call rk CROSS JOIN file rf ON rf.id = s.file AND {rust_like_rf} WHERE rk.id = w.call AND rk.receiver IS NOT NULL)") } else { String::new() })
+        .replace("{made_field}", if rust_files { "CASE WHEN c.value IS NOT NULL THEN c.field END" } else { "c.field" })
         .replace("{rust_type}", &rust_type)
         .replace("{rust_elsewhere}", &rust_elsewhere)
-        .replace("{rust_walk}", rust_walk)
-        .replace("{rust_select}", rust_select)
+        .replace("{rust_walk}", &rust_walk)
+        .replace("{rust_select}", &rust_select)
         .replace("{bridge}", &format!("{factories_cte}{dotted_star_cte}{siblings}{rust_ctes}{bridge}"))
         .replace("{held}", &held)
         .replace("{elsewhere}", &elsewhere)
@@ -983,6 +1009,9 @@ fn through_type(db: &Connection, scope: Scope) -> rusqlite::Result<Vec<Typed>> {
         .replace("{apart_of_factory}", &apart_of("fa.to_file", "fa.to_name"))
         .replace("{apart_of_super_via}", &apart_of(super_file, super_name))
         .replace("{apart_of_super}", &apart_of("COALESCE(te.file, t.file)", "COALESCE(te.local, t.type)"))
+        .replace("{apart_of_gives}", &apart_of(&format!("COALESCE(e.file, {gives_file})"), &format!("COALESCE(e.local, {gives})")))
+        .replace("{gives_file}", gives_file)
+        .replace("{gives}", gives)
         .replace("{apart_of_returns}", &apart_of("COALESCE(e.file, s.file)", "COALESCE(e.local, s.returns)"))
         .replace("{apart_of_self_class}", &apart_of("s.file", "s.name"))
         .replace("{apart_of_static}", &apart_of("s.file", "s.name"))

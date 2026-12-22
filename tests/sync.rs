@@ -7366,9 +7366,9 @@ fn a_rust_alias_bound_differently_in_two_functions_links_to_neither() {
     assert_eq!(callers_of(&index, "two", "src/lib.rs"), ["src/lib.rs:15 confirmed"]);
 }
 
-/// A path through such a local (`mpsc::channel()`, `mpsc::Sender`) is linked to neither either, also where no block binds it.
+/// A path through such a local (`mpsc::channel()`) is linked by the `use` of the block it is in. Elsewhere it is what the file's `use` names.
 #[test]
-fn a_rust_path_through_a_module_name_bound_differently_in_a_function_links_to_neither() {
+fn a_rust_path_through_a_module_name_bound_differently_in_a_function_links_by_its_block() {
     let bench = Bench::new("rust-alias-paths");
     bench.write("Cargo.toml", "[package]\nname = \"tool\"\nversion = \"0.1.0\"\nedition = \"2021\"\n");
     bench.write(
@@ -7383,7 +7383,7 @@ fn a_rust_path_through_a_module_name_bound_differently_in_a_function_links_to_ne
          fn hold(tx: mpsc::Sender<u8>) {\n    tx.send(1).unwrap();\n}\n",
     );
     let index = bench.open();
-    assert_eq!(callers_of(&index, "channel", "src/lib.rs"), ["tests/t.rs:3 unconfirmed", "tests/t.rs:7 unconfirmed"]);
+    assert_eq!(callers_of(&index, "channel", "src/lib.rs"), ["tests/t.rs:7 confirmed", "tests/t.rs:3 unconfirmed"]);
     assert_eq!(callers_of(&index, "send", "src/lib.rs"), ["tests/t.rs:10 unconfirmed"]);
 }
 
@@ -7437,6 +7437,748 @@ fn rust_receivers_bound_by_closures_patterns_and_iterators_link_across_files() {
         callers_of(&index, "radius", "src/shape.rs"),
         ["src/lib.rs:4 confirmed", "src/lib.rs:7 confirmed", "src/lib.rs:11 confirmed", "src/lib.rs:16 confirmed"]
     );
+}
+
+/// Methods link on types written in an inline module, made by a macro call, and given an `impl` through a path.
+#[test]
+fn rust_methods_link_on_inline_macro_made_and_path_named_types() {
+    let bench = Bench::new("rust-type-places");
+    bench.write("Cargo.toml", "[package]\nname = \"p\"\nversion = \"0.1.0\"\nedition = \"2021\"\n");
+    bench.write(
+        "src/shape.rs",
+        "pub mod flat {\n\
+         \x20   pub struct Square;\n\
+         \x20   impl Square {\n\
+         \x20       pub fn side(&self) -> f64 { 1.0 }\n\
+         \x20   }\n\
+         }\n\
+         macro_rules! make { ($name:ident) => { pub struct $name; }; }\n\
+         make!(Disc);\n\
+         impl Disc {\n\
+         \x20   pub fn width(&self) -> f64 { 1.0 }\n\
+         }\n\
+         pub struct Ring;\n",
+    );
+    bench.write(
+        "src/more.rs",
+        "use crate::shape;\n\
+         impl shape::Ring {\n\
+         \x20   pub fn gap(&self) -> f64 { 1.0 }\n\
+         }\n",
+    );
+    bench.write(
+        "src/lib.rs",
+        "pub mod more;\n\
+         pub mod shape;\n\
+         use shape::{flat, Disc, Ring};\n\
+         pub fn all(s: &flat::Square, d: &Disc, r: &Ring) -> f64 {\n\
+         \x20   let a = s.side();\n\
+         \x20   let b = d.width();\n\
+         \x20   a + b + r.gap()\n\
+         }\n",
+    );
+    let index = bench.open();
+    assert_eq!(callers_of(&index, "side", "src/shape.rs"), ["src/lib.rs:5 confirmed"]);
+    assert_eq!(callers_of(&index, "width", "src/shape.rs"), ["src/lib.rs:6 confirmed"]);
+    assert_eq!(callers_of(&index, "gap", "src/more.rs"), ["src/lib.rs:7 confirmed"]);
+}
+
+/// A method the type does not have is looked up on the `Deref` target, but the type's own and derived methods come first.
+#[test]
+fn rust_methods_go_through_deref_after_the_types_own() {
+    let bench = Bench::new("rust-deref");
+    bench.write("Cargo.toml", "[package]\nname = \"p\"\nversion = \"0.1.0\"\nedition = \"2021\"\n");
+    bench.write(
+        "src/shape.rs",
+        "pub struct Circle;\n\
+         impl Circle {\n\
+         \x20   pub fn radius(&self) -> f64 { 1.0 }\n\
+         \x20   pub fn name(&self) -> u8 { 1 }\n\
+         }\n\
+         impl Clone for Circle {\n\
+         \x20   fn clone(&self) -> Self { Circle }\n\
+         }\n\
+         #[derive(Clone)]\n\
+         pub struct Guard {\n\
+         \x20   inner: std::rc::Rc<Circle>,\n\
+         }\n\
+         impl Guard {\n\
+         \x20   pub fn name(&self) -> u8 { 2 }\n\
+         }\n\
+         impl std::ops::Deref for Guard {\n\
+         \x20   type Target = Circle;\n\
+         \x20   fn deref(&self) -> &Circle { &self.inner }\n\
+         }\n",
+    );
+    bench.write(
+        "src/lib.rs",
+        "pub mod shape;\n\
+         use shape::Guard;\n\
+         pub fn read(guard: &Guard) -> f64 {\n\
+         \x20   guard.name();\n\
+         \x20   let _copy = guard.clone();\n\
+         \x20   guard.radius()\n\
+         }\n",
+    );
+    let index = bench.open();
+    assert_eq!(callers_of(&index, "radius", "src/shape.rs"), ["src/lib.rs:6 confirmed"]);
+    assert_eq!(callers_of(&index, "clone", "src/shape.rs"), ["src/lib.rs:5 unconfirmed"]);
+}
+
+/// The value of a function that returns its type parameter has the type written in the turbofish.
+#[test]
+fn rust_turbofish_types_the_value_of_a_generic_function() {
+    let bench = Bench::new("rust-turbofish");
+    bench.write("Cargo.toml", "[package]\nname = \"p\"\nversion = \"0.1.0\"\nedition = \"2021\"\n");
+    bench.write(
+        "src/shape.rs",
+        "pub struct Circle;\n\
+         impl Circle {\n\
+         \x20   pub fn radius(&self) -> f64 { 1.0 }\n\
+         }\n\
+         pub struct Bag;\n\
+         impl Bag {\n\
+         \x20   pub fn find<T>(&self) -> Option<T> { None }\n\
+         }\n",
+    );
+    bench.write(
+        "src/lib.rs",
+        "pub mod shape;\n\
+         use shape::{Bag, Circle};\n\
+         pub fn read(bag: &Bag) -> Option<f64> {\n\
+         \x20   let circle = bag.find::<Circle>()?;\n\
+         \x20   Some(circle.radius())\n\
+         }\n",
+    );
+    let index = bench.open();
+    assert_eq!(callers_of(&index, "radius", "src/shape.rs"), ["src/lib.rs:5 confirmed"]);
+}
+
+/// The value of `and_then`, `find_map` and a local closure is what the closure makes.
+#[test]
+fn rust_values_made_by_closures_link() {
+    let bench = Bench::new("rust-closure-results");
+    bench.write("Cargo.toml", "[package]\nname = \"p\"\nversion = \"0.1.0\"\nedition = \"2021\"\n");
+    bench.write(
+        "src/shape.rs",
+        "pub struct Circle;\n\
+         impl Circle {\n\
+         \x20   pub fn radius(&self) -> f64 { 1.0 }\n\
+         }\n\
+         pub struct Bag;\n\
+         impl Bag {\n\
+         \x20   pub fn first(&self) -> Option<Circle> { None }\n\
+         \x20   pub fn cast(from: u8) -> Option<Bag> { None }\n\
+         }\n",
+    );
+    bench.write(
+        "src/lib.rs",
+        "pub mod shape;\n\
+         use shape::Bag;\n\
+         pub fn through(bag: Option<&Bag>) -> Option<f64> {\n\
+         \x20   let circle = bag.and_then(|b| b.first())?;\n\
+         \x20   Some(circle.radius())\n\
+         }\n\
+         pub fn path(ids: &[u8]) -> Option<f64> {\n\
+         \x20   let bag = ids.iter().copied().find_map(Bag::cast)?;\n\
+         \x20   let circle = bag.first()?;\n\
+         \x20   Some(circle.radius())\n\
+         }\n\
+         pub fn local(bag: &Bag) -> Option<f64> {\n\
+         \x20   let take = |b: &Bag| b.first();\n\
+         \x20   let circle = take(bag)?;\n\
+         \x20   Some(circle.radius())\n\
+         }\n",
+    );
+    let index = bench.open();
+    assert_eq!(callers_of(&index, "radius", "src/shape.rs"), ["src/lib.rs:5 confirmed", "src/lib.rs:10 confirmed", "src/lib.rs:15 confirmed"]);
+}
+
+/// Of the modules and functions `#[cfg]` writes twice, calls link to the ones a default linux build has.
+#[test]
+fn rust_cfg_picks_the_items_of_the_default_build() {
+    let bench = Bench::new("rust-cfg");
+    bench.write("Cargo.toml", "[package]\nname = \"p\"\nversion = \"0.1.0\"\nedition = \"2021\"\n");
+    bench.write(
+        "src/sync/mod.rs",
+        "#[cfg(custom)]\n\
+         mod fake;\n\
+         #[cfg(custom)]\n\
+         pub use self::fake::*;\n\
+         #[cfg(not(custom))]\n\
+         mod real;\n\
+         #[cfg(not(custom))]\n\
+         pub use self::real::*;\n",
+    );
+    bench.write(
+        "src/sync/fake.rs",
+        "pub struct Lock;\n\
+         impl Lock {\n\
+         \x20   pub fn take(&self) {}\n\
+         }\n",
+    );
+    bench.write(
+        "src/sync/real.rs",
+        "pub struct Lock;\n\
+         impl Lock {\n\
+         \x20   pub fn take(&self) {}\n\
+         \x20   #[cfg(target_os = \"windows\")]\n\
+         \x20   pub fn wait(&self) {}\n\
+         \x20   #[cfg(not(target_os = \"windows\"))]\n\
+         \x20   pub fn wait(&self) {}\n\
+         }\n",
+    );
+    bench.write(
+        "src/lib.rs",
+        "pub mod sync;\n\
+         use sync::Lock;\n\
+         pub fn run(lock: &Lock) {\n\
+         \x20   lock.take();\n\
+         \x20   lock.wait();\n\
+         }\n",
+    );
+    let index = bench.open();
+    assert_eq!(callers_of(&index, "take", "src/sync/real.rs"), ["src/lib.rs:4 confirmed"]);
+    assert_eq!(callers_of(&index, "take", "src/sync/fake.rs"), [""; 0]);
+}
+
+/// A trait also implemented for `Option<Type>` gives no link: types are read without the wrapper, so the two cannot be told apart.
+#[test]
+fn rust_trait_methods_also_on_the_option_do_not_link() {
+    let bench = Bench::new("rust-wrapped-impl");
+    bench.write("Cargo.toml", "[package]\nname = \"p\"\nversion = \"0.1.0\"\nedition = \"2021\"\n");
+    bench.write(
+        "src/shape.rs",
+        "pub struct Circle;\n",
+    );
+    bench.write(
+        "src/ext.rs",
+        "use crate::shape::Circle;\n\
+         pub trait Named {\n\
+         \x20   fn named(&self) -> bool;\n\
+         }\n\
+         impl Named for Circle {\n\
+         \x20   fn named(&self) -> bool { true }\n\
+         }\n\
+         impl Named for Option<Circle> {\n\
+         \x20   fn named(&self) -> bool { self.is_some() }\n\
+         }\n",
+    );
+    bench.write(
+        "src/lib.rs",
+        "pub mod ext;\n\
+         pub mod shape;\n\
+         use ext::Named;\n\
+         use shape::Circle;\n\
+         pub fn run(circle: &Circle, maybe: Option<Circle>) -> bool {\n\
+         \x20   circle.named() && maybe.named()\n\
+         }\n",
+    );
+    let index = bench.open();
+    assert_eq!(callers_of(&index, "named", "src/ext.rs"), ["src/lib.rs:6 unconfirmed"]);
+}
+
+/// A closure parameter has the type the called function writes in `impl FnOnce(&mut Circle)`, `F: Fn(&Self)` or a boxed closure.
+#[test]
+fn rust_closure_parameters_take_the_type_the_called_function_writes() {
+    let bench = Bench::new("rust-handed");
+    bench.write("Cargo.toml", "[package]\nname = \"p\"\nversion = \"0.1.0\"\nedition = \"2021\"\n");
+    bench.write(
+        "src/shape.rs",
+        "pub struct Circle;\n\
+         impl Circle {\n\
+         \x20   pub fn radius(&self) -> f64 { 1.0 }\n\
+         }\n\
+         pub struct Bag;\n\
+         impl Bag {\n\
+         \x20   pub fn edit(&mut self, times: u8, change: impl FnOnce(&mut Circle)) {}\n\
+         \x20   pub fn each<F>(&self, f: F) where F: for<'a> Fn(&'a Circle, u8) -> bool {}\n\
+         \x20   pub fn later(&mut self, f: Box<dyn FnOnce(&mut Circle) + Send>) {}\n\
+         \x20   pub fn with(f: impl Fn(&Circle)) {}\n\
+         }\n",
+    );
+    bench.write(
+        "src/lib.rs",
+        "pub mod shape;\n\
+         use shape::Bag;\n\
+         pub fn run(bag: &mut Bag) {\n\
+         \x20   bag.edit(2, |circle| { circle.radius(); });\n\
+         \x20   bag.each(|circle, _| circle.radius() > 0.0);\n\
+         \x20   bag.later(Box::new(|circle| { circle.radius(); }));\n\
+         \x20   Bag::with(|circle| { circle.radius(); });\n\
+         }\n",
+    );
+    let index = bench.open();
+    assert_eq!(callers_of(&index, "radius", "src/shape.rs"), ["src/lib.rs:4 confirmed", "src/lib.rs:5 confirmed", "src/lib.rs:7 confirmed", "src/lib.rs:6 unconfirmed"]);
+}
+
+/// The closure of `Option::map` gets the value itself, also where the type is read without `Option`. A type with its own `map` decides nothing.
+#[test]
+fn rust_option_map_hands_the_value_to_its_closure() {
+    let bench = Bench::new("rust-option-map");
+    bench.write("Cargo.toml", "[package]\nname = \"p\"\nversion = \"0.1.0\"\nedition = \"2021\"\n");
+    bench.write(
+        "src/shape.rs",
+        "pub struct Circle;\n\
+         impl Circle {\n\
+         \x20   pub fn radius(&self) -> f64 { 1.0 }\n\
+         }\n\
+         pub struct Own;\n\
+         impl Own {\n\
+         \x20   pub fn map<T>(&self, f: impl Fn(u8) -> T) {}\n\
+         \x20   pub fn side(&self) -> f64 { 1.0 }\n\
+         }\n\
+         pub struct Bag;\n\
+         impl Bag {\n\
+         \x20   pub fn first(&self) -> Option<Circle> { None }\n\
+         \x20   pub fn own(&self) -> Own { Own }\n\
+         }\n",
+    );
+    bench.write(
+        "src/lib.rs",
+        "pub mod shape;\n\
+         use shape::Bag;\n\
+         pub fn run(bag: &Bag) -> Option<f64> {\n\
+         \x20   bag.own().map(|own| own.side());\n\
+         \x20   bag.first().as_ref().map(|circle| circle.radius())\n\
+         }\n",
+    );
+    let index = bench.open();
+    assert_eq!(callers_of(&index, "radius", "src/shape.rs"), ["src/lib.rs:5 confirmed"]);
+    assert_eq!(callers_of(&index, "side", "src/shape.rs"), ["src/lib.rs:4 unconfirmed"]);
+}
+
+/// Names bound by variants with several or named fields, by a struct pattern and by a variant named alone have the written field types.
+#[test]
+fn rust_names_bound_by_variant_and_struct_patterns_link() {
+    let bench = Bench::new("rust-variants");
+    bench.write("Cargo.toml", "[package]\nname = \"p\"\nversion = \"0.1.0\"\nedition = \"2021\"\n");
+    bench.write(
+        "src/shape.rs",
+        "pub struct Circle;\n\
+         impl Circle {\n\
+         \x20   pub fn radius(&self) -> f64 { 1.0 }\n\
+         }\n\
+         pub enum Shape {\n\
+         \x20   Pair(u8, Circle),\n\
+         \x20   Named { inner: Box<Circle>, size: u8 },\n\
+         }\n\
+         pub struct Bag {\n\
+         \x20   pub one: Circle,\n\
+         }\n",
+    );
+    bench.write(
+        "src/lib.rs",
+        "pub mod shape;\n\
+         use shape::{Bag, Circle, Shape};\n\
+         pub enum Local { Alone(Circle), Empty }\n\
+         pub fn arms(shape: &Shape) -> f64 {\n\
+         \x20   match shape {\n\
+         \x20       Shape::Pair(_, circle) => circle.radius(),\n\
+         \x20       Shape::Named { ref inner, .. } => inner.radius(),\n\
+         \x20   }\n\
+         }\n\
+         pub fn fields(bag: Bag) -> f64 {\n\
+         \x20   let Bag { one } = bag;\n\
+         \x20   one.radius()\n\
+         }\n\
+         pub fn alone(local: &Local) -> f64 {\n\
+         \x20   use Local::*;\n\
+         \x20   match local {\n\
+         \x20       Alone(ref circle) => circle.radius(),\n\
+         \x20       Empty => 0.0,\n\
+         \x20   }\n\
+         }\n",
+    );
+    let index = bench.open();
+    assert_eq!(callers_of(&index, "radius", "src/shape.rs"), ["src/lib.rs:6 confirmed", "src/lib.rs:7 confirmed", "src/lib.rs:12 confirmed", "src/lib.rs:17 confirmed"]);
+}
+
+/// `self.field` written with a type parameter, and `**self` in an `impl` on a pointer, are what the `impl` bounds the parameter by.
+#[test]
+fn rust_bounds_of_an_impl_type_generic_fields_and_dereferenced_self() {
+    let bench = Bench::new("rust-impl-bounds");
+    bench.write("Cargo.toml", "[package]\nname = \"p\"\nversion = \"0.1.0\"\nedition = \"2021\"\n");
+    bench.write(
+        "src/shape.rs",
+        "pub trait Area {\n\
+         \x20   fn area(&self) -> f64;\n\
+         }\n\
+         impl<A: Area> Area for Box<A> {\n\
+         \x20   fn area(&self) -> f64 { (**self).area() }\n\
+         }\n",
+    );
+    bench.write(
+        "src/lib.rs",
+        "pub mod shape;\n\
+         use shape::Area;\n\
+         pub struct Frame<T, S> {\n\
+         \x20   tag: T,\n\
+         \x20   inner: S,\n\
+         }\n\
+         impl<T, S: Area + Clone> Frame<T, S> {\n\
+         \x20   pub fn total(&self) -> f64 {\n\
+         \x20       self.inner.area()\n\
+         \x20   }\n\
+         }\n",
+    );
+    let index = bench.open();
+    assert_eq!(callers_of(&index, "area", "src/shape.rs"), ["src/lib.rs:9 confirmed", "src/shape.rs:5 confirmed"]);
+}
+
+/// Elements of a returned `Vec` and of a constant slice, `super::` in an inline module and functions called through a type alias link.
+#[test]
+fn rust_elements_super_paths_and_aliases_link() {
+    let bench = Bench::new("rust-small");
+    bench.write("Cargo.toml", "[package]\nname = \"p\"\nversion = \"0.1.0\"\nedition = \"2021\"\n");
+    bench.write(
+        "src/shape.rs",
+        "pub struct Circle;\n\
+         impl Circle {\n\
+         \x20   pub fn new() -> Circle { Circle }\n\
+         \x20   pub fn radius(&self) -> f64 { 1.0 }\n\
+         }\n\
+         pub trait Named {\n\
+         \x20   fn label(&self) -> u8;\n\
+         }\n\
+         pub type Round = Circle;\n\
+         pub const ALL: &[&dyn Named] = &[];\n\
+         pub fn all() -> Vec<Circle> { Vec::new() }\n",
+    );
+    bench.write(
+        "src/lib.rs",
+        "pub mod shape;\n\
+         use shape::{all, Round, ALL};\n\
+         pub fn run() -> f64 {\n\
+         \x20   let circles = all();\n\
+         \x20   for one in ALL { one.label(); }\n\
+         \x20   Round::new();\n\
+         \x20   circles[0].radius()\n\
+         }\n\
+         pub fn helper() {}\n\
+         mod tests {\n\
+         \x20   fn check() { super::helper(); }\n\
+         }\n",
+    );
+    let index = bench.open();
+    assert_eq!(callers_of(&index, "radius", "src/shape.rs"), ["src/lib.rs:7 confirmed"]);
+    assert_eq!(callers_of(&index, "label", "src/shape.rs"), ["src/lib.rs:5 confirmed"]);
+    assert_eq!(callers_of(&index, "new", "src/shape.rs"), ["src/lib.rs:6 confirmed", "src/shape.rs:11 unconfirmed"]);
+    assert_eq!(callers_of(&index, "helper", "src/lib.rs"), ["src/lib.rs:11 confirmed"]);
+}
+
+/// A generic alias leads to its target, except for methods an `Option` of it has too, and ones the alias and its target both write.
+#[test]
+fn rust_generic_aliases_lead_to_their_target() {
+    let bench = Bench::new("rust-generic-alias");
+    bench.write("Cargo.toml", "[package]\nname = \"p\"\nversion = \"0.1.0\"\nedition = \"2021\"\n");
+    bench.write(
+        "src/shape.rs",
+        "pub struct Pair<A, B> { pub a: A, pub b: B }\n\
+         impl<A, B> Pair<A, B> {\n\
+         \x20   pub fn swap(&self) {}\n\
+         \x20   pub fn map(&self) {}\n\
+         \x20   pub fn node(&self) {}\n\
+         }\n\
+         pub type Tagged<T> = Pair<u8, T>;\n\
+         pub type Id<N> = Tagged<Vec<N>>;\n\
+         impl<N> Id<N> {\n\
+         \x20   pub fn node(&self) {}\n\
+         }\n",
+    );
+    bench.write(
+        "src/lib.rs",
+        "pub mod shape;\n\
+         use shape::Tagged;\n\
+         pub fn run(one: &Tagged<u16>) {\n\
+         \x20   one.swap();\n\
+         \x20   one.map();\n\
+         \x20   one.node();\n\
+         }\n",
+    );
+    let index = bench.open();
+    assert_eq!(callers_of(&index, "swap", "src/shape.rs"), ["src/lib.rs:4 confirmed"]);
+    assert_eq!(callers_of(&index, "map", "src/shape.rs"), ["src/lib.rs:5 unconfirmed"]);
+    assert_eq!(callers_of(&index, "node", "src/shape.rs"), ["src/lib.rs:6 unconfirmed"]);
+}
+
+/// A type's own `map` that returns a `Result` of the type gives that type, not what its closure returns.
+#[test]
+fn rust_a_types_own_map_gives_what_it_returns() {
+    let bench = Bench::new("rust-own-map");
+    bench.write("Cargo.toml", "[package]\nname = \"p\"\nversion = \"0.1.0\"\nedition = \"2021\"\n");
+    bench.write(
+        "src/shape.rs",
+        "pub struct Circle;\n\
+         impl Circle {\n\
+         \x20   pub fn radius(&self) -> f64 { 1.0 }\n\
+         \x20   pub fn grown(&self) -> Result<Circle, u8> { Err(1) }\n\
+         }\n\
+         pub struct Frame { circle: Circle }\n\
+         impl Frame {\n\
+         \x20   pub fn total(&self) -> f64 { 2.0 }\n\
+         \x20   pub fn map(&self, change: impl FnOnce(&Circle) -> Result<Circle, u8>) -> Result<Self, u8> { Err(1) }\n\
+         }\n",
+    );
+    bench.write(
+        "src/lib.rs",
+        "pub mod shape;\n\
+         use shape::Frame;\n\
+         pub fn run(frame: &Frame) -> Result<f64, u8> {\n\
+         \x20   let frame = frame.map(|circle| circle.grown())?;\n\
+         \x20   Ok(frame.total())\n\
+         }\n",
+    );
+    let index = bench.open();
+    assert_eq!(callers_of(&index, "total", "src/shape.rs"), ["src/lib.rs:5 confirmed"]);
+}
+
+/// Two calls of one name on a line are told apart, and `Arc::new(x)` is x, except for the `clone` of the `Arc`.
+#[test]
+fn rust_calls_of_one_name_on_a_line_and_owning_pointers() {
+    let bench = Bench::new("rust-same-line");
+    bench.write("Cargo.toml", "[package]\nname = \"p\"\nversion = \"0.1.0\"\nedition = \"2021\"\n");
+    bench.write(
+        "src/shape.rs",
+        "pub struct Circle;\n\
+         impl Circle {\n\
+         \x20   pub fn new() -> Circle { Circle }\n\
+         \x20   pub fn radius(&self) -> f64 { 1.0 }\n\
+         \x20   pub fn clone(&self) -> Circle { Circle }\n\
+         }\n\
+         pub struct Bag;\n\
+         impl Bag {\n\
+         \x20   pub fn new(circle: Circle) -> Bag { Bag }\n\
+         \x20   pub fn size(&self) -> u8 { 1 }\n\
+         }\n",
+    );
+    bench.write(
+        "src/lib.rs",
+        "pub mod shape;\n\
+         use shape::{Bag, Circle};\n\
+         use std::sync::Arc;\n\
+         pub fn run() {\n\
+         \x20   let bag = Bag::new(Circle::new());\n\
+         \x20   bag.size();\n\
+         \x20   let circle = Arc::new(Circle::new());\n\
+         \x20   circle.radius();\n\
+         \x20   let other = circle.clone();\n\
+         \x20   other.radius();\n\
+         }\n",
+    );
+    let index = bench.open();
+    assert_eq!(callers_of(&index, "size", "src/shape.rs"), ["src/lib.rs:6 confirmed"]);
+    assert_eq!(callers_of(&index, "radius", "src/shape.rs"), ["src/lib.rs:8 confirmed", "src/lib.rs:10 confirmed"]);
+    assert_eq!(callers_of(&index, "clone", "src/shape.rs"), ["src/lib.rs:9 unconfirmed"]);
+}
+
+/// A `let` under a `cfg` hides no twin, so a call links as with the first one.
+#[test]
+fn rust_a_let_under_a_cfg_hides_no_other() {
+    let bench = Bench::new("rust-cfg-let");
+    bench.write("Cargo.toml", "[package]\nname = \"p\"\nversion = \"0.1.0\"\nedition = \"2021\"\n");
+    bench.write(
+        "src/lib.rs",
+        "pub fn run() -> u8 {\n\
+         \x20   #[cfg(debug_assertions)]\n\
+         \x20   let error = || 1;\n\
+         \x20   #[cfg(not(debug_assertions))]\n\
+         \x20   let error = || 2;\n\
+         \x20   error()\n\
+         }\n",
+    );
+    let index = bench.open();
+    let line: u32 = index.db().query_row("SELECT s.line FROM call c JOIN symbol s ON s.id = c.target WHERE c.name = 'error'", [], |row| row.get(0)).unwrap();
+    assert_eq!(line, 3);
+}
+
+/// A `use` in a block gives a name its meaning in that block only.
+#[test]
+fn rust_a_use_in_a_block_counts_in_that_block() {
+    let bench = Bench::new("rust-block-use");
+    bench.write("Cargo.toml", "[package]\nname = \"p\"\nversion = \"0.1.0\"\nedition = \"2021\"\n");
+    bench.write(
+        "src/one.rs",
+        "pub struct Part;\n\
+         impl Part {\n\
+         \x20   pub fn make() -> Part { Part }\n\
+         \x20   pub fn first(&self) {}\n\
+         }\n",
+    );
+    bench.write(
+        "src/two.rs",
+        "pub struct Part;\n\
+         impl Part {\n\
+         \x20   pub fn build() -> Part { Part }\n\
+         \x20   pub fn second(&self) {}\n\
+         }\n",
+    );
+    bench.write(
+        "src/lib.rs",
+        "pub mod one;\n\
+         pub mod two;\n\
+         use one::Part;\n\
+         pub fn inner() {\n\
+         \x20   use crate::two::Part;\n\
+         \x20   let part = Part::build();\n\
+         \x20   part.second();\n\
+         }\n\
+         pub fn outer() {\n\
+         \x20   let part = Part::make();\n\
+         \x20   part.first();\n\
+         }\n",
+    );
+    let index = bench.open();
+    assert_eq!(callers_of(&index, "second", "src/two.rs"), ["src/lib.rs:7 confirmed"]);
+    assert_eq!(callers_of(&index, "first", "src/one.rs"), ["src/lib.rs:11 confirmed"]);
+    assert_eq!(callers_of(&index, "make", "src/one.rs"), ["src/lib.rs:10 confirmed"]);
+}
+
+/// A path starts at a module `use super::*` brings in, and a blanket `impl` gives its trait to whatever has the bound.
+#[test]
+fn rust_star_imported_modules_and_blanket_impls_link() {
+    let bench = Bench::new("rust-blanket");
+    bench.write("Cargo.toml", "[package]\nname = \"p\"\nversion = \"0.1.0\"\nedition = \"2021\"\n");
+    bench.write(
+        "src/lib.rs",
+        "mod grammar;\n\
+         pub mod edit;\n\
+         pub mod node;\n",
+    );
+    bench.write(
+        "src/node.rs",
+        "pub trait Node {\n\
+         \x20   fn text(&self) -> u8;\n\
+         }\n\
+         pub struct Item;\n\
+         impl Node for Item {\n\
+         \x20   fn text(&self) -> u8 { 1 }\n\
+         }\n",
+    );
+    bench.write(
+        "src/edit.rs",
+        "use crate::node::Node;\n\
+         pub trait NodeExt: Node + Sized {\n\
+         \x20   fn indent(&self) -> Self;\n\
+         \x20   fn take(&self) {}\n\
+         }\n\
+         impl<N: Node> NodeExt for N {}\n",
+    );
+    bench.write(
+        "src/grammar.rs",
+        "mod args;\n\
+         mod paths;\n\
+         use crate::node::Item;\n",
+    );
+    bench.write(
+        "src/grammar/paths.rs",
+        "use super::*;\n\
+         pub(super) fn parse() -> Item { Item }\n",
+    );
+    bench.write(
+        "src/grammar/args.rs",
+        "use super::*;\n\
+         fn run() {\n\
+         \x20   let item = paths::parse();\n\
+         \x20   let item = item.indent();\n\
+         \x20   item.text();\n\
+         \x20   item.take();\n\
+         }\n",
+    );
+    let index = bench.open();
+    assert_eq!(callers_of(&index, "parse", "src/grammar/paths.rs"), ["src/grammar/args.rs:3 confirmed"]);
+    assert_eq!(callers_of(&index, "indent", "src/edit.rs"), ["src/grammar/args.rs:4 confirmed"]);
+    assert_eq!(callers_of(&index, "text", "src/node.rs"), ["src/grammar/args.rs:5 confirmed"]);
+    assert_eq!(callers_of(&index, "take", "src/edit.rs"), ["src/grammar/args.rs:6 unconfirmed"]);
+}
+
+/// A returned tuple naming a type parameter still gives its other elements; the parameter's own element links nowhere.
+#[test]
+fn rust_a_returned_tuple_with_a_type_parameter_gives_its_other_elements() {
+    let bench = Bench::new("rust-generic-tuple");
+    bench.write("Cargo.toml", "[package]\nname = \"tool\"\nversion = \"0.1.0\"\nedition = \"2021\"\n");
+    bench.write(
+        "src/editor.rs",
+        "pub struct Editor;\n\
+         impl Editor {\n    pub fn with<T>(root: &T) -> (Self, T) { todo!() }\n    pub fn replace(&self) {}\n}\n\
+         pub struct Held<K>(K);\n\
+         impl<K> Held<K> {\n    pub fn split(self) -> Option<(K, Editor)> { None }\n    pub fn text(&self) {}\n}\n",
+    );
+    bench.write(
+        "src/lib.rs",
+        "pub mod editor;\nuse editor::{Editor, Held};\n\
+         pub fn run(node: Held<u8>) {\n    let (editor, root) = Editor::with(&node);\n    editor.replace();\n    root.text();\n    let (_key, other) = node.split().unwrap();\n    other.replace();\n}\n",
+    );
+    let index = bench.open();
+    assert_eq!(callers_of(&index, "replace", "src/editor.rs"), ["src/lib.rs:5 confirmed", "src/lib.rs:8 confirmed"]);
+    assert_eq!(callers_of(&index, "text", "src/editor.rs"), ["src/lib.rs:6 unconfirmed"]);
+}
+
+/// A `let` whose value is a `match`, an `if` or a block has the type of a branch that is read.
+#[test]
+fn rust_a_branch_gives_the_type_of_the_value() {
+    let bench = Bench::new("rust-branches");
+    bench.write("Cargo.toml", "[package]\nname = \"p\"\nversion = \"0.1.0\"\nedition = \"2021\"\n");
+    bench.write(
+        "src/shape.rs",
+        "pub struct Circle;\n\
+         impl Circle {\n\
+         \x20   pub fn radius(&self) -> f64 { 1.0 }\n\
+         }\n",
+    );
+    bench.write(
+        "src/lib.rs",
+        "pub mod shape;\n\
+         use shape::Circle;\n\
+         fn make() -> Circle { Circle }\n\
+         pub fn run(found: Option<Circle>, big: bool) {\n\
+         \x20   let one = match found {\n\
+         \x20       Some(circle) => circle,\n\
+         \x20       None => return,\n\
+         \x20   };\n\
+         \x20   one.radius();\n\
+         \x20   let two = if big { make() } else { return };\n\
+         \x20   two.radius();\n\
+         \x20   let three = {\n\
+         \x20       let made = make();\n\
+         \x20       made\n\
+         \x20   };\n\
+         \x20   three.radius();\n\
+         }\n",
+    );
+    let index = bench.open();
+    assert_eq!(callers_of(&index, "radius", "src/shape.rs"), ["src/lib.rs:9 confirmed", "src/lib.rs:11 confirmed", "src/lib.rs:16 confirmed"]);
+}
+
+/// `Type::from(x)` links nowhere where a macro adds further `From`s, and is still a `Type`.
+#[test]
+fn rust_a_from_beside_ones_a_macro_makes_does_not_link() {
+    let bench = Bench::new("rust-from");
+    bench.write("Cargo.toml", "[package]\nname = \"p\"\nversion = \"0.1.0\"\nedition = \"2021\"\n");
+    bench.write(
+        "src/shape.rs",
+        "pub struct Big;\n\
+         pub struct Small;\n\
+         pub enum Any { Big(Big), Small(Small) }\n\
+         impl From<Big> for Any {\n\
+         \x20   fn from(it: Big) -> Self { Any::Big(it) }\n\
+         }\n\
+         impl_from!(Small for Any);\n\
+         impl Any {\n\
+         \x20   pub fn size(&self) -> u8 { 1 }\n\
+         }\n",
+    );
+    bench.write(
+        "src/lib.rs",
+        "pub mod shape;\n\
+         use shape::{Any, Small};\n\
+         pub fn run(small: Small) -> u8 {\n\
+         \x20   Any::from(small).size()\n\
+         }\n",
+    );
+    let index = bench.open();
+    assert_eq!(callers_of(&index, "from", "src/shape.rs"), ["src/lib.rs:4 unconfirmed"]);
+    assert_eq!(callers_of(&index, "size", "src/shape.rs"), ["src/lib.rs:4 confirmed"]);
 }
 
 /// Calls written inside expression macros (`assert_eq!`, `format!`, `vec!`) link like calls outside them.
