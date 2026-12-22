@@ -2759,8 +2759,12 @@ const FOLDERS: [&str; 3] = ["a", "b", "c"];
 const GO_NAMES: [&str; 4] = ["Alpha", "Beta", "gamma", "delta"];
 /// Type and method names used for calls through a value's type in Go files. They overlap no other name, so types, methods and calls with these names appear only in the one-per-line forms `content_go` writes.
 const GO_TYPES: [&str; 2] = ["T0", "T1"];
-/// The end of a first result's type in `typed_go` when it is the first of several results.
+/// The end of a first result's type in `typed_go` when it is the first of several results, followed by the `*` written before that type.
 const LISTED: &str = "+";
+/// The type of a first result without that end.
+fn first_of(of: &str) -> &str {
+    of.split(LISTED).next().unwrap()
+}
 const GO_METHODS: [&str; 2] = ["M0", "M1"];
 /// Names of Go functions and methods that declare the type of their first result. These too appear only in the one-per-line forms `content_go` writes. A variable receives the value, or a method is called directly on it.
 const GO_FUNCS: [&str; 2] = ["F0", "F1"];
@@ -3400,11 +3404,12 @@ fn typed_go(text: &str) -> Typed {
     // A slice written where other files read (results, fields, top-level variables) has the written text itself as its type. That type has no methods, and what is looked up in the package is the element's name.
     let wide = |written: &str| named(written).or_else(|| written.starts_with("[]").then(|| written.to_string()));
     // The type of the first result written after the parameter list. A list of several results is the engine's return type, which is its first result where a value is used,
-    // but it differs from a single result of the same type when same-named definitions are compared (`one`). Such a type ends in `+` (`LISTED`), dropped where a walk stands on it.
+    // but same-named definitions are compared (`one`) by the list's text: `(T0, error)` differs from `T0` and from `(*T0, error)`. Such a type ends in `+` or `+*` (`LISTED`), dropped where a walk stands on it.
     let given = |after: &str| {
         after.split_once(" {").and_then(|(written, _)| {
             let several = written.starts_with('(') && written.contains(',');
-            wide(written.trim_start_matches('(').split([',', ')']).next().unwrap().trim_start_matches("z9 ")).map(|of| if several { of + LISTED } else { of })
+            let first = written.trim_start_matches('(').split([',', ')']).next().unwrap().trim_start_matches("z9 ");
+            wide(first).map(|of| if several { of + LISTED + if first.starts_with('*') { "*" } else { "" } } else { of })
         })
     };
     for (at, line) in text.lines().enumerate() {
@@ -3422,7 +3427,7 @@ fn typed_go(text: &str) -> Typed {
             read.calls.push((at + 1, Origin::Written(of), Vec::new(), called(body, "v9").unwrap(), "parameter"));
         } else if let Some((head, after)) = line.strip_prefix("func ").filter(|rest| GO_FUNCS.iter().any(|name| rest.starts_with(name))).and_then(|rest| rest.split_once("() ")) {
             let (name, hidden) = head.split_once('[').map_or((head, None), |(name, bound)| (name, Some(bound.trim_end_matches(" any]"))));
-            read.funcs.push((name.to_string(), given(after).filter(|of| hidden != Some(of.trim_start_matches("[]").trim_end_matches(LISTED)))));
+            read.funcs.push((name.to_string(), given(after).filter(|of| hidden != Some(first_of(of.trim_start_matches("[]"))))));
         } else if let Some((name, members)) = line.strip_prefix("type ").and_then(|rest| rest.strip_suffix(" }")).and_then(|rest| rest.split_once(" struct { ")) {
             let (name, hidden) = name.split_once('[').map_or((name, None), |(name, bound)| (name, Some(bound.trim_end_matches(" any]"))));
             // Function types are not read. Names hidden by type parameters are not read either.
@@ -4451,8 +4456,8 @@ fn linked_by_package(index: &Index, what: &str) -> Vec<String> {
             match origin {
                 Origin::Written(of) => of.clone().map(|of| (file.to_string(), of)),
                 Origin::Made(called) => match made(file, called).first().filter(|_| !called.contains('.')) {
-                    Some(first) => (*first).clone().filter(|_| one(made(file, called).into_iter()).is_some()).map(|of| (file.to_string(), of.trim_end_matches(LISTED).to_string())),
-                    None => reach(file, called).and_then(|file| one(made(&file, called).into_iter()).map(|of| (file.clone(), of.trim_end_matches(LISTED).to_string()))),
+                    Some(first) => (*first).clone().filter(|_| one(made(file, called).into_iter()).is_some()).map(|of| (file.to_string(), first_of(&of).to_string())),
+                    None => reach(file, called).and_then(|file| one(made(&file, called).into_iter()).map(|of| (file.clone(), first_of(&of).to_string()))),
                 },
                 Origin::Held(_) => None,
             }
@@ -4498,7 +4503,7 @@ fn linked_by_package(index: &Index, what: &str) -> Vec<String> {
         let returned = read.funcs.iter().filter_map(|made| one(read.funcs.iter().filter(|other| other.0 == made.0).map(|other| &other.1)));
         let returned = returned.chain(read.methods.iter().filter_map(|method| one(declared(path, &method.0, &method.1).into_iter())));
         let written = via.chain(read.methods.iter().map(|method| &method.0)).chain(returned).chain(read.fields.iter().filter_map(|field| field.2.as_ref()));
-        rows.extend(written.map(|of| of.trim_start_matches("[]").trim_end_matches(LISTED)).filter(|of| *kept && !defines(read, of)).map(|of| (path.clone(), of.to_string(), reach(path, of))));
+        rows.extend(written.map(|of| first_of(of.trim_start_matches("[]"))).filter(|of| *kept && !defines(read, of)).map(|of| (path.clone(), of.to_string(), reach(path, of))));
         for (line, origin, over, member, by) in &read.calls {
             let (mut stands, held) = start(path, origin);
             let mut notes: Vec<&'static str> = Vec::new();
@@ -4514,7 +4519,7 @@ fn linked_by_package(index: &Index, what: &str) -> Vec<String> {
                     // For each method gone through, step onto the type that method returns. Going through a method outside the type's defining file carries that mark along.
                     None => {
                         let (here, _) = settle(&stands, hop, false);
-                        here.iter().flat_map(|(at, _)| holders(at).into_iter().filter_map(|(holder, beside)| one(declared(&holder, &at.1, hop).into_iter()).map(|of| stand(&holder, of.trim_end_matches(LISTED), beside || at.2))).collect::<Vec<_>>()).collect()
+                        here.iter().flat_map(|(at, _)| holders(at).into_iter().filter_map(|(holder, beside)| one(declared(&holder, &at.1, hop).into_iter()).map(|of| stand(&holder, first_of(of), beside || at.2))).collect::<Vec<_>>()).collect()
                     }
                 };
             }
