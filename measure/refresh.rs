@@ -234,7 +234,7 @@ fn main() {
                 if let Some((rel, name)) = &edit.probe {
                     let started = Instant::now();
                     // Ask without the calling lines' source, to measure the same work as earlier values.
-                    let request = Request { name: Some(name.clone()), file: Some(rel.clone()), limit: 60, cursor: None, source: true, snippets: false };
+                    let request = Request { name: Some(name.clone()), file: Some(rel.clone()), limit: 60, cursor: None, source: true, snippets: false, ..Default::default() };
                     find(&reading, &root, &request, &Pending::default(), || {}).expect("query");
                     asked.push(started.elapsed());
                     let (found, expected) = (users(rel, name), if edited { 0 } else { before.expect("there is an end point") });
