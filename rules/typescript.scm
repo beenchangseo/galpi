@@ -321,6 +321,14 @@
   name: (property_identifier) @_made
   parameters: (formal_parameters . (required_parameter type: (type_annotation (type_identifier) @made.first)))) @made.with
   (#eq? @_made "constructor"))
+; new (mix(..))(): when mix is written to return X<Y> and the interface X<T> makes a T (new (..): T), it is a Y.
+(new_expression constructor: (parenthesized_expression (call_expression) @hop.of)) @hop.made
+(interface_body (construct_signature type: (type_annotation (type_identifier) @makes)))
+([
+  (function_declaration return_type: (type_annotation (generic_type name: (type_identifier) @_wrap type_arguments: (type_arguments . (type_identifier) @returns.made .))))
+  (arrow_function return_type: (type_annotation (generic_type name: (type_identifier) @_wrap type_arguments: (type_arguments . (type_identifier) @returns.made .))))
+] @returns.made.by
+  (#not-any-of? @_wrap "Promise" "Array" "ReadonlyArray" "Set" "Map" "Iterable" "Iterator" "Generator" "AsyncGenerator" "Pick" "Omit" "Partial" "Required" "Readonly" "NonNullable" "Awaited" "InstanceType"))
 (interface_declaration
   (extends_type_clause type: [(type_identifier) @type (generic_type name: (type_identifier) @type) (union_type [(type_identifier) @type (generic_type name: (type_identifier) @type)] (literal_type [(null) (undefined)])) (union_type (union_type [(type_identifier) @type (generic_type name: (type_identifier) @type)] (literal_type [(null) (undefined)])) (literal_type [(null) (undefined)]))])) @extends
 

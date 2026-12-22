@@ -44,8 +44,9 @@ pub struct Symbol {
     pub returns: Option<String>,
     /// 1: returns the same type as its first argument (`add<T>(o: T): T`). The type of the argument value is that call's `Call::arg`.
     /// 2: returns its own first type parameter, so a call that writes a type argument (`make<X>()`) returns that; a call that writes none returns `returns`, if known. 3: the same for a later type parameter, whose argument is not read.
-    /// 5: returns an instance of the class its first argument names (`get<T>(key: T): InstanceType<T>`). 6: what it makes (a function's returned object, a class's instance) has properties holding an instance of a class
-    /// it was given: rows of type '^' (the class the call's first argument names) or '^<k>' (the class's type parameter at position k).
+    /// 5: returns an instance of the class its first argument names (`get<T>(key: T): InstanceType<T>`). 6: a function whose returned object has properties holding an instance of the class
+    /// the call's first argument names (rows of type '^'), or a type whose construct signature makes its first type parameter (row '^', '<0>'). 7: a class with properties holding an instance of the class given
+    /// for its type parameter at position k (rows of type '^<k>').
     /// 4: as 2, only for calls giving as many arguments as `arity` accepts at least, since its overloads needing more return something else.
     pub passes: u8,
     /// Argument count a method takes, in languages that tell overloads apart by count (Java). With varargs it is the parameter count negated (accepts one fewer and up).
@@ -277,6 +278,11 @@ enum Role {
     /// A field holding an instance of the class that its own class's type parameter (`FieldInstanceOf`) stands for.
     FieldInstance,
     FieldInstanceOf,
+    /// The type a type's construct signature makes. When it is that type's first type parameter, a class of that type makes its first type argument (row `^`, `<0>`).
+    Makes,
+    /// The only type argument written in a function's return type, and the function (row of the function, `^`).
+    ReturnsMade,
+    ReturnsMadeBy,
     /// A generic class's constructor and the written type of its first parameter.
     MadeWith,
     MadeFirst,
@@ -462,6 +468,8 @@ const EACH: &str = "[]";
 const SENT: &str = "<-";
 /// A step that calls a value. The value of calling a name written with a function type (`f()`) is the value through this step from that function type.
 const CALLED: &str = "()";
+/// Name of the step to an instance of the class a value is (`new (mix())()`).
+const INSTANCE: &str = "^";
 /// Steps that take the value at one position out of a list of values: the results of a call that returns several (`a, b := f()`). `#1` is the second.
 /// A function returning several values has the written result list as its return type, and one row per readable result takes it out by position. Positions past the last step are not read.
 /// The first value has no step: the list's row for it has an empty name, the row of an ancestor, so the list is its first value wherever no later one is taken out (`x, err := f()`, and `f().m()` in code being edited).
@@ -569,6 +577,10 @@ impl Rules {
                 "hop.each" => Role::HopBy(EACH),
                 "hop.sent" => Role::HopBy(SENT),
                 "hop.called" => Role::HopBy(CALLED),
+                "hop.made" => Role::HopBy(INSTANCE),
+                "makes" => Role::Makes,
+                "returns.made" => Role::ReturnsMade,
+                "returns.made.by" => Role::ReturnsMadeBy,
                 "type.held" => Role::TypeHeld,
                 "type.each" => Role::TypeOf(EACH),
                 "type.sent" => Role::TypeOf(SENT),
@@ -1122,6 +1134,9 @@ fn structure<'a>(rules: &'a Rules, tree: &tree_sitter::Tree, source: &'a str, re
     // Functions returning an instance of the class their first argument is (`Role::PassesInstance`), fields of the class's own given class (`Role::FieldInstance`), and generic classes -> the type of their constructor's first parameter.
     let mut instancing: HashSet<Span> = HashSet::new();
     let mut instance_fields: Vec<(Node, &str)> = Vec::new();
+    // Types construct signatures make (`Role::Makes`), and the type argument of functions' return types (`Role::ReturnsMade`).
+    let mut makes: Vec<Node> = Vec::new();
+    let mut making: Vec<(Span, &str)> = Vec::new();
     let mut made_firsts: HashMap<Span, &str> = HashMap::new();
     // Signatures (`Role::Signature`): the node -> its parameter list and how many parameters that holds.
     let mut overloads: HashMap<Span, (Span, usize)> = HashMap::new();
@@ -1185,6 +1200,7 @@ fn structure<'a>(rules: &'a Rules, tree: &tree_sitter::Tree, source: &'a str, re
         let (mut spare, mut arg_written, mut arg_type) = (None, false, None);
         let (mut passes_node, mut instance, mut handed_value, mut arg_class) = (None, false, None, false);
         let (mut field_instance, mut instance_of, mut made_with, mut made_first) = (None, None, None, None);
+        let (mut returns_made, mut returns_made_by) = (None, None);
         let (bound_before, mut after, mut shadows) = (bindings.len(), None, false);
         let (mut argument_typed, mut argument_written, mut declared, mut declared_type, mut bound_of, mut first_bound) = (None, None, None, None, None, None);
         for capture in found.captures() {
@@ -1262,6 +1278,9 @@ fn structure<'a>(rules: &'a Rules, tree: &tree_sitter::Tree, source: &'a str, re
                 Role::ExtendsArgClass => arg_class = true,
                 Role::FieldInstance => field_instance = Some(node),
                 Role::FieldInstanceOf => instance_of = node.utf8_text(text).ok(),
+                Role::Makes => makes.push(node),
+                Role::ReturnsMade => returns_made = node.utf8_text(text).ok(),
+                Role::ReturnsMadeBy => returns_made_by = Some(span(node)),
                 Role::MadeWith => made_with = Some(node),
                 Role::MadeFirst => made_first = node.utf8_text(text).ok(),
                 Role::Context => context = node.utf8_text(text).ok(),
@@ -1500,6 +1519,9 @@ fn structure<'a>(rules: &'a Rules, tree: &tree_sitter::Tree, source: &'a str, re
         }
         if let Some(function) = passes_node {
             if instance { &mut instancing } else { &mut passing }.insert(function);
+        }
+        if let (Some(function), Some(of)) = (returns_made_by, returns_made) {
+            making.push((function, of));
         }
         if let (Some(field), Some(of)) = (field_instance, instance_of) {
             instance_fields.push((field, of));
@@ -2443,11 +2465,29 @@ fn structure<'a>(rules: &'a Rules, tree: &tree_sitter::Tree, source: &'a str, re
             giving.extend((of == "^").then_some(made));
         }
     }
+    for node in makes {
+        let (Some(&holder), Ok(of)) = (held(node), node.utf8_text(text)) else { continue };
+        if position_in(definitions[holder].whole, of) == Some(0) {
+            typed.push(Typed { holder: definitions[holder].name.to_string(), name: INSTANCE.to_string(), of: "<0>".to_string(), rank: 0 });
+            giving.push(holder);
+        }
+    }
+    for (function, of) in making {
+        let Some(&made) = first_at.get(&function).or_else(|| first_at.get(function_parent.get(&function)?)) else { continue };
+        let d = &definitions[made];
+        // Rows are found by name, so only the file's top level, where a name is one function. Not overloads, whose body's return type is not what a call gives.
+        if scope_of.get(&d.name_at) == Some(&None) && !multi_bound.contains_key(&(None, d.name)) && generics.get(of).is_none_or(|scopes| !scopes.contains(&function)) {
+            typed.push(Typed { holder: d.name.to_string(), name: INSTANCE.to_string(), of: of.to_string(), rank: 0 });
+        }
+    }
     for made in named {
         symbols[made].returns = Some(definitions[made].name.to_string());
     }
-    for holder in given_fields.into_keys().map(|(holder, _)| holder).chain(giving) {
+    for holder in giving {
         symbols[holder].passes = 6;
+    }
+    for (holder, _) in given_fields.into_keys() {
+        symbols[holder].passes = 7;
     }
     typed.sort();
     typed.dedup();
