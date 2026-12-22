@@ -194,6 +194,11 @@ enum Role {
     LocalHidesInside,
     /// A statement that may be left out of the build. The names it binds hide no earlier binding of the same name (Rust's `#[cfg(..)] let`)
     LocalOptional,
+    /// A statement whose names (`local.definition` of the same match) are definitions of this kind when they are bound at the file's top level.
+    /// The rule file writes it as `local.defines.<kind>`. Blocks that are no scopes (conditionals, try, with, loops) are looked through at any depth.
+    LocalDefines(String),
+    /// A block that runs when another failed (Python's except clause): a top-level name also bound elsewhere is exported from there.
+    LocalFallback,
     /// The object of a call through an object (`a.b` in `a.b.f()`).
     Receiver,
     /// One step of the object chain: the node reading a property or element, the side being read, and the property name. Without a property name it is an element (`a[i]`).
@@ -606,6 +611,7 @@ impl Rules {
                 "local.hides" => Role::LocalHides,
                 "local.hides.inside" => Role::LocalHidesInside,
                 "local.optional" => Role::LocalOptional,
+                "local.fallback" => Role::LocalFallback,
                 "local.type" => Role::LocalType,
                 "receiver" => Role::Receiver,
                 "hop" => Role::Hop,
@@ -771,7 +777,11 @@ impl Rules {
                 "access.protected" => Role::Access("#"),
                 "access.package" => Role::Access("~"),
                 "reference.call" | "reference.class" => Role::Call,
-                other => other.strip_prefix("definition.").map_or(Role::Ignore, |kind| Role::Definition(kind.to_string())),
+                other => match (other.strip_prefix("definition."), other.strip_prefix("local.defines.")) {
+                    (Some(kind), _) => Role::Definition(kind.to_string()),
+                    (_, Some(kind)) => Role::LocalDefines(kind.to_string()),
+                    _ => Role::Ignore,
+                },
             })
             .collect();
         let unread = |name: &str| name.starts_with('_') || UNREAD.contains(&name);
@@ -1005,6 +1015,8 @@ struct Structure {
     ns_exports: Vec<(String, usize)>,
     /// Definitions and calls by where their names start: (into `symbols`, into `calls`).
     named_at: (HashMap<usize, usize>, HashMap<usize, usize>),
+    /// Blocks whose names stand in for names bound elsewhere (`Role::LocalFallback`).
+    fallbacks: Vec<Span>,
     /// There was a syntax error.
     broken: bool,
 }
@@ -1018,6 +1030,7 @@ struct Imported {
     alias: Option<String>,
     /// Imported at the file's top level. The name becomes the module's name and other files can import it again.
     top: bool,
+    at: usize,
 }
 
 fn structure<'a>(rules: &'a Rules, tree: &tree_sitter::Tree, source: &'a str, receiver_type: &str, implicit: &[(&str, &str, i64)]) -> Structure {
@@ -1063,6 +1076,9 @@ fn structure<'a>(rules: &'a Rules, tree: &tree_sitter::Tree, source: &'a str, re
 
     let text = source.as_bytes();
     let mut definitions: Vec<Definition> = Vec::new();
+    // Names `Role::LocalDefines` makes definitions if their scope turns out to be the file's top level, with where each name is written.
+    let mut outermost_defined: Vec<(Span, Definition)> = Vec::new();
+    let mut fallbacks: Vec<Span> = Vec::new();
     let mut references: Vec<Reference> = Vec::new();
     let mut package: Option<&str> = None;
     let mut scopes: Vec<Span> = Vec::new();
@@ -1289,7 +1305,7 @@ fn structure<'a>(rules: &'a Rules, tree: &tree_sitter::Tree, source: &'a str, re
         let (mut field_instance, mut instance_of, mut made_with, mut made_first) = (None, None, None, None);
         let (mut returns_made, mut returns_made_by) = (None, None);
         let (mut nested_object, mut nested_key, mut nested_pair) = (None, None, None);
-        let (bound_before, mut after, mut shadows) = (bindings.len(), None, None);
+        let (bound_before, mut after, mut shadows, mut defines) = (bindings.len(), None, None, None);
         let (mut bound_of, mut first_bound) = (None, None);
         for capture in found.captures() {
             let node = capture.node;
@@ -1309,6 +1325,8 @@ fn structure<'a>(rules: &'a Rules, tree: &tree_sitter::Tree, source: &'a str, re
                 Role::LocalOptional => {
                     optional.insert(node.start_byte());
                 }
+                Role::LocalFallback => fallbacks.push(span(node)),
+                Role::LocalDefines(kind) => defines = Some((node, kind.as_str())),
                 Role::LocalHides => hides = node.parent().map(|block| (node.end_byte(), block.end_byte())),
                 Role::LocalHidesInside => hides = Some((0, node.end_byte())),
                 Role::Receiver => receiver = Some(span(node)),
@@ -1524,6 +1542,10 @@ fn structure<'a>(rules: &'a Rules, tree: &tree_sitter::Tree, source: &'a str, re
         if let Some(statement) = shadows {
             shadowing.extend(bindings[bound_before..].iter().map(|&(_, name_at, _)| (name_at, statement)));
         }
+        if let Some((node, kind)) = defines {
+            let lines = (node.start_position().row + 1, node.end_position().row + 1);
+            outermost_defined.extend(bindings[bound_before..].iter().map(|&(name, name_at, at)| (at, Definition { name, kind, whole: span(node), name_at, lines, above: above(node), held: None, arity: None })));
+        }
         if let Some((from, until)) = hides {
             hiding.extend(bindings[bound_before..].iter().map(|&(_, name_at, _)| (name_at, (from.max(name_at), until))));
         }
@@ -1731,6 +1753,8 @@ fn structure<'a>(rules: &'a Rules, tree: &tree_sitter::Tree, source: &'a str, re
         definitions.iter_mut().for_each(|d| lift(&mut d.above));
         this_scopes.values_mut().for_each(lift);
     }
+    let scopes = Nest::new(scopes);
+    definitions.extend(outermost_defined.into_iter().filter(|(at, _)| scopes.around(*at).is_none()).map(|(_, d)| d));
     // If two rules match the same place, keep one: a variable holding a function as the function, a definition with a written holder as the written one, a call that read its object as the one that read it.
     definitions.sort_by_key(|d| (d.whole.0, std::cmp::Reverse(d.whole.1), d.name_at, d.kind == "variable", d.held.is_none()));
     definitions.dedup_by_key(|d| (d.whole, d.name_at));
@@ -1739,8 +1763,7 @@ fn structure<'a>(rules: &'a Rules, tree: &tree_sitter::Tree, source: &'a str, re
     let lexical_at: HashMap<usize, &str> = references.iter().filter(|r| r.lexical).map(|r| (r.at, r.name)).collect();
     references.dedup_by_key(|r| r.at);
 
-    // Which scope a name is bound in. Scope id None is the file's top level.
-    let scopes = Nest::new(scopes);
+    // Which scope a name is bound in (`scopes`). Scope id None is the file's top level.
     // A name imported inside a function is visible only inside that function, but imported names are recorded once per file.
     // If imports under the same name differ by scope, the one inside a function is not recorded. Calls of that name inside that function then call an unknown name.
     // Two imports under the same name in one scope (one in try, another in except) are both recorded if other scopes imported the same way.
@@ -1769,7 +1792,7 @@ fn structure<'a>(rules: &'a Rules, tree: &tree_sitter::Tree, source: &'a str, re
             }
             carried.insert(at);
         }
-        imports.push(Imported { module: module.split_whitespace().collect(), name: name.map(str::to_string), alias: alias.map(str::to_string), top });
+        imports.push(Imported { module: module.split_whitespace().collect(), name: name.map(str::to_string), alias: alias.map(str::to_string), top, at: statement.0 });
     }
     // (scope, name) -> (where it starts being visible, position of the bound name). If one scope binds the same name several times, the one visible earliest, and among equals the one read first.
     let mut bound: HashMap<(Option<usize>, &str), (usize, usize)> = HashMap::new();
@@ -3621,6 +3644,7 @@ fn structure<'a>(rules: &'a Rules, tree: &tree_sitter::Tree, source: &'a str, re
         export_aliases: export_aliases.into_iter().map(|(a, f, m)| (a.to_string(), f.to_string(), m.to_string())).collect(),
         ns_exports,
         named_at: (symbol_at, call_index),
+        fallbacks,
         broken: tree.root_node().has_error(),
     }
 }
@@ -3665,8 +3689,29 @@ fn broken_outside(node: Node, allowed: &HashSet<Span>) -> bool {
 /// - `import a.b.c` is recorded as importing a, a.b and a.b.c whole. The name used is the dotted name as is (`a.b.c.f()`).
 /// - A call through an imported name (`m.f()`, `a.b.f()`) is recorded as importing f under the name `m.f`. Then the import link follows through to the definition.
 ///   If m was imported with `from p import m`, it may be submodule p.m. It is recorded as f of that module. If it is not a module, it does not resolve and there is no link.
+/// - A name bound at the top level both by an import and by a definition is one of them for other files: the one outside `except`, an import, function or class before a variable, the last of those (pyright's choice).
 fn python_facts(read: Structure) -> Facts {
-    let Structure { mut symbols, mut calls, mut typed, imports: read, broken, .. } = read;
+    let Structure { mut symbols, mut calls, mut typed, imports: mut read, broken, named_at, fallbacks, .. } = read;
+    let mut bound: HashMap<String, Vec<((bool, bool, usize), Option<usize>)>> = HashMap::new();
+    let first = |at: usize| !fallbacks.iter().any(|&(start, end)| start <= at && at < end);
+    for (index, import) in read.iter().enumerate().filter(|(_, import)| import.top && import.name.as_deref() != Some("*")) {
+        let name = import.alias.as_deref().or(import.name.as_deref()).unwrap_or_else(|| import.module.split('.').next().unwrap_or_default());
+        bound.entry(name.to_string()).or_default().push(((first(import.at), true, import.at), Some(index)));
+    }
+    for (&at, &index) in &named_at.0 {
+        let symbol = &symbols[index];
+        if let Some(of) = bound.get_mut(&symbol.name).filter(|_| symbol.binding == Some(Binding::Module)) {
+            of.push(((first(at), symbol.kind != "variable", at), None));
+        }
+    }
+    let mut unexported: HashSet<String> = HashSet::new();
+    for (name, of) in bound {
+        let chosen = of.iter().max_by_key(|(rank, _)| *rank).and_then(|(_, import)| *import);
+        for index in of.iter().filter_map(|(_, import)| *import).filter(|_| of.iter().any(|(_, import)| import.is_none())) {
+            read[index].top &= chosen == Some(index);
+        }
+        unexported.extend(chosen.map(|_| name));
+    }
     let mut imports: Vec<Import> = Vec::new();
     let mut exports: Vec<Export> = Vec::new();
     // Name used inside this file -> import string of the module it points to. For an imported name, the string as if that name were a submodule.
@@ -3674,7 +3719,7 @@ fn python_facts(read: Structure) -> Facts {
     let below = |module: &str, name: &str| if module.ends_with('.') { format!("{module}{name}") } else { format!("{module}.{name}") };
     let again = |name: &str, spec: &str, there: &str| Export { name: name.to_string(), local: None, from: Some((spec.to_string(), there.to_string())) };
     for import in read {
-        let Imported { module, name, alias, top } = import;
+        let Imported { module, name, alias, top, .. } = import;
         match (name.as_deref(), alias) {
             (None, Some(alias)) => {
                 exports.extend(top.then(|| again(&alias, &module, "*")));
@@ -3703,7 +3748,7 @@ fn python_facts(read: Structure) -> Facts {
             }
         }
     }
-    exports.extend(outermost(&symbols));
+    exports.extend(outermost(&symbols).filter(|export| !unexported.contains(&export.name)));
     // In a dotted name (`a.b.f`), find the longest matching imported name, read the remaining words as submodules, and record the last word as imported from that module under its name.
     let mut dotted: BTreeSet<String> = BTreeSet::new();
     for call in &mut calls {
@@ -5180,6 +5225,20 @@ def top(child: Child):
         // self.Make() is a method call, not an instance of a type named self.Make: the value goes through the method's return type.
         let made = call(11, "start");
         assert_eq!((made.via.as_deref(), made.value.map(|value| facts.calls[value].name.as_str())), (None, Some("Make")));
+    }
+
+    #[test]
+    fn reads_every_python_top_level_name() {
+        let facts = read(
+            "a.py",
+            "import sys\nm.one = two = f()\nx, y = f()\ntry:\n    from lib import kept, taken\n    a = b = c = f()\nexcept ImportError:\n    kept = f()\n    class taken: ...\n    from other import a\nif sys.version_info >= (3, 11):\n    from new import late\nelse:\n    def late(): ...\nif PY313:\n    from copy import replace\nelse:\n    def replace(): ...\nfor i in f():\n    with f() as g:\n        deep = i\ndef f():\n    inner = other = 1\n",
+        );
+        let mut variables: Vec<&str> = facts.symbols.iter().filter(|s| s.kind == "variable" && s.binding == Some(Binding::Module)).map(|s| s.name.as_str()).collect();
+        variables.sort();
+        assert_eq!(variables, ["a", "b", "c", "deep", "kept", "two", "x", "y"]);
+        // A name both imported and defined has one export: not the one in except or for older Pythons, otherwise the last import, function or class.
+        let from = |name: &str| facts.exports.iter().filter(|e| e.name == name).map(|e| e.from.as_ref().map(|(spec, _)| spec.as_str())).collect::<Vec<_>>();
+        assert_eq!(["kept", "taken", "a", "late", "replace"].map(from), [vec![Some("lib")], vec![Some("lib")], vec![None], vec![Some("new")], vec![None]]);
     }
 
     #[test]

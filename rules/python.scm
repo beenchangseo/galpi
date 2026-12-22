@@ -21,13 +21,6 @@
     (decorated_definition definition: (function_definition name: (identifier) @name)) @definition.method
   ]))
 ])))
-; Top-level variables are definitions. Values assigned inside conditionals and try are module variables too.
-(module (expression_statement (assignment left: (identifier) @name) @definition.variable))
-(module (if_statement consequence: (block (expression_statement (assignment left: (identifier) @name) @definition.variable))))
-(module (if_statement alternative: (_ (block (expression_statement (assignment left: (identifier) @name) @definition.variable)))))
-(module (try_statement (block (expression_statement (assignment left: (identifier) @name) @definition.variable))))
-(module (try_statement (_ (block (expression_statement (assignment left: (identifier) @name) @definition.variable)))))
-
 ; Scopes. Functions, lambdas and comprehensions are scopes. Conditionals and loops are not.
 [(function_definition) (lambda) (list_comprehension) (set_comprehension) (dictionary_comprehension) (generator_expression)] @local.scope
 ; Names bound in a class body are not visible in its functions. open() inside a method is not the same class's method open.
@@ -53,9 +46,10 @@
   (list_splat_pattern (identifier) @local.definition)
   (dictionary_splat_pattern (identifier) @local.definition)
 ])
-(assignment left: (identifier) @local.definition)
+; What an assignment binds at the file's top level is a definition: x = v, x: T = v, each name of x = y = v and of x, y = v. Inside conditionals, try, with and loops too.
+(assignment left: (identifier) @local.definition) @local.defines.variable
 ; A name assigned again means the new value for the rest of that block, and a name after `as` for that with statement.
-(expression_statement (assignment left: [(identifier) @local.definition (pattern_list (identifier) @local.definition)] right: (_))) @local.hides
+(expression_statement (assignment left: [(identifier) @local.definition (pattern_list (identifier) @local.definition) (tuple_pattern (identifier) @local.definition)] right: (_)) @local.defines.variable) @local.hides
 (with_statement (with_clause (with_item value: (as_pattern alias: (as_pattern_target (identifier) @local.definition))))) @local.hides.inside
 (augmented_assignment left: (identifier) @local.definition)
 (named_expression name: (identifier) @local.definition)
@@ -408,6 +402,12 @@
   (pattern_list (attribute object: (identifier) @_self attribute: (identifier) @split @field) @split.nth)
   (tuple_pattern (attribute object: (identifier) @_self attribute: (identifier) @split @field) @split.nth)
 ] right: (_) @split.from) (#any-of? @_self "self" "cls"))
+; Names bound in except stand in for those of the try block. So do those only older Pythons run, and those hidden from type checkers.
+(except_clause) @local.fallback
+((if_statement condition: (comparison_operator . (attribute) @_version operators: [">=" ">"] (tuple)) alternative: (_) @local.fallback) (#eq? @_version "sys.version_info"))
+((if_statement condition: (comparison_operator . (attribute) @_version operators: ["<" "<="] (tuple)) consequence: (_) @local.fallback) (#eq? @_version "sys.version_info"))
+((if_statement condition: [(identifier) @_checking (attribute attribute: (identifier) @_checking)] alternative: (_) @local.fallback) (#eq? @_checking "TYPE_CHECKING"))
+((if_statement condition: (not_operator argument: [(identifier) @_checking (attribute attribute: (identifier) @_checking)]) consequence: (_) @local.fallback) (#eq? @_checking "TYPE_CHECKING"))
 ; global x: assignments to x in the function are to the file's top-level x.
 (global_statement (identifier) @local.outermost)
 
