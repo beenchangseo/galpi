@@ -17,7 +17,7 @@ use crate::{
 /// How long the first question about a worktree waits for its index to be checked against the files.
 const FIRST: Duration = Duration::from_secs(3);
 
-// shortcut: each stays open until the server ends, close the least used if sessions turn up that ask about dozens
+// shortcut: each is followed until the server ends, one that was removed too, end the least used if sessions turn up that ask about dozens
 #[derive(Default)]
 pub(crate) struct Others(Mutex<HashMap<PathBuf, Arc<Bound>>>);
 
@@ -32,7 +32,7 @@ impl Others {
             return Ok(ours.clone());
         }
         let mut others = self.0.lock().expect("one query at a time");
-        if let Some(known) = others.get(&root) {
+        if let Some(known) = others.get(&root).filter(|known| known.stands()) {
             return Ok(known.clone());
         }
         if !indexed(&root) && !ours.is_some_and(|ours| siblings(&ours.root, &root)) {

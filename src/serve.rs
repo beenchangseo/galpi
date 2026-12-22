@@ -26,7 +26,7 @@ use rusqlite::Connection;
 use serde_json::{Value, json};
 
 use crate::{
-    index::{Error, Index, SETTLE, SHARE, Scan, ignore_matcher, reader},
+    index::{Error, Index, SETTLE, SHARE, Scan, ignore_matcher, is_open, reader},
     lang,
     others::Others,
     query::{self, DEFAULT_LIMIT, MIN_REPLY_LINES, Pending, Request, SEVERAL, Show},
@@ -151,6 +151,12 @@ impl Bound {
         let pending = bound.pending.clone();
         std::thread::spawn(move || keep_fresh(index, pending));
         Ok(bound)
+    }
+
+    /// False once the worktree was removed, also if another was made at the same path: a file watch may end with the folder it was set on.
+    pub fn stands(&self) -> bool {
+        let db = self.db.lock().expect("one query at a time");
+        db.path().is_some_and(|path| is_open(&db, Path::new(path)))
     }
 }
 

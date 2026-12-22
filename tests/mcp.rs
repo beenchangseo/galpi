@@ -400,9 +400,21 @@ fn a_question_that_names_another_worktree_is_answered_from_its_files_as_they_are
     let (failed, refused) = client.find(json!({ "name": "target", "root": dir.join("none") }));
     assert!(failed && error(&refused) == Some("bad_root"), "{refused}");
 
+    // A worktree made again at the same path gets an index of its own, not the deleted one.
+    git(&main, &["worktree", "remove", "--force", other.to_str().unwrap()]);
+    git(&main, &["worktree", "add", "-q", "--detach", other.to_str().unwrap()]);
+    assert_eq!(totals(&client.find_settled(json!({ "name": "target", "root": other }))).0, 2);
+    assert!(other.join(".galpi/index.sqlite").is_file());
+    fs::write(other.join("src/app.ts"), "").unwrap();
+    let began = Instant::now();
+    while totals(&client.find_settled(json!({ "name": "target", "root": other }))).0 != 0 {
+        assert!(began.elapsed() < WAIT, "the edit is not followed");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
     // A server without a project of its own still answers about one that is named.
     let mut unbound = Client::handshake(&dir, &[]);
-    assert_eq!(totals(&unbound.find_settled(json!({ "name": "target", "root": other }))).0, 2);
+    assert_eq!(totals(&unbound.find_settled(json!({ "name": "target", "root": main }))).0, 2);
     let _ = fs::remove_dir_all(dir);
 }
 
