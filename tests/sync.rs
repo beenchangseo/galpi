@@ -7955,3 +7955,63 @@ fn rust_calls_inside_expression_macros_link_like_other_calls() {
     assert_eq!(callers_of(&index, "radius", "src/shape.rs"), ["src/lib.rs:4 confirmed", "src/lib.rs:6 confirmed", "src/lib.rs:8 confirmed"]);
     assert_eq!(callers_of(&index, "kind", "src/shape.rs"), ["src/lib.rs:7 confirmed"]);
 }
+
+/// Which method a trait of the repository gives a value: an `impl` for every type that has a trait writes it for them, a type of another crate has it too, and what a `Pin` holds keeps it.
+#[test]
+fn rust_trait_methods_of_other_crates_types_and_blanket_impls() {
+    let bench = Bench::new("rust-trait-values");
+    bench.write("Cargo.toml", "[package]\nname = \"p\"\nversion = \"0.1.0\"\nedition = \"2021\"\n");
+    bench.write(
+        "src/ext.rs",
+        "pub trait Shape {}\n\
+         pub trait Area { fn area(&self) -> u8; fn twice(&self) -> u8; }\n\
+         impl<T: Shape> Area for T {\n\
+         \x20   fn area(&self) -> u8 { 1 }\n\
+         \x20   fn twice(&self) -> u8 { 2 }\n\
+         }\n\
+         pub trait Mark { fn mark(self) -> u8; fn seen(&self) -> u8; }\n\
+         pub struct Circle;\n\
+         impl Shape for Circle {}\n\
+         impl Mark for Circle {\n\
+         \x20   fn mark(self) -> u8 { 1 }\n\
+         \x20   fn seen(&self) -> u8 { 1 }\n\
+         }\n\
+         impl<T: Shape> Mark for &T {\n\
+         \x20   fn mark(self) -> u8 { 2 }\n\
+         \x20   fn seen(&self) -> u8 { 2 }\n\
+         }\n\
+         pub trait Size { fn size(&self) -> u8; }\n\
+         impl Size for bytes::Bytes {\n\
+         \x20   fn size(&self) -> u8 { self.size() }\n\
+         }\n",
+    );
+    bench.write(
+        "src/lib.rs",
+        "pub mod ext;\n\
+         pub mod far;\n\
+         use ext::{Area, Circle, Mark, Size};\n\
+         pub fn run(circle: Circle, bytes: bytes::Bytes) {\n\
+         \x20   circle.area();\n\
+         \x20   circle.seen();\n\
+         \x20   circle.mark();\n\
+         \x20   bytes.size();\n\
+         \x20   check! { circle => circle.area() };\n\
+         }\n",
+    );
+    bench.write(
+        "src/far.rs",
+        "use crate::ext::Circle;\n\
+         pub struct Square;\n\
+         impl crate::ext::Shape for Square {}\n\
+         impl crate::ext::Mark for Square { fn mark(self) -> u8 { 3 } fn seen(&self) -> u8 { Circle.seen() } }\n\
+         pub fn run(circle: Circle) { circle.seen(); }\n",
+    );
+    let index = bench.open();
+    assert_eq!(callers_of(&index, "area", "src/ext.rs"), ["src/lib.rs:5 confirmed", "src/lib.rs:9 confirmed"]);
+    // `impl crate::ext::Mark for Square` brings `Mark` into scope in that `impl` only.
+    assert_eq!(callers_of(&index, "Circle.seen", "src/ext.rs"), ["src/far.rs:4 confirmed", "src/lib.rs:6 confirmed", "src/far.rs:5 unconfirmed"]);
+    // By value, `circle.mark()` could be the one for `&T` as well: whether a value is a reference is not kept.
+    assert_eq!(callers_of(&index, "Circle.mark", "src/ext.rs"), ["src/lib.rs:7 unconfirmed"]);
+    // `self.size()` in the `impl` is a method `Bytes` has of its own.
+    assert_eq!(callers_of(&index, "size", "src/ext.rs"), ["src/lib.rs:8 confirmed", "src/ext.rs:20 unconfirmed"]);
+}
