@@ -47,6 +47,7 @@ const NOT_CALL_BEFORE: &[&str] = &[
 const UNWRAP_METHODS: &[&str] = &["unwrap", "expect", "as_ref", "as_mut", "deref", "deref_mut", "borrow", "borrow_mut", "clone", "to_owned", "into_inner", "lock", "read", "write"];
 const ITER_METHODS: &[&str] = &["iter", "iter_mut", "into_iter"];
 /// Methods of `Option`, `Result`, `bool` and iterators whose value is (or yields) what the function they are given returns.
+// shortcut: known by name only. A repository type whose own `and_then` or `find_map` gives something else than its closure does would link wrong; read the receiver's type when one turns up.
 const RESULT_OF_CLOSURE: &[&str] = &["and_then", "filter_map", "find_map", "map_while", "then"];
 const CLOSURE_ELEM_METHODS: &[&str] = &["map", "filter", "filter_map", "flat_map", "for_each", "any", "all", "find", "find_map", "position", "inspect", "partition", "take_while", "skip_while"];
 
@@ -1872,7 +1873,7 @@ impl<'a> WalkCtx<'a> {
                         if UNWRAP_METHODS.contains(&method) && !matches!(method, "lock" | "read" | "write") {
                             return self.made_by(func.child_by_field_name("value")?);
                         }
-                        if RESULT_OF_CLOSURE.contains(&method) || method == "map" {
+                        if RESULT_OF_CLOSURE.contains(&method) {
                             return self.closure_result(node);
                         }
                         name
@@ -1892,6 +1893,11 @@ impl<'a> WalkCtx<'a> {
     /// What the function given to `x.and_then(..)` returns: a closure's last expression, or the method a path names (`Name::cast`).
     fn closure_result(&self, node: Node) -> Option<Made> {
         let given = node.child_by_field_name("arguments")?.named_child(0)?;
+        // `bool::then` hands its closure nothing. A `then` that hands it something is another type's (a stream's gives a stream).
+        let method = node.child_by_field_name("function").and_then(|f| f.child_by_field_name("field")).map_or("", |f| self.text(f));
+        if method == "then" && given.child_by_field_name("parameters").is_none_or(|params| params.named_child_count() > 0) {
+            return None;
+        }
         match given.kind() {
             "closure_expression" => self.made_by(given.child_by_field_name("body")?),
             "scoped_identifier" => {
@@ -1911,22 +1917,16 @@ impl<'a> WalkCtx<'a> {
     }
 
     /// `x.and_then(|y| y.part())`: a value of this call is what the closure returns, so calls on it follow the call that ends the closure.
-    /// `map` counts only where the code around it shows an `Option`, a `Result` or an iterator: a type of the repository may have a `map` of its own that returns the outer type.
+    /// `map` is left out: a type of the repository may have its own, and a `?` after it does not tell them apart (it may return a `Result` of its own type).
     fn record_closure_result(&mut self, node: Node, method: &str, line: usize) {
-        if !(RESULT_OF_CLOSURE.contains(&method) || method == "map") {
+        if !RESULT_OF_CLOSURE.contains(&method) {
             return;
         }
         let Some(&[id]) = self.call_by_key.get(&(line, method.to_string(), false)).map(Vec::as_slice) else { return };
         let Some(made) = self.closure_result(node) else { return };
-        let unwrapped = method != "map"
-            || node.parent().is_some_and(|parent| match parent.kind() {
-                "try_expression" => true,
-                "field_expression" => parent.child_by_field_name("field").is_some_and(|f| matches!(self.text(f), "unwrap" | "expect" | "unwrap_or_default")),
-                "let_condition" => true,
-                "let_declaration" => parent.child_by_field_name("pattern").is_some_and(|p| p.kind() == "tuple_struct_pattern"),
-                _ => false,
-            });
-        self.closure_results.push((id, made, unwrapped));
+        // These give an iterator: only an element of it is what the closure returns.
+        let whole = !matches!(method, "filter_map" | "map_while");
+        self.closure_results.push((id, made, whole));
     }
 
     fn record_fn_params(&mut self, node: Node) {

@@ -7505,6 +7505,37 @@ fn rust_generic_aliases_lead_to_their_target() {
     assert_eq!(callers_of(&index, "node", "src/shape.rs"), ["src/lib.rs:6 unconfirmed"]);
 }
 
+/// A type's own `map` that returns a `Result` of the type gives that type, not what its closure returns.
+#[test]
+fn rust_a_types_own_map_gives_what_it_returns() {
+    let bench = Bench::new("rust-own-map");
+    bench.write("Cargo.toml", "[package]\nname = \"p\"\nversion = \"0.1.0\"\nedition = \"2021\"\n");
+    bench.write(
+        "src/shape.rs",
+        "pub struct Circle;\n\
+         impl Circle {\n\
+         \x20   pub fn radius(&self) -> f64 { 1.0 }\n\
+         \x20   pub fn grown(&self) -> Result<Circle, u8> { Err(1) }\n\
+         }\n\
+         pub struct Frame { circle: Circle }\n\
+         impl Frame {\n\
+         \x20   pub fn total(&self) -> f64 { 2.0 }\n\
+         \x20   pub fn map(&self, change: impl FnOnce(&Circle) -> Result<Circle, u8>) -> Result<Self, u8> { Err(1) }\n\
+         }\n",
+    );
+    bench.write(
+        "src/lib.rs",
+        "pub mod shape;\n\
+         use shape::Frame;\n\
+         pub fn run(frame: &Frame) -> Result<f64, u8> {\n\
+         \x20   let frame = frame.map(|circle| circle.grown())?;\n\
+         \x20   Ok(frame.total())\n\
+         }\n",
+    );
+    let index = bench.open();
+    assert_eq!(callers_of(&index, "total", "src/shape.rs"), ["src/lib.rs:5 confirmed"]);
+}
+
 /// Calls written inside expression macros (`assert_eq!`, `format!`, `vec!`) link like calls outside them.
 #[test]
 fn rust_calls_inside_expression_macros_link_like_other_calls() {
