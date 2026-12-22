@@ -3797,6 +3797,22 @@ mod tests {
     }
 
     #[test]
+    fn utility_types_on_parameters_and_variables_read_as_their_first_type_argument() {
+        let facts = read(
+            "a.ts",
+            "function f({ docs }: Pick<Store, 'docs'>, part?: Partial<Repo>, plain: Repo, other: Map<string, Repo>) {\n\
+               docs.get(); part.find(); plain.find(); other.get(); const kept: Readonly<Repo> = plain; kept.find();\n\
+             }\n",
+        );
+        let found: Vec<_> = facts.calls.iter().map(|call| (call.name.as_str(), call.via.as_deref(), call.field.as_deref())).collect();
+        // Map<K, V> has its own members, so it stays Map.
+        assert_eq!(
+            found,
+            vec![("get", Some("Store"), Some("docs")), ("find", Some("Repo"), None), ("find", Some("Repo"), None), ("get", Some("Map"), None), ("find", Some("Repo"), None)]
+        );
+    }
+
+    #[test]
     fn reads_return_types_of_functions_returning_this_or_another_call() {
         let facts = read(
             "a.ts",
