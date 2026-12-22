@@ -6,7 +6,7 @@
 
 Claude Code와 Codex에서 지금 작업 중인 Git 워크트리의 함수 정의와 확정 호출 위치를 로컬 색인으로 찾습니다.
 
-<a href="#조회-예시"><img src="docs/find-symbol.png" width="780" alt="Greeter.greet의 정의, 확정 호출 1건, 미확정 호출 1건의 후보를 보여 주는 Galpi 조회 결과"></a>
+<a href="#조회-예시"><img src="docs/find-symbol.gif" width="780" alt="Greeter.greet의 정의, 확정 호출 1건, 미확정 호출 1건의 후보를 보여 주는 Galpi 조회 결과"></a>
 
 [빠른 시작](#빠른-시작) &nbsp; [벤치마크](measure/README.md) &nbsp; [English](README.md)
 

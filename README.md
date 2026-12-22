@@ -6,7 +6,7 @@
 
 Find function definitions and confirmed callers in Claude Code and Codex, using a local index of your Git worktree.
 
-<a href="#example"><img src="docs/find-symbol.png" width="780" alt="Galpi looks up Greeter.greet and shows its definition, one confirmed caller, and the candidates for one unresolved call."></a>
+<a href="#example"><img src="docs/find-symbol.gif" width="780" alt="Galpi looks up Greeter.greet and shows its definition, one confirmed caller, and the candidates for one unresolved call."></a>
 
 [Quick start](#quick-start) &nbsp; [Benchmarks](measure/README.md) &nbsp; [한국어](README.ko.md)
 
