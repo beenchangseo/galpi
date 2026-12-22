@@ -929,6 +929,8 @@ impl<'t> Reader<'_, 't> {
     fn write_ty_at(&mut self, node: Node<'t>, out: &mut String) {
         let text = self.text(node);
         match node.kind() {
+            // The grammar reads this one as a name.
+            "type_identifier" if text == "bigint" => out.push_str("=i"),
             "type_identifier" | "identifier" | "nested_type_identifier" | "nested_identifier" => {
                 self.type_name(text, out);
                 if !out.ends_with(';') {

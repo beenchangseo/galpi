@@ -5240,15 +5240,17 @@ impl<'a> Rules<'a> {
             return Ok(any);
         }
         if let Type::Both(list) = &right {
-            let mut whole = Some(true);
+            let (mut whole, mut apart) = (Some(true), 0);
             for one in list.iter() {
                 match self.fits(a, *one, depth)? {
                     Some(true) => {}
+                    // One that asks for nothing may be left to the others.
+                    Some(false) if self.is_apart(a, *one)? => apart += 1,
                     Some(false) => return Ok(Some(false)),
                     None => whole = None,
                 }
             }
-            return Ok(whole);
+            return Ok(if apart == list.len() { Some(false) } else { whole });
         }
         match (&left, &right) {
             (Type::Undefined, _) => return Ok(if matches!(right, Type::Undefined) { Some(true) } else { None }),
@@ -5474,8 +5476,32 @@ impl<'a> Rules<'a> {
                 }
             }
         }
-        // A type whose members are all optional still needs one of them.
-        if !shared && self.is_simple(one) { Ok(Some(false)) } else { Ok(if shared { whole } else { None }) }
+        if shared {
+            return Ok(whole);
+        }
+        // Of a type whose members are all optional a value has one, unless it has none at all.
+        Ok(match self.names_of(one)? {
+            _ if self.is_simple(one) => Some(false),
+            Some(own) if own.is_empty() => whole,
+            Some(_) => Some(false),
+            None => None,
+        })
+    }
+
+    /// Whether all members of the second type are optional, and the first has none of them.
+    fn is_apart(&mut self, one: Ty, other: Ty) -> Read<bool> {
+        for new in [false, true] {
+            if self.forms(other, new)?.is_none_or(|forms| !forms.is_empty()) {
+                return Ok(false);
+            }
+        }
+        let Some(names) = self.names_of(other)? else { return Ok(false) };
+        for name in names.iter() {
+            if *name == self.common.index || !self.find(other, *name)?.optional || self.find(one, *name)?.there != Some(false) {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 
     /// Whether a way to call is `(...args: any)`.
@@ -5925,6 +5951,10 @@ export async function use(r: R, s: S, q: Q, rs: R[], box: Box<R>, map: Map<strin
                 let Ok(Some(block)) = rules.body(file) else { continue };
                 let value = rules.read_value(block, &mut super::Cursor { text: &expr, at: usize::from(expr.starts_with('=')) });
                 rules.explain(value, 1, get("DEPTH").parse().unwrap_or(12));
+                if get("TYPE") == "1" {
+                    let ty = rules.value(value).unwrap_or(super::DARK);
+                    rules.explain_type(ty, 1, 12);
+                }
                 println!("links {:?}, cost {}, height {}", rules.link(file, &name, &expr).unwrap(), rules.cost, rules.height);
             }
         };
@@ -5946,6 +5976,102 @@ export async function use(r: R, s: S, q: Q, rs: R[], box: Box<R>, map: Map<strin
 
 #[cfg(test)]
 impl Rules<'_> {
+    /// Why a type is not known, or how its conditions were decided.
+    fn explain_type(&mut self, of: Ty, indent: usize, depth: usize) {
+        let pad = "  ".repeat(indent);
+        let shown = self.shown(of).unwrap_or(DARK);
+        println!("{pad}type {} = {}", self.say(of, 3), self.say(shown, 3));
+        if depth == 0 {
+            return;
+        }
+        match self.types[of as usize].clone() {
+            Type::Alias(decl, args) => {
+                if let Ok(body) = self.opened(decl, &args) {
+                    self.explain_type(body, indent + 1, depth - 1);
+                }
+            }
+            Type::Union(list) | Type::Both(list) => list.iter().for_each(|one| self.explain_type(*one, indent + 1, depth - 1)),
+            Type::At(of, by) => {
+                self.explain_type(of, indent + 1, depth - 1);
+                self.explain_type(by, indent + 1, depth - 1);
+            }
+            Type::Awaited(of) | Type::Keys(of) => self.explain_type(of, indent + 1, depth - 1),
+            Type::Written(node, env) => match self.nodes[node as usize].clone() {
+                Node::When(when) => {
+                    let left = self.close(when.left, env);
+                    let left = self.shown(left).unwrap_or(DARK);
+                    let right = self.close(when.right, env);
+                    let right_shown = self.shown(right).unwrap_or(DARK);
+                    println!("{pad}  if {} extends {} = {}", self.say(left, 3), self.say(right, 3), self.say(right_shown, 2));
+                    let is = self.fits(left, right, 0).unwrap_or(None);
+                    match is {
+                        None => self.explain_fits(left, right, 0, indent + 2),
+                        Some(yes) => {
+                            println!("{pad}  {}", if yes { "it does" } else { "it does not" });
+                            let next = self.close(if yes { when.yes } else { when.no }, env);
+                            self.explain_type(next, indent + 1, depth - 1);
+                        }
+                    }
+                }
+                Node::Union(list) | Node::Both(list) => {
+                    for one in list.iter() {
+                        let one = self.close(*one, env);
+                        self.explain_type(one, indent + 1, depth - 1);
+                    }
+                }
+                _ => {}
+            },
+            _ => {}
+        }
+    }
+
+    /// What makes it not known whether one type fits another.
+    fn explain_fits(&mut self, one: Ty, other: Ty, depth: u8, indent: usize) {
+        let pad = "  ".repeat(indent);
+        let is = self.fits(one, other, depth).unwrap_or(None);
+        let (a, b) = (self.shown(one).unwrap_or(DARK), self.shown(other).unwrap_or(DARK));
+        println!("{pad}{} fits {}: {is:?}", self.say(a, 2), self.say(b, 2));
+        if is.is_some() || depth > COMPARED || indent > 40 {
+            return;
+        }
+        if let Type::Union(list) = self.types[a as usize].clone() {
+            return list.iter().for_each(|one| if self.fits(*one, b, depth).unwrap_or(None).is_none() { self.explain_fits(*one, b, depth, indent + 1) });
+        }
+        if let Type::Union(list) | Type::Both(list) = self.types[b as usize].clone() {
+            return list.iter().for_each(|one| if self.fits(a, *one, depth).unwrap_or(None).is_none() { self.explain_fits(a, *one, depth, indent + 1) });
+        }
+        if let (Type::Instance(_, given), Type::Instance(_, wanted)) = (self.types[a as usize].clone(), self.types[b as usize].clone())
+            && given.len() == wanted.len()
+            && !given.is_empty()
+        {
+            given.iter().zip(wanted.iter()).for_each(|(one, other)| if self.fits(*one, *other, depth + 1).unwrap_or(None).is_none() { self.explain_fits(*one, *other, depth + 1, indent + 1) });
+        }
+        for new in [false, true] {
+            let (given, wanted) = (self.forms(a, new).unwrap_or(None), self.forms(b, new).unwrap_or(None));
+            match (given, wanted) {
+                (_, None) => println!("{pad}  how to call the wanted (new {new}) is not known"),
+                (None, Some(wanted)) if !wanted.is_empty() => println!("{pad}  how to call the given (new {new}) is not known"),
+                (Some(given), Some(wanted)) if !given.is_empty() && !wanted.is_empty() => {
+                    let (mine, theirs) = (self.gives(&given[0]).unwrap_or(DARK), self.gives(&wanted[0]).unwrap_or(DARK));
+                    self.explain_fits(mine, theirs, depth + 1, indent + 1);
+                }
+                _ => {}
+            }
+        }
+        let Ok(Some(names)) = self.names_of(b) else { return println!("{pad}  names of the wanted are not known") };
+        for name in names.iter() {
+            let (Ok(wanted), Ok(given)) = (self.find(b, *name), self.find(a, *name)) else { continue };
+            match given.there {
+                None => println!("{pad}  whether it has {} is not known", self.text(*name)),
+                Some(true) if self.fits(given.ty, wanted.ty, depth + 1).unwrap_or(None).is_none() => {
+                    println!("{pad}  .{}", self.text(*name));
+                    self.explain_fits(given.ty, wanted.ty, depth + 1, indent + 2);
+                }
+                _ => {}
+            }
+        }
+    }
+
     fn explain(&mut self, value: ValueId, indent: usize, depth: usize) {
         let block = self.value_block[value as usize];
         let pad = "  ".repeat(indent);
