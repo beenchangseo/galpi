@@ -553,6 +553,12 @@ pub fn reader(db_path: &Path) -> rusqlite::Result<Connection> {
     Ok(db)
 }
 
+/// Whether the file at `path` is the index `db` has open, not one made there after that was deleted.
+pub(crate) fn is_open(db: &Connection, path: &Path) -> bool {
+    let instance = |db: &Connection| meta(db, "instance").ok().flatten();
+    reader(path).is_ok_and(|now| instance(&now).is_some_and(|now| instance(db) == Some(now)))
+}
+
 fn meta(db: &Connection, key: &str) -> rusqlite::Result<Option<String>> {
     db.query_row("SELECT value FROM meta WHERE key = ?1", [key], |row| row.get(0)).optional()
 }
