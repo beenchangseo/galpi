@@ -239,7 +239,7 @@ const THROUGH_TYPE: &str = "WITH RECURSIVE {bridge}, {need}
         UNION
         SELECT c.id, c.name, CASE {filled_file}WHEN s.returns = '@this' THEN COALESCE(w.ofile, w.file) ELSE COALESCE(e.file, {gives_file}) END, CASE {filled_name}WHEN s.returns = '@this' THEN COALESCE(w.oname, w.name) ELSE COALESCE(e.local, {gives}) END, c.field, NULL, NULL, (w.far & 5) | {multi_ret}, {took}s.id || ';' END, CASE {filled_apart}WHEN s.returns = '@this' THEN 1 ELSE {apart_of_gives} END
           FROM walk w
-          CROSS JOIN symbol s ON s.file = w.file AND s.name = w.member AND s.container = w.name AND CASE WHEN (w.far & 8) <> 0 THEN s.binding = 'static' ELSE s.binding IN ('member', 'shared') END
+          CROSS JOIN symbol s ON s.file = w.file AND s.name = w.member AND s.container = w.name AND CASE WHEN (w.far & 8) <> 0 THEN s.binding = 'static' ELSE s.binding IN ('member', 'shared'){rust_static} END
           CROSS JOIN call c ON c.value = w.call
           LEFT JOIN import i ON i.file = {gives_file} AND i.local = {gives}
           LEFT JOIN export e ON e.file = i.def_file AND e.name = i.def_name AND e.from_name IS NULL AND e.local IS NOT NULL{filled_join}
@@ -259,7 +259,7 @@ const THROUGH_TYPE: &str = "WITH RECURSIVE {bridge}, {need}
       -- Java calls static methods on instances too (inherited f(), x.f()). Among languages with package rows, only Java has static (Go has none).
       -- The walk does not stop at a static method. A same-named method above it has a different signature (javac rejects an equal one), so `inherited` sees an overload and does not link.
       CROSS JOIN symbol s ON s.file = w.file AND s.name = w.member AND s.container = w.name
-            AND CASE WHEN (w.far & 8) <> 0 THEN s.binding = 'static' ELSE s.binding IN ('member', 'shared') OR s.binding = 'static' AND EXISTS (SELECT 1 FROM export g WHERE g.file = s.file AND g.name = '') END
+            AND CASE WHEN (w.far & 8) <> 0 THEN s.binding = 'static' ELSE s.binding IN ('member', 'shared') OR s.binding = 'static' AND EXISTS (SELECT 1 FROM export g WHERE g.file = s.file AND g.name = ''){rust_static} END
       CROSS JOIN call c ON c.id = w.call
       CROSS JOIN file f ON f.id = c.file CROSS JOIN file d ON d.id = s.file LEFT JOIN symbol k ON k.id = c.caller
      WHERE w.field IS NULL AND w.apart{asked}{cross_select}{rust_select}";
@@ -824,6 +824,8 @@ fn through_type(db: &Connection, scope: Scope) -> rusqlite::Result<Vec<Typed>> {
         .replace("{cross_walk}", cross_walk)
         .replace("{cross_select}", cross_select)
         .replace("{rust_made}", &rust_made)
+        // `Alias::new()` climbs from the alias to the type that has the function. Only for a call written on a name: a value's method is never a static one.
+        .replace("{rust_static}", &if rust_files { format!(" OR s.binding = 'static' AND EXISTS (SELECT 1 FROM call rk CROSS JOIN file rf ON rf.id = s.file AND {rust_like_rf} WHERE rk.id = w.call AND rk.receiver IS NOT NULL)") } else { String::new() })
         .replace("{made_field}", if rust_files { "CASE WHEN c.value IS NOT NULL THEN c.field END" } else { "c.field" })
         .replace("{rust_type}", &rust_type)
         .replace("{rust_elsewhere}", &rust_elsewhere)

@@ -143,7 +143,7 @@
   (scoped_type_identifier) @type
   (generic_type type: [(type_identifier) @type (scoped_type_identifier) @type])
 ])) @extends
-(type_item !type_parameters type: [
+(type_item type: [
   (type_identifier) @type
   (scoped_type_identifier) @type
   (generic_type type: [(type_identifier) @type (scoped_type_identifier) @type])
@@ -200,7 +200,7 @@
   (type_identifier) @type
   (scoped_type_identifier) @type
   (generic_type type: [(type_identifier) @type (scoped_type_identifier) @type])
-  (reference_type type: [(type_identifier) @type (scoped_type_identifier) @type])
+  (reference_type type: [(type_identifier) @type (scoped_type_identifier) @type (dynamic_type trait: [(type_identifier) @type (scoped_type_identifier) @type])])
 ])) @type.each (#not-any-of? @type "bool" "char" "str" "u8" "u16" "u32" "u64" "u128" "usize" "i8" "i16" "i32" "i64" "i128" "isize" "f32" "f64" "String" "Box" "Arc" "Rc"))
 ((reference_type type: (array_type element: (generic_type type: (type_identifier) @_wrap type_arguments: (type_arguments . [
   (type_identifier) @type
@@ -213,7 +213,7 @@
   (type_identifier) @type
   (scoped_type_identifier) @type
   (generic_type type: [(type_identifier) @type (scoped_type_identifier) @type])
-  (reference_type type: [(type_identifier) @type (scoped_type_identifier) @type])
+  (reference_type type: [(type_identifier) @type (scoped_type_identifier) @type (dynamic_type trait: [(type_identifier) @type (scoped_type_identifier) @type])])
 ])) @type.each (#any-of? @_col "Vec" "VecDeque" "LinkedList" "HashSet" "BTreeSet" "SmallVec")
      (#not-any-of? @type "bool" "char" "str" "u8" "u16" "u32" "u64" "u128" "usize" "i8" "i16" "i32" "i64" "i128" "isize" "f32" "f64" "String" "Box" "Arc" "Rc"))
 ((generic_type type: (type_identifier) @_col type_arguments: (type_arguments . (generic_type type: (type_identifier) @_wrap type_arguments: (type_arguments . [
@@ -229,6 +229,10 @@
 (parameter pattern: [(identifier) @typed (mut_pattern (identifier) @typed)] type: (reference_type type: (array_type)) @type.held)
 (let_declaration pattern: [(identifier) @typed (mut_pattern (identifier) @typed)] type: (generic_type type: (type_identifier) @_col) @type.held (#any-of? @_col "Vec" "VecDeque" "LinkedList" "HashSet" "BTreeSet" "SmallVec"))
 (let_declaration pattern: [(identifier) @typed (mut_pattern (identifier) @typed)] type: (reference_type type: (array_type)) @type.held)
+
+; Constants and statics holding a slice or an array (`const FLAGS: &[&dyn Flag]`): the element is the step `[]`.
+((const_item name: (identifier) @typed type: [(reference_type type: (array_type)) (array_type)] @type.held) @_c (#has-parent? @_c "source_file"))
+((static_item name: (identifier) @typed type: [(reference_type type: (array_type)) (array_type)] @type.held) @_s (#has-parent? @_s "source_file"))
 
 ; Local variables with explicit types (`let x: Circle = ...`), struct literals (`let r = Rect { ... }`), or `Type::default()`.
 ((let_declaration pattern: [(identifier) @typed (mut_pattern (identifier) @typed)] type: [
@@ -322,6 +326,16 @@
 ] @returns (#any-of? @_wrap "Option" "Result" "Box" "Arc" "Rc" "Pin" "Cow" "Ref" "RefMut" "MutexGuard" "RwLockReadGuard" "RwLockWriteGuard" "NonNull")
   (#not-any-of? @type "bool" "char" "str" "u8" "u16" "u32" "u64" "u128" "usize" "i8" "i16" "i32" "i64" "i128" "isize" "f32" "f64" "String" "Vec" "Option" "Result" "Box" "Arc" "Rc") (#not-match? @type "::(Vec|Option|Result|Box|Arc|Rc)$"))
 
+; Returned collections (`-> Vec<Circle>`, `-> &[Circle]`, also in `Option` or `Result`): the written type stands for the value, and an element is the step `[]`.
+([(function_item return_type: (generic_type type: (type_identifier) @_col) @type.held)
+  (function_signature_item return_type: (generic_type type: (type_identifier) @_col) @type.held)] @returns
+  (#any-of? @_col "Vec" "VecDeque" "HashSet" "BTreeSet" "SmallVec"))
+([(function_item return_type: (reference_type type: (array_type)) @type.held)
+  (function_signature_item return_type: (reference_type type: (array_type)) @type.held)] @returns)
+([(function_item return_type: (generic_type type: [(type_identifier) @_wrap (scoped_type_identifier name: (type_identifier) @_wrap)] type_arguments: (type_arguments . (generic_type type: (type_identifier) @_col) @type.held)))
+  (function_signature_item return_type: (generic_type type: [(type_identifier) @_wrap (scoped_type_identifier name: (type_identifier) @_wrap)] type_arguments: (type_arguments . (generic_type type: (type_identifier) @_col) @type.held)))] @returns
+  (#any-of? @_wrap "Option" "Result" "Box" "Arc" "Rc") (#any-of? @_col "Vec" "VecDeque" "HashSet" "BTreeSet" "SmallVec"))
+
 ; Tuple return types (`-> (Sender<T>, Receiver<T>)`, also in `Option` or `Result`): the written tuple stands for the type, and each element is the step at its position.
 ([(function_item return_type: (tuple_type) @type.held)
   (function_signature_item return_type: (tuple_type) @type.held)] @returns)
@@ -343,7 +357,7 @@
 (field_expression value: (_) @hop.of field: (field_identifier) @hop.key) @hop
 (field_expression value: (identifier) @base.name)
 (field_expression value: (self) @base.this)
-(index_expression (_) @hop.of) @hop.each
+(index_expression . (_) @hop.of) @hop.each
 (index_expression . (identifier) @base.name)
 (reference_expression value: (_) @chain.of) @chain.same
 (reference_expression value: (identifier) @base.name)
