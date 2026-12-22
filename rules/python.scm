@@ -273,13 +273,20 @@
   ])))
   (#match? @_property "property$") (#any-of? @_wrap "Optional" "ClassVar" "Final" "Annotated" "Required" "NotRequired" "ReadOnly" "InitVar" "Type" "type")
   (#match? @type "^[A-Za-z_][A-Za-z0-9_]*([.][A-Za-z_][A-Za-z0-9_]*)*$") (#not-match? @type "(^|[.])(Optional|ClassVar|Final|Annotated|Required|NotRequired|ReadOnly|InitVar|Type|type)$"))
-; A type variable with a bound is read as that bound, and another name for a class as that class: the name has its members.
+; Another name for a class (A: TypeAlias = T) is that class.
+((assignment left: (identifier) type: (type [(identifier) @_alias (attribute attribute: (identifier) @_alias)]) right: [
+  (identifier) @type
+  (attribute) @type
+  (subscript value: [(identifier) (attribute)] @type)
+  (string (string_content) @type.quoted)
+]) @extends.same (#eq? @_alias "TypeAlias"))
+; A type variable with a bound has the members of that bound, as a class has those of its ancestor.
 ((assignment left: (identifier) right: (call function: [(identifier) @_tv (attribute attribute: (identifier) @_tv)] arguments: (argument_list (keyword_argument name: (identifier) @_bound value: [
   (identifier) @type
   (attribute) @type
   (subscript value: [(identifier) (attribute)] @type)
   (string (string_content) @type.quoted)
-])))) @extends.same (#eq? @_tv "TypeVar") (#eq? @_bound "bound"))
+])))) @extends.ordered (#eq? @_tv "TypeVar") (#eq? @_bound "bound"))
 ; Ancestors: written by name (Base, m.Base) or with type arguments (Base[T]). Members are looked up in the order written.
 ((class_definition superclasses: (argument_list [(identifier) @type (attribute) @type (subscript value: [(identifier) (attribute)] @type)])) @extends.ordered
   (#match? @type "^[A-Za-z_][A-Za-z0-9_]*([.][A-Za-z_][A-Za-z0-9_]*)*$"))
@@ -303,6 +310,18 @@
   (subscript value: (attribute) @type)
 ]) (#any-of? @_wrap "Optional" "ClassVar" "Final" "Annotated" "Required" "NotRequired" "ReadOnly" "InitVar" "Type" "type")
   (#match? @type "^[A-Za-z_][A-Za-z0-9_]*([.][A-Za-z_][A-Za-z0-9_]*)*$") (#not-match? @type "(^|[.])(Optional|ClassVar|Final|Annotated|Required|NotRequired|ReadOnly|InitVar|Type|type)$") (#not-match? @type "(^|[.])Self$")) @returns
+; A return type that is also the written type of a parameter (def f(x: T) -> T).
+((function_definition parameters: (parameters (_ type: (type [
+  (identifier) @_own
+  (binary_operator (identifier) @_own)
+  (generic_type (type_parameter (type (identifier) @_own)))
+  (subscript subscript: (identifier) @_own)
+]))) return_type: (type [
+  (identifier) @_given
+  (binary_operator (identifier) @_given)
+  (generic_type (type_parameter (type (identifier) @_given)))
+  (subscript subscript: (identifier) @_given)
+])) @passes (#eq? @_own @_given))
 ; Calling a class gives an instance of that class.
 (class_definition name: (identifier) @type) @returns
 ; A method declared to return Self or PEP 484 self: _T -> _T returns the receiver's concrete type (@this).

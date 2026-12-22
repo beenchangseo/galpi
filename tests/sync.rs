@@ -6012,6 +6012,36 @@ fn python_values_without_written_types_are_followed_through_what_gives_them() {
 }
 
 #[test]
+fn python_types_named_through_other_modules_aliases_and_type_variables_are_followed() {
+    let mut bench = Bench::new("python-named");
+    bench.write("pkg/__init__.py", "");
+    bench.write("pkg/util/__init__.py", "from . import registry as registry\n");
+    let registry = bench.write("pkg/util/registry.py", "from pkg import dml as _dml\ndml = _dml\n");
+    bench.write("pkg/dml.py", "class Insert:\n    def values(self): ...\nclass Update:\n    def values(self): ...\n");
+    bench.write("pkg/table.py", "from . import util\nclass Table:\n    def insert(self) -> util.registry.dml.Insert: ...\n");
+    bench.write(
+        "pkg/names.py",
+        "from typing import TypeAlias, TypeVar\nfrom .dml import Insert\nclass Base:\n    def run(self): ...\nclass Sub(Base):\n    def run(self): ...\n\
+         Ins: TypeAlias = Insert\nT = TypeVar(\"T\", bound=Base)\ndef held() -> Ins: ...\ndef plain(x: Insert) -> Insert: ...\ndef same(x: T) -> T: ...\n",
+    );
+    bench.write(
+        "app/use.py",
+        "from pkg.names import Sub, T, held, plain, same\nfrom pkg.table import Table\ndef use(t: Table, s: Sub):\n    t.insert().values()\n    held().values()\n    plain(held()).values()\n    same(s).run()\n\
+         def bound(x: T):\n    x.run()\n",
+    );
+    let mut index = bench.open();
+    let members = |index: &Index| -> Vec<_> { confirmed_edges(index).into_iter().filter(|found| ["values", "run"].contains(&found.3.as_str())).collect() };
+    let (named, alias) = (edge("app/use.py", 4, "pkg/dml.py", "values"), edge("app/use.py", 5, "pkg/dml.py", "values"));
+    // same(s) is a Sub, whose run is not the bound's: line 7 is not linked. Inside a function, x: T has the members of the bound.
+    let rest = [alias, edge("app/use.py", 6, "pkg/dml.py", "values"), edge("app/use.py", 9, "pkg/names.py", "run")];
+    assert_eq!(members(&index), [&[named][..], &rest].concat());
+    // A name on the way to the type stops leading there.
+    fs::write(&registry, "from pkg import dml as _dml\nother = _dml\n").unwrap();
+    bench.check(&mut index, &[registry], "name between a type and its module renamed");
+    assert_eq!(members(&index), rest);
+}
+
+#[test]
 fn the_same_import_string_resolves_differently_by_the_folder_above_the_writing_file() {
     let bench = Bench::new("python-script-folder");
     // A name not found from the root is looked up in the folder above the writing file. Results found from the root are worked out once per project, but this branch is checked per file.

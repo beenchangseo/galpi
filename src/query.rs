@@ -16,7 +16,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
 
 use crate::{
-    extract::{EITHER, MADE, NESTED, SUPERCLASS, fits},
+    extract::{EITHER, MADE, NESTED, SAME, SUPERCLASS, fits},
     index::{View, fingerprint, view},
     lang, overload,
 };
@@ -198,7 +198,7 @@ const THROUGH_TYPE: &str = "WITH RECURSIVE {bridge}, {need}
           CROSS JOIN symbol s ON s.file = e.file AND s.container = e.local AND s.name = k.name AND s.binding IN ('static', 'shared')
          WHERE c.value IS NOT NULL AND k.target IS NULL AND k.lexical = 0{gated}{imported}{rust_made}
     ),
-    walk(call, member, file, name, field, ofile, oname, far, trail, apart) AS (
+    walk(call, member, file, name, field, ofile, oname, far, trail, apart) AS ({seeds}
         SELECT c.id, c.name, {via_file}, {via_name}, c.field, NULL, NULL, 0, '', {via_apart}
           FROM {calls}
           LEFT JOIN import i ON i.file = c.file AND i.local = c.via
@@ -213,7 +213,7 @@ const THROUGH_TYPE: &str = "WITH RECURSIVE {bridge}, {need}
           CROSS JOIN symbol s ON s.id = m.symbol
           LEFT JOIN import i ON i.file = s.file AND i.local = s.returns
           LEFT JOIN export e ON e.file = i.def_file AND e.name = i.def_name AND e.from_name IS NULL AND e.local IS NOT NULL
-         WHERE s.returns IS NOT NULL AND (s.returns <> '@this' OR s.container IS NOT NULL) AND c.target IS NULL{multi_ret_ok}{passing_seed}{made_seed}
+         WHERE s.returns IS NOT NULL AND (s.returns <> '@this' OR s.container IS NOT NULL) AND c.target IS NULL{multi_ret_ok}{passing_seed}{made_seed}{climb}
         UNION
         SELECT w.call, w.member, e.file, '', CASE instr(w.field, '.') WHEN 0 THEN e.local ELSE e.local || substr(w.field, instr(w.field, '.')) END, NULL, NULL, w.far, w.trail, 1
           FROM walk w
@@ -262,7 +262,17 @@ const THROUGH_TYPE: &str = "WITH RECURSIVE {bridge}, {need}
             AND CASE WHEN (w.far & 8) <> 0 THEN s.binding = 'static' ELSE s.binding IN ('member', 'shared') OR s.binding = 'static' AND EXISTS (SELECT 1 FROM export g WHERE g.file = s.file AND g.name = '') END
       CROSS JOIN call c ON c.id = w.call
       CROSS JOIN file f ON f.id = c.file CROSS JOIN file d ON d.id = s.file LEFT JOIN symbol k ON k.id = c.caller
-     WHERE w.field IS NULL AND w.apart{asked}{cross_select}{rust_select}";
+     WHERE w.field IS NULL AND w.apart{asked}{cross_select}{rust_select}{opened}";
+
+/// The marks around the starting rows of `walk` in THROUGH_TYPE. `through_type` puts rows of an earlier walk (`OPENED`) in their place.
+const SEEDS: &str = "/* seeds */";
+const CLIMB: &str = "/* climb */";
+
+/// Judging a chunk walks twice when it has Python files: SQLite opens every table of every branch at each step, and the branches of HELD_VALUE are needed only after a step that stands at the path of a value.
+/// The first walk leaves them out and also gives the rows standing at a path; the second starts from those rows with every branch. A walk only adds rows, so both together give what one walk with every branch gives.
+const OPENED: &str = "\n    UNION ALL
+    SELECT w.call, NULL, NULL, NULL, w.field, NULL, w.member, NULL, NULL, NULL, NULL, NULL, NULL, w.file, w.ofile, w.oname, w.name, w.far, w.trail, w.apart, NULL
+      FROM walk w WHERE instr(w.name, '/') > 0 OR instr({first}, '()') > 0";
 
 /// Python `super()` / `super(Cls, obj)` seed branch in `THROUGH_TYPE` (omitted completely on non-Python chunks).
 const PY_SUPER: &str = "\n        UNION
@@ -745,6 +755,12 @@ fn through_type(db: &Connection, scope: Scope) -> rusqlite::Result<Vec<Typed>> {
             " AND (s.params IS NOT NULL OR NOT EXISTS (SELECT 1 FROM symbol o WHERE o.file = s.file AND o.container IS s.container AND o.name = s.name AND o.binding IS s.binding AND o.returns IS NOT NULL AND o.returns <> s.returns AND o.returns <> '@this' AND NOT EXISTS (SELECT 1 FROM symbol d WHERE d.file = o.file AND d.name = o.returns AND d.kind = 'class') AND NOT EXISTS (SELECT 1 FROM import oi CROSS JOIN export oe ON oe.file = oi.def_file AND oe.name = oi.def_name AND oe.from_name IS NULL AND oe.local IS NOT NULL CROSS JOIN symbol d ON d.file = oe.file AND d.name = oe.local AND d.kind = 'class' WHERE oi.file = o.file AND oi.local = o.returns)))",
         )
     };
+    // A function returning a type variable its own parameter is written with (`passes`) gives back the type it was handed. What the variable is bound by (an ancestor row of a name that is no class) is only what that type descends from.
+    let returned_ok = if py_files {
+        format!("{multi_ret_ok} AND (s.passes = 0 OR NOT EXISTS (SELECT 1 FROM typed v WHERE v.file = COALESCE(e.file, s.file) AND v.holder = COALESCE(e.local, s.returns) AND v.name = '' AND v.rank <> {SAME} AND NOT EXISTS (SELECT 1 FROM symbol d WHERE d.file = v.file AND d.name = v.holder AND d.kind = 'class')))")
+    } else {
+        multi_ret_ok.to_string()
+    };
     let factories_cte = match (has_factory, named_scope) {
         (true, false) => "factories(file, name, to_file, to_name) AS MATERIALIZED (SELECT s.file, s.name, COALESCE(e.file, s.file), COALESCE(e.local, s.returns) FROM symbol s LEFT JOIN import i ON i.file = s.file AND i.local = s.returns LEFT JOIN export e ON e.file = i.def_file AND e.name = i.def_name AND e.from_name IS NULL AND e.local IS NOT NULL WHERE s.kind = 'function' AND s.binding = 'module' AND s.returns IS NOT NULL AND s.returns <> '@this' AND (substr(s.name, 1, 1) BETWEEN 'A' AND 'Z' OR substr(s.name, 1, 2) BETWEEN '_A' AND '_Z')), ",
         (true, true) => "factories(file, name, to_file, to_name) AS NOT MATERIALIZED (SELECT s.file, s.name, COALESCE(e.file, s.file), COALESCE(e.local, s.returns) FROM symbol s LEFT JOIN import i ON i.file = s.file AND i.local = s.returns LEFT JOIN export e ON e.file = i.def_file AND e.name = i.def_name AND e.from_name IS NULL AND e.local IS NOT NULL WHERE s.kind = 'function' AND s.binding = 'module' AND s.returns IS NOT NULL AND s.returns <> '@this' AND (substr(s.name, 1, 1) BETWEEN 'A' AND 'Z' OR substr(s.name, 1, 2) BETWEEN '_A' AND '_Z')), ",
@@ -821,7 +837,11 @@ fn through_type(db: &Connection, scope: Scope) -> rusqlite::Result<Vec<Typed>> {
     let super_file = "CASE WHEN sd.id IS NOT NULL THEN c.file ELSE COALESCE(e.file, c.file) END";
     let super_name = "CASE WHEN sd.id IS NOT NULL THEN c.via ELSE COALESCE(e.local, c.via) END";
     let agreed_of_super_via = AGREED.replace("w.file", super_file).replace("w.name", super_name);
-    let sql = THROUGH_TYPE
+    let twice = py_files && matches!(scope, Scope::Chunk);
+    let fill = |held_value: &str, opened: &str| THROUGH_TYPE
+        .replace("{seeds}", SEEDS)
+        .replace("{climb}", CLIMB)
+        .replace("{opened}", opened)
         .replace("{via_file}", via_file)
         .replace("{via_name}", via_name)
         .replace("{via_apart}", via_apart)
@@ -833,7 +853,7 @@ fn through_type(db: &Connection, scope: Scope) -> rusqlite::Result<Vec<Typed>> {
         .replace("{static_class}", &static_class)
         .replace("{filled_join}", filled_join)
         .replace("{held_path}", &held_path)
-        .replace("{held_value}", &held_value)
+        .replace("{held_value}", held_value)
         .replace("{held_type}", held_type)
         .replace("{held_from_walk}", held_from_walk)
         .replace("{held_from_seed}", held_from_seed)
@@ -870,7 +890,7 @@ fn through_type(db: &Connection, scope: Scope) -> rusqlite::Result<Vec<Typed>> {
         .replace("{gated}", &gated)
         .replace("{imported}", &imported)
         .replace("{multi_ret}", multi_ret)
-        .replace("{multi_ret_ok}", multi_ret_ok)
+        .replace("{multi_ret_ok}", &returned_ok)
         .replace("{apart_of_via}", &apart_of("COALESCE(e.file, c.file)", "COALESCE(e.local, c.via)"))
         .replace("{apart_of_factory}", &apart_of("fa.to_file", "fa.to_name"))
         .replace("{apart_of_super_via}", &apart_of(super_file, super_name))
@@ -886,16 +906,40 @@ fn through_type(db: &Connection, scope: Scope) -> rusqlite::Result<Vec<Typed>> {
     // The first bit of the mark means a member found outside the file defining the type, or a value such a member returned; the second bit means a climb from a type with two or more embedded ancestors.
     // The last items are the call's argument count (Java's overload gate in `inherited`) and argument types (`overload.rs`).
     type Climbed = (Typed, Option<(i64, String)>, String, i64, Option<String>, Option<usize>, Option<String>);
-    let mut rows: Vec<Climbed> = db
-        .prepare_cached(&sql)?
-        .query_map(rusqlite::params_from_iter(name), |row| {
-            let lines: (usize, usize) = (row.get(9)?, row.get(10)?);
-            let confirmed = (row.get(2)?, row.get(3)?, row.get(6)?, row.get(11)?, row.get(7)?, row.get(8)?, Some(lines));
-            let origin: Option<i64> = row.get(14)?;
-            let typed = (row.get(0)?, row.get(1)?, row.get(4)?, row.get(5)?, confirmed, row.get(12)?, row.get(13)?);
-            Ok((typed, origin.zip(row.get::<_, Option<String>>(15)?), row.get(16)?, row.get(17)?, row.get(18)?, row.get(19)?, row.get(20)?))
-        })?
-        .collect::<Result<_, _>>()?;
+    let climbed = |row: &rusqlite::Row| -> rusqlite::Result<Climbed> {
+        let lines: (usize, usize) = (row.get(9)?, row.get(10)?);
+        let confirmed = (row.get(2)?, row.get(3)?, row.get(6)?, row.get(11)?, row.get(7)?, row.get(8)?, Some(lines));
+        let origin: Option<i64> = row.get(14)?;
+        let typed = (row.get(0)?, row.get(1)?, row.get(4)?, row.get(5)?, confirmed, row.get(12)?, row.get(13)?);
+        Ok((typed, origin.zip(row.get::<_, Option<String>>(15)?), row.get(16)?, row.get(17)?, row.get(18)?, row.get(19)?, row.get(20)?))
+    };
+    let mut rows: Vec<Climbed> = Vec::new();
+    if twice {
+        db.execute_batch("CREATE TEMP TABLE IF NOT EXISTS opened (call, member, file, name, field, ofile, oname, far, trail, apart); DELETE FROM opened;")?;
+        let mut open = db.prepare_cached("INSERT INTO temp.opened VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)")?;
+        let (mut some, mut first) = (false, db.prepare_cached(&fill("", OPENED))?);
+        let mut found = first.query([])?;
+        while let Some(row) = found.next()? {
+            if row.get::<_, Option<i64>>(1)?.is_some() {
+                rows.push(climbed(row)?);
+                continue;
+            }
+            // (call, member, file, name, field, ofile, oname, far, trail, apart) as OPENED places them.
+            open.execute(rusqlite::params_from_iter([0, 6, 13, 16, 4, 14, 15, 17, 18, 19].map(|at| row.get::<_, rusqlite::types::Value>(at)).into_iter().collect::<Result<Vec<_>, _>>()?))?;
+            some = true;
+        }
+        if some {
+            let sql = fill(&held_value, "");
+            let (before, rest) = sql.split_once(SEEDS).unwrap_or(("", &sql));
+            let rest = rest.split_once(CLIMB).map_or(rest, |(_, rest)| rest);
+            let sql = format!("{before}\n        SELECT * FROM temp.opened{rest}");
+            for row in db.prepare_cached(&sql)?.query_map([], climbed)? {
+                rows.push(row?);
+            }
+        }
+    } else {
+        rows.extend(db.prepare_cached(&fill(&held_value, ""))?.query_map(rusqlite::params_from_iter(name), climbed)?.collect::<Result<Vec<_>, _>>()?);
+    }
     // For Java methods, keep only the one definition chosen by Java's rules (`inherited`), not what the walk found. With no type the climb started from, it started at the type the member was found in.
     let mut java: HashMap<i64, Option<&lang::Lang>> = HashMap::new();
     let mut picked: HashMap<((i64, String), String, Option<usize>), (Option<i64>, bool)> = HashMap::new();

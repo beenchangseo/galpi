@@ -263,7 +263,7 @@ enum Role {
     Arg,
     ArgNew,
     ArgName,
-    /// A function that returns the same type as its first argument.
+    /// A function that returns the same type as its first argument. In Python, one whose written return type is also written on a parameter.
     Passes,
     /// A function held in a variable with a written function type: that type's name (`Context`), and the parameters without written types.
     Context,
@@ -2022,6 +2022,7 @@ fn structure<'a>(rules: &'a Rules, tree: &tree_sitter::Tree, source: &'a str, re
         symbol.returns = of.filter(|_| single || py_multi || symbol.params.is_some());
     }
     // Functions returning their first argument's type. Overloads are left out, since which one is called is unknown.
+    // So is one whose return type is also written on a parameter (`Role::Passes`): the walk tells whether that name is a type variable.
     let passing_parent: HashSet<Span> = passing.iter().filter_map(|function| function_parent.get(function).copied()).collect();
     for ((symbol, d), &(_, overloaded, _)) in symbols.iter_mut().zip(&definitions).zip(&shape) {
         symbol.passes = !overloaded && (passing.contains(&d.whole) || passing_parent.contains(&d.whole));
@@ -3663,7 +3664,7 @@ fn broken_outside(node: Node, allowed: &HashSet<Span>) -> bool {
 /// - A call through an imported name (`m.f()`, `a.b.f()`) is recorded as importing f under the name `m.f`. Then the import link follows through to the definition.
 ///   If m was imported with `from p import m`, it may be submodule p.m. It is recorded as f of that module. If it is not a module, it does not resolve and there is no link.
 fn python_facts(read: Structure) -> Facts {
-    let Structure { symbols, mut calls, typed, imports: read, broken, .. } = read;
+    let Structure { mut symbols, mut calls, mut typed, imports: read, broken, .. } = read;
     let mut imports: Vec<Import> = Vec::new();
     let mut exports: Vec<Export> = Vec::new();
     // Name used inside this file -> import string of the module it points to. For an imported name, the string as if that name were a submodule.
@@ -3713,6 +3714,12 @@ fn python_facts(read: Structure) -> Facts {
         dotted.extend(call.via.iter().chain(&call.arg).filter(|name| name.contains('.')).cloned());
     }
     dotted.extend(typed.iter().map(|typed| &typed.of).chain(symbols.iter().filter_map(|symbol| symbol.returns.as_ref())).filter(|name| name.contains('.')).cloned());
+    // A written type reached through more than an imported module (`util.registry.dml.Insert` with `from .. import util`) is followed name by name, as the path of a value is: the names between may be imports or variables of other files.
+    let beyond = |of: &str| {
+        let module = of.rmatch_indices('.').find_map(|(at, _)| modules.contains_key(&of[..at]).then_some(at));
+        !of.contains(['/', '[', '(']) && module.is_some_and(|at| of[at + 1..].contains('.'))
+    };
+    typed.iter_mut().map(|typed| &mut typed.of).chain(symbols.iter_mut().filter_map(|symbol| symbol.returns.as_mut())).filter(|of| beyond(of)).for_each(|of| of.insert(0, '/'));
     // Of a value's path (`T/x.m()`) only the type it starts at is a name; an own list of values is none.
     let dotted: BTreeSet<String> = dotted.into_iter().filter_map(|name| name.split_once('/').map_or(Some(name.clone()), |(start, rest)| Some(start.to_string()).filter(|start| !rest.is_empty() && start.contains('.')))).collect();
     for name in dotted {
@@ -5151,7 +5158,7 @@ def top(child: Child):
         let typed = read("a.py", &format!("from typing import cast\n{BODY}"));
         let via = |facts: &Facts, name: &str| facts.calls.iter().find(|c| c.name == name).unwrap().via.clone();
         assert_eq!(["a", "b", "c", "d"].map(|name| via(&typed, name)), [Some("Box".to_string()), Some("Kind".to_string()), None, Some("Box".to_string())]);
-        assert!(typed.typed.iter().any(|t| (t.holder.as_str(), t.of.as_str(), t.rank) == ("T", "m.Base", SAME)));
+        assert!(typed.typed.iter().any(|t| (t.holder.as_str(), t.of.as_str(), t.rank) == ("T", "m.Base", 1)));
         assert!(typed.typed.iter().any(|t| (t.name.as_str(), t.of.as_str()) == ("__enter__()", "Box")));
         // Another module's cast is not typing's: its first argument is a value.
         assert_eq!(via(&read("a.py", &format!("from lib.sql import cast\n{BODY}")), "d"), None);
