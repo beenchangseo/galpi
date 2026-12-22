@@ -2766,25 +2766,6 @@ fn content(dice: &mut Dice) -> String {
         "export async function chain() {{ k9.{}(); mk9().{}(); const v = mk9(); v.{}(); same9(new C9()).{}(); (await mk9()).{}().{}(); maker().{}(); }}",
         name(dice), name(dice), name(dice), name(dice), name(dice), name(dice), name(dice)
     ));
-    // Values followed as paths: functions without written return types, names taking values by position, and what a contextmanager function yields. H9 and pair9 may be another file's.
-    lines.push(format!("from {} import H as H9, pair as pair9", module(dice)));
-    let held = ["mk9()", "k9", "H9().first()", "C9()", "maker()", "self.left"];
-    lines.push(format!(
-        "class H({}):\n    def __init__(self):\n        self.left, self.right = self.both()\n        self.kept = {}\n    def both(self): return {}, {}\n    def first(self):\n        v = {}\n        return v\n    @contextmanager\n    def held(self): yield {}\n    def __getattr__(self, name) -> C9: ...\n    def __call__(self) -> {}: ...",
-        ["", "H9"][dice.roll(2)],
-        dice.pick(&held),
-        dice.pick(&held),
-        dice.pick(&held),
-        dice.pick(&held),
-        dice.pick(&held),
-        ["C9", "K9", "H9"][dice.roll(3)]
-    ));
-    lines.push(format!("def pair(): return {}, {}", dice.pick(&held[..5]), dice.pick(&held[..5])));
-    lines.push("g9 = None".to_string());
-    lines.push(format!(
-        "def taken():\n    global g9\n    g9 = mk9()\n    one, two = pair9(); one.{}(); two.{}()\n    h = H9(); h.left.{}(); h.right.{}(); h.kept.{}(); h.first().{}()\n    with h.held() as v: v.{}()\n    g9.{}()\n    h.other.{}(); h.asked(1).{}(); h().{}()",
-        name(dice), name(dice), name(dice), name(dice), name(dice), name(dice), name(dice), name(dice), name(dice), name(dice), name(dice)
-    ));
     lines.join("\n") + "\n"
 }
 
@@ -2889,6 +2870,25 @@ fn content_py(dice: &mut Dice) -> String {
     lines.push(format!(
         "def chain():\n    k9.{}(); mk9().{}(); v = mk9(); v.{}(); maker().{}(); mk9().{}().{}()\n    with k9 as w: w.{}()",
         name(dice), name(dice), name(dice), name(dice), name(dice), name(dice), name(dice)
+    ));
+    // Values followed as paths: functions without written return types, names taking values by position, and what a contextmanager function yields. H9 and pair9 may be another file's.
+    lines.push(format!("from {} import H as H9, pair as pair9", module(dice)));
+    let held = ["mk9()", "k9", "H9().first()", "C9()", "maker()", "self.left"];
+    lines.push(format!(
+        "class H({}):\n    def __init__(self):\n        self.left, self.right = self.both()\n        self.kept = {}\n    def both(self): return {}, {}\n    def first(self):\n        v = {}\n        return v\n    @contextmanager\n    def held(self): yield {}\n    def __getattr__(self, name) -> C9: ...\n    def __call__(self) -> {}: ...",
+        ["", "H9"][dice.roll(2)],
+        dice.pick(&held),
+        dice.pick(&held),
+        dice.pick(&held),
+        dice.pick(&held),
+        dice.pick(&held),
+        ["C9", "K9", "H9"][dice.roll(3)]
+    ));
+    lines.push(format!("def pair(): return {}, {}", dice.pick(&held[..5]), dice.pick(&held[..5])));
+    lines.push("g9 = None".to_string());
+    lines.push(format!(
+        "def taken():\n    global g9\n    g9 = mk9()\n    one, two = pair9(); one.{}(); two.{}()\n    h = H9(); h.left.{}(); h.right.{}(); h.kept.{}(); h.first().{}()\n    with h.held() as v: v.{}()\n    g9.{}()\n    h.other.{}(); h.asked(1).{}(); h().{}()",
+        name(dice), name(dice), name(dice), name(dice), name(dice), name(dice), name(dice), name(dice), name(dice), name(dice), name(dice)
     ));
     lines.join("\n") + "\n"
 }
