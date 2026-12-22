@@ -17,7 +17,7 @@ use ignore::{IncrementalIgnore, WalkBuilder};
 use rusqlite::{Connection, ErrorCode, OpenFlags, OptionalExtension, Transaction, TransactionBehavior, config::DbConfig, params};
 
 use crate::{
-    extract::{Binding, Extractor, Facts, Import, MADE, NAMED},
+    extract::{self, Binding, Extractor, Facts, Import, MADE, NAMED},
     lang::{self, Lang},
     query::{Confirmed, confirmed_with, judge, typed_links},
     rust_read::IMPL,
@@ -691,12 +691,12 @@ impl Index {
     }
 
     /// Compiles the rules ahead of time, so a started server does not spend compile time when it reads the first edit.
-    pub fn warm(&mut self) {
-        let has = |lang: &&Lang| {
-            let like: Vec<String> = lang.grammars.iter().flat_map(|grammar| grammar.extensions).map(|extension| format!("path LIKE '%.{extension}'")).collect();
+    pub fn warm(&self) {
+        let has = |grammar: &&'static lang::Grammar| {
+            let like: Vec<String> = grammar.extensions.iter().map(|extension| format!("path LIKE '%.{extension}'")).collect();
             self.db.query_row(&format!("SELECT EXISTS (SELECT 1 FROM file WHERE {})", like.join(" OR ")), [], |row| row.get(0)).unwrap_or(true)
         };
-        self.extractor.warm(lang::LANGS.iter().filter(has));
+        extract::warm(lang::LANGS.iter().flat_map(|lang| lang.grammars).filter(has));
     }
 
     /// Matches the graph to the current state of the disk. Writes in one transaction.
@@ -888,7 +888,7 @@ impl Index {
         let mut rewritten: Vec<Rewritten> = Vec::new();
         // The first index reads every file. Compile all the rules ahead of time.
         if stored.is_empty() && !look.is_empty() {
-            self.extractor.warm(look.iter().filter_map(|path| lang::of(path)));
+            extract::warm(look.iter().filter_map(|path| lang::of(path)?.grammar(path)));
         }
         for rel in &look {
             let path = root.join(rel);

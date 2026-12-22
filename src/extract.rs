@@ -7,6 +7,7 @@
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     path::Path,
+    sync::OnceLock,
 };
 
 use oxc_allocator::Allocator;
@@ -14,7 +15,7 @@ use oxc_span::SourceType;
 use oxc_syntax::module_record::{ExportExportName, ExportImportName, ExportLocalName, ImportImportName};
 use tree_sitter::{CaptureQuantifier, Node, Parser, Query, QueryCursor, QueryPredicateArg, StreamingIterator};
 
-use crate::lang::{self, Grammar, Imports, Lang};
+use crate::lang::{self, Grammar, Imports};
 
 #[derive(Debug, Default, PartialEq)]
 pub struct Facts {
@@ -562,7 +563,6 @@ const UNREAD: [&str; 7] = [
 
 /// Rules that read one grammar.
 struct Rules {
-    parser: Parser,
     query: Query,
     roles: Vec<Role>,
     /// Per pattern, the parent predicate the rule file wrote (`#has-parent? @capture "kind"`): a match counts only if the node directly above that capture's node is of that kind.
@@ -794,52 +794,54 @@ impl Rules {
                 query.general_predicates(pattern).iter().filter(|predicate| &*predicate.operator == "has-parent?").map(read).collect()
             })
             .collect::<Result<_, _>>()?;
-        let mut parser = Parser::new();
-        parser.set_language(&language).expect("grammar version does not match");
-        Ok(Rules { parser, query, roles, parents })
+        Ok(Rules { query, roles, parents })
     }
 }
 
-/// Rules are compiled when a file of that grammar is first read. Compiling takes longer than reading a few files, so a refresh with no files to read does not compile.
-#[derive(Default)]
-pub struct Extractor {
-    /// Compiled rules. One per grammar in the table (`lang::LANGS`).
-    rules: Vec<(&'static Grammar, Rules)>,
+/// The rules of a grammar in the table (`lang::LANGS`), compiled when first asked for and kept: every index of this process reads with the same ones.
+/// Compiling takes longer than reading a few files, so a refresh with no files to read does not compile.
+fn compiled(grammar: &'static Grammar) -> &'static Rules {
+    static RULES: [OnceLock<Rules>; 16] = [const { OnceLock::new() }; 16];
+    let at = lang::LANGS.iter().flat_map(|lang| lang.grammars).position(|known| std::ptr::eq(known, grammar)).expect("a grammar of the table");
+    RULES[at].get_or_init(|| Rules::new(grammar).unwrap_or_else(|error| panic!("{error}")))
 }
 
-fn compile(grammar: &Grammar) -> Rules {
-    Rules::new(grammar).unwrap_or_else(|error| panic!("{error}"))
+/// Compiles the rules of these grammars at once. Called ahead when many will be used, as on the first read of a repository, it finishes earlier than compiling them in turn.
+/// Pass only grammars with files to read.
+pub fn warm(grammars: impl IntoIterator<Item = &'static Grammar>) {
+    let mut wanted: Vec<&'static Grammar> = Vec::new();
+    for grammar in grammars {
+        if !wanted.iter().any(|known| std::ptr::eq(*known, grammar)) {
+            wanted.push(grammar);
+        }
+    }
+    std::thread::scope(|scope| {
+        for grammar in wanted {
+            scope.spawn(move || compiled(grammar));
+        }
+    });
+}
+
+#[derive(Default)]
+pub struct Extractor {
+    /// One per grammar read so far.
+    parsers: Vec<(&'static Grammar, Parser)>,
 }
 
 impl Extractor {
-    /// Compiles these languages' rules all at once. Called ahead when many will be used, as on the first read of a repository, it finishes earlier than compiling them in turn.
-    /// Pass only languages with files to read. Rules already compiled are not compiled again.
-    pub fn warm(&mut self, langs: impl IntoIterator<Item = &'static Lang>) {
-        let mut missing: Vec<&'static Grammar> = Vec::new();
-        for grammar in langs.into_iter().flat_map(|lang| lang.grammars) {
-            if !self.rules.iter().map(|(known, _)| *known).chain(missing.iter().copied()).any(|known| std::ptr::eq(known, grammar)) {
-                missing.push(grammar);
-            }
-        }
-        let compiled: Vec<Option<Rules>> = std::thread::scope(|scope| {
-            let others: Vec<_> = missing.iter().skip(1).map(|&grammar| scope.spawn(move || compile(grammar))).collect();
-            let first = missing.first().map(|&grammar| compile(grammar));
-            first.into_iter().map(Some).chain(others.into_iter().map(|other| other.join().ok())).collect()
-        });
-        self.rules.extend(missing.into_iter().zip(compiled).filter_map(|(grammar, rules)| Some((grammar, rules?))));
-    }
-
     pub fn extract(&mut self, path: &Path, source: &str) -> Facts {
         let name = path.to_string_lossy();
         let Some((lang, grammar)) = lang::of(&name).and_then(|lang| Some((lang, lang.grammar(&name)?))) else {
             return Facts { unreadable: true, ..Facts::default() };
         };
-        let at = self.rules.iter().position(|(known, _)| std::ptr::eq(*known, grammar)).unwrap_or_else(|| {
-            self.rules.push((grammar, compile(grammar)));
-            self.rules.len() - 1
+        let at = self.parsers.iter().position(|(known, _)| std::ptr::eq(*known, grammar)).unwrap_or_else(|| {
+            let mut parser = Parser::new();
+            parser.set_language(&(grammar.language)()).expect("grammar version does not match");
+            self.parsers.push((grammar, parser));
+            self.parsers.len() - 1
         });
         // Rust reads expression-position macro arguments as expressions (`rust::open_macros`).
-        let parser = &mut self.rules[at].1.parser;
+        let parser = &mut self.parsers[at].1;
         let (opened, tree, macro_names) = match lang.imports {
             Imports::Rust => match crate::rust::open_macros(parser, source) {
                 Some((opened, tree, names)) => (opened, Some(tree), names),
@@ -851,7 +853,7 @@ impl Extractor {
         let Some(tree) = tree else {
             return Facts { unreadable: true, ..Facts::default() };
         };
-        let mut read = structure(&self.rules[at].1, &tree, source, lang.receiver_type, lang.implicit, matches!(lang.imports, Imports::ModuleRecord));
+        let mut read = structure(compiled(grammar), &tree, source, lang.receiver_type, lang.implicit, matches!(lang.imports, Imports::ModuleRecord));
         let Structure { mut symbols, mut calls, typed, imports: ts_imports, export_equals, export_aliases, ns_exports, named_at, .. } = match lang.imports {
             Imports::Captures => return python_facts(read),
             Imports::Packages => {
