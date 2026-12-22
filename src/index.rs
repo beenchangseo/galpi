@@ -60,11 +60,10 @@ CREATE TABLE file (id INTEGER PRIMARY KEY AUTOINCREMENT, path TEXT NOT NULL UNIQ
 --   NULL when the parameter list could not be read (accepts any count), and for other languages and definitions.
 -- params holds the parameter types written on a method, for languages that tell overloads apart by parameter types (Java). Joined with commas as written, without whitespace; varargs get a trailing ....
 --   Same-named methods in an ancestor and a descendant override each other only if this text is equal. NULL when the list could not be read, and for other languages and definitions.
--- accepts holds the parameter types that choosing among overloads by argument type compares (Java, `overload.rs`), joined with ';': type variables erased to their first bound,
---   type arguments of wildcards and type variables dropped, varargs as T[]..., '-' first for a private method. NULL where params is NULL.
+-- access is the access of a Java method that is not public: '-' private, '#' protected, '~' package; otherwise NULL.
 -- written is what a Java type, method or constructor writes, with type parameters and type arguments (`java.rs`). NULL for other languages.
 CREATE TABLE symbol (id INTEGER PRIMARY KEY, file INTEGER NOT NULL, name TEXT NOT NULL, kind TEXT NOT NULL,
-    container TEXT, binding TEXT, line INTEGER NOT NULL, end_line INTEGER NOT NULL, returns TEXT, passes INTEGER NOT NULL, arity INTEGER, params TEXT, accepts TEXT, written TEXT);
+    container TEXT, binding TEXT, line INTEGER NOT NULL, end_line INTEGER NOT NULL, returns TEXT, passes INTEGER NOT NULL, arity INTEGER, params TEXT, access TEXT, written TEXT);
 CREATE INDEX symbol_by_file ON symbol (file, name);
 CREATE INDEX symbol_by_name ON symbol (name);
 -- Calls. caller is the enclosing definition, target the definition settled within the same file.
@@ -79,11 +78,9 @@ CREATE INDEX symbol_by_name ON symbol (name);
 -- Java bare method calls, this.f() and this(...) get a same-file target when exactly one method of that name in the enclosing type fits the argument count.
 -- free is 1 for a Java bare method call when no enclosing or outer type declares that name and none can hold members the engine does not read; otherwise NULL.
 --   Only these calls link to statically imported methods (STATIC_IMPORTED in query.rs).
--- args holds the argument types of a Java method call, joined with ';' (literal types, written types of new and casts, declared types of names; '' where not read), as `Call::args` in extract.rs.
---   NULL when the argument list could not be read, and for other calls.
--- outer: for a Java bare call whose via is the T of the anonymous class (new T() { }) around it, the class whose body holds that anonymous class; otherwise NULL.
+-- outer is 'super' for a Python call through super(), whose via is the class the walk starts after; otherwise NULL.
 CREATE TABLE call (id INTEGER PRIMARY KEY, file INTEGER NOT NULL, line INTEGER NOT NULL, name TEXT NOT NULL, lexical INTEGER NOT NULL,
-    caller INTEGER, target INTEGER, receiver TEXT, via TEXT, field TEXT, value INTEGER, arg TEXT, arity INTEGER, free INTEGER, args TEXT, outer TEXT, expr TEXT);
+    caller INTEGER, target INTEGER, receiver TEXT, via TEXT, field TEXT, value INTEGER, arg TEXT, arity INTEGER, free INTEGER, outer TEXT, expr TEXT);
 CREATE INDEX call_by_file ON call (file, name);
 CREATE INDEX call_by_name ON call (name);
 CREATE INDEX call_by_target ON call (target);
@@ -1140,11 +1137,11 @@ impl Index {
         let path = |table: &str, id: &str| format!("CASE WHEN {id} IS NOT NULL AND {table}.id IS NULL THEN '!broken' ELSE {table}.path END");
         let queries = [
             "SELECT 'file', path, hash, unreadable, shape FROM file".to_string(),
-            "SELECT 'symbol', f.path, s.name, s.kind, s.container, s.binding, s.line, s.end_line, s.returns, s.passes, s.arity, s.params, s.accepts, s.written
+            "SELECT 'symbol', f.path, s.name, s.kind, s.container, s.binding, s.line, s.end_line, s.returns, s.passes, s.arity, s.params, s.access, s.written
                FROM symbol s JOIN file f ON f.id = s.file"
                 .to_string(),
             "SELECT 'call', f.path, c.line, c.name, c.lexical, c.caller IS NOT NULL, k.name, k.line, c.target IS NOT NULL, t.name, t.line,
-                    c.receiver, c.via, c.field, c.value IS NOT NULL, v.line, v.name, c.arg, c.arity, c.free, c.args, c.outer, c.expr
+                    c.receiver, c.via, c.field, c.value IS NOT NULL, v.line, v.name, c.arg, c.arity, c.free, c.outer, c.expr
                FROM call c JOIN file f ON f.id = c.file LEFT JOIN symbol k ON k.id = c.caller LEFT JOIN symbol t ON t.id = c.target
                LEFT JOIN call v ON v.id = c.value"
                 .to_string(),
@@ -1653,8 +1650,8 @@ fn settle_some(tx: &Connection, calls: usize, share: usize) -> rusqlite::Result<
     // So from a file that attached members, widen to the file defining that type too. Files without a package row (languages that do not write one) look once per file and end.
     // From a file that gives a type another name (an alias), also widen to the file defining that type. The walk goes from that type through the alias to the file that attached members under the alias name (RENAMED in `query.rs`).
     // Files whose rows other files read are unchanged (seed 0) do not widen.
-    // Java static imports (their rows have a target but no def_file) are followed too: a bare call's overload choice among statically imported methods is judged here (`imported_typed` in query.rs),
-    // a walk can start from the method a static import supplies (`made().go()`), and a bare call no enclosing class answers links to a statically imported method (`outward` in query.rs).
+    // Java static imports (their rows have a target but no def_file) are followed too: a bare call's overload choice among statically imported methods is judged here (`choose_bare` in java_types.rs),
+    // a walk can start from the method a static import supplies (`made().go()`), and a bare call no enclosing class answers links to a statically imported method.
     if tx.query_row("SELECT EXISTS (SELECT 1 FROM stale WHERE seed = 1)", [], |row| row.get(0))? {
         let widen = widen_sql();
         tx.execute_batch(&format!(
@@ -1776,7 +1773,7 @@ fn read_rows(tx: &Connection, file: i64) -> rusqlite::Result<Read> {
         tx.prepare_cached(sql)?.query_map([file], |row| (0..columns).map(|at| row.get(at)).collect())?.collect()
     };
     Ok([
-        rows("SELECT name, kind, container, binding, returns, passes, arity, params, accepts, written FROM symbol WHERE file = ?1 ORDER BY 1, 2, 3, 4, 5, 6, 7, 8, 9, 10", 10)?,
+        rows("SELECT name, kind, container, binding, returns, passes, arity, params, access, written FROM symbol WHERE file = ?1 ORDER BY 1, 2, 3, 4, 5, 6, 7, 8, 9, 10", 10)?,
         rows("SELECT holder, name, type, rank FROM typed WHERE file = ?1 AND holder <> '.' ORDER BY 1, 2, 3, 4", 4)?,
         rows("SELECT spec, name, local, target, other, def_file, def_name FROM import WHERE file = ?1 ORDER BY 1, 2, 3, 4, 5, 6, 7", 7)?,
         rows("SELECT name, local, from_spec, from_file, from_other, from_name FROM export WHERE file = ?1 ORDER BY 1, 2, 3, 4, 5, 6", 6)?,
@@ -2011,8 +2008,8 @@ fn shape(facts: &Facts) -> i64 {
         };
         seen.push((kind, symbol.container.as_deref(), &symbol.name, symbol.returns.as_deref(), None, u32::from(symbol.passes)));
         // Java's overload gate and walk also read the argument count and parameter types of same-named methods, and the kind of a type (enum, record) (`inherited` in query.rs). Only Java files have such rows.
-        if symbol.params.is_some() || symbol.arity.is_some() {
-            seen.push((7, symbol.container.as_deref(), &symbol.name, symbol.params.as_deref(), symbol.accepts.as_deref(), symbol.arity.map_or(u32::MAX, |arity| arity as i32 as u32)));
+        if symbol.params.is_some() || symbol.arity.is_some() || symbol.access.is_some() {
+            seen.push((7, symbol.container.as_deref(), &symbol.name, symbol.params.as_deref(), symbol.access, symbol.arity.map_or(u32::MAX, |arity| arity as i32 as u32)));
         }
     }
     // What `java_types.rs` reads of a Java type, method or constructor (type parameters, ancestors and fields with type arguments).
@@ -2280,7 +2277,7 @@ impl Work<'_> {
 
     /// Where this file's imports link the type names `names`. A walk resolves type names written in another file through that file's imports.
     /// Other imports are used only by that file's own calls, so a change in them does not require sorting other files' calls again.
-    /// An import that no repository file answers is compared by its spec: Java's overload choice reads a type outside the repository by its qualified name (`overload.rs`).
+    /// An import that no repository file answers is compared by its spec: Java's overload choice reads a type outside the repository by its qualified name (`java_types.rs`).
     fn links(&self, id: i64, names: &HashSet<String>) -> rusqlite::Result<Links> {
         let mut links: Links =
             self.tx.prepare_cached("SELECT local, def_file, COALESCE(def_name, spec) FROM import WHERE file = ?1")?.query_map([id], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?.collect::<Result<_, _>>()?;
@@ -2302,11 +2299,11 @@ impl Work<'_> {
                 // The names a walk resolves through this file's imports are written types and return types.
                 // An imported name exported as is is recorded as a re-export (`extract.rs`), so if that name changes, links of importing files are matched again and those files are marked. A test in `extract.rs` checks that it is recorded that way.
                 let returns = facts.symbols.iter().filter_map(|symbol| symbol.returns.clone());
-                // Java: choosing overloads by argument type also reads parameter types (`Symbol::accepts`) through this file's imports (`overload.rs`).
-                let accepts = facts.symbols.iter().flat_map(|symbol| symbol.accepts.as_deref().into_iter().chain(symbol.written.as_deref())).flat_map(|list| list.split(|c: char| !(c.is_alphanumeric() || c == '_' || c == '$')));
+                // Java: every type a declaration writes is read through this file's imports (`java_types.rs`).
+                let written = facts.symbols.iter().filter_map(|symbol| symbol.written.as_deref()).flat_map(|list| list.split(|c: char| !(c.is_alphanumeric() || c == '_' || c == '$')));
                 // A path a top-level variable's value was made by (`T.m()`, `.x.m()`) starts at a type or name resolved the same way.
                 let paths = facts.typed.iter().filter_map(|typed| typed.of.strip_suffix("()")?.trim_start_matches('.').split('.').next().map(str::to_string));
-                let mut names: HashSet<String> = facts.typed.iter().map(|typed| typed.of.clone()).chain(paths).chain(returns).chain(accepts.filter(|name| !name.is_empty()).map(str::to_string)).collect();
+                let mut names: HashSet<String> = facts.typed.iter().map(|typed| typed.of.clone()).chain(paths).chain(returns).chain(written.filter(|name| !name.is_empty()).map(str::to_string)).collect();
                 // Java: a star import, which has no local name, decides what a name no row links means (`java_types.rs`).
                 if facts.symbols.iter().any(|symbol| symbol.written.is_some()) {
                     names.insert(String::new());
@@ -2324,7 +2321,7 @@ impl Work<'_> {
 
         let mut ids = Vec::with_capacity(facts.symbols.len());
         let mut insert = tx.prepare_cached(
-            "INSERT INTO symbol (file, name, kind, container, binding, line, end_line, returns, passes, arity, params, accepts, written) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+            "INSERT INTO symbol (file, name, kind, container, binding, line, end_line, returns, passes, arity, params, access, written) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
         )?;
         for symbol in &facts.symbols {
             let binding = symbol.binding.map(|binding| match binding {
@@ -2334,16 +2331,16 @@ impl Work<'_> {
                 Binding::Static => "static",
                 Binding::Shared => "shared",
             });
-            insert.execute(params![id, symbol.name, symbol.kind, symbol.container, binding, symbol.line, symbol.end_line, symbol.returns, symbol.passes, symbol.arity, symbol.params, symbol.accepts, symbol.written])?;
+            insert.execute(params![id, symbol.name, symbol.kind, symbol.container, binding, symbol.line, symbol.end_line, symbol.returns, symbol.passes, symbol.arity, symbol.params, symbol.access, symbol.written])?;
             ids.push(tx.last_insert_rowid());
         }
         let mut insert = tx.prepare_cached(
-            "INSERT INTO call (file, line, name, lexical, caller, target, receiver, via, field, value, arg, arity, free, args, outer, expr) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
+            "INSERT INTO call (file, line, name, lexical, caller, target, receiver, via, field, value, arg, arity, free, outer, expr) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
         )?;
         let mut calls = Vec::with_capacity(facts.calls.len());
         for call in &facts.calls {
             let (caller, target) = (call.caller.map(|i| ids[i]), call.target.map(|i| ids[i]));
-            insert.execute(params![id, call.line, call.name, call.lexical, caller, target, call.receiver, call.via, call.field, None::<i64>, call.arg, call.arity, call.free.then_some(1), call.args, call.outer, call.expr])?;
+            insert.execute(params![id, call.line, call.name, call.lexical, caller, target, call.receiver, call.via, call.field, None::<i64>, call.arg, call.arity, call.free.then_some(1), call.outer, call.expr])?;
             calls.push(tx.last_insert_rowid());
         }
         // A call that produces a value may come after the call that uses it, so it is recorded after every id is assigned.

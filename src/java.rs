@@ -23,7 +23,7 @@ use crate::extract::{Call, Symbol};
 /// Deeper code than this is not read. It guards the stack.
 const DEEPEST: usize = 300;
 /// A longer expression is not kept.
-const LONGEST: usize = 600;
+const LONGEST: usize = 2000;
 
 /// A class around the place being read.
 struct Level {
@@ -201,21 +201,48 @@ impl<'t> Reader<'_, 't> {
         format!("{}{}", self.ty(of, bounds), self.dims(declarator.child_by_field_name("dimensions")))
     }
 
+    /// A type a class header names. A member type of the class is not in scope there (JLS 6.3): its name is what the file imports, else the package's type, written with the package.
+    fn ancestor(&mut self, of: Node<'t>, body: Option<Node<'t>>) -> String {
+        let written = self.ty(of, false);
+        let end = written.find('<').unwrap_or(written.len());
+        let name = &written[..end];
+        let member = |one: &Node<'t>| one.kind().ends_with("_declaration") && one.child_by_field_name("name").is_some_and(|at| self.text(at) == name) && !matches!(one.kind(), "method_declaration" | "constructor_declaration");
+        if !body.map(children).unwrap_or_default().iter().any(member) {
+            return written;
+        }
+        let mut root = of;
+        while let Some(up) = root.parent() {
+            root = up;
+        }
+        let path = |one: Node<'t>| child(one, "scoped_identifier").or_else(|| child(one, "identifier")).map_or("", |path| self.text(path)).to_string();
+        let mut full = None;
+        for one in children(root) {
+            match (one.kind(), path(one)) {
+                ("package_declaration", package) => full = full.or(Some(format!("{package}.{name}"))),
+                ("import_declaration", spec) if spec.rsplit('.').next() == Some(name) => full = Some(spec),
+                _ => {}
+            }
+        }
+        let Some(full) = full else { return "*".to_string() };
+        self.want(&full);
+        format!("{full}{}", &written[end..])
+    }
+
     fn class(&mut self, node: Node<'t>) {
         let Some(name) = node.child_by_field_name("name") else { return };
         let generics = self.generics.len();
         let vars = self.generic(node, '%');
         let named = self.text(name).to_string();
         let mut above: Vec<String> = Vec::new();
+        let body = node.child_by_field_name("body");
         if let Some(of) = node.child_by_field_name("superclass").and_then(|list| children(list).into_iter().next()) {
-            above.push(format!("+{}", self.ty(of, false)));
+            above.push(format!("+{}", self.ancestor(of, body)));
         }
         for list in node.child_by_field_name("interfaces").into_iter().chain(child(node, "extends_interfaces")).filter_map(|list| child(list, "type_list")) {
             for of in children(list) {
-                above.push(self.ty(of, false));
+                above.push(self.ancestor(of, body));
             }
         }
-        let body = node.child_by_field_name("body");
         let mut fields: Vec<(String, String, String)> = Vec::new();
         if let Some(components) = node.child_by_field_name("parameters") {
             for one in children(components) {
@@ -313,10 +340,12 @@ impl<'t> Reader<'_, 't> {
             whole = !list.has_error();
             params = self.parameters(list);
         }
-        if let Some(index) = node.child_by_field_name("name").and_then(|name| self.symbol_at.get(&name.start_byte())).filter(|_| whole && node.kind() != "compact_constructor_declaration") {
+        if let Some(index) = node.child_by_field_name("name").and_then(|name| self.symbol_at.get(&name.start_byte())).filter(|_| (whole || of.is_some()) && node.kind() != "compact_constructor_declaration") {
             let returned = of.map_or(String::new(), |of| self.declared(of, node, false));
             let bare = if body.is_none() && of.is_some() { "!" } else { "" };
-            self.written.push((*index, format!("{bare}{vars}{returned}({})", params.join(";"))));
+            // A parameter list the grammar cannot read is left out.
+            let params = if whole { format!("({})", params.join(";")) } else { String::new() };
+            self.written.push((*index, format!("{bare}{vars}{returned}{params}")));
         }
         let result = std::mem::replace(&mut self.result, None);
         self.result = of.map(|of| format!("t({})", self.declared(of, node, true)));

@@ -50,7 +50,6 @@
 (record_declaration parameters: (formal_parameters (formal_parameter name: (identifier) @field)))
 ((record_declaration parameters: (formal_parameters (formal_parameter type: [(type_identifier) @type (scoped_type_identifier) @type (generic_type . [(type_identifier) (scoped_type_identifier)] @type)] name: (identifier) @field @field.call !dimensions)))
   (#match? @type "^[\\w$.]+$"))
-(record_declaration parameters: (formal_parameters (formal_parameter type: (_) @declared.type name: (identifier) @declared.field !dimensions)))
 ; Methods and classes declared static are members called through the type name. Constructors are also called through the type name (new T()), not an instance.
 ; Nested interfaces, enums, records and annotation types, and classes inside interfaces, are static even without the static keyword.
 (method_declaration (modifiers "static")) @static
@@ -230,44 +229,6 @@
 
 ; Fields: an unbound name in the body of a type that names ancestors (@members.open above) may be an ancestor's field. It is looked up in that type and never in an outer type.
 
-; Argument types, for choosing among overloads that fit the argument count (`args` of a call, `overload.rs`). Each argument of a method call is @argument.
-; A literal gives its type (@argument.is.<type>; a string or class literal is java.lang's, whatever the file names String or Class). new T(...) and (T) x give the written T (@argument.type of @argument.typed).
-; A single name gives the type its declaration wrote (@argument.name): a parameter, local, enhanced-for, catch or try resource variable, or a field of an enclosing class (@declared).
-; Any other argument (a call, a lambda, an operator, a parenthesized expression) has an unknown type.
-(argument_list (_) @argument)
-((argument_list [(decimal_integer_literal) (hex_integer_literal) (octal_integer_literal) (binary_integer_literal)] @argument.is.int) (#not-match? @argument.is.int "[lL]$"))
-((argument_list [(decimal_integer_literal) (hex_integer_literal) (octal_integer_literal) (binary_integer_literal)] @argument.is.long) (#match? @argument.is.long "[lL]$"))
-((argument_list (unary_expression operator: ["-" "+"] operand: [(decimal_integer_literal) (hex_integer_literal) (octal_integer_literal) (binary_integer_literal)]) @argument.is.int) (#not-match? @argument.is.int "[lL]$"))
-((argument_list (unary_expression operator: ["-" "+"] operand: [(decimal_integer_literal) (hex_integer_literal) (octal_integer_literal) (binary_integer_literal)]) @argument.is.long) (#match? @argument.is.long "[lL]$"))
-((argument_list [(decimal_floating_point_literal) (hex_floating_point_literal)] @argument.is.float) (#match? @argument.is.float "[fF]$"))
-((argument_list [(decimal_floating_point_literal) (hex_floating_point_literal)] @argument.is.double) (#not-match? @argument.is.double "[fF]$"))
-((argument_list (unary_expression operator: ["-" "+"] operand: [(decimal_floating_point_literal) (hex_floating_point_literal)]) @argument.is.float) (#match? @argument.is.float "[fF]$"))
-((argument_list (unary_expression operator: ["-" "+"] operand: [(decimal_floating_point_literal) (hex_floating_point_literal)]) @argument.is.double) (#not-match? @argument.is.double "[fF]$"))
-(argument_list [(true) (false)] @argument.is.boolean)
-(argument_list (character_literal) @argument.is.char)
-(argument_list (string_literal) @argument.is.java.lang.String)
-(argument_list (class_literal) @argument.is.java.lang.Class)
-(argument_list (null_literal) @argument.is.null)
-; An anonymous class (new T() { }) is a subtype of T and of nothing else T is not, so it chooses like T.
-(argument_list (object_creation_expression type: (_) @argument.type) @argument.typed)
-(argument_list (cast_expression type: (_) @argument.type) @argument.typed)
-(argument_list (identifier) @argument.name)
-(argument_list [(lambda_expression) (method_reference)] @argument.is._func)
-(argument_list (instanceof_expression) @argument.is.boolean)
-; Declared types of names, as written (primitives, arrays and type arguments too). A varargs parameter (T... x) is T[] (@declared.rest). Dimensions written after the name (int x[]) are not read.
-; Fields are @declared.field: found from the enclosing class (`field_of` in extract.rs), not by scope.
-(formal_parameter type: (_) @declared.type name: (identifier) @declared !dimensions)
-(spread_parameter [(type_identifier) (scoped_type_identifier) (generic_type) (array_type) (integral_type) (floating_point_type) (boolean_type)] @declared.type (variable_declarator name: (identifier) @declared.rest !dimensions))
-((local_variable_declaration type: (_) @declared.type declarator: (variable_declarator name: (identifier) @declared !dimensions)) (#not-eq? @declared.type "var"))
-((enhanced_for_statement type: (_) @declared.type name: (identifier) @declared !dimensions) (#not-eq? @declared.type "var"))
-(catch_formal_parameter (catch_type . (_) @declared.type .) name: (identifier) @declared !dimensions)
-((resource type: (_) @declared.type name: (identifier) @declared !dimensions) (#not-eq? @declared.type "var"))
-((local_variable_declaration type: (type_identifier) @_var declarator: (variable_declarator name: (identifier) @declared !dimensions value: (object_creation_expression type: (_) @declared.type)))
-  (#eq? @_var "var"))
-(instanceof_expression right: (_) @declared.type name: (identifier) @declared)
-(type_pattern . (_) @declared.type (identifier) @declared)
-(field_declaration type: (_) @declared.type declarator: (variable_declarator name: (identifier) @declared.field !dimensions))
-(constant_declaration type: (_) @declared.type declarator: (variable_declarator name: (identifier) @declared.field !dimensions))
 ; A type variable stands for its first bound (@bound.first of @bound.of), or Object without one (JLS 4.6). Its scope is the declaration that declares it (@generic.scope above).
 (type_parameter (type_identifier) @bound.of (type_bound . (_) @bound.first))
 ; A method's access (JLS 6.6.1): private is seen only inside its top-level class, protected and package access (no access modifier in a class or enum body) inside the package.
@@ -286,7 +247,7 @@
 (([(method_declaration type: [(type_identifier) @type (scoped_type_identifier) @type (generic_type . [(type_identifier) (scoped_type_identifier)] @type)] !dimensions)
    (annotation_type_element_declaration type: [(type_identifier) @type (scoped_type_identifier) @type (generic_type . [(type_identifier) (scoped_type_identifier)] @type)] !dimensions)] @returns)
   (#match? @type "^[\\w$.]+$"))
-; A primitive return type is kept too: a call's value used as an argument then has that type when choosing among overloads (assertTrue(x.isEmpty()), `overload.rs`).
+; A primitive return type is kept too, so a value that is not an object is told from one of an unread type.
 ; No member is looked up in it; a walk that reaches it stops there.
 ([(method_declaration type: [(integral_type) (floating_point_type) (boolean_type)] @type !dimensions)
   (annotation_type_element_declaration type: [(integral_type) (floating_point_type) (boolean_type)] @type !dimensions)] @returns)

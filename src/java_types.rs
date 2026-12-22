@@ -109,6 +109,40 @@ fn unboxed(of: &Ty) -> Option<&'static str> {
     JAVA_BOXES.iter().find(|(_, name)| *name == library().types[*at].name).map(|(primitive, _)| *primitive)
 }
 
+/// JLS 5.1.2 widening primitive conversion, which is also primitive subtyping (JLS 4.10.1).
+fn widens(from: &str, to: &str) -> bool {
+    let wider: &[&str] = match from {
+        "byte" => &["short", "int", "long", "float", "double"],
+        "short" | "char" => &["int", "long", "float", "double"],
+        "int" => &["long", "float", "double"],
+        "long" => &["float", "double"],
+        "float" => &["double"],
+        _ => &[],
+    };
+    from == to || wider.contains(&to)
+}
+
+/// Every package of the repository with its files.
+fn packages(db: &Connection) -> rusqlite::Result<HashMap<String, Vec<i64>>> {
+    let mut found: HashMap<String, Vec<i64>> = HashMap::new();
+    for row in db.prepare_cached("SELECT local, file FROM export WHERE name = '' AND local IS NOT NULL")?.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))? {
+        let (package, file): (String, i64) = row?;
+        found.entry(package).or_default().push(file);
+    }
+    Ok(found)
+}
+
+/// The files among `among` that declare top-level type `name`.
+fn declaring(db: &Connection, among: &[i64], name: &str) -> rusqlite::Result<Vec<i64>> {
+    // From the name: few files declare one type, a package may have hundreds.
+    let mut found: Vec<i64> = db
+        .prepare_cached(&format!("SELECT e.file FROM symbol s CROSS JOIN export e ON e.file = s.file AND e.name = s.name AND e.from_name IS NULL WHERE s.name = ?1 AND s.kind IN {KINDS} GROUP BY e.rowid"))?
+        .query_map([name], |row| row.get(0))?
+        .collect::<Result<_, _>>()?;
+    found.retain(|file| among.contains(file));
+    Ok(found)
+}
+
 /// Splits at `by` outside parentheses.
 fn split(text: &str, by: char) -> Vec<&str> {
     let (mut out, mut depth, mut start) = (Vec::new(), 0, 0);
@@ -237,6 +271,9 @@ pub(crate) struct Rules<'a> {
     rows: HashMap<i64, Option<Rc<Row>>>,
     ordinals: HashMap<i64, Rc<Vec<i64>>>,
     choices: HashMap<i64, Option<Rc<Choice>>>,
+    /// The type an unchosen call has all the same (`shared`): of the last `pick`, and by call.
+    alike: Option<Ty>,
+    undecided: HashMap<i64, Ty>,
     values: HashMap<(i64, bool), Ty>,
     packages: HashMap<i64, Option<String>>,
     /// Package name → its files.
@@ -342,6 +379,8 @@ impl<'a> Rules<'a> {
             rows: HashMap::new(),
             ordinals: HashMap::new(),
             choices: HashMap::new(),
+            alike: None,
+            undecided: HashMap::new(),
             values: HashMap::new(),
             packages: HashMap::new(),
             files: None,
@@ -501,7 +540,7 @@ impl<'a> Rules<'a> {
             let package = parts[..end].join(".");
             let db = self.db;
             let among = self.package_files(&package)?;
-            let files = if among.is_empty() { Vec::new() } else { crate::overload::declaring(db, among, parts[end])? };
+            let files = if among.is_empty() { Vec::new() } else { declaring(db, among, parts[end])? };
             let among = !among.is_empty();
             if let [only] = files[..] {
                 return Ok(Some((Id::Repo(only, parts[end].into()), end + 1)));
@@ -516,7 +555,7 @@ impl<'a> Rules<'a> {
 
     fn package_files(&mut self, package: &str) -> Read<&[i64]> {
         if self.files.is_none() {
-            self.files = Some(crate::overload::packages(self.db)?);
+            self.files = Some(packages(self.db)?);
         }
         Ok(self.files.as_ref().and_then(|files| files.get(package)).map_or(&[], Vec::as_slice))
     }
@@ -641,7 +680,7 @@ impl<'a> Rules<'a> {
         })))
     }
 
-    /// Whether any file of the repository declares a type of this name.
+    /// Whether any file of the repository declares a type of this name. Then a name no row resolves is unread, as in `inherited` (query.rs).
     fn anywhere(&mut self, name: &str) -> Read<bool> {
         if let Some(&known) = self.declared.get(name) {
             return Ok(known);
@@ -840,8 +879,8 @@ impl<'a> Rules<'a> {
         let whole = match to {
             // An ancestor outside the repository reaches no type of the repository.
             Id::Repo(..) => !lineage.unread_here,
-            // The JDK's own types reach only the JDK's.
-            Id::Outside(name) if matches!(of, Id::Library(_)) => !(name.starts_with("java.") || name.starts_with("javax.")),
+            // The list holds every ancestor of a type it holds.
+            Id::Outside(_) if matches!(of, Id::Library(_)) => true,
             _ => !(lineage.unread_class || lineage.unread_interface),
         };
         Ok((None, whole))
@@ -909,9 +948,12 @@ impl<'a> Rules<'a> {
         for (one, other) in args.iter().zip(wanted.iter()) {
             each.push(match (one, other) {
                 (_, Ty::Wild('+', bound)) if is_object(bound) => Some(true),
-                (Ty::Unknown, _) | (_, Ty::Unknown) => None,
                 (_, Ty::Any(None)) => Some(true),
+                (Ty::Unknown, _) | (_, Ty::Unknown) => None,
+                // What a wildcard stands for is also within the bound its type declares (JLS 5.1.10), which is not read here.
+                (one @ Ty::Wild(..), Ty::Any(Some(bound))) => self.sub(&upper(one), &bound.clone())?.filter(|is| *is),
                 (one, Ty::Any(Some(bound))) => self.sub(&upper(one), &bound.clone())?,
+                (one @ Ty::Wild(..), Ty::Wild('+', bound)) => self.sub(&upper(one), &bound.clone())?.filter(|is| *is),
                 (one, Ty::Wild('+', bound)) => self.sub(&upper(one), &bound.clone())?,
                 (Ty::Wild('-', one), Ty::Wild(_, bound)) => self.sub(&bound.clone(), &one.clone())?,
                 (Ty::Wild(..), Ty::Wild(..)) => None,
@@ -976,18 +1018,18 @@ impl<'a> Rules<'a> {
                 let constructor = name == "new";
                 let rows: Vec<(i64, Option<String>, Option<String>, Option<String>)> = self
                     .db
-                    .prepare_cached("SELECT id, binding, accepts, written FROM symbol WHERE file = ?1 AND name = ?3 AND container = ?2 AND kind = ?4 AND binding IS NOT NULL")?
+                    .prepare_cached("SELECT id, binding, access, written FROM symbol WHERE file = ?1 AND name = ?3 AND container = ?2 AND kind = ?4 AND binding IS NOT NULL")?
                     .query_map(params![file, &**class, if constructor { &**class } else { name }, if constructor { "constructor" } else { "method" }], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)))?
                     .collect::<Result<_, _>>()?;
                 let scope = Scope::File(*file, Some(class.clone()));
-                for (id, binding, accepts, written) in rows {
+                for (id, binding, access, written) in rows {
                     let mut method = match &written {
                         Some(written) => self.method(&scope, written)?,
                         None => Method { id: None, vars: Vec::new(), params: Vec::new(), rest: false, returns: Ty::Unknown, fixed: false, bare: false, access: ' ', read: false },
                     };
                     method.id = Some(id);
                     method.fixed = binding.as_deref() == Some("static");
-                    method.access = accepts.as_deref().and_then(|accepts| accepts.chars().next()).filter(|mark| matches!(mark, '-' | '#' | '~')).unwrap_or(' ');
+                    method.access = access.and_then(|mark| mark.chars().next()).unwrap_or(' ');
                     out.push(Rc::new(method));
                 }
             }
@@ -1023,7 +1065,7 @@ impl<'a> Rules<'a> {
             let of = self.parse(scope, one.trim_end_matches("..."), true)?;
             params.push(if rest && of != Ty::Unknown { Ty::Array(Rc::new(of)) } else { of });
         }
-        Ok(Method { id: None, vars, params, rest, returns, fixed: false, bare, access: ' ', read: true })
+        Ok(Method { id: None, vars, params, rest, returns, fixed: false, bare, access: ' ', read: written.contains('(') })
     }
 
     fn package(&mut self, file: i64) -> Read<Option<String>> {
@@ -1377,7 +1419,12 @@ impl<'a> Rules<'a> {
     fn instance(&self, of: &Ty) -> Option<(Id, Args)> {
         match of {
             Ty::Class(id, args) => Some((id.clone(), args.clone())),
-            Ty::Variable(_, _, Some(bound)) => self.instance(bound),
+            Ty::Variable(_, name, Some(bound)) => {
+                // `U extends Base<T, U>`: the inner U has the bound too.
+                let (id, args) = self.instance(bound)?;
+                let whole = |arg: &Ty| if matches!(arg, Ty::Variable(_, inner, None) if inner == name) { of.clone() } else { arg.clone() };
+                Some((id, args.iter().map(whole).collect()))
+            }
             Ty::Any(Some(bound)) => self.instance(bound),
             Ty::Wild('+', inner) => self.instance(inner),
             Ty::Array(_) => Some((Id::Library(library().object), Rc::new([]))),
@@ -1389,17 +1436,24 @@ impl<'a> Rules<'a> {
     fn name(&mut self, row: &Row, parts: &[&str]) -> Read<(Ty, bool)> {
         let scope = Scope::File(row.file, row.within.clone());
         let name = parts[0];
+        // Read as extract.rs reads names: a capitalized name no class known here declares as a field is a type (a constant has no small letter), and a local stays the local.
+        // So an ancestor outside the repository, whose fields are unknown, does not make either unknown.
+        let local = parts.last().is_some_and(|last| parts.len() > 1 && !last.starts_with("C:") && !last.starts_with("A:"));
+        let settled = local || name.starts_with(|c: char| c.is_ascii_uppercase()) && name.contains(|c: char| c.is_ascii_lowercase());
         for level in &parts[1..] {
             let of = match level.get(..2) {
                 Some("C:") => self.parse(&Scope::File(row.file, None), &format!("{}<@>", &level[2..]), false)?,
                 Some("A:") => self.parse(&scope, &level[2..], false)?,
                 _ => return self.eval(row, level, true),
             };
-            let Some((id, args)) = self.instance(&of) else { return Ok((Ty::Unknown, false)) };
-            match self.field(&id, &args, name)? {
+            let found = match self.instance(&of) {
+                Some((id, args)) => self.field(&id, &args, name)?,
+                None => (None, false),
+            };
+            match found {
                 (Some(of), _) => return Ok((of, false)),
-                (None, true) => {}
-                (None, false) => return Ok((Ty::Unknown, false)),
+                (None, whole) if whole || settled => {}
+                _ => return Ok((Ty::Unknown, false)),
             }
         }
         let imports: Vec<(String, bool)> = self
@@ -1419,8 +1473,7 @@ impl<'a> Rules<'a> {
                 (None, whole) => unread |= !whole,
             }
         }
-        // A constant is not taken for a type when an unread static import may declare it.
-        if unread && !name.contains(|c: char| c.is_ascii_lowercase()) {
+        if unread && !settled {
             return Ok((Ty::Unknown, false));
         }
         Ok((self.resolve(&scope, name)?.map_or(Ty::Unknown, |id| Ty::Class(id, Rc::new([]))), true))
@@ -1462,7 +1515,10 @@ impl<'a> Rules<'a> {
     }
 
     fn call_value_read(&mut self, call: i64, alone: bool) -> Read<Ty> {
-        let Some(choice) = self.choose(call)? else { return Ok(Ty::Unknown) };
+        if let Some(of) = self.common(call)? {
+            return Ok(of);
+        }
+        let Some(choice) = self.choose(call)? else { return Ok(self.undecided.remove(&call).unwrap_or(Ty::Unknown)) };
         let candidate = &choice.candidate;
         if !mentions(&candidate.returns) {
             return Ok(upper(&candidate.returns));
@@ -1478,6 +1534,26 @@ impl<'a> Rules<'a> {
         Ok(upper(&filled(&candidate.returns, &|mark, name| {
             if mark == '^' { Some(answers.get(name).filter(|(_, exact)| alone || *exact).map_or(Ty::Unknown, |(of, _)| of.clone())) } else { None }
         })))
+    }
+
+    /// What a method every object has returns when called without arguments. No type can change it.
+    fn common(&mut self, call: i64) -> Read<Option<Ty>> {
+        let Some(row) = self.row(call)?.filter(|row| matches!(&*row.name, "toString" | "hashCode" | "getClass" | "clone")) else { return Ok(None) };
+        let Some(expr) = row.expr.as_deref().filter(|expr| split(expr, '|').len() == 1) else { return Ok(None) };
+        match &*row.name {
+            "toString" => return Ok(Some(listed("java.lang.String", Vec::new()))),
+            "hashCode" => return Ok(Some(Ty::Primitive("int"))),
+            _ if matches!(opened(expr).0, 'b' | 'k') => return Ok(None),
+            _ => {}
+        }
+        let of = self.value(&row, expr, true)?;
+        Ok(match (&*row.name, &of) {
+            // JLS 4.3.2.
+            ("getClass", Ty::Class(id, _)) => Some(listed("java.lang.Class", vec![Ty::Wild('+', Rc::new(Ty::Class(id.clone(), Rc::new([]))))])),
+            // JLS 10.7.
+            ("clone", Ty::Array(_)) => Some(of),
+            _ => None,
+        })
     }
 
     // Inference (JLS 18.2, 18.4) without a target type.
@@ -1704,11 +1780,13 @@ impl<'a> Rules<'a> {
         let found = self.choose_read(call);
         self.depth -= 1;
         let found = found?.map(Rc::new);
+        let alike = self.alike.take().filter(|_| found.is_none());
         if self.cut {
             self.choices.remove(&call);
         } else {
             self.choices.insert(call, found.clone());
         }
+        self.undecided.extend(alike.map(|of| (call, of)));
         self.cut |= before;
         Ok(found)
     }
@@ -1767,7 +1845,9 @@ impl<'a> Rules<'a> {
     }
 
     /// A bare call: the innermost class around that has a method of that name (JLS 15.12.1), then static imports.
+    /// An anonymous class of a type from outside the repository may inherit the name. The user's "only one" exception applies past it: a link only to a method its class declares alone under that name.
     fn choose_bare(&mut self, row: &Row, levels: &str, arguments: &[&str]) -> Read<Option<Choice>> {
+        let mut alone = false;
         for level in levels.split(';').filter(|level| !level.is_empty()) {
             let of = match level.get(..2) {
                 Some("C:") => self.parse(&Scope::File(row.file, None), &format!("{}<@>", &level[2..]), false)?,
@@ -1780,15 +1860,26 @@ impl<'a> Rules<'a> {
                 }
                 _ => return Ok(None),
             };
-            let Some((id, args)) = self.instance(&of) else { return Ok(None) };
+            let at = self.instance(&of);
+            if level.starts_with("A:") && matches!(at, None | Some((Id::Outside(_), _))) && self.of_type(&Id::Library(library().object), &row.name)?.is_empty() {
+                alone = true;
+                continue;
+            }
+            let Some((id, args)) = at else { return Ok(None) };
             let members = self.members(&id, &args, &row.name, row.file)?;
             if members.named {
+                if alone && !matches!(&self.of_type(&id, &row.name)?[..], [_]) {
+                    return Ok(None);
+                }
                 return self.choose_in(row, &id, members, arguments, false);
             }
-            // A class outside the repository on the way may have the name.
-            if members.unread || members.leaves || !matches!(id, Id::Repo(..)) && self.lineage(&id)?.chain.len() > 2 {
+            // A class outside the repository on the way may have the name. The list says so of its own.
+            if members.unread || members.leaves && matches!(id, Id::Repo(..)) {
                 return Ok(None);
             }
+        }
+        if alone {
+            return Ok(None);
         }
         let imports: Vec<(String, String, bool)> = self
             .db
@@ -1829,6 +1920,7 @@ impl<'a> Rules<'a> {
             return Ok(candidates.pop().filter(|one| one.method.read));
         }
         if candidates.iter().any(|one| !one.method.read) {
+            self.alike = self.shared(candidates.iter())?;
             return Ok(None);
         }
         let mut read: Vec<Argument> = Vec::new();
@@ -1887,13 +1979,27 @@ impl<'a> Rules<'a> {
                 }
             }
             // An unknown one does not matter when the most specific of all surely applies.
-            return Ok(match best[..] {
-                [only] if sure || applies[only][phase] == Some(true) => Some(candidates.swap_remove(only)),
-                // Several with one signature: any abstract one (JLS 15.12.2.5). Left unchosen.
-                _ => None,
-            });
+            if let [only] = best[..] {
+                if sure || applies[only][phase] == Some(true) {
+                    return Ok(Some(candidates.swap_remove(only)));
+                }
+            }
+            break;
         }
+        // Several with one signature end here too: any abstract one (JLS 15.12.2.5).
+        // None applies when a type was misread or the code does not compile.
+        let possible = if possible.is_empty() { (0..candidates.len()).collect() } else { possible };
+        self.alike = self.shared(possible.iter().map(|&at| &candidates[at]))?;
         Ok(None)
+    }
+
+    /// The class every one of these methods returns: the call's value is one, whichever is chosen. Its type arguments may differ.
+    fn shared<'c>(&mut self, methods: impl Iterator<Item = &'c Candidate>) -> Read<Option<Ty>> {
+        let mut classes: Vec<Ty> = methods.map(|one| self.erased(&one.returns, &one.vars, 0)).collect();
+        classes.dedup();
+        let [Ty::Class(id, _)] = &classes[..] else { return Ok(None) };
+        let count = self.info(id)?.map_or(1, |info| info.vars.len());
+        Ok(Some(Ty::Class(id.clone(), vec![Ty::Unknown; count].into())))
     }
 
     /// Parameter type `of` with the method's own type parameters open to any type within their bounds.
@@ -1989,13 +2095,13 @@ impl<'a> Rules<'a> {
         Ok(match (of, to) {
             (Ty::Unknown, _) | (_, Ty::Unknown) => None,
             (Ty::Primitive("void"), _) => Some(false),
-            (Ty::Primitive(of), Ty::Primitive(to)) => Some(crate::overload::widens(of, to)),
+            (Ty::Primitive(of), Ty::Primitive(to)) => Some(widens(of, to)),
             (Ty::Primitive(_), _) if !loose => Some(false),
             (Ty::Primitive(of), _) => self.sub(&boxed(of), to)?,
             (_, Ty::Primitive(to)) => match of {
                 Ty::Null | Ty::Array(_) => Some(false),
-                Ty::Class(..) => Some(loose && unboxed(of).is_some_and(|of| crate::overload::widens(of, to))),
-                Ty::Variable(_, _, Some(bound)) => Some(loose && unboxed(bound).is_some_and(|of| crate::overload::widens(of, to))),
+                Ty::Class(..) => Some(loose && unboxed(of).is_some_and(|of| widens(of, to))),
+                Ty::Variable(_, _, Some(bound)) => Some(loose && unboxed(bound).is_some_and(|of| widens(of, to))),
                 _ => None,
             },
             _ => self.sub(of, to)?,
@@ -2020,7 +2126,7 @@ impl<'a> Rules<'a> {
             let theirs = self.open(&theirs, &other.vars, 0);
             let mut found = match (&mine, &theirs) {
                 (Ty::Unknown, _) | (_, Ty::Unknown) => None,
-                (Ty::Primitive(mine), Ty::Primitive(theirs)) => Some(crate::overload::widens(mine, theirs)),
+                (Ty::Primitive(mine), Ty::Primitive(theirs)) => Some(widens(mine, theirs)),
                 (Ty::Primitive(_), _) | (_, Ty::Primitive(_)) => match arguments.get(index) {
                     // The type of the argument decides which of a primitive and a reference is closer.
                     Some(Argument::Value(Ty::Primitive(_))) => Some(matches!(mine, Ty::Primitive(_))),
@@ -2061,7 +2167,7 @@ impl<'a> Rules<'a> {
         Ok(match (&mine, &theirs) {
             (_, Ty::Primitive("void")) => Some(true),
             (Ty::Primitive("void"), _) => Some(false),
-            (Ty::Primitive(one), Ty::Primitive(other)) => Some(crate::overload::widens(one, other)),
+            (Ty::Primitive(one), Ty::Primitive(other)) => Some(widens(one, other)),
             (Ty::Primitive(_), _) => value.filter(|value| *value != Ty::Unknown).map(|value| matches!(value, Ty::Primitive(_))),
             (_, Ty::Primitive(_)) => value.filter(|value| *value != Ty::Unknown).map(|value| !matches!(value, Ty::Primitive(_))),
             (Ty::Variable('!', ..), Ty::Any(None)) => Some(true),
@@ -2116,6 +2222,7 @@ class M {
     static <T extends R> T bounded() { return null; }
     static <T extends R & Mark> T crossed() { return null; }
     static <T> T call(Supplier<T> by) { return null; }
+    static <T> T made(Class<T> of) { return null; }
     static <A, B> B through(A a, Function<A, B> by) { return null; }
 }
 class F {
@@ -2134,6 +2241,14 @@ class F {
     static void count(BiConsumer<R, R> by) {}
     static void text(CharSequence x) {}
     static void text(Number x) {}
+    static <T extends R> void bound(Limit<T> of, R r) {}
+    static void bound(Limit<R> of, Q q) {}
+    static R alike(R x) { return null; }
+    static R alike(Q x) { return null; }
+    static R apart(R x) { return null; }
+    static Q apart(Q x) { return null; }
+    static void away(String x) {}
+    static void away(javax.security.auth.Subject x) {}
     void own() {}
 }
 class Far extends org.ext.Base { void only() {} void two() {} void two(int x) {} }
@@ -2141,6 +2256,11 @@ record Pair(R left, List<Q> right) {}
 enum Kind { ONE; void k() {} }
 interface Has { static void fixed() {} default void given() {} }
 class Uses implements Has {}
+class Limit<T extends R> {}
+class Chain<U extends Chain<U>> { static <V extends Chain<V>> V start() { return null; } U next() { return null; } void end() {} }
+class Link extends Chain<Link> {}
+interface Built { void b(); }
+class Near { void lone() {} void pair() {} void pair(int x) {} }
 ";
 
     /// Each case is a statement, a method it calls, and the line of `TYPES` that call must link to (its start), or "" for no link.
@@ -2149,6 +2269,8 @@ class Uses implements Has {}
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("p")).unwrap();
         std::fs::write(dir.join("p/Types.java"), TYPES).unwrap();
+        // In its own header, Outer's member Built is not in scope yet: the name is the package's interface.
+        std::fs::write(dir.join("p/Outer.java"), "package p; abstract class Outer implements Built { Outer built() { return this; } static class Built {} }").unwrap();
         let body: String = cases.iter().map(|(statement, ..)| format!("        {{ {statement} }}\n")).collect();
         let head = "package p;\nimport java.util.*;\nclass Use {\n    void use(R r, S s, Q q, List<R> rs, List<? extends R> up, List<? super R> down, List raw, Box<R> box, Both<R, Q> both, Map<R, List<Q>> map, R[] array, int i, Integer boxed, boolean yes, Object o) {\n";
         std::fs::write(dir.join("p/Use.java"), format!("{head}{body}    }}\n}}\n")).unwrap();
@@ -2314,6 +2436,46 @@ class Uses implements Has {}
                 ("F.text(M.same(\"a\"));", "text", "static void text(CharSequence x)"),
             ],
         );
+    }
+
+    #[test]
+    fn a_call_no_overload_is_chosen_for_still_has_the_class_all_of_them_return() {
+        check("alike", &[("F.alike(o.unknown()).r();", "r", "class R "), ("F.alike(o.unknown());", "alike", ""), ("F.apart(o.unknown()).r();", "r", "")]);
+    }
+
+    #[test]
+    fn methods_every_object_has_return_what_the_language_says() {
+        check(
+            "common",
+            &[
+                ("F.text(o.unknown().toString());", "text", "static void text(CharSequence x)"),
+                ("F.wide(o.unknown().hashCode());", "wide", "static void wide(long x)"),
+                ("M.made(r.getClass()).r();", "r", "class R "),
+                ("array.clone()[0].r();", "r", "class R "),
+            ],
+        );
+    }
+
+    #[test]
+    fn a_variable_bounded_by_itself_keeps_its_bound_along_a_chain() {
+        check("self", &[("Chain.<Link>start().next().next().next().end();", "end", "class Chain<"), ("class In<U extends Chain<U>> { void in(U u) { u.next().next().next().end(); } }", "end", "class Chain<")]);
+        check("header", &[("new Outer().built().b();", "b", "interface Built ")]);
+    }
+
+    #[test]
+    fn past_an_anonymous_class_of_an_outside_type_only_a_method_declared_alone_is_linked() {
+        let within = |of: &str| format!("new Near() {{ void in() {{ new {of}() {{ void go() {{ lone(); pair(); }} }}; }} }};");
+        check("alone", &[(&within("org.ext.Task"), "lone", "class Near "), (&within("org.ext.Task"), "pair", ""), (&within("Runnable"), "pair", "class Near ")]);
+    }
+
+    #[test]
+    fn a_wildcard_is_within_the_bound_its_type_declares() {
+        check("within", &[("F.bound((Limit<?>) null, r);", "bound", "static <T extends R> void bound(Limit<T> of, R r)")]);
+    }
+
+    #[test]
+    fn a_listed_type_is_not_a_type_from_outside_the_list() {
+        check("listed", &[("F.away(\"a\");", "away", "static void away(String x)"), ("F.away(null);", "away", "")]);
     }
 
     #[test]

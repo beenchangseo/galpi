@@ -759,7 +759,7 @@ fn java_calls_to_inherited_methods_are_judged_again_when_the_file_declaring_the_
     assert_eq!(confirmed_edges(&index), first);
 
     // Add a same-named overload to the superclass. Its parameter types differ, so it does not override. Overloads are told apart by argument count:
-    // go(int) does not fit go(), so the calls still link. Varargs go(int...) fits too, and then the argument types choose (`overload.rs`): go() applies without varargs, so it is the one.
+    // go(int) does not fit go(), so the calls still link. Varargs go(int...) fits too, and then the argument types choose (`java_types.rs`): go() applies without varargs, so it is the one.
     fs::write(&base, BASE.replace("    public void only", "    public void go(int n) {}\n    public void only")).unwrap();
     bench.check(&mut index, &[base.clone()], "overload with another count added to the superclass");
     assert_eq!(confirmed_edges(&index), first);
@@ -1027,8 +1027,8 @@ fn java_chains_through_files_the_caller_never_names_are_judged_again_when_one_of
         bench.check(&mut index, &[path.clone()], what);
         assert_eq!(linked(&index), first, "{what}, undone");
     }
-    // Loose and org.ext.Thing are outside the repository, so neither is a C. A Loose A.java does not import changes nothing; once the repository has a package org.ext, Thing may be a type of it that extends C.
-    for (path, text, want) in [("lib/src/z/Loose.java", "package z;\n\npublic class Loose {}\n", first.map(str::to_string).to_vec()), ("lib/src/org/ext/Other.java", "package org.ext;\n\npublic class Other {}\n", but("13", None))] {
+    // Loose and org.ext.Thing are outside the repository, so neither is a C. Once some file declares a Loose, or the repository has a package org.ext, each may be a type of it that extends C.
+    for (path, text, want) in [("lib/src/z/Loose.java", "package z;\n\npublic class Loose {}\n", but("14", None)), ("lib/src/org/ext/Other.java", "package org.ext;\n\npublic class Other {}\n", but("13", None))] {
         let added = bench.write(path, text);
         bench.check(&mut index, &[added.clone()], path);
         assert_eq!(linked(&index), want, "add {path}");
@@ -1355,7 +1355,7 @@ fn java_calls_in_a_class_extending_an_inner_type_inherited_by_the_outer_class_ar
 
 /// A Java class may name its superclass package-qualified (`extends p.A`) with no import row, so widening from A.java never reaches B.java.
 /// The walk reaches I.m through the import of I; `inherited` reads A too. A method m added to A.java, which changes no type name, takes the call from I.m
-/// (`outward` links what `inherited` picks when the walk cannot climb to it), and removing it gives the call back to I.m.
+/// (`java_types.rs` links it when the walk cannot climb to it), and removing it gives the call back to I.m.
 #[test]
 fn java_adding_a_method_to_a_package_qualified_ancestor_judges_inherited_calls_again() {
     const BASE: &str = "package p;\n\npublic class A {\n}\n";
@@ -1434,7 +1434,7 @@ fn java_editing_the_file_declaring_a_static_imported_method_links_its_calls_agai
     for (text, what, want) in [
         // Overloads are told apart by argument count: m(int) does not fit m(), but varargs m(int...) does.
         ("public class C {\n    public static void m() {}\n    public static void m(int x) {}\n}", "add an overload with another count", &both[..]),
-        // Varargs m(int...) fits m() too; then the argument types choose, and m() applies without varargs (`overload.rs`).
+        // Varargs m(int...) fits m() too; then the argument types choose, and m() applies without varargs (`java_types.rs`).
         ("public class C {\n    public static void m() {}\n    public static void m(int... xs) {}\n}", "add a varargs overload that also fits", &both),
         // A static import takes static members only, so Two's m() is then D's.
         ("public class C {\n    public void m() {}\n}", "drop static", &["app/src/x/Star.java:7 n>lib/src/p/D.java:5", "app/src/x/Two.java:7 m>lib/src/p/D.java:4"]),
@@ -1455,7 +1455,7 @@ fn java_editing_the_file_declaring_a_static_imported_method_links_its_calls_agai
     assert_eq!(linked(&index), d_only);
 }
 
-/// Java overloads that fit the argument count alike are chosen by the arguments' types (`overload.rs`, user decision 2026-12-18), and chosen again when only a file the choice reads changes:
+/// Java overloads that fit the argument count alike are chosen by the arguments' types (`java_types.rs`, user decision 2026-12-18), and chosen again when only a file the choice reads changes:
 /// the file declaring an argument's type (its ancestors), and the file declaring the methods (the imports that resolve its parameter types, which its shape does not hold,
 /// including one outside the repository, read by its qualified name). The caller (Use.java) stays as it is.
 #[test]
@@ -1665,10 +1665,10 @@ fn java_an_overload_chosen_by_argument_types_is_chosen_again_when_an_import_reso
     bench.check(&mut index, &[d, bar], "restored");
     assert_eq!(linked(&index), first);
 
-    // java.awt.List is another type outside the repository; whether java.util.List converts to it is not read.
+    // java.awt.List is another type outside the repository, and java.util.List, which the JDK list holds with all its ancestors, is not one: g(Object).
     fs::write(&e, E.replace("java.util.List", "java.awt.List")).unwrap();
     bench.check(&mut index, &[e.clone()], "the parameter type's import moves to another type outside the repository");
-    assert_eq!(linked(&index), ["10>6", "11>7", "12>8", "13>7"]);
+    assert_eq!(linked(&index), ["10>6", "11>7", "12>8", "13>7", "14>7"]);
     fs::write(&e, E).unwrap();
     bench.check(&mut index, &[e], "restored");
     assert_eq!(linked(&index), first);
