@@ -29,16 +29,8 @@
 (abstract_class_declaration) @static.inherited
 
 ; Inside a function that declares this's type as a parameter, this is that type and is not linked to the class's members. If written as a single name, it links to that type's members.
-[
-  (method_definition parameters: (formal_parameters (required_parameter pattern: (this))))
-  (function_declaration parameters: (formal_parameters (required_parameter pattern: (this))))
-  (function_expression parameters: (formal_parameters (required_parameter pattern: (this))))
-] @this.typed
-[
-  (method_definition parameters: (formal_parameters (required_parameter pattern: (this) type: (type_annotation [(type_identifier) @type (generic_type name: (type_identifier) @type) (union_type [(type_identifier) @type (generic_type name: (type_identifier) @type)] (literal_type [(null) (undefined)])) (union_type (union_type [(type_identifier) @type (generic_type name: (type_identifier) @type)] (literal_type [(null) (undefined)])) (literal_type [(null) (undefined)]))]))))
-  (function_declaration parameters: (formal_parameters (required_parameter pattern: (this) type: (type_annotation [(type_identifier) @type (generic_type name: (type_identifier) @type) (union_type [(type_identifier) @type (generic_type name: (type_identifier) @type)] (literal_type [(null) (undefined)])) (union_type (union_type [(type_identifier) @type (generic_type name: (type_identifier) @type)] (literal_type [(null) (undefined)])) (literal_type [(null) (undefined)]))]))))
-  (function_expression parameters: (formal_parameters (required_parameter pattern: (this) type: (type_annotation [(type_identifier) @type (generic_type name: (type_identifier) @type) (union_type [(type_identifier) @type (generic_type name: (type_identifier) @type)] (literal_type [(null) (undefined)])) (union_type (union_type [(type_identifier) @type (generic_type name: (type_identifier) @type)] (literal_type [(null) (undefined)])) (literal_type [(null) (undefined)]))]))))
-] @this.typed
+(_ parameters: (formal_parameters (required_parameter pattern: (this)))) @this.typed
+(_ parameters: (formal_parameters (required_parameter pattern: (this) type: (type_annotation [(type_identifier) @type (generic_type name: (type_identifier) @type) (union_type [(type_identifier) @type (generic_type name: (type_identifier) @type)] (literal_type [(null) (undefined)])) (union_type (union_type [(type_identifier) @type (generic_type name: (type_identifier) @type)] (literal_type [(null) (undefined)])) (literal_type [(null) (undefined)]))])))) @this.typed
 
 ; Functions of an object held directly in a variable are that variable's members, called directly on the variable name.
 ; If the variable has a written type, that type defines the members; they are not linked to the object's functions.
@@ -133,78 +125,19 @@
   (#any-of? @_each "forEach" "map" "filter" "find" "findLast" "some" "every" "flatMap" "findIndex" "findLastIndex"))
 ; Return types written on functions and methods. Promise<T> reads as T. Built-in types that take their members straight from the first type argument (Pick<T, K>, Readonly<T> and so on) also read as T.
 ; If a return type is written, return statements in the body are not looked at, even if the type is not a single name.
-; Node kinds are written out. An unconstrained pattern ((_ ..)) made the first index about 9% slower (outline, nest).
-[
-  (function_declaration return_type: (_))
-  (function_expression return_type: (_))
-  (arrow_function return_type: (_))
-  (method_definition return_type: (_))
-  (generator_function return_type: (_))
-  (generator_function_declaration return_type: (_))
-  (function_signature return_type: (_))
-  (method_signature return_type: (_))
-  (abstract_method_signature return_type: (_))
-] @returns.written
-([
-  (function_declaration return_type: (type_annotation [(type_identifier) @type (generic_type name: (type_identifier) @type) (union_type [(type_identifier) @type (generic_type name: (type_identifier) @type)] (literal_type [(null) (undefined)])) (union_type (union_type [(type_identifier) @type (generic_type name: (type_identifier) @type)] (literal_type [(null) (undefined)])) (literal_type [(null) (undefined)]))]))
-  (function_expression return_type: (type_annotation [(type_identifier) @type (generic_type name: (type_identifier) @type) (union_type [(type_identifier) @type (generic_type name: (type_identifier) @type)] (literal_type [(null) (undefined)])) (union_type (union_type [(type_identifier) @type (generic_type name: (type_identifier) @type)] (literal_type [(null) (undefined)])) (literal_type [(null) (undefined)]))]))
-  (arrow_function return_type: (type_annotation [(type_identifier) @type (generic_type name: (type_identifier) @type) (union_type [(type_identifier) @type (generic_type name: (type_identifier) @type)] (literal_type [(null) (undefined)])) (union_type (union_type [(type_identifier) @type (generic_type name: (type_identifier) @type)] (literal_type [(null) (undefined)])) (literal_type [(null) (undefined)]))]))
-  (method_definition return_type: (type_annotation [(type_identifier) @type (generic_type name: (type_identifier) @type) (union_type [(type_identifier) @type (generic_type name: (type_identifier) @type)] (literal_type [(null) (undefined)])) (union_type (union_type [(type_identifier) @type (generic_type name: (type_identifier) @type)] (literal_type [(null) (undefined)])) (literal_type [(null) (undefined)]))]))
-  (generator_function return_type: (type_annotation [(type_identifier) @type (generic_type name: (type_identifier) @type) (union_type [(type_identifier) @type (generic_type name: (type_identifier) @type)] (literal_type [(null) (undefined)])) (union_type (union_type [(type_identifier) @type (generic_type name: (type_identifier) @type)] (literal_type [(null) (undefined)])) (literal_type [(null) (undefined)]))]))
-  (generator_function_declaration return_type: (type_annotation [(type_identifier) @type (generic_type name: (type_identifier) @type) (union_type [(type_identifier) @type (generic_type name: (type_identifier) @type)] (literal_type [(null) (undefined)])) (union_type (union_type [(type_identifier) @type (generic_type name: (type_identifier) @type)] (literal_type [(null) (undefined)])) (literal_type [(null) (undefined)]))]))
-  (function_signature return_type: (type_annotation [(type_identifier) @type (generic_type name: (type_identifier) @type) (union_type [(type_identifier) @type (generic_type name: (type_identifier) @type)] (literal_type [(null) (undefined)])) (union_type (union_type [(type_identifier) @type (generic_type name: (type_identifier) @type)] (literal_type [(null) (undefined)])) (literal_type [(null) (undefined)]))]))
-  (method_signature return_type: (type_annotation [(type_identifier) @type (generic_type name: (type_identifier) @type) (union_type [(type_identifier) @type (generic_type name: (type_identifier) @type)] (literal_type [(null) (undefined)])) (union_type (union_type [(type_identifier) @type (generic_type name: (type_identifier) @type)] (literal_type [(null) (undefined)])) (literal_type [(null) (undefined)]))]))
-  (abstract_method_signature return_type: (type_annotation [(type_identifier) @type (generic_type name: (type_identifier) @type) (union_type [(type_identifier) @type (generic_type name: (type_identifier) @type)] (literal_type [(null) (undefined)])) (union_type (union_type [(type_identifier) @type (generic_type name: (type_identifier) @type)] (literal_type [(null) (undefined)])) (literal_type [(null) (undefined)]))]))
-] @returns
+; (_ field: (kind ..)) is any node with that field, found from the inner node. Listing the node kinds instead takes a quarter longer to compile. The inner node needs its kind: with two wildcards in a row ((_ return_type: (_)))
+; the pattern is tried at every node, which made the first index about 9% slower (outline, nest).
+(_ return_type: [(type_annotation) (asserts_annotation) (type_predicate_annotation)]) @returns.written
+((_ return_type: (type_annotation [(type_identifier) @type (generic_type name: (type_identifier) @type) (union_type [(type_identifier) @type (generic_type name: (type_identifier) @type)] (literal_type [(null) (undefined)])) (union_type (union_type [(type_identifier) @type (generic_type name: (type_identifier) @type)] (literal_type [(null) (undefined)])) (literal_type [(null) (undefined)]))])) @returns
   (#not-any-of? @type "Promise" "Pick" "Omit" "Partial" "Required" "Readonly" "NonNullable" "Awaited"))
-([
-  (function_declaration return_type: (type_annotation (generic_type name: (type_identifier) @wrap type_arguments: (type_arguments . [(type_identifier) @type (generic_type name: (type_identifier) @type) (union_type [(type_identifier) @type (generic_type name: (type_identifier) @type)] (literal_type [(null) (undefined)])) (union_type (union_type [(type_identifier) @type (generic_type name: (type_identifier) @type)] (literal_type [(null) (undefined)])) (literal_type [(null) (undefined)]))]))))
-  (function_expression return_type: (type_annotation (generic_type name: (type_identifier) @wrap type_arguments: (type_arguments . [(type_identifier) @type (generic_type name: (type_identifier) @type) (union_type [(type_identifier) @type (generic_type name: (type_identifier) @type)] (literal_type [(null) (undefined)])) (union_type (union_type [(type_identifier) @type (generic_type name: (type_identifier) @type)] (literal_type [(null) (undefined)])) (literal_type [(null) (undefined)]))]))))
-  (arrow_function return_type: (type_annotation (generic_type name: (type_identifier) @wrap type_arguments: (type_arguments . [(type_identifier) @type (generic_type name: (type_identifier) @type) (union_type [(type_identifier) @type (generic_type name: (type_identifier) @type)] (literal_type [(null) (undefined)])) (union_type (union_type [(type_identifier) @type (generic_type name: (type_identifier) @type)] (literal_type [(null) (undefined)])) (literal_type [(null) (undefined)]))]))))
-  (method_definition return_type: (type_annotation (generic_type name: (type_identifier) @wrap type_arguments: (type_arguments . [(type_identifier) @type (generic_type name: (type_identifier) @type) (union_type [(type_identifier) @type (generic_type name: (type_identifier) @type)] (literal_type [(null) (undefined)])) (union_type (union_type [(type_identifier) @type (generic_type name: (type_identifier) @type)] (literal_type [(null) (undefined)])) (literal_type [(null) (undefined)]))]))))
-  (generator_function return_type: (type_annotation (generic_type name: (type_identifier) @wrap type_arguments: (type_arguments . [(type_identifier) @type (generic_type name: (type_identifier) @type) (union_type [(type_identifier) @type (generic_type name: (type_identifier) @type)] (literal_type [(null) (undefined)])) (union_type (union_type [(type_identifier) @type (generic_type name: (type_identifier) @type)] (literal_type [(null) (undefined)])) (literal_type [(null) (undefined)]))]))))
-  (generator_function_declaration return_type: (type_annotation (generic_type name: (type_identifier) @wrap type_arguments: (type_arguments . [(type_identifier) @type (generic_type name: (type_identifier) @type) (union_type [(type_identifier) @type (generic_type name: (type_identifier) @type)] (literal_type [(null) (undefined)])) (union_type (union_type [(type_identifier) @type (generic_type name: (type_identifier) @type)] (literal_type [(null) (undefined)])) (literal_type [(null) (undefined)]))]))))
-  (function_signature return_type: (type_annotation (generic_type name: (type_identifier) @wrap type_arguments: (type_arguments . [(type_identifier) @type (generic_type name: (type_identifier) @type) (union_type [(type_identifier) @type (generic_type name: (type_identifier) @type)] (literal_type [(null) (undefined)])) (union_type (union_type [(type_identifier) @type (generic_type name: (type_identifier) @type)] (literal_type [(null) (undefined)])) (literal_type [(null) (undefined)]))]))))
-  (method_signature return_type: (type_annotation (generic_type name: (type_identifier) @wrap type_arguments: (type_arguments . [(type_identifier) @type (generic_type name: (type_identifier) @type) (union_type [(type_identifier) @type (generic_type name: (type_identifier) @type)] (literal_type [(null) (undefined)])) (union_type (union_type [(type_identifier) @type (generic_type name: (type_identifier) @type)] (literal_type [(null) (undefined)])) (literal_type [(null) (undefined)]))]))))
-  (abstract_method_signature return_type: (type_annotation (generic_type name: (type_identifier) @wrap type_arguments: (type_arguments . [(type_identifier) @type (generic_type name: (type_identifier) @type) (union_type [(type_identifier) @type (generic_type name: (type_identifier) @type)] (literal_type [(null) (undefined)])) (union_type (union_type [(type_identifier) @type (generic_type name: (type_identifier) @type)] (literal_type [(null) (undefined)])) (literal_type [(null) (undefined)]))]))))
-] @returns
+((_ return_type: (type_annotation (generic_type name: (type_identifier) @wrap type_arguments: (type_arguments . [(type_identifier) @type (generic_type name: (type_identifier) @type) (union_type [(type_identifier) @type (generic_type name: (type_identifier) @type)] (literal_type [(null) (undefined)])) (union_type (union_type [(type_identifier) @type (generic_type name: (type_identifier) @type)] (literal_type [(null) (undefined)])) (literal_type [(null) (undefined)]))])))) @returns
   (#any-of? @wrap "Promise" "Pick" "Omit" "Partial" "Required" "Readonly" "NonNullable" "Awaited"))
 ; A return type written as this is an instance of the class (same as return this in javascript.scm).
-[
-  (function_declaration return_type: (type_annotation (this_type) @type))
-  (function_expression return_type: (type_annotation (this_type) @type))
-  (arrow_function return_type: (type_annotation (this_type) @type))
-  (method_definition return_type: (type_annotation (this_type) @type))
-  (generator_function return_type: (type_annotation (this_type) @type))
-  (generator_function_declaration return_type: (type_annotation (this_type) @type))
-  (function_signature return_type: (type_annotation (this_type) @type))
-  (method_signature return_type: (type_annotation (this_type) @type))
-  (abstract_method_signature return_type: (type_annotation (this_type) @type))
-] @returns
+(_ return_type: (type_annotation (this_type) @type)) @returns
 ; Functions returning the type of their first argument (add<T>(o: T): T), or an instance of the class it is (get<T>(key: T): InstanceType<T>). The returned type is set by the first argument at the call site ("first-argument type" in javascript.scm).
-([
-  (function_declaration type_parameters: (type_parameters (type_parameter name: (type_identifier) @passes.of))
+((_ type_parameters: (type_parameters (type_parameter name: (type_identifier) @passes.of))
     parameters: (formal_parameters . (required_parameter type: (type_annotation (type_identifier) @passes.first)))
-    return_type: (type_annotation [(type_identifier) @passes.gives (generic_type name: (type_identifier) @passes.instance type_arguments: (type_arguments . (type_identifier) @passes.gives .))]))
-  (function_expression type_parameters: (type_parameters (type_parameter name: (type_identifier) @passes.of))
-    parameters: (formal_parameters . (required_parameter type: (type_annotation (type_identifier) @passes.first)))
-    return_type: (type_annotation [(type_identifier) @passes.gives (generic_type name: (type_identifier) @passes.instance type_arguments: (type_arguments . (type_identifier) @passes.gives .))]))
-  (arrow_function type_parameters: (type_parameters (type_parameter name: (type_identifier) @passes.of))
-    parameters: (formal_parameters . (required_parameter type: (type_annotation (type_identifier) @passes.first)))
-    return_type: (type_annotation [(type_identifier) @passes.gives (generic_type name: (type_identifier) @passes.instance type_arguments: (type_arguments . (type_identifier) @passes.gives .))]))
-  (method_definition type_parameters: (type_parameters (type_parameter name: (type_identifier) @passes.of))
-    parameters: (formal_parameters . (required_parameter type: (type_annotation (type_identifier) @passes.first)))
-    return_type: (type_annotation [(type_identifier) @passes.gives (generic_type name: (type_identifier) @passes.instance type_arguments: (type_arguments . (type_identifier) @passes.gives .))]))
-  (function_signature type_parameters: (type_parameters (type_parameter name: (type_identifier) @passes.of))
-    parameters: (formal_parameters . (required_parameter type: (type_annotation (type_identifier) @passes.first)))
-    return_type: (type_annotation [(type_identifier) @passes.gives (generic_type name: (type_identifier) @passes.instance type_arguments: (type_arguments . (type_identifier) @passes.gives .))]))
-  (method_signature type_parameters: (type_parameters (type_parameter name: (type_identifier) @passes.of))
-    parameters: (formal_parameters . (required_parameter type: (type_annotation (type_identifier) @passes.first)))
-    return_type: (type_annotation [(type_identifier) @passes.gives (generic_type name: (type_identifier) @passes.instance type_arguments: (type_arguments . (type_identifier) @passes.gives .))]))
-  (abstract_method_signature type_parameters: (type_parameters (type_parameter name: (type_identifier) @passes.of))
-    parameters: (formal_parameters . (required_parameter type: (type_annotation (type_identifier) @passes.first)))
-    return_type: (type_annotation [(type_identifier) @passes.gives (generic_type name: (type_identifier) @passes.instance type_arguments: (type_arguments . (type_identifier) @passes.gives .))]))
-] @passes
+    return_type: (type_annotation [(type_identifier) @passes.gives (generic_type name: (type_identifier) @passes.instance type_arguments: (type_arguments . (type_identifier) @passes.gives .))])) @passes
   (#eq? @passes.of @passes.first) (#eq? @passes.first @passes.gives) (#eq? @passes.instance "InstanceType"))
 ; The parser reads await f<T>(x) and !f<T>(x) as (await f)<T>(x). With type arguments attached, it is a call of f.
 (call_expression
@@ -230,22 +163,7 @@
 ; The grammar library reads a && b!.f() as (a && b)!.f(). In TypeScript it is b!.f(). Parenthesized expressions are parenthesized_expression nodes and do not match.
 (non_null_expression (binary_expression right: (identifier) @base.name) @base.at)
 ; Type parameters. A function returning that name has a different type at each call site, so it is not followed.
-[
-  (class_declaration type_parameters: (type_parameters (type_parameter name: (type_identifier) @generic)))
-  (abstract_class_declaration type_parameters: (type_parameters (type_parameter name: (type_identifier) @generic)))
-  (class type_parameters: (type_parameters (type_parameter name: (type_identifier) @generic)))
-  (interface_declaration type_parameters: (type_parameters (type_parameter name: (type_identifier) @generic)))
-  (type_alias_declaration type_parameters: (type_parameters (type_parameter name: (type_identifier) @generic)))
-  (function_declaration type_parameters: (type_parameters (type_parameter name: (type_identifier) @generic)))
-  (function_expression type_parameters: (type_parameters (type_parameter name: (type_identifier) @generic)))
-  (arrow_function type_parameters: (type_parameters (type_parameter name: (type_identifier) @generic)))
-  (method_definition type_parameters: (type_parameters (type_parameter name: (type_identifier) @generic)))
-  (generator_function type_parameters: (type_parameters (type_parameter name: (type_identifier) @generic)))
-  (generator_function_declaration type_parameters: (type_parameters (type_parameter name: (type_identifier) @generic)))
-  (function_signature type_parameters: (type_parameters (type_parameter name: (type_identifier) @generic)))
-  (method_signature type_parameters: (type_parameters (type_parameter name: (type_identifier) @generic)))
-  (abstract_method_signature type_parameters: (type_parameters (type_parameter name: (type_identifier) @generic)))
-] @generic.scope
+(_ type_parameters: (type_parameters (type_parameter name: (type_identifier) @generic))) @generic.scope
 ; A type parameter's default type, or without one its bound (make<T extends B = D>(): T). A function returning its own parameter returns the type argument the call writes, and without one that type when no argument sets it.
 (type_parameter name: (type_identifier) @spare value: (default_type [(type_identifier) @type (generic_type name: (type_identifier) @type)]))
 (type_parameter name: (type_identifier) @spare constraint: (constraint [(type_identifier) @type (generic_type name: (type_identifier) @type)]) !value)
@@ -303,11 +221,7 @@
   type: (type_annotation [(type_identifier) @type (generic_type name: (type_identifier) @type) (union_type [(type_identifier) @type (generic_type name: (type_identifier) @type)] (literal_type [(null) (undefined)])) (union_type (union_type [(type_identifier) @type (generic_type name: (type_identifier) @type)] (literal_type [(null) (undefined)])) (literal_type [(null) (undefined)]))]))))
 (required_parameter [(accessibility_modifier) "readonly"] pattern: (identifier) @field
   type: (type_annotation [(type_identifier) @type (generic_type name: (type_identifier) @type) (union_type [(type_identifier) @type (generic_type name: (type_identifier) @type)] (literal_type [(null) (undefined)])) (union_type (union_type [(type_identifier) @type (generic_type name: (type_identifier) @type)] (literal_type [(null) (undefined)])) (literal_type [(null) (undefined)]))]))
-[
-  (class_declaration (class_heritage (extends_clause value: (identifier) @type)))
-  (abstract_class_declaration (class_heritage (extends_clause value: (identifier) @type)))
-  (class (class_heritage (extends_clause value: (identifier) @type)))
-] @extends
+(_ (class_heritage (extends_clause value: (identifier) @type))) @extends
 ; Type arguments a class passes to the class it extends (class C<T> extends B<X, T>). A member of B returning B's type parameter returns, called through C, what C passes there.
 (class_heritage (extends_clause type_arguments: (type_arguments [(type_identifier) @extends.arg (generic_type name: (type_identifier) @extends.arg)]) @extends.args))
 ; class C extends B<typeof X>: the argument is the class X itself.
@@ -324,10 +238,7 @@
 ; new (mix(..))(): when mix is written to return X<Y> and the interface X<T> makes a T (new (..): T), it is a Y.
 (new_expression constructor: (parenthesized_expression (call_expression) @hop.of)) @hop.made
 (interface_body (construct_signature type: (type_annotation (type_identifier) @makes)))
-([
-  (function_declaration return_type: (type_annotation (generic_type name: (type_identifier) @_wrap type_arguments: (type_arguments . (type_identifier) @returns.made .))))
-  (arrow_function return_type: (type_annotation (generic_type name: (type_identifier) @_wrap type_arguments: (type_arguments . (type_identifier) @returns.made .))))
-] @returns.made.by
+((_ return_type: (type_annotation (generic_type name: (type_identifier) @_wrap type_arguments: (type_arguments . (type_identifier) @returns.made .)))) @returns.made.by
   (#not-any-of? @_wrap "Promise" "Array" "ReadonlyArray" "Set" "Map" "Iterable" "Iterator" "Generator" "AsyncGenerator" "Pick" "Omit" "Partial" "Required" "Readonly" "NonNullable" "Awaited" "InstanceType"))
 (interface_declaration
   (extends_type_clause type: [(type_identifier) @type (generic_type name: (type_identifier) @type) (union_type [(type_identifier) @type (generic_type name: (type_identifier) @type)] (literal_type [(null) (undefined)])) (union_type (union_type [(type_identifier) @type (generic_type name: (type_identifier) @type)] (literal_type [(null) (undefined)])) (literal_type [(null) (undefined)]))])) @extends
