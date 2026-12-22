@@ -5920,17 +5920,17 @@ fn a_function_returning_an_imported_functions_value_is_followed_to_it() {
     let made = |of: &str| {
         format!(
             "export class Context {{ user() {{}} }}\nexport class Other {{}}\nexport const make = () => {{ const ctx = new {of}(); return {{ ctx }}; }};\n\
-             export class Builder {{ static of() {{ return new Builder().add(); }} add() {{ return this; }} done() {{}} }}\n"
+             export class Builder {{ static of() {{ return new Builder().add(); }} static two() {{ return new Builder().add().add(); }} add() {{ return this; }} done() {{}} }}\n"
         )
     };
     bench.write("lib/made.ts", &made("Context"));
     bench.write(
         "app/a.ts",
-        "import { make, Builder } from '../lib/made';\nconst setup = () => { return make(); };\nconst again = () => setup();\nexport function a() {\n const { ctx } = setup();\n ctx.user();\n again().ctx.user();\n Builder.of().done();\n}\n",
+        "import { make, Builder } from '../lib/made';\nconst setup = () => { return make(); };\nconst again = () => setup();\nexport function a() {\n const { ctx } = setup();\n ctx.user();\n again().ctx.user();\n Builder.of().done();\n Builder.two().done();\n}\n",
     );
     let mut index = bench.open();
     assert_eq!(callers_of(&index, "user", "lib/made.ts"), ["app/a.ts:6 confirmed", "app/a.ts:7 confirmed"]);
-    assert_eq!(callers_of(&index, "done", "lib/made.ts"), ["app/a.ts:8 confirmed"]);
+    assert_eq!(callers_of(&index, "done", "lib/made.ts"), ["app/a.ts:8 confirmed", "app/a.ts:9 confirmed"]);
     let edited = bench.write("lib/made.ts", &made("Other"));
     bench.check(&mut index, &[edited], "the returned object holds another class");
     assert_eq!(callers_of(&index, "user", "lib/made.ts"), ["app/a.ts:6 unconfirmed", "app/a.ts:7 unconfirmed"]);

@@ -3312,13 +3312,26 @@ fn structure<'a>(rules: &'a Rules, tree: &tree_sitter::Tree, source: &'a str, re
         })
         .collect();
     // A call on an instance of a class of this file (`new C().m()`, `via` C) is that class's own m. The class is the file's only type of that name, at its top level.
-    let own_member = |call: &Call| -> Option<usize> {
-        let of = call.via.as_deref().filter(|_| call.target.is_none() && call.field.is_none())?;
+    // So is a call on the value of such a call (`new C().m().n()`), when m returns an instance of a class of this file. ponytail: eight deep, like `settle`.
+    let own_member = |of: &str, name: &str| -> Option<usize> {
         let mut named = definitions.iter().enumerate().filter(|(_, d)| d.name == of && matches!(d.kind, "class" | "interface" | "type"));
         let (holder, d) = named.next().filter(|_| named.next().is_none())?;
-        member.get(&(holder, false, call.name.as_str())).copied().filter(|_| scope_of.get(&d.name_at) == Some(&None))
+        member.get(&(holder, false, name)).copied().filter(|_| scope_of.get(&d.name_at) == Some(&None))
     };
-    let made_by: HashMap<usize, usize> = passes.iter().flat_map(|(_, _, calls)| calls).filter_map(|&call| Some((call, calls[call].target.or_else(|| own_member(&calls[call]))?))).collect();
+    let called = |call: usize| -> Option<usize> {
+        let mut line = vec![call];
+        while let Some(value) = calls[line[line.len() - 1]].value.filter(|_| line.len() < 8) {
+            line.push(value);
+        }
+        let mut found: Option<(usize, usize)> = None;
+        for index in line.into_iter().rev() {
+            let call = &calls[index];
+            let of = found.map_or(call.via.as_deref(), |(made, target)| value_type(&symbols, &calls[made], target));
+            found = call.target.or_else(|| own_member(of.filter(|_| call.field.is_none())?, &call.name)).map(|target| (index, target));
+        }
+        found.map(|(_, target)| target)
+    };
+    let made_by: HashMap<usize, usize> = passes.iter().flat_map(|(_, _, calls)| calls).filter_map(|&call| Some((call, called(call)?))).collect();
     let mut changed = true;
     while changed {
         changed = false;
