@@ -6848,6 +6848,27 @@ fn a_package_entry_that_is_built_leads_to_the_one_file_that_fits() {
 }
 
 #[test]
+fn a_rust_dependency_is_named_by_its_library_unless_it_is_renamed() {
+    let mut bench = Bench::new("rust-library-names");
+    bench.write("Cargo.toml", "[workspace]\nmembers = [\"*\"]\n[workspace.dependencies]\nshared-dist = { path = \"shared\" }\n");
+    let library = bench.write("own/Cargo.toml", "[package]\nname = \"own-dist\"\nversion = \"0.1.0\"\n[lib]\nname = \"own\"\n");
+    bench.write("own/src/lib.rs", "pub fn helper() {}\n");
+    bench.write("shared/Cargo.toml", "[package]\nname = \"shared-dist\"\nversion = \"0.1.0\"\n[lib]\nname = \"shared\"\n");
+    bench.write("shared/src/lib.rs", "pub fn helper() {}\n");
+    bench.write(
+        "app/Cargo.toml",
+        "[package]\nname = \"app\"\nversion = \"0.1.0\"\n[dependencies]\nown-dist = { path = \"../own\" }\nshared-dist.workspace = true\nrenamed = { path = \"../own\", package = \"own-dist\" }\n",
+    );
+    bench.write("app/src/lib.rs", "use own::helper as a;\nuse shared::helper as b;\nuse renamed::helper as c;\nuse own_dist::helper as d;\n");
+    let mut index = bench.open();
+    assert_eq!(leads(&index, "app/src/lib.rs"), ["own::helper>own/src/lib.rs", "own_dist::helper>", "renamed::helper>own/src/lib.rs", "shared::helper>shared/src/lib.rs"]);
+
+    fs::write(&library, "[package]\nname = \"own-dist\"\nversion = \"0.1.0\"\n").unwrap();
+    bench.check(&mut index, &[library], "library named like its package again");
+    assert_eq!(leads(&index, "app/src/lib.rs"), ["own::helper>", "own_dist::helper>own/src/lib.rs", "renamed::helper>own/src/lib.rs", "shared::helper>shared/src/lib.rs"]);
+}
+
+#[test]
 fn config_missing_when_read_is_not_recorded_if_it_is_recognized_by_name() {
     let bench = Bench::new("ts-inputs-kept");
     bench.write("sub/tsconfig.json", r#"{ "extends": "./options.json", "include": ["*.ts"] }"#);

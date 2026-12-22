@@ -3470,34 +3470,36 @@ impl RustWorkspace {
             let mut collect_deps = |table: &dyn TableLike| {
                 for (dep_key, dep_val) in table.iter() {
                     let alias = dep_key.replace('-', "_");
+                    // Code names a dependency by its library (`[lib] name`), or by the key if `package` renames it.
+                    let named = |package: &str, lib: &String| if package == dep_key { lib.clone() } else { alias.clone() };
                     // Check `workspace = true`
                     let is_ws = dep_val.as_table_like().and_then(|t| t.get("workspace")).and_then(Item::as_bool).unwrap_or(false);
                     if is_ws {
                         let lookup_key = dep_val.as_table_like().and_then(|t| t.get("package")).and_then(Item::as_str).unwrap_or(dep_key);
-                        if let Some((_pkg, Some(target_dir))) = enclosing_ws.and_then(|m| m.get(lookup_key)) {
-                            if let Some((_, Some(lr))) = pkg_libs.get(target_dir) {
-                                deps.insert(alias, lr.clone());
+                        if let Some((pkg, Some(target_dir))) = enclosing_ws.and_then(|m| m.get(lookup_key)) {
+                            if let Some((lib, Some(lr))) = pkg_libs.get(target_dir) {
+                                deps.insert(named(pkg, lib), lr.clone());
                                 continue;
                             }
                         }
                         if let Some(target_dir) = enclosing_patch.and_then(|m| m.get(&lookup_key.replace('-', "_"))) {
-                            if let Some((_, Some(lr))) = pkg_libs.get(target_dir) {
-                                deps.insert(alias, lr.clone());
+                            if let Some((lib, Some(lr))) = pkg_libs.get(target_dir) {
+                                deps.insert(named(lookup_key, lib), lr.clone());
                             }
                         }
                         continue;
                     }
                     let (real_pkg, rel_path) = read_dep_entry(dep_key, dep_val).unwrap_or_else(|| (dep_key.to_string(), None));
                     if let Some(target_dir) = rel_path.as_deref().and_then(|p| join_rel(dir, p)) {
-                        if let Some((_, Some(lr))) = pkg_libs.get(&target_dir) {
-                            deps.insert(alias, lr.clone());
+                        if let Some((lib, Some(lr))) = pkg_libs.get(&target_dir) {
+                            deps.insert(named(&real_pkg, lib), lr.clone());
                             continue;
                         }
                     }
                     let real_norm = real_pkg.replace('-', "_");
                     if let Some(target_dir) = enclosing_patch.and_then(|m| m.get(&real_norm)) {
-                        if let Some((_, Some(lr))) = pkg_libs.get(target_dir) {
-                            deps.insert(alias, lr.clone());
+                        if let Some((lib, Some(lr))) = pkg_libs.get(target_dir) {
+                            deps.insert(named(&real_pkg, lib), lr.clone());
                             continue;
                         }
                     }
