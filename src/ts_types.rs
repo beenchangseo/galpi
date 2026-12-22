@@ -4037,9 +4037,24 @@ impl<'a> Rules<'a> {
 
     fn argument_of(&mut self, call: ValueId, form: &Form, at: u32) -> Read<Ty> {
         let Some(sig) = form.sig else { return Ok(if form.dark { DARK } else { ANY }) };
-        match self.param(sig, form.env, at as usize)? {
-            Some(ty) => self.filled(call, form, ty, at),
-            None => Ok(ANY),
+        Ok(self.param_filled(call, form, sig, at as usize, at)?.unwrap_or(ANY))
+    }
+
+    /// What argument `at` must be, with what the arguments say of the type parameters (`filled`).
+    fn param_filled(&mut self, call: ValueId, form: &Form, sig: SigId, at: usize, stage: u32) -> Read<Option<Ty>> {
+        let params = &self.sigs[sig as usize].params;
+        let first = params.len().saturating_sub(1);
+        if at >= first && params.last().is_some_and(|last| last.rest) {
+            let list = self.param_own(sig, first, form.env)?;
+            if form.vars.iter().any(|var| self.mentions(list, *var)) {
+                // Which item of the list it is shows only once they are known.
+                let list = self.filled(call, form, list, stage)?;
+                return self.nth_of(list, (at - first) as u32).map(Some);
+            }
+        }
+        match self.param(sig, form.env, at)? {
+            Some(ty) => self.filled(call, form, ty, stage).map(Some),
+            None => Ok(None),
         }
     }
 
@@ -4063,7 +4078,12 @@ impl<'a> Rules<'a> {
                         out.push(ty);
                     }
                 }
-                Ok(if let [one] = out[..] { one } else { DARK })
+                // It must be right for each of them: a function in it takes what any of them gives.
+                Ok(match out[..] {
+                    [one] => one,
+                    _ if out.is_empty() || out.contains(&DARK) => DARK,
+                    _ => self.ty(Type::Both(Rc::from(out))),
+                })
             }
         }
     }
@@ -4365,8 +4385,7 @@ impl<'a> Rules<'a> {
                 whole = None;
                 break;
             }
-            let Some(param) = self.param(sig, form.env, at)? else { return Ok(Some(false)) };
-            let param = self.filled(call, form, param, 0)?;
+            let Some(param) = self.param_filled(call, form, sig, at, 0)? else { return Ok(Some(false)) };
             let fits = if self.waits(*given, call, 0) { self.takes_function(*given, param, told)? } else {
                 let ty = self.value(*given)?;
                 self.fits(ty, param, 0)?
@@ -4614,11 +4633,13 @@ impl<'a> Rules<'a> {
             Type::Fn(..) | Type::New(..) => self.infer_calls(shown, source, var, found, against, depth)?,
             Type::Tuple(slots) => match self.types[source as usize].clone() {
                 Type::Tuple(given) | Type::Listed(given) => {
+                    let first = slots.iter().position(|(slot, _)| *slot == Slot::Many).unwrap_or(slots.len());
                     for (at, (slot, one)) in slots.iter().enumerate() {
                         match slot {
                             Slot::Many => {
-                                // `...T` takes the rest as one list, T[] each of them.
-                                let rest: Vec<(Slot, Ty)> = given.iter().skip(at).copied().collect();
+                                // `...T` takes the rest as one list, T[] each of them. What stands after it takes the last ones.
+                                let count = (given.len() + 1).saturating_sub(slots.len());
+                                let rest: Vec<(Slot, Ty)> = given.iter().skip(at).take(count).copied().collect();
                                 if let Type::At(whole, NUMBER) = self.types[*one as usize]
                                     && self.types[whole as usize] == Type::Var(var)
                                 {
@@ -4631,7 +4652,8 @@ impl<'a> Rules<'a> {
                                 }
                             }
                             _ => {
-                                if let Some((_, given)) = given.get(at) {
+                                let place = if at > first { (given.len() + at).checked_sub(slots.len()) } else { Some(at) };
+                                if let Some((_, given)) = place.and_then(|place| given.get(place)) {
                                     self.infer(*one, *given, var, found, against, depth + 1)?;
                                 }
                             }
@@ -5635,7 +5657,12 @@ impl<'a> Rules<'a> {
             }
             let mut whole = if many { None } else { Some(true) };
             for (at, (_, one)) in slots.iter().enumerate() {
-                let wanted = self.slot(wanted, at as u32);
+                // What stands after `...` is what the last ones must be.
+                let last = wanted.len() - wanted.iter().position(|(slot, _)| *slot == Slot::Many).map_or(wanted.len(), |first| first + 1);
+                let wanted = match (at + last).checked_sub(slots.len()) {
+                    Some(at) if !many => wanted[wanted.len() - last + at].1,
+                    _ => self.slot(&wanted[..wanted.len() - last], at as u32),
+                };
                 match self.fits(*one, wanted, depth + 1)? {
                     Some(true) => {}
                     Some(false) => return Ok(Some(false)),
@@ -6047,17 +6074,26 @@ export interface Wide {
     take(of: S, other?: R): void; wide: true;
 }
 export function isWide(of: unknown): of is Wide { return true; }
+export type Lead<T extends any[]> = T extends [] ? [] : T extends [...infer F, Q] ? Lead<F> : T;
+export type Last<T extends any[]> = T extends [...any[], infer L] ? L : never;
+export type Middle<T extends any[]> = T extends [any, ...infer M, any] ? M : never;
+export class Needs {
+    constructor(by: (one: R) => void, more: { on(one: Q): void } | undefined, q: Q, other: Q) {}
+    needs() {}
+}
+export declare function create<C extends new (...args: any[]) => unknown, I extends InstanceType<C>>(of: C, ...args: Lead<ConstructorParameters<C>>): I;
 ";
 
     const HEAD: &str = "import { R, S, Q, Box, Boxed, Id, Accessor, Maker, Emitter, Event, Shape, Any3, Face, Other, Tagged, Kind, Partly, Turned, Given, Shut, Reader, Writer, Closer } from './types';
-import { same, either, first, made, call, through, pick, isR, assertQ, over, handled, later, some, bare, pair, parted, ids, lazy, Space, Holder, Faced, stored, Away, parsed, owned, Model, away, plugs, each, mixed, told, listed, firstOf, someOf, bothOf, allOf, indexOf, Sum, onlyRead, tellsR, isIt, isWide, Plain } from './types';
+import { same, either, first, made, call, through, pick, isR, assertQ, over, handled, later, some, bare, pair, parted, ids, lazy, Space, Holder, Faced, stored, Away, parsed, owned, Model, away, plugs, each, mixed, told, listed, firstOf, someOf, bothOf, allOf, indexOf, Sum, onlyRead, tellsR, isIt, isWide, Plain, Lead, Last, Middle, Needs, create } from './types';
 import * as all from './types';
 export async function use(r: R, s: S, q: Q, rs: R[], box: Box<R>, map: Map<string, Q>, id: Id<Q>, access: Accessor, maker: Maker, shape: Shape, one: Any3, emitter: Emitter<R>, on: Event<Q>, tagged: Tagged, u: unknown, a: any, maybe: R | undefined, yes: boolean, rq: R | Q, text: string, holder: Holder, shut: Shut, rwc: Reader | Writer | Closer) {
 ";
 
     /// Each case is a statement, a method it calls, and the line of `TYPES` the call must link to (its start), or \"\" for no link.
     fn check(what: &str, cases: &[(&str, &str, &str)]) {
-        let dir = std::env::temp_dir().join(format!("galpi-ts-types-{}-{what}", std::process::id()));
+        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let dir = std::env::temp_dir().join(format!("galpi-ts-types-{}-{}", std::process::id(), NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("types.ts"), TYPES).unwrap();
@@ -6236,11 +6272,31 @@ export async function use(r: R, s: S, q: Q, rs: R[], box: Box<R>, map: Map<strin
     }
 
     #[test]
+    fn arguments_get_their_types_from_what_is_called() {
+        check(
+            "wanted",
+            &[
+                ("create(Needs, x => x.r());", "r", "r() {}"),
+                ("create(Needs, x => x.r()).needs();", "needs", "needs() {}"),
+                ("create(Needs, x => x.r(), { on: x => x.q() });", "q", "q() {}"),
+                ("const x: Last<[R, S, Q]> = a; x.q();", "q", "q() {}"),
+                ("const x: Middle<[R, S, Q]> = a; x[0].s();", "s", "s() {}"),
+                ("const x: Lead<[R, Q]> = a; x[0].r();", "r", "r() {}"),
+                ("const x: Lead<[Q, R]> = a; x[0].q();", "q", "q() {}"),
+                ("const x: R[] | Q[] = a; x.map(x => x instanceof R && x.r());", "r", "r() {}"),
+                ("const x: Face[] | Other[] = a; x.forEach(x => x.kind === 'face' ? x.face() : x.other());", "other", "export interface Other"),
+                ("const x: Map<string, R[]> | Map<string, Q[]> = a; x.forEach(x => x.forEach(x => x instanceof Q && x.q()));", "q", "q() {}"),
+            ],
+        );
+    }
+
+    #[test]
     fn a_function_tells_of_its_parameter_without_saying_so() {
         check(
             "told",
             &[
                 ("[one].filter(x => x.kind === 'face')[0].face();", "face", "export interface Face"),
+                ("const x: Face[] | Other[] = a; x.filter(x => x.kind === 'face')[0].face();", "face", "export interface Face"),
                 ("[one].filter(x => x.kind !== 'face' && x.kind !== 'other')[0].third();", "third", "export interface Third"),
                 ("[one].filter((x) => { return (x.kind === 'face'); })[0].face();", "face", "export interface Face"),
                 ("[one].filter(function (x) { const y = 1; return x.kind === 'face'; })[0].face();", "face", "export interface Face"),
