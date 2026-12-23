@@ -1186,7 +1186,7 @@ impl Index {
             ),
             // Sorted calls. Which call remained as the representative is not written. Same line and same enclosing definition mean the same row.
             "SELECT 'tied', h.name, f.path, CASE WHEN f.id IS NULL OR c.id IS NULL OR d.id IS NULL THEN '!broken' END, c.line, k.container, k.name, d.path
-               FROM tied h LEFT JOIN file f ON f.id = h.file LEFT JOIN call c ON c.id = h.call AND c.file = h.file AND c.name = h.name
+               FROM tied h LEFT JOIN file f ON f.id = h.file LEFT JOIN call c ON c.id = h.call AND c.file = h.file AND c.name IN (h.name, 'super')
                LEFT JOIN symbol k ON k.id = c.caller LEFT JOIN file d ON d.id = h.def"
                 .to_string(),
             "SELECT 'loose', h.name, f.path, CASE WHEN f.id IS NULL OR c.id IS NULL THEN '!broken' END, c.line, k.container, k.name

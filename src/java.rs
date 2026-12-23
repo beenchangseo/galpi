@@ -700,7 +700,7 @@ impl<'t> Reader<'_, 't> {
                 let class = self.this(None).unwrap_or_default();
                 let mut out = if constructor.is_some_and(|name| name.kind() == "super") { format!("k(x(t({class})))") } else { format!("k({class})") };
                 self.arguments(field("arguments"), call, None, &mut out);
-                if let Some(call) = call.filter(|_| field("object").is_none()) {
+                if let Some(call) = call {
                     self.exprs.push((call, out));
                 }
                 NONE.to_string()

@@ -1171,6 +1171,44 @@ fn java_super_calls_link_to_the_constructors_of_different_ancestors_per_file() {
     assert_eq!(confirmed_edges(&index), [to_a, to_c]);
 }
 
+/// super(...) also links when the class names its superclass through the type around it (`Outer.In`), with its package, or by the simple name of a member type it imports or an enclosing class inherits (`java_types.rs`).
+/// `new` of a type inside a member type, imported by name, links too.
+/// The call is named `super`, and the superclass's callers show it, whether read from the stored links or worked out on the spot (`check` compares the two).
+#[test]
+fn java_a_super_call_links_to_a_superclass_named_through_its_holder_its_package_or_an_ancestor() {
+    const OUTER: &str = "package p;\n\npublic class Outer {\n    public static class In {\n        public In(int x) {}\n        public static class Deep {}\n    }\n}\n";
+    const BASE: &str = "package p;\n\npublic class Base extends Above {\n}\n";
+    const ABOVE: &str = "package p;\n\npublic class Above {\n    protected static class Kept {}\n}\n";
+    let mut bench = Bench::new("java-super-named");
+    let outer = bench.write("lib/src/p/Outer.java", OUTER);
+    let base = bench.write("lib/src/p/Base.java", BASE);
+    let above = bench.write("lib/src/p/Above.java", ABOVE);
+    bench.write(
+        "app/src/x/Use.java",
+        "package x;\n\nimport p.Outer;\n\nclass One extends Outer.In {\n    One() {\n        super(1);\n    }\n}\n\nclass Two extends p.Base {\n    Two() {\n        super();\n    }\n    static class Three extends Kept {\n        Three() {\n            super();\n        }\n    }\n}\n",
+    );
+    bench.write("app/src/x/Four.java", "package x;\n\nimport p.Outer.In;\nimport p.Outer.In.Deep;\n\nclass Four extends In {\n    Four() {\n        super(1);\n        new Deep();\n    }\n}\n");
+    let mut index = bench.open();
+    let (kept, whole, inner) = (edge("app/src/x/Use.java", 17, "lib/src/p/Above.java", "Kept"), edge("app/src/x/Use.java", 13, "lib/src/p/Base.java", "Base"), edge("app/src/x/Use.java", 7, "lib/src/p/Outer.java", "In"));
+    let (imported, deep) = (edge("app/src/x/Four.java", 8, "lib/src/p/Outer.java", "In"), edge("app/src/x/Four.java", 9, "lib/src/p/Outer.java", "Deep"));
+    let all = [imported.clone(), deep.clone(), inner.clone(), whole.clone(), kept.clone()];
+    assert_eq!(confirmed_edges(&index), all);
+    assert_eq!(callers_of(&index, "In", "lib/src/p/Outer.java"), ["app/src/x/Four.java:8 confirmed", "app/src/x/Use.java:7 confirmed"]);
+    assert_eq!(callers_of(&index, "Kept", "lib/src/p/Above.java"), ["app/src/x/Use.java:17 confirmed"]);
+    for (path, text, from, to, want, what) in [
+        (&outer, OUTER, "In", "Out", vec![whole.clone(), kept.clone()], "rename the type inside and the constructor"),
+        (&above, ABOVE, "Kept", "Gone", vec![imported.clone(), deep.clone(), inner.clone(), whole.clone()], "rename the inherited type"),
+        (&base, BASE, " extends Above", "", vec![imported.clone(), deep.clone(), inner.clone(), whole.clone()], "drop the ancestor it is inherited from"),
+    ] {
+        fs::write(path, text.replace(from, to)).unwrap();
+        bench.check(&mut index, &[path.clone()], what);
+        assert_eq!(confirmed_edges(&index), want, "{what}");
+        fs::write(path, text).unwrap();
+        bench.check(&mut index, &[path.clone()], what);
+        assert_eq!(confirmed_edges(&index), all, "{what}, undone");
+    }
+}
+
 /// A Java class whose superclass is unknown (outside the repository and not in `rules/java-library.txt`) links a bare call to its own method when it declares exactly one method of that name
 /// and the argument count fits (the user's "only one" rule). A second method of that name in the class drops the link; removing it brings the link back.
 #[test]
