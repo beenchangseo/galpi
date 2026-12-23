@@ -1794,9 +1794,13 @@ fn structure<'a>(rules: &'a Rules, tree: &tree_sitter::Tree, source: &'a str, re
     let mut carried: HashSet<usize> = HashSet::new();
     // In Python, a call says itself which import inside a function or class its name means (`Call::expr`), so those are not the file's.
     let own_imports = roles.contains(&Role::ImportFrom);
+    // Names a function declares global. An assignment to such a name binds nothing in the function. A definition is the file's, and so is an import, which stays visible where it is written.
+    let outermost_names: HashSet<(Option<usize>, &str)> = outermost_names.into_iter().map(|(name, at)| (scopes.around(at), name)).filter(|(scope, _)| scope.is_some()).collect();
+    let mut brought_late: HashSet<&str> = HashSet::new();
     let mut imports: Vec<Imported> = Vec::new();
     for (statement, module, name, alias, at) in imported {
-        let top = scopes.around(statement).is_none();
+        let scope = scopes.around(statement);
+        let mut top = scope.is_none();
         if !top && name != Some("*") {
             let local = binds(module, name, alias);
             bindings.push((local, at, (at, at + 1)));
@@ -1804,9 +1808,11 @@ fn structure<'a>(rules: &'a Rules, tree: &tree_sitter::Tree, source: &'a str, re
                 continue;
             }
             carried.insert(at);
-            if own_imports {
+            if own_imports && !outermost_names.contains(&(scope, local)) {
                 continue;
             }
+            top = own_imports;
+            brought_late.extend(top.then_some(local));
         }
         imports.push(Imported { module: module.split_whitespace().collect(), name: name.map(str::to_string), alias: alias.map(str::to_string), top, at: statement.0 });
     }
@@ -1820,22 +1826,26 @@ fn structure<'a>(rules: &'a Rules, tree: &tree_sitter::Tree, source: &'a str, re
     // The same for bindings that hide earlier ones only up to a place, and only in the scope they are written in: (from, until, position).
     let mut hidden_by: HashMap<(Option<usize>, &str), Vec<(usize, usize, usize)>> = HashMap::new();
     let defined: HashSet<usize> = definitions.iter().filter(|d| d.kind != "variable").map(|d| d.name_at).collect();
-    // An assignment to such a name binds nothing in the function. An import or a definition stays visible where it is written.
-    let outermost_names: HashSet<(Option<usize>, &str)> = outermost_names.into_iter().map(|(name, at)| (scopes.around(at), name)).filter(|(scope, _)| scope.is_some()).collect();
-    // A name an `except` only gives a value (`except ImportError: f = None`) is the one the file imports.
+    if !outermost_names.is_empty() {
+        brought_late.extend(bindings.iter().filter(|(name, at, around)| defined.contains(at) && outermost_names.contains(&(scopes.around(*around), name))).map(|(name, ..)| *name));
+    }
+    // A name an `except` only gives a value (`except ImportError: f = None`) is the one the file imports. So is one a function imports or defines later.
     let fallback = |at: usize| fallbacks.iter().any(|&(start, end)| start <= at && at < end);
     let brought_first: HashSet<&str> = match fallbacks.is_empty() {
         true => HashSet::new(),
         false => imports.iter().filter(|import| import.top && !fallback(import.at)).filter_map(|import| import.alias.as_deref().or(import.name.as_deref())).collect(),
     };
     for (name, name_at, around) in bindings {
-        let scope = scopes.around(around);
-        if scope.is_none() && !defined.contains(&name_at) && brought_first.contains(name) && fallback(name_at) {
+        let mut scope = scopes.around(around);
+        if scope.is_none() && !defined.contains(&name_at) && (brought_late.contains(name) || brought_first.contains(name) && fallback(name_at)) {
             scope_of.insert(name_at, scope);
             continue;
         }
-        if !outermost_names.is_empty() && outermost_names.contains(&(scope, name)) && !carried.contains(&name_at) && !defined.contains(&name_at) {
-            continue;
+        if !outermost_names.is_empty() && outermost_names.contains(&(scope, name)) && !carried.contains(&name_at) {
+            if !defined.contains(&name_at) {
+                continue;
+            }
+            scope = None;
         }
         let from = visible_from.get(&name_at).copied().unwrap_or(0);
         if shadowing.get(&name_at).is_some_and(|statement| !optional.contains(statement)) {

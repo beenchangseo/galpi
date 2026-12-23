@@ -3061,6 +3061,17 @@ fn content_py(dice: &mut Dice) -> String {
         name(dice),
         [format!("def {one}(): ..."), format!("{one} = None"), format!("from {} import {one}", module(dice))][dice.roll(3)]
     ));
+    // Names of the file that a function imports or defines, one decorated with what it was imported as, and one that hides a module of the package.
+    lines.push(format!("late9 = None\nfrom {} import late9 as far9", module(dice)));
+    lines.push(format!(
+        "def later():\n    global late9\n    {}\n    late9.{}()\ndef lately(): late9(); late9.{}(); late9().{}(); far9(); far9.{}(); far9().{}()",
+        [format!("from {} import {} as late9", module(dice), dice.pick(&["k", "C", "maker", "alpha"])), "class late9(C9): ...".to_string(), "def late9() -> C9: ...".to_string(), "late9 = mk9()".to_string()][dice.roll(4)],
+        name(dice), name(dice), name(dice), name(dice), name(dice)
+    ));
+    lines.push(format!("from {} import {} as again9\n@again9.{}()\ndef again9() -> C9: ...", module(dice), dice.pick(&["k", "C", "alpha"]), name(dice)));
+    if dice.roll(3) == 0 {
+        lines.push(format!("m{} = {}", dice.roll(6), ["None", "C9()", "C9", "again9"][dice.roll(4)]));
+    }
     // A name assigned again, one bound by two with statements, and positions of a written list.
     lines.push(format!(
         "def split9() -> Tuple[C9, {}]: ...\ndef again(flag):\n    v = C9()\n    v.{}()\n    v = v.{}()\n    v.{}()\n    if flag:\n        v = {}\n        v.{}()\n    v.{}()\n    with C9() as u: u.{}()\n    with mk9() as u: u.{}()\n    one, two = split9(); one.{}(); two.{}()",
@@ -6507,17 +6518,12 @@ fn python_imports_and_types_are_followed_through_to_members() {
 /// Each line of these files that calls something ends with what its calls link to: the definitions by holder and name, with their count where it is not one. The other lines link nothing.
 #[test]
 fn python_calls_link_to_what_their_lines_say() {
-    const FILES: [(&str, &str); 10] = [
-        ("named.py", include_str!("python/named.py")),
-        ("bound.py", include_str!("python/bound.py")),
-        ("shapes.py", include_str!("python/shapes.py")),
-        ("use.py", include_str!("python/use.py")),
-        ("inferred.py", include_str!("python/inferred.py")),
-        ("exports.py", include_str!("python/exports.py")),
-        ("exported.py", include_str!("python/exported.py")),
-        ("picked.py", include_str!("python/picked.py")),
-        ("itself.py", include_str!("python/itself.py")),
-        ("itself_used.py", include_str!("python/itself_used.py")),
+    macro_rules! files {
+        ($($path:literal)*) => { [$(($path, include_str!(concat!("python/", $path)))),*] };
+    }
+    const FILES: &[(&str, &str)] = &files![
+        "shapes.py" "use.py" "inferred.py" "exports.py" "exported.py" "picked.py" "named.py" "bound.py" "later.py" "later_used.py" "itself.py" "itself_used.py" "decorated.py" "made.py"
+        "outer.py" "pkg/__init__.py" "pkg/inner.py" "pkg/mapper.py" "pkg/tools.py" "pkg/settings.py" "pkg/loose.py"
     ];
     let bench = Bench::new("python-lines");
     for (path, text) in FILES {

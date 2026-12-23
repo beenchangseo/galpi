@@ -1285,7 +1285,13 @@ impl<'a> Reader<'a, '_> {
                 for child in every {
                     match child.is_named() {
                         true => self.written_in(child, literal, out),
-                        false => out.push_str(child.kind()),
+                        false => {
+                            // `Union[A, B,]`
+                            if child.kind() == "]" && out.ends_with(',') {
+                                out.pop();
+                            }
+                            out.push_str(child.kind());
+                        }
                     }
                 }
             }
@@ -1829,7 +1835,9 @@ impl<'a> Reader<'a, '_> {
                     (first.to_string(), "*".to_string(), first)
                 }
             };
-            let value: Name = if inside { format!("&{from}:{what}").into() } else { local.into() };
+            // A plain name means the function or class of that name, if the file has one too.
+            let again = self.tag_at.contains_key(local) && self.defs.iter().any(|def| def.above.is_none() && def.name == local);
+            let value: Name = if inside || again { format!("&{from}:{what}").into() } else { local.into() };
             self.imports.push((from, what, local.to_string(), inside));
             self.forget(local);
             self.top().assigned.push((local.into(), at, value.clone()));

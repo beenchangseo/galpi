@@ -60,8 +60,8 @@ enum Ty {
     Int(i64),
     Bool(bool),
     Lambda(Rc<Lambda>),
-    /// `super()`: what follows the class in the order of ancestors. Of an instance, or of the class.
-    Super(Class, bool),
+    /// `super()`: what follows the second class in the order of ancestors of the first. Of an instance, or of the class.
+    Super(Class, Class, bool),
     Property(Rc<Ty>),
     /// `x.setter`, which gives the property back.
     Setter(Rc<Ty>),
@@ -579,14 +579,34 @@ impl<'a> Rules<'a> {
         let mut out = Vec::new();
         match of.strip_suffix(name).and_then(|rest| rest.strip_suffix('.')) {
             Some(of) => {
-                let of = self.value(of, &at)?;
-                self.targets(&of, name, &mut out)?;
+                let value = self.value(of, &at)?;
+                self.targets(&value, name, &mut out)?;
+                if out.is_empty() && (matches!(value, Ty::Func(_)) || self.member_of(&value, name)?.is_none()) {
+                    if let Some(module) = self.hidden_module(file, of)? {
+                        self.targets(&module, name, &mut out)?;
+                    }
+                }
             }
             None => self.named_targets(refers.as_deref().filter(|refers| !refers.is_empty()).unwrap_or(of), name, &at, &mut out)?,
         }
         out.sort();
         out.dedup();
         Ok(out)
+    }
+
+    /// `from . import x` brings module x as long as the package has not given x another value. A member that value does not have is the module's.
+    fn hidden_module(&mut self, mut file: i64, of: &str) -> Read<Option<Ty>> {
+        const BROUGHT: &str = "SELECT target, name FROM import WHERE file = ?1 AND (local = ?2 OR '&' || spec || ':' || name = ?2) AND name <> '*' AND target IS NOT NULL";
+        let mut of = of.to_string();
+        // The package may have the name from another one.
+        for _ in 0..4 {
+            let Some((package, name)) = self.db.prepare_cached(BROUGHT)?.query_row(params![file, of], |row| Ok((row.get(0)?, row.get::<_, String>(1)?))).optional()? else { break };
+            if let Some(module) = self.beside(package, &name)? {
+                return Ok(Some(self.placed(&module)?));
+            }
+            (file, of) = (package, name);
+        }
+        Ok(None)
     }
 
     // Files, names and definitions.
@@ -710,17 +730,13 @@ impl<'a> Rules<'a> {
         let read = |row: &rusqlite::Row| -> rusqlite::Result<Row> { Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)) };
         let row = self.db.prepare_cached(ROW)?.query_row(params![file, name], read).optional()?;
         match row {
-            Some((Some(local), ..)) => {
-                let defs = self.inside(file, None, &local)?;
-                return Ok((!defs.is_empty()).then(|| Place::Defs(file, defs.into())));
-            }
+            Some((Some(local), ..)) => return self.own_place(file, &local),
             Some((None, Some(_), Some(from), _, Some(there))) if from == file && there == name => return self.beside(file, name),
             Some((None, Some(spec), from, other, Some(there))) => return self.brought(&spec, from, other.as_deref(), &there),
             _ => {}
         }
-        let own = self.inside(file, None, name)?;
-        if !own.is_empty() {
-            return Ok(Some(Place::Defs(file, own.into())));
+        if let Some(own) = self.own_place(file, name)? {
+            return Ok(Some(own));
         }
         if !name.starts_with('_') {
             let stars: Vec<Row> = self.db.prepare_cached(ROW)?.query_map(params![file, "*"], read)?.collect::<Result<_, _>>()?;
@@ -736,6 +752,19 @@ impl<'a> Rules<'a> {
             }
         }
         Ok(self.file(file)?.set.get(name).map(|set| Place::Set(file, set.clone().into())))
+    }
+
+    /// What the file defines under a name. A class or function says what the name is, even one a function that declares it global defines.
+    fn own_place(&mut self, id: i64, name: &str) -> Read<Option<Place>> {
+        let defs = self.inside(id, None, name)?;
+        let file = self.file(id)?;
+        if !defs.iter().any(|&def| file.defs[def as usize].says()) {
+            let late: Vec<_> = file.set.get(name).into_iter().flatten().filter(|(_, value)| value.starts_with('@')).cloned().collect();
+            if !late.is_empty() {
+                return Ok(Some(Place::Set(id, late.into())));
+            }
+        }
+        Ok((!defs.is_empty()).then(|| Place::Defs(id, defs.into())))
     }
 
     /// What `from spec import name` brings, `spec` leading to a file, a folder or outside the repository.
@@ -1377,6 +1406,15 @@ impl Rules<'_> {
                     continue;
                 }
             }
+            // As a written type, `type` would be any class.
+            if let Ty::Type(inner) = &of {
+                if let Ty::Inst(of, _) = &**inner {
+                    if self.is_listed(*of, "builtins", "type")? {
+                        bases.push(Some((*of, none())));
+                        continue;
+                    }
+                }
+            }
             match self.as_type(&of, args, &at)? {
                 Ty::Inst(of, args) => {
                     args.iter().for_each(|one| vars_of(one, &mut within));
@@ -1604,18 +1642,37 @@ impl Rules<'_> {
                         self.targets(&Ty::Type(part.clone().into()), name, out)?;
                     }
                 }
+                // The first that has it.
+                Ty::Both(parts) => {
+                    let before = out.len();
+                    for part in parts.iter() {
+                        self.targets(&Ty::Type(part.clone().into()), name, out)?;
+                        if out.len() > before {
+                            break;
+                        }
+                    }
+                }
                 _ => {}
             },
-            Ty::Super(class, _) => drop(self.declared(*class, name, Some(*class), out)?),
+            Ty::Super(class, after, _) => drop(self.declared(*class, name, Some(*after), out)?),
             Ty::Module(id) => {
                 let file = self.file(*id)?;
                 let mut defs = self.inside(*id, None, name)?;
                 // Definitions that say their type count, or else every value and import.
                 if defs.iter().any(|&def| file.defs[def as usize].says()) {
                     defs.retain(|&def| file.defs[def as usize].says());
-                } else if let Some(Place::Defs(there, others)) = self.place(*id, name)? {
-                    let there = self.file(there)?;
-                    out.extend(others.iter().map(|&def| there.defs[def as usize].id).filter(|id| *id > 0));
+                } else {
+                    match self.place(*id, name)? {
+                        Some(Place::Defs(there, others)) => {
+                            let there = self.file(there)?;
+                            out.extend(others.iter().map(|&def| there.defs[def as usize].id).filter(|id| *id > 0));
+                        }
+                        Some(Place::Set(there, set)) => {
+                            self.set_targets(there, &set, name, out)?;
+                            defs.clear();
+                        }
+                        _ => {}
+                    }
                 }
                 out.extend(defs.iter().map(|&def| file.defs[def as usize].id).filter(|id| *id > 0));
             }
@@ -1688,14 +1745,17 @@ impl Rules<'_> {
                 let file = self.file(file)?;
                 out.extend(defs.iter().filter(|&&def| last.is_none_or(|last| last == def)).map(|&def| file.defs[def as usize].id).filter(|id| *id > 0));
             }
-            Some(Place::Set(file, set)) => {
-                let name = import.map_or(name, |(_, name)| name);
-                for tag in set.iter().filter_map(|(_, value)| value.strip_prefix('@')).filter(|tag| own(tag, name)) {
-                    let def = self.tagged(file, tag)?;
-                    out.extend(def.map(|def| self.file(file).map(|file| file.defs[def as usize].id)).transpose()?);
-                }
-            }
+            Some(Place::Set(file, set)) => self.set_targets(file, &set, import.map_or(name, |(_, name)| name), out)?,
             _ => {}
+        }
+        Ok(())
+    }
+
+    /// The definitions functions of a file give a name they declare global.
+    fn set_targets(&mut self, file: i64, set: &[(u32, Name)], name: &str, out: &mut Vec<i64>) -> Read<()> {
+        for tag in set.iter().filter_map(|(_, value)| value.strip_prefix('@')).filter(|tag| tag.split('~').next() == Some(name)) {
+            let def = self.tagged(file, tag)?;
+            out.extend(def.map(|def| self.file(file).map(|file| file.defs[def as usize].id)).transpose()?);
         }
         Ok(())
     }
@@ -2081,17 +2141,21 @@ impl Rules<'_> {
                 Ok(Ty::Lambda(Lambda { count: count.parse().unwrap_or(0), text: text.into(), at: at.clone() }.into()))
             }
             "h" => self.handed(at, part(0), part(1), part(2).parse().unwrap_or(0)),
-            "s" => Ok(self.tagged(at.file, part(0))?.map_or(Ty::Unknown, |class| Ty::Super((at.file, class), part(1) == "i"))),
+            "s" => Ok(self.tagged(at.file, part(0))?.map_or(Ty::Unknown, |class| Ty::Super((at.file, class), (at.file, class), part(1) == "i"))),
             "S" => {
-                let (of, this) = (self.value(part(0), at)?, self.value(part(1), at)?);
-                Ok(match of {
-                    Ty::Type(inner) => match &*inner {
-                        Ty::Inst(class, _) => Ty::Super(*class, !matches!(this, Ty::Type(_))),
-                        Ty::Var(var) => var.this.map_or(Ty::Unknown, |class| Ty::Super(class, !matches!(this, Ty::Type(_)))),
-                        _ => Ty::Unknown,
-                    },
-                    _ => Ty::Unknown,
-                })
+                let (after, this) = (self.value(part(0), at)?, self.value(part(1), at)?);
+                let class = |of: &Ty| match of {
+                    Ty::Inst(class, _) => Some(*class),
+                    Ty::Var(var) => var.this,
+                    _ => None,
+                };
+                let (of, instance) = match &this {
+                    Ty::Type(inner) => (class(inner), false),
+                    this => (class(this), true),
+                };
+                let Some(after) = (if let Ty::Type(inner) = &after { class(inner) } else { None }) else { return Ok(Ty::Unknown) };
+                let known = of.map(|of| self.below_class(of, after)).transpose()?.flatten() == Some(true);
+                Ok(Ty::Super(of.filter(|_| known).unwrap_or(after), after, instance))
             }
             "T" => {
                 let (name, bound) = inner.split_once(',').unwrap_or((inner, ""));
@@ -2229,6 +2293,10 @@ impl Rules<'_> {
                     bound => Some(self.member(&Fill { vars: &[], this: None, open: true }.type_of(&bound), name)?),
                 },
                 Ty::Unknown => Some(Ty::Unknown),
+                Ty::Both(parts) => {
+                    let parts: Vec<Ty> = parts.iter().map(|part| Ty::Type(part.clone().into())).collect();
+                    self.member_of(&Ty::Both(parts.into()), name)?
+                }
                 _ => None,
             },
             Ty::Both(parts) => {
@@ -2240,10 +2308,10 @@ impl Rules<'_> {
                 }
                 Some(Ty::Unknown)
             }
-            Ty::Super(class, instance) => {
+            Ty::Super(class, after, instance) => {
                 let this = self.itself(*class);
                 match self.bound_args(*class)? {
-                    Some(args) => self.of_class(*class, &args, &this, name, *instance, Some(*class))?,
+                    Some(args) => self.of_class(*class, &args, &this, name, *instance, Some(*after))?,
                     None => Some(Ty::Unknown),
                 }
             }
@@ -3251,6 +3319,16 @@ impl Rules<'_> {
             }
         }
         let Some(info) = self.info(class)? else { return Ok(Ty::Unknown) };
+        // A metaclass makes a class.
+        if given.args.len() > 1 {
+            let kind = self.listed("builtins", "type")?;
+            if kind.map(|kind| self.below_class(class, kind)).transpose()?.flatten() == Some(true) {
+                let made = self.type_called(given)?;
+                if made != Ty::Unknown {
+                    return Ok(made);
+                }
+            }
+        }
         let this = Ty::Inst(class, info.params.iter().cloned().map(Ty::Var).collect());
         // `__new__` may give something else.
         if let Slot::At { of, .. } = self.slot(class, "__new__", None)? {
@@ -3337,13 +3415,17 @@ impl Rules<'_> {
 
     /// `type(x)`, or a class made with `type(name, bases, members)`.
     fn type_called(&mut self, given: &mut Given) -> Read<Ty> {
-        if given.args.len() == 3 {
-            return Ok(match self.arg(given, 1)? {
-                Ty::Tuple(parts) => parts.first().cloned().unwrap_or(Ty::Unknown),
-                _ => Ty::Unknown,
+        // `type(name, bases, members)`
+        if given.args.len() > 1 {
+            let Ty::Tuple(bases) = self.arg(given, 1)? else { return Ok(Ty::Unknown) };
+            let bases: Vec<Ty> = bases.iter().map(|base| if let Ty::Type(of) = base { (**of).clone() } else { Ty::Unknown }).collect();
+            return Ok(match &bases[..] {
+                _ if bases.iter().all(|base| *base == Ty::Unknown) => Ty::Unknown,
+                [base] => Ty::Type(base.clone().into()),
+                _ => Ty::Type(Ty::Both(bases.into()).into()),
             });
         }
-        if given.args.len() != 1 {
+        if given.args.is_empty() {
             return Ok(Ty::Unknown);
         }
         let mut every = Vec::new();

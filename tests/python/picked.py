@@ -88,3 +88,15 @@ def use(a: A, b: B, c: C):
     one().plain()  #> A.plain one
     two.plain()  #> A.plain
     A.plain(a).plain()  #> A.plain*2
+
+
+@overload
+def role(of: Union[type[A], type[Box],], x: Any) -> A: ...
+@overload
+def role(of: type[Base2], x: Any) -> Base2: ...
+def role(of, x): ...
+
+
+def roles(x):
+    role(Base2, x).twice()  #> Base2.twice role
+    role(B, x).twice()  #> A.twice*2 role
