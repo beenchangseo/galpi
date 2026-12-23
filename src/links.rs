@@ -11,7 +11,7 @@ use crate::{
     lang::{self, Resolver},
     list::{Item, List},
     query::{
-        Found, IMPORTED, IMPORTED_ONLY, MEMBER_TYPE, MEMBER_TYPE_ONLY, STATIC_IMPORTED_ONLY, STATIC_IMPORTED_UNIQUE, THROUGH_HOLDER, THROUGH_MODULE, THROUGH_MODULE_ONLY, through_holder_only,
+        Found, IMPORTED, IMPORTED_ONLY, MEMBER_TYPE, MEMBER_TYPE_ONLY, Of, STATIC_IMPORTED_ONLY, STATIC_IMPORTED_UNIQUE, THROUGH_HOLDER, THROUGH_MODULE, THROUGH_MODULE_ONLY, through_holder_only,
     },
 };
 
@@ -116,9 +116,9 @@ pub(crate) fn reached_by(db: &Connection, file: i64, resolver: Option<Resolver>,
         let mut line = db.prepare_cached("SELECT line FROM call WHERE id = ?1")?;
         for (name, _, call, to) in judge_some(db, std::iter::once(&file))? {
             match to {
-                Some((def, _, holder)) if calls.contains(&call) => settled.push((call, def, name, holder)),
-                Some(_) => {}
-                None => {
+                Of::Here(def, _, holder) if calls.contains(&call) => settled.push((call, def, name, holder)),
+                Of::Here(..) | Of::Outside => {}
+                Of::Open => {
                     open.insert((name, line.query_row([call], |row| row.get(0))?));
                 }
             }
@@ -228,8 +228,9 @@ impl<'a> Callers<'a> {
         let (now, over) = met.split_at(met.len().min(ON_THE_SPOT - sorted));
         for (name, file, call, to) in judge_some(self.db, now.iter())? {
             match to {
-                Some((def, _, holder)) => self.sorted.entry((def, name, holder)).or_default().push(call),
-                None => self.loose.push((name, file)),
+                Of::Here(def, _, holder) => self.sorted.entry((def, name, holder)).or_default().push(call),
+                Of::Open => self.loose.push((name, file)),
+                Of::Outside => {}
             }
         }
         self.unsorted.extend(over);

@@ -23,7 +23,7 @@ use crate::{
     lang::{self, Lang},
     node_packages::NodePackages,
     python_refresh,
-    query::{Confirmed, Judged, confirmed_with, judge, typed_links},
+    query::{Confirmed, Judged, Of, confirmed_with, judge, typed_links},
     rust_read::IMPL,
     rust::RustWorkspace,
     ts_types::{names_from_outside, own_globals},
@@ -31,7 +31,7 @@ use crate::{
 };
 
 /// Raise this when the storage format changes. If it differs, the index is discarded and rebuilt.
-pub const FORMAT: &str = "33";
+pub const FORMAT: &str = "34";
 /// Number of calls the server tries to sort out in one `settle`. It cuts at file boundaries, so one file with many calls can exceed it. A long run delays applying edits that arrive meanwhile.
 pub const SETTLE: usize = 4000;
 /// Number of calls one worker takes when sorting in parallel. Workers open new connections and drop what they read after each write, so with little work not splitting is faster.
@@ -171,10 +171,11 @@ CREATE TABLE typescript_input (path TEXT PRIMARY KEY) WITHOUT ROWID;
 -- Calls of the same name on the same file, line and enclosing definition keep one row. That is how the query's answer counts them.
 -- A tied line that reaches several holders of one file has a row for each, numbered by again from 0. So the rows with again 0 count the lines that reach the name.
 -- loose_file is the number of loose rows per name and file. Common names have many unconfirmed calls, so they are not counted per query but read in path order, the order of the answer.
+-- Its outside is the number of calls of that name known to be of something outside the repository. They have no row of their own.
 CREATE TABLE tied (def INTEGER NOT NULL, name TEXT NOT NULL, file INTEGER NOT NULL, call INTEGER NOT NULL, again INTEGER NOT NULL, holder TEXT NOT NULL, PRIMARY KEY (def, name, file, call, again)) WITHOUT ROWID;
 CREATE INDEX tied_by_file ON tied (file);
 CREATE TABLE loose (name TEXT NOT NULL, file INTEGER NOT NULL, call INTEGER NOT NULL, PRIMARY KEY (name, file, call)) WITHOUT ROWID;
-CREATE TABLE loose_file (name TEXT NOT NULL, path TEXT NOT NULL, file INTEGER NOT NULL, n INTEGER NOT NULL, PRIMARY KEY (name, path)) WITHOUT ROWID;
+CREATE TABLE loose_file (name TEXT NOT NULL, path TEXT NOT NULL, file INTEGER NOT NULL, n INTEGER NOT NULL, outside INTEGER NOT NULL, PRIMARY KEY (name, path)) WITHOUT ROWID;
 -- Files whose calls must be sorted again. If there is any row, the query does not use the sorted results and sorts on the spot.
 -- seed 1 means rows other files read from that file, or its imports, changed, and the widening to files that follow types through that file has not happened yet.
 CREATE TABLE stale (file INTEGER PRIMARY KEY, seed INTEGER NOT NULL);
@@ -1332,7 +1333,7 @@ impl Index {
                FROM loose h LEFT JOIN file f ON f.id = h.file LEFT JOIN call c ON c.id = h.call AND c.file = h.file AND c.name = h.name
                LEFT JOIN symbol k ON k.id = c.caller"
                 .to_string(),
-            "SELECT 'loose_file', l.name, l.path, l.n, CASE WHEN f.path IS NOT l.path THEN '!broken' END FROM loose_file l LEFT JOIN file f ON f.id = l.file".to_string(),
+            "SELECT 'loose_file', l.name, l.path, l.n, l.outside, CASE WHEN f.path IS NOT l.path THEN '!broken' END FROM loose_file l LEFT JOIN file f ON f.id = l.file".to_string(),
             "SELECT 'globals', value FROM meta WHERE key = 'globals'".to_string(),
         ];
         let mut lines = Vec::new();
@@ -1899,19 +1900,20 @@ fn settle_some(tx: &Connection, calls: usize, share: usize) -> rusqlite::Result<
     {
         let mut tie = tx.prepare_cached("INSERT INTO tied (def, name, file, call, again, holder) VALUES (?1, ?2, ?3, ?4, ?5, ?6)")?;
         let mut loosen = tx.prepare_cached("INSERT INTO loose (name, file, call) VALUES (?1, ?2, ?3)")?;
-        let mut count = tx.prepare_cached("INSERT INTO loose_file (name, path, file, n) SELECT ?1, path, id, ?3 FROM file WHERE id = ?2")?;
-        let mut totals: BTreeMap<(String, i64), usize> = BTreeMap::new();
-        for (name, file, call, def) in judged.into_iter().collect::<Result<Vec<_>, _>>()?.into_iter().flatten() {
-            match def {
-                Some((def, again, holder)) => drop(tie.execute(params![def, name, file, call, again, holder])?),
-                None => {
+        let mut count = tx.prepare_cached("INSERT INTO loose_file (name, path, file, n, outside) SELECT ?1, path, id, ?3, ?4 FROM file WHERE id = ?2")?;
+        let mut totals: BTreeMap<(String, i64), (usize, usize)> = BTreeMap::new();
+        for (name, file, call, of) in judged.into_iter().collect::<Result<Vec<_>, _>>()?.into_iter().flatten() {
+            match of {
+                Of::Here(def, again, holder) => drop(tie.execute(params![def, name, file, call, again, holder])?),
+                Of::Open => {
                     loosen.execute(params![name, file, call])?;
-                    *totals.entry((name, file)).or_default() += 1;
+                    totals.entry((name, file)).or_default().0 += 1;
                 }
+                Of::Outside => totals.entry((name, file)).or_default().1 += 1,
             }
         }
-        for ((name, file), n) in totals {
-            count.execute(params![name, file, n])?;
+        for ((name, file), (open, outside)) in totals {
+            count.execute(params![name, file, open, outside])?;
         }
         let mut done = tx.prepare_cached("DELETE FROM stale WHERE file = ?1")?;
         for file in files {
