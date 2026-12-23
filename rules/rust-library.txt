@@ -24,6 +24,7 @@ Some<T>(T)->Option<T>
 Ok<T>(T)->Result<T,_>
 Err<E>(E)->Result<_,E>
 vec<T>(T)->Vec<T>
+smallvec<T>(T)->smallvec::SmallVec<[T]>
 pin<T>(T)->Pin<T>
 ready<T>(Poll<T>)->T
 dbg<T>(T)->T

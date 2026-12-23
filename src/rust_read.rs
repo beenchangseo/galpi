@@ -474,6 +474,7 @@ impl<'t> Reader<'_, 't> {
         match node.kind() {
             "identifier" => self.text(node) == "None",
             "array_expression" => node.named_child_count() == 0,
+            "macro_invocation" => self.empty_vec(node).is_some(),
             "call_expression" => {
                 let of = node.child_by_field_id(FIELDS.function).filter(|of| of.kind() != "field_expression");
                 let given = node.child_by_field_id(FIELDS.arguments).map(|given| self.children(given)).unwrap_or_default();
@@ -481,6 +482,12 @@ impl<'t> Reader<'_, 't> {
             }
             _ => false,
         }
+    }
+
+    /// The macro of `vec![]`: with nothing in it, it is not opened.
+    fn empty_vec(&self, node: Node<'t>) -> Option<&'static str> {
+        let (name, given) = self.text(node).split_once('!')?;
+        vec_word(name.trim_end()).filter(|_| given.chars().all(|c| c.is_whitespace() || "[](){}".contains(c)))
     }
 
     /// The open local that a value is, or is a part of.
@@ -574,8 +581,8 @@ impl<'t> Reader<'_, 't> {
                 let of: Vec<String> = self.children(node).into_iter().map(|child| self.asking(child, part.clone())).collect();
                 let of = of.first().map_or(NONE, |first| first);
                 // Opened, `vec![x]` is `[x]`.
-                let is_vec = self.original[..node.start_byte()].trim_end().strip_suffix('!').is_some_and(|before| before.trim_end().ends_with("vec"));
-                if is_vec { format!("k(vec;{of})") } else { format!("A({of})") }
+                let is_vec = self.original[..node.start_byte()].trim_end().strip_suffix('!').and_then(|before| vec_word(before.trim_end()));
+                if let Some(vec) = is_vec { format!("k({vec};{of})") } else { format!("A({of})") }
             }
             "reference_expression" => {
                 let of = field(FIELDS.value).map_or(NONE.to_string(), |value| self.asking(value, asked));
@@ -758,6 +765,9 @@ impl<'t> Reader<'_, 't> {
                 NONE.to_string()
             }
             "macro_invocation" => {
+                if let Some(vec) = self.empty_vec(node) {
+                    return format!("k({vec};)");
+                }
                 let stands = node.parent().is_some_and(|around| matches!(around.kind(), "expression_statement" | "block"));
                 if let Some((_, given)) = self.text(node).split_once('!').filter(|(name, _)| stands && matches!(last(name), "pin" | "pin_mut")) {
                     self.pin(given);
@@ -984,6 +994,15 @@ pub(crate) fn names(text: &str) -> impl Iterator<Item = &str> {
         (name, rest) = rest.split_at(end);
         Some(name)
     })
+}
+
+/// The function that stands for the macro a text ends with, when it is `vec`, `smallvec` or the like.
+fn vec_word(text: &str) -> Option<&'static str> {
+    match text.rsplit(|c: char| !(c.is_alphanumeric() || c == '_')).next() {
+        Some("smallvec") => Some("smallvec"),
+        Some(word) if word.ends_with("vec") => Some("vec"),
+        _ => None,
+    }
 }
 
 /// Whether a written type leaves a part open (`Vec<_>`).

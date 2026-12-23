@@ -11584,3 +11584,47 @@ fn rust_a_private_method_counts_where_its_module_reaches() {
     bench.check(&mut index, &[types], "a method made public");
     assert_eq!(found(&index)[3], of("src/far.rs", "near 11, open 7, own 4"));
 }
+
+#[test]
+fn rust_an_empty_vec_is_filled_by_what_is_pushed() {
+    let mut bench = Bench::new("rust-empty-vec");
+    bench.write("Cargo.toml", "[package]\nname = \"p\"\nversion = \"0.1.0\"\nedition = \"2021\"\n");
+    let lib = bench.write(
+        "src/lib.rs",
+        "use smallvec::{SmallVec, smallvec};\n\
+         pub struct Leaf;\n\
+         impl Leaf { pub fn show(&self) {} }\n\
+         pub struct Other;\n\
+         impl Other { pub fn show(&self) {} }\n\
+         pub trait Held { fn hold(&self); }\n\
+         impl Held for Vec<Leaf> { fn hold(&self) {} }\n\
+         impl Held for SmallVec<[Leaf; 2]> { fn hold(&self) {} }\n\
+         fn calls(leaf: Leaf, other: Other) {\n\
+         \x20   let mut plain = vec![];\n\
+         \x20   plain.push(leaf);\n\
+         \x20   plain[0].show();\n\
+         \x20   let mut stack: Vec<(_, SmallVec<[_; 2]>)> = vec![];\n\
+         \x20   stack.push((1, smallvec![other]));\n\
+         \x20   while let Some((_, ref mut few)) = stack.pop() {\n\
+         \x20       few.pop().unwrap().show();\n\
+         \x20   }\n\
+         \x20   let unknown = vec![];\n\
+         \x20   unknown[0].show();\n\
+         \x20   vec![Leaf].hold();\n\
+         \x20   smallvec![Leaf].hold();\n\
+         }\n",
+    );
+    let mut index = bench.open();
+    settle(&mut index);
+    // (line of the call, line of the definition)
+    let found = |index: &Index| -> Vec<(usize, usize)> {
+        let mut found: Vec<_> = confirmed(index.db()).unwrap().into_iter().filter(|(_, _, name, ..)| name == "show" || name == "hold").filter_map(|(_, line, .., at)| Some((line, at?.0))).collect();
+        found.sort();
+        found
+    };
+    assert_eq!(found(&index), [(12, 3), (16, 5), (20, 7), (21, 8)]);
+    let text = fs::read_to_string(&lib).unwrap();
+    fs::write(&lib, text.replace("plain.push(leaf)", "plain.push(other)").replace("smallvec![other]", "smallvec![leaf]")).unwrap();
+    bench.check(&mut index, &[lib], "other values pushed");
+    assert_eq!(found(&index), [(12, 5), (16, 3), (20, 7), (21, 8)]);
+}
