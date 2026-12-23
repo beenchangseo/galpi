@@ -5,7 +5,7 @@
 //! Types are Rust source without whitespace, comments, lifetimes and array lengths. The parts of a definition are joined with `|`:
 //! - A struct or enum: `S|<T:Bound>|field:Type;Variant.0:Type`. An alias: `A|<T>|Type`. A trait: `T|<T>|Super+Super|Item:Bound=Default;...`. A constant: `C|Type`.
 //! - A function: `KIND|<T:Bound>|Trait|Self type|where|<U:Bound>|self;Param type;...|Return type|where`, the first where and what is before it from the `impl` or `trait` around.
-//!   A `self` by value is written `self:own` and a `self: Pin<..>` `self:Pin`. KIND is `f` (no `impl` around), `i` (in an `impl`), `t` (in a trait), then `p` when an `impl` does not make it `pub` or `pub(crate)`, and `a` when it is async.
+//!   A `self` by value is written `self:own` and a `self: Pin<..>` `self:Pin`. KIND is `f` (no `impl` around), `i` (in an `impl`), `t` (in a trait), then `p` when an `impl` does not make it `pub` or `pub(crate)` (`ps` for `pub(super)`, `po` for `pub(in ..)`), and `a` when it is async.
 //! - A `LET` row: the value, then what the code after it says about the type: `N` for a call N made on it or on what such a call gives, `=E` for an expression of the same type.
 //! - An `impl` row: `<T:Bound>|Trait|Self type|where|Item=Type;const NAME=Type;...`. Its holder is the type, or for a type parameter (`impl<N: Node> Ext for N`) the trait, with rank 1.
 //!   An `impl` of no trait has one when it declares constants.
@@ -345,8 +345,14 @@ impl<'t> Reader<'_, 't> {
         let bounds = self.part(part("where_clause"));
         let is_async = part("function_modifiers").is_some_and(|words| self.text(words).contains("async"));
         let (kind, rest) = head.split_at(1);
-        let hidden = kind == "i" && !part("visibility_modifier").is_some_and(|word| matches!(self.text(word), "pub" | "pub(crate)"));
-        self.note(node, format!("{kind}{}{}{rest}|{generics}|{}|{returns}|{bounds}", if hidden { "p" } else { "" }, if is_async { "a" } else { "" }, params.join(";")));
+        let hidden = match part("visibility_modifier").map(|word| self.text(word)) {
+            _ if kind != "i" => "",
+            Some("pub" | "pub(crate)") => "",
+            Some("pub(super)") => "ps",
+            Some(word) if word.starts_with("pub(in") => "po",
+            _ => "p",
+        };
+        self.note(node, format!("{kind}{hidden}{}{rest}|{generics}|{}|{returns}|{bounds}", if is_async { "a" } else { "" }, params.join(";")));
         if let Some(body) = node.child_by_field_id(FIELDS.body) {
             let of = if returns.is_empty() { String::new() } else { format!("t({returns})") };
             let around = (std::mem::take(&mut self.returned), std::mem::replace(&mut self.gives, of.clone()));

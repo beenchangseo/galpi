@@ -11525,3 +11525,62 @@ fn rust_constants_of_an_impl_have_the_type_written_for_them() {
     bench.check(&mut index, &[kind], "a constant of another type");
     assert_eq!(found(&index), [(4, 7), (5, 7), (6, 2), (8, 7)]);
 }
+
+#[test]
+fn rust_a_private_method_counts_where_its_module_reaches() {
+    let mut bench = Bench::new("rust-private-methods");
+    bench.write("Cargo.toml", "[package]\nname = \"p\"\nversion = \"0.1.0\"\nedition = \"2021\"\n");
+    bench.write("src/lib.rs", "pub mod a;\nmod far;\n");
+    let calls = "fn calls(leaf: &Leaf) {\n    leaf.own();\n    leaf.near();\n    leaf.within();\n    leaf.open();\n}\n";
+    bench.write("src/a.rs", &format!("pub mod types;\nmod beside;\nuse types::{{Leaf, Shown}};\n{calls}"));
+    let types = bench.write(
+        "src/a/types.rs",
+        "mod inner;\n\
+         pub struct Leaf;\n\
+         impl Leaf {\n\
+         \x20   fn own(&self) {}\n\
+         \x20   pub(super) fn near(&self) {}\n\
+         \x20   pub(in crate::a) fn within(&self) {}\n\
+         \x20   pub(crate) fn open(&self) {}\n\
+         }\n\
+         pub trait Shown {\n\
+         \x20   fn own(&self) {}\n\
+         \x20   fn near(&self) {}\n\
+         \x20   fn within(&self) {}\n\
+         \x20   fn open(&self) {}\n\
+         }\n\
+         impl Shown for Leaf {}\n",
+    );
+    bench.write("src/a/types/inner.rs", &format!("use super::{{Leaf, Shown}};\n{calls}"));
+    bench.write("src/a/beside.rs", &format!("use super::types::{{Leaf, Shown}};\n{calls}"));
+    bench.write("src/far.rs", &format!("use crate::a::types::{{Leaf, Shown}};\n{calls}"));
+    // Another crate of the package.
+    bench.write("tests/outside.rs", &format!("use p::a::types::{{Leaf, Shown}};\n{calls}"));
+    let mut index = bench.open();
+    settle(&mut index);
+    // Per file, the line of the definition for each name.
+    let found = |index: &Index| -> Vec<(String, String)> {
+        let mut found: std::collections::BTreeMap<String, Vec<String>> = Default::default();
+        for (from, _, name, _, _, _, at) in confirmed(index.db()).unwrap() {
+            if let Some(at) = at {
+                found.entry(from).or_default().push(format!("{name} {}", at.0));
+            }
+        }
+        found.into_iter().map(|(from, mut names)| { names.sort(); (from, names.join(", ")) }).collect()
+    };
+    let of = |from: &str, names: &str| (from.to_string(), names.to_string());
+    assert_eq!(
+        found(&index),
+        [
+            of("src/a.rs", "near 5, open 7, own 10"),
+            of("src/a/beside.rs", "near 5, open 7, own 10"),
+            of("src/a/types/inner.rs", "near 5, open 7, own 4"),
+            of("src/far.rs", "near 11, open 7, own 10"),
+            of("tests/outside.rs", "near 11, open 7, own 10"),
+        ]
+    );
+    let text = fs::read_to_string(&types).unwrap();
+    fs::write(&types, text.replace("    fn own(&self) {}\n    pub(super)", "    pub fn own(&self) {}\n    pub(super)")).unwrap();
+    bench.check(&mut index, &[types], "a method made public");
+    assert_eq!(found(&index)[3], of("src/far.rs", "near 11, open 7, own 4"));
+}

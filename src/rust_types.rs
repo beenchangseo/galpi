@@ -13,6 +13,7 @@ use std::sync::OnceLock;
 
 use rusqlite::{Connection, OptionalExtension, params};
 
+use crate::lang::{RUST_EXT, RUST_LIB, RUST_MAIN_FILE, RUST_MOD};
 use crate::rust_read::{IMPL, LET, last};
 
 const LIBRARY: &str = include_str!("../rules/rust-library.txt");
@@ -353,6 +354,21 @@ fn referred(of: Ty) -> Ty {
 /// Whether a type is one of another crate than the standard library.
 fn foreign(id: &Id) -> bool {
     matches!(id, Id::Other(_)) || matches!(id, Id::Library(name) if name.contains("::") && last(name).starts_with(char::is_uppercase))
+}
+
+/// Whether file `at` is of the module of file `of` or of one below it, or with `up` of the module above.
+// shortcut: a module's place is read from the path of its file, resolve `#[path]` when a repository needs it.
+fn in_module(at: &str, of: &str, up: bool) -> bool {
+    let (dir, name) = of.rsplit_once('/').unwrap_or(("", of));
+    let root = name == RUST_MAIN_FILE || RUST_LIB.rsplit('/').next() == Some(name) || matches!(dir.rsplit('/').next(), Some("tests" | "benches" | "examples" | "bin"));
+    let own = if root || name == RUST_MOD { dir } else { of.trim_end_matches(RUST_EXT) };
+    let of = if up { own.rsplit_once('/').map_or("", |(dir, _)| dir) } else { own };
+    match at.strip_prefix(of) {
+        // `main` and what is in `bin` are crates of their own.
+        Some(rest) if of.is_empty() || rest.starts_with('/') => rest.trim_start_matches('/') != RUST_MAIN_FILE && !rest.trim_start_matches('/').starts_with("bin/"),
+        Some(rest) => up && rest == RUST_EXT,
+        None => false,
+    }
 }
 
 fn of_std(path: &str) -> bool {
@@ -1382,9 +1398,17 @@ impl<'a> Rules<'a> {
                 if matches!(id, Id::Other(_)) {
                     fits.retain(|(.., of_trait)| *of_trait);
                 }
-                // From another file, a method not `pub` may be out of reach and a trait's method the one called.
-                if fits.iter().any(|(method, _, of_trait)| !of_trait && (method.file == from.file || !method.parts[0].contains('p'))) {
-                    fits.retain(|(.., of_trait)| !of_trait);
+                // A type's own method comes before a trait's where the call can reach it.
+                let own_ones = fits.iter().filter(|(.., of_trait)| !of_trait).map(|(method, ..)| self.reaches(method, from)).collect::<Read<Vec<_>>>()?;
+                let reached = [Some(true), None].into_iter().find(|one| own_ones.contains(one)).unwrap_or(Some(false));
+                if fits.iter().any(|(.., of_trait)| *of_trait) {
+                    if let Some(reached) = reached {
+                        fits.retain(|(.., of_trait)| *of_trait != reached);
+                    }
+                } else if !fits.is_empty() && reached != Some(true) {
+                    if let Some(found) = self.of_traits(of, name, &methods, from)? {
+                        return Ok(if reached.is_none() { Look::Unsure } else { found });
+                    }
                 }
                 if fits.iter().any(|(method, ..)| !method.left_out) {
                     fits.retain(|(method, ..)| !method.left_out);
@@ -1489,6 +1513,19 @@ impl<'a> Rules<'a> {
             }
             _ => Ok(Look::Unsure),
         }
+    }
+
+    /// Whether a call can name a type's own method. `None`: `pub(in ..)`.
+    fn reaches(&self, method: &Method, from: &Row) -> Read<Option<bool>> {
+        let kind = &method.parts[0];
+        if method.file == from.file || !kind.contains('p') {
+            return Ok(Some(true));
+        }
+        if kind.contains('o') {
+            return Ok(None);
+        }
+        let path = |id: i64| self.db.prepare_cached("SELECT path FROM file WHERE id = ?1")?.query_row([id], |row| row.get::<_, String>(0));
+        Ok(Some(in_module(&path(from.file)?, &path(method.file)?, kind.contains('s'))))
     }
 
     /// `x.clone()` where nothing in the repository says otherwise.
