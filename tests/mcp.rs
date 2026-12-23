@@ -598,6 +598,23 @@ fn two_servers_in_the_same_worktree_answer_from_the_same_graph() {
     let _ = fs::remove_dir_all(dir);
 }
 
+#[test]
+fn a_server_leaves_an_index_that_another_version_rebuilt() {
+    let dir = scratch("version");
+    repo(&dir, 1);
+    let mut client = Client::handshake(&dir, &[]);
+    client.find_settled(json!({ "name": "target" }));
+    let db = Connection::open(default_db(&dir).unwrap()).unwrap();
+    db.execute("UPDATE meta SET value = '9999' WHERE key = 'format'", []).unwrap();
+    fs::write(dir.join("src/lib.ts"), "export function moved() {}\n").unwrap();
+    client.told("refresh failed: another version of galpi");
+    let answer = client.request("tools/call", json!({ "name": "find_symbol", "arguments": { "name": "target" } }));
+    assert!(answer["error"]["message"].as_str().is_some_and(|reason| reason.contains("restart the agent")), "{answer}");
+    let written: i64 = db.query_row("SELECT COUNT(*) FROM symbol WHERE name = 'moved'", [], |row| row.get(0)).unwrap();
+    assert_eq!(written, 0, "no row of this version in the other one's index");
+    let _ = fs::remove_dir_all(dir);
+}
+
 /// A repository with the given files written and committed.
 fn committed(dir: &Path, files: &[(&str, &str)]) {
     for (rel, text) in files {
