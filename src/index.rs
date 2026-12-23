@@ -19,12 +19,12 @@ use rusqlite::{Connection, ErrorCode, OpenFlags, OptionalExtension, Transaction,
 use serde_json::json;
 
 use crate::{
-    extract::{self, Binding, Extractor, Facts, Import, Late, MADE, NAMED, Symbol},
+    extract::{self, Binding, Extractor, Facts, Import, Late, MADE, NAMED, SUPERCLASS, Symbol},
     lang::{self, Lang},
     node_packages::NodePackages,
     python_refresh,
     query::{Confirmed, Judged, Of, confirmed_with, judge, typed_links},
-    rust_read::IMPL,
+    rust_read::{IMPL, LET},
     rust::RustWorkspace,
     ts_types::{names_from_outside, own_globals},
     typescript::TypeScriptImports,
@@ -1214,7 +1214,17 @@ impl Index {
             for (id, is_java, moved_names) in narrowed {
                 if !moved_names.members.is_empty() {
                     // A method reference (`T::m`) or a Go method value (`x.m`) uses the member too. Only `expr` keeps one.
-                    let mut calling = tx.prepare_cached("SELECT DISTINCT file FROM call WHERE name = ?1 UNION SELECT DISTINCT file FROM call WHERE instr(expr, 'm(') > 0 AND instr(expr, ';' || ?1 || ')') > 0")?;
+                    // A Java constructor, whose name is its class's, is also called as `super(...)` by a class naming that superclass and referred to as `T::new`.
+                    let (made, built) = match is_java {
+                        true => (
+                            " OR instr(expr, ';new)') > 0 AND instr(expr, ?1) > 0",
+                            format!(" UNION SELECT file FROM typed WHERE name = '' AND rank = {SUPERCLASS} AND (type = ?1 OR substr(type, -length(?1) - 1) = '.' || ?1)"),
+                        ),
+                        false => ("", String::new()),
+                    };
+                    let mut calling = tx.prepare_cached(&format!(
+                        "SELECT DISTINCT file FROM call WHERE name = ?1 UNION SELECT DISTINCT file FROM call WHERE instr(expr, 'm(') > 0 AND (instr(expr, ';' || ?1 || ')') > 0{made}){built}"
+                    ))?;
                     let mut valued = tx.prepare_cached("SELECT DISTINCT file FROM symbol WHERE substr(written, 1, 1) = '=' AND instr(written, ';' || ?1 || ')') > 0")?;
                     let mut callers: Vec<(i64, bool)> = Vec::new();
                     for name in &moved_names.members {
@@ -2490,7 +2500,8 @@ fn shape(facts: &Facts) -> i64 {
     for symbol in facts.symbols.iter().filter(|symbol| symbol.binding == Some(Binding::Module) && led_to.contains(symbol.name.as_str())) {
         seen.push((9, None, &symbol.name, Some(symbol.kind.as_str()), None, 0));
     }
-    for typed in facts.typed.iter().filter(|typed| typed.holder != NAMED) {
+    // Only the file itself reads its open Rust locals, which hold numbers of its calls.
+    for typed in facts.typed.iter().filter(|typed| typed.holder != NAMED && typed.name != LET) {
         // Ancestors also record their written order. A changed order changes which class's member is picked.
         seen.push((4, Some(&typed.holder), &typed.name, Some(&typed.of), None, typed.rank));
     }

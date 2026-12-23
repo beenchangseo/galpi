@@ -4172,7 +4172,7 @@ fn type_facts(read: Structure) -> Facts {
     });
     imports.extend(reached);
     // super(...) building a superclass from another file links through a row importing that superclass under the name `super` (IMPORTED in query.rs). Its spec is the single-type import of that name if there is one, else empty.
-    // A file may build several superclasses, so there is a row per superclass and the call keeps the superclass's name in `via`; IMPORTED_ONLY matches the two. Dotted names (a.b.C, Outer.Inner) are not linked.
+    // A file may build several superclasses, so there is a row per superclass and the call keeps the superclass's name in `via`; IMPORTED_ONLY matches the two. Dotted names (a.b.C, Outer.Inner) get no row: `java_types.rs` links those.
     let mut supers: Vec<Import> = Vec::new();
     for call in calls.iter_mut().filter(|call| call.name == "super" && call.lexical && call.target.is_none()) {
         let Some(of) = call.via.take().filter(|of| !of.contains('.')) else { continue };

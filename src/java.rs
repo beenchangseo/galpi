@@ -3,22 +3,27 @@
 //! `read` walks the syntax tree once. It writes `Symbol::written` on types, methods and constructors, and `Call::expr` on calls.
 //!
 //! Types are written without whitespace and annotations. `%T` is a type variable of a class, `^T` one of a method, `?`, `?+B` (extends) and `?-B` (super) are wildcards,
-//! `<*>` are type arguments not written (`new C<>()`), and `*` is a type not read. In an expression a type variable carries its bound: `%T{Foo}`, or `%T{}` without one.
+//! `<*>` are type arguments not written (`new C<>()`), `C<@>` is the class C around the place itself, and `*` is a type not read. In an expression a type variable carries its bound: `%T{Foo}`, or `%T{}` without one.
 //! - A type: `<T:Bound&Bound,U>+Super<%T>;Interface|field Type|*component Type`. `+` marks the superclass. An enum's constants are fields of the enum's type.
 //! - A method: `!<R:Bound>Return(Param;Param...)`. `!` marks a method without a body. A constructor returns nothing.
 //!
-//! `Call::expr` is what the call is made on, then `|` and one piece per argument (after a `<A,B>` piece when type arguments are written). What it is made on is an expression, `b(LEVELS)` for a bare call,
-//! or `k(Type)` for a constructor. LEVELS are the classes around the place, innermost first, that may have the name: `C:Name`, or `A:Type` for an anonymous class of Type.
-//! `#L.M:Type` is the anonymous class of Type itself: it declares methods of the called name on lines L and M. An expression is one of:
+//! `Call::expr` is what the call is made on, then `|` and one piece per argument (after a `<A,B>` piece when type arguments are written), then a `>E` piece for what the call is made for when a lambda among the arguments may need it.
+//! What it is made on is an expression, `b(LEVELS)` for a bare call, or `k(Type)` for a constructor (`k(x(E))` for `super(...)`). LEVELS are the classes around the place, innermost first, that may have the name: `C:Name`, or `A:Type` for an anonymous class of Type.
+//! `#L.M:Type` is the anonymous class of Type itself: it declares methods of the called name on lines L and M. `A~B~T` is a type name in the bodies of anonymous classes of A and, around it, B: T may be a member type they inherit. An expression is one of:
 //! - `t(Type)` a value, `s(Type)` a type name, `c(N)` the value of the file's Nth call, `f(E;name)` a field, `a(E)` an array's element, `e(E)` what a for loop takes from E, `x(E)` E's superclass (super), `x(E;I)` E's interface I (I.super), `i(E;Type)` an instance of the member type of E's type (outer.new Inner())
 //! - `n(name;LEVELS;E)` a name no scope around declares, looked up in LEVELS first and then E if there is one
 //! - `l(KIND;COUNT;i|x;E...)` a lambda: v returns nothing, r returns a value, b fits both; its parameter count; parameters without types (i) or with; the values it returns
-//! - `m(E;name)` a method reference, `q(E;E)` a conditional, `o(+|-;E;E)` an operator, `p(N;I;J)` parameter J of the lambda that is argument I of call N, `z(E;J)` parameter J of a lambda made for type E, `u()` not read
-use std::collections::{BTreeSet, HashMap};
+//! - `m(E;name)` a method reference, `q(E;E...)` one of several values (a conditional, a switch, what a multi-catch caught), `w(E)` what a `var` variable holds, `o(+|-;E;E)` an operator, `u()` not read
+//! - What something is made for: `g(N;I)` what argument I of call N is, `y(E)` what a lambda made for E returns, `h(Type;COUNT;I)` argument I of an enum constant with COUNT of them
+//! - A lambda's parameter J: `p(N;I;J)` of argument I of call N, `z(E;J)` of a lambda made for E
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use tree_sitter::Node;
 
-use crate::extract::{Call, Symbol};
+use crate::{
+    extract::{Call, Symbol},
+    java_types::java_lang,
+};
 
 /// Deeper code than this is not read. It guards the stack.
 const DEEPEST: usize = 300;
@@ -39,11 +44,22 @@ struct Level {
     locals: usize,
 }
 
-/// What a lambda is made for.
+/// What an expression's value is made for: an argument of a call, the type of an expression, or what a lambda made for something returns.
 #[derive(Clone)]
 enum Target {
     Argument(usize, usize),
     Typed(String),
+    Returned(Box<Target>),
+}
+
+impl Target {
+    fn written(&self) -> String {
+        match self {
+            Target::Argument(call, argument) => format!("g({call};{argument})"),
+            Target::Typed(of) => of.clone(),
+            Target::Returned(of) => format!("y({})", of.written()),
+        }
+    }
 }
 
 struct Reader<'a, 't> {
@@ -54,19 +70,32 @@ struct Reader<'a, 't> {
     /// Type variables in scope: name, `%` or `^`, bound.
     generics: Vec<(&'t str, char, String)>,
     levels: Vec<Level>,
-    /// The values the lambdas around return, innermost last. None for a method body.
-    returns: Vec<Option<Vec<String>>>,
+    /// The values the lambdas around return and what those are made for, innermost last. None for a method body.
+    returns: Vec<Option<(Vec<String>, Option<Target>)>>,
     /// The return type of the method around, for a returned lambda.
     result: Option<String>,
+    /// The values of the switches around and what those are made for, innermost last.
+    yields: Vec<(Vec<String>, Option<Target>)>,
     written: Vec<(usize, String)>,
     exprs: Vec<(usize, String)>,
     wanted: BTreeSet<String>,
+    /// The types this file declares or imports by name.
+    known: HashSet<String>,
     depth: usize,
 }
 
 const NONE: &str = "u()";
 const BOOLEAN: &str = "t(boolean)";
 const STRING: &str = "t(java.lang.String)";
+
+/// What a `var` variable holds: its type is not what the variable is passed for later.
+fn settled(value: Option<String>) -> String {
+    match value {
+        Some(value) if value.starts_with("c(") || value.starts_with("q(") => format!("w({value})"),
+        Some(value) => value,
+        None => NONE.to_string(),
+    }
+}
 
 fn children<'t>(node: Node<'t>) -> Vec<Node<'t>> {
     let mut cursor = node.walk();
@@ -79,6 +108,9 @@ fn child<'t>(node: Node<'t>, kind: &str) -> Option<Node<'t>> {
 
 /// Fills `Symbol::written` and `Call::expr`, and returns the type names they write: simple ones, and whole ones that start with a package. `symbol_at` and `call_index` give a definition and a call by where its name starts.
 pub(crate) fn read(root: Node, text: &str, symbol_at: &HashMap<usize, usize>, call_index: &HashMap<usize, usize>, symbols: &mut [Symbol], calls: &mut [Call]) -> BTreeSet<String> {
+    let imported = children(root).into_iter().filter(|one| one.kind() == "import_declaration").filter_map(|one| child(one, "scoped_identifier")?.child_by_field_name("name"));
+    let mut known: HashSet<String> = imported.map(|name| text[name.byte_range()].to_string()).collect();
+    known.extend(symbols.iter().filter(|symbol| matches!(symbol.kind.as_str(), "class" | "interface" | "enum" | "record" | "annotation")).map(|symbol| symbol.name.clone()));
     let mut reader = Reader {
         text,
         call_index,
@@ -88,9 +120,11 @@ pub(crate) fn read(root: Node, text: &str, symbol_at: &HashMap<usize, usize>, ca
         levels: Vec::new(),
         returns: Vec::new(),
         result: None,
+        yields: Vec::new(),
         written: Vec::new(),
         exprs: Vec::new(),
         wanted: BTreeSet::new(),
+        known,
         depth: 0,
     };
     reader.visit(root);
@@ -114,6 +148,16 @@ impl<'t> Reader<'_, 't> {
         self.wanted.insert(if first.starts_with(|c: char| c.is_ascii_lowercase()) { name } else { first }.to_string());
     }
 
+    /// A type name after the types of the anonymous classes around, innermost first (`A~B~T`): T may be a member type one of them inherits. A name this file declares or imports is taken as that.
+    fn inside(&self, name: &str) -> String {
+        let first = name.split('.').next().unwrap_or("");
+        if first.starts_with(|c: char| c.is_ascii_lowercase()) || self.known.contains(first) || java_lang(first) {
+            return name.to_string();
+        }
+        let around = self.levels.iter().rev().filter(|level| level.anonymous).filter_map(|level| level.of.split('<').next()?.rsplit('~').next());
+        around.filter(|of| !of.contains(['*', '['])).chain([name]).collect::<Vec<_>>().join("~")
+    }
+
     fn dims(&self, node: Option<Node<'t>>) -> String {
         "[]".repeat(node.map_or(0, |node| self.text(node).matches('[').count()))
     }
@@ -127,7 +171,7 @@ impl<'t> Reader<'_, 't> {
                     return if bounds { format!("{mark}{name}{{{bound}}}") } else { format!("{mark}{name}") };
                 }
                 self.wanted.insert(name.to_string());
-                name.to_string()
+                self.inside(name)
             }
             "scoped_type_identifier" => {
                 let mut name = String::new();
@@ -142,7 +186,7 @@ impl<'t> Reader<'_, 't> {
                     name = if name.is_empty() { one } else { format!("{name}.{one}") };
                 }
                 self.want(&name);
-                name
+                self.inside(&name)
             }
             "generic_type" => {
                 let parts = children(node);
@@ -403,6 +447,15 @@ impl<'t> Reader<'_, 't> {
         self.locals.truncate(locals);
     }
 
+    /// Reads a value of the switch around.
+    fn yielded(&mut self, value: Node<'t>) {
+        let target = self.yields.last().and_then(|(_, target)| target.clone());
+        let value = self.expr(value, target);
+        if let Some((values, _)) = self.yields.last_mut() {
+            values.push(value);
+        }
+    }
+
     /// Reads a declaration or a statement.
     fn visit(&mut self, node: Node<'t>) {
         if self.depth > DEEPEST {
@@ -415,8 +468,9 @@ impl<'t> Reader<'_, 't> {
             "enum_constant" => {
                 // RED("r") { ... }: the body is an anonymous class of the enum.
                 let of = self.levels.last().map(|level| level.of.clone()).unwrap_or_default();
-                if let Some(list) = node.child_by_field_name("arguments") {
-                    children(list).into_iter().for_each(|one| drop(self.expr(one, None)));
+                let arguments = node.child_by_field_name("arguments").map(children).unwrap_or_default();
+                for (index, one) in arguments.iter().enumerate() {
+                    let _ = self.expr(*one, Some(Target::Typed(format!("h({of};{};{index})", arguments.len()))));
                 }
                 if let Some(body) = node.child_by_field_name("body") {
                     self.anonymous(of, body);
@@ -431,17 +485,29 @@ impl<'t> Reader<'_, 't> {
                     let of = if var { String::new() } else { format!("t({})", self.declared(of, declarator, true)) };
                     let value = declarator.child_by_field_name("value").map(|value| self.expr(value, Some(Target::Typed(of.clone())).filter(|_| !var)));
                     if let Some(name) = declarator.child_by_field_name("name").filter(|_| !field) {
-                        self.locals.push((self.text(name), if var { value.unwrap_or_else(|| NONE.to_string()) } else { of }));
+                        self.locals.push((self.text(name), if var { settled(value) } else { of }));
                     }
                 }
             }
-            "for_statement" | "switch_block_statement_group" | "switch_rule" | "block" | "constructor_body" | "try_statement" => self.scoped(children(node)),
+            "for_statement" | "switch_block_statement_group" | "block" | "constructor_body" | "try_statement" => self.scoped(children(node)),
+            // case A -> E; gives E.
+            "switch_rule" => {
+                let locals = self.locals.len();
+                for one in children(node) {
+                    match children(one).into_iter().next().filter(|_| one.kind() == "expression_statement") {
+                        Some(value) => self.yielded(value),
+                        None => self.visit(one),
+                    }
+                }
+                self.locals.truncate(locals);
+            }
+            "yield_statement" => children(node).into_iter().for_each(|value| self.yielded(value)),
             "try_with_resources_statement" => self.scoped(children(node)),
             "resource" => {
                 let value = node.child_by_field_name("value").map(|value| self.expr(value, None));
                 match (node.child_by_field_name("type"), node.child_by_field_name("name")) {
                     (Some(of), Some(name)) => {
-                        let of = if self.text(of) == "var" { value.unwrap_or_else(|| NONE.to_string()) } else { format!("t({})", self.declared(of, node, true)) };
+                        let of = if self.text(of) == "var" { settled(value) } else { format!("t({})", self.declared(of, node, true)) };
                         self.locals.push((self.text(name), of));
                     }
                     _ => children(node).into_iter().filter(|_| value.is_none()).for_each(|one| self.visit(one)),
@@ -464,8 +530,8 @@ impl<'t> Reader<'_, 't> {
                 if let Some(one) = child(node, "catch_formal_parameter") {
                     let types: Vec<Node> = child(one, "catch_type").map(children).unwrap_or_default();
                     if let Some(name) = one.child_by_field_name("name") {
-                        let of = if let [only] = types[..] { format!("t({})", self.ty(only, true)) } else { NONE.to_string() };
-                        self.locals.push((self.text(name), of));
+                        let types = types.into_iter().map(|of| format!("t({})", self.ty(of, true))).collect();
+                        self.locals.push((self.text(name), one_of(types)));
                     }
                 }
                 if let Some(body) = node.child_by_field_name("body") {
@@ -488,10 +554,12 @@ impl<'t> Reader<'_, 't> {
             }
             "return_statement" => {
                 if let Some(value) = children(node).into_iter().next() {
-                    let inside = matches!(self.returns.last(), Some(Some(_)));
-                    let target = self.result.clone().filter(|_| !inside).map(Target::Typed);
+                    let target = match self.returns.last() {
+                        Some(Some((_, target))) => target.clone(),
+                        _ => self.result.clone().map(Target::Typed),
+                    };
                     let value = self.expr(value, target);
-                    if let Some(Some(values)) = self.returns.last_mut() {
+                    if let Some(Some((values, _))) = self.returns.last_mut() {
                         values.push(value);
                     }
                 }
@@ -604,6 +672,9 @@ impl<'t> Reader<'_, 't> {
                     return self.this(Some(self.text(object))).map_or_else(|| NONE.to_string(), |of| format!("t({of})"));
                 }
                 let named = self.text(name);
+                if let Some(of) = self.levels.last().filter(|level| level.anonymous && object.kind() == "this").and_then(|level| level.fields.get(named)) {
+                    return format!("t({of})");
+                }
                 if let Some(dotted) = self.dotted(object) {
                     // a.b.C.X: a package-qualified type. No name around is a.
                     let first = dotted.split('.').next().unwrap_or("");
@@ -621,13 +692,26 @@ impl<'t> Reader<'_, 't> {
                     None => format!("f({object};{named})"),
                 }
             }
+            // A constructor of the class around, or of its superclass.
+            "explicit_constructor_invocation" => {
+                field("object").into_iter().for_each(|object| drop(self.expr(object, None)));
+                let constructor = field("constructor");
+                let call = constructor.and_then(|name| self.call_index.get(&name.start_byte())).copied();
+                let class = self.this(None).unwrap_or_default();
+                let mut out = if constructor.is_some_and(|name| name.kind() == "super") { format!("k(x(t({class})))") } else { format!("k({class})") };
+                self.arguments(field("arguments"), call, None, &mut out);
+                if let Some(call) = call {
+                    self.exprs.push((call, out));
+                }
+                NONE.to_string()
+            }
             "array_access" => {
                 let array = field("array").map_or_else(|| NONE.to_string(), |array| self.expr(array, None));
                 field("index").into_iter().for_each(|index| drop(self.expr(index, None)));
                 format!("a({array})")
             }
-            "method_invocation" => self.invocation(node),
-            "object_creation_expression" => self.creation(node),
+            "method_invocation" => self.invocation(node, target),
+            "object_creation_expression" => self.creation(node, target),
             "array_creation_expression" => {
                 let of = field("type").map_or_else(|| "*".to_string(), |of| self.ty(of, true));
                 let mut dims = 0;
@@ -638,11 +722,17 @@ impl<'t> Reader<'_, 't> {
                             children(part).into_iter().for_each(|one| self.visit(one));
                         }
                         "dimensions" => dims += self.text(part).matches('[').count(),
-                        "array_initializer" => self.visit(part),
+                        "array_initializer" => drop(self.expr(part, Some(Target::Typed(format!("t({of}{})", "[]".repeat(dims)))))),
                         _ => {}
                     }
                 }
                 format!("t({of}{})", "[]".repeat(dims))
+            }
+            "array_initializer" => {
+                for one in children(node) {
+                    let _ = self.expr(one, target.as_ref().map(|of| Target::Typed(format!("a({})", of.written()))));
+                }
+                NONE.to_string()
             }
             "cast_expression" => {
                 let types: Vec<Node> = {
@@ -651,7 +741,13 @@ impl<'t> Reader<'_, 't> {
                 };
                 let of = types.first().map_or_else(|| "*".to_string(), |of| self.ty(*of, true));
                 let of = if types.len() > 1 { NONE.to_string() } else { format!("t({of})") };
-                field("value").into_iter().for_each(|value| drop(self.expr(value, Some(Target::Typed(of.clone())))));
+                // Only a lambda is made for the type of a cast: a call is not (JLS 15.12).
+                let mut inner = field("value");
+                while let Some(one) = inner.filter(|one| one.kind() == "parenthesized_expression") {
+                    inner = children(one).into_iter().next();
+                }
+                let target = inner.filter(|one| one.kind() == "lambda_expression").map(|_| Target::Typed(of.clone()));
+                field("value").into_iter().for_each(|value| drop(self.expr(value, target.clone())));
                 of
             }
             "instanceof_expression" => {
@@ -682,7 +778,12 @@ impl<'t> Reader<'_, 't> {
                 field("condition").into_iter().for_each(|condition| drop(self.expr(condition, None)));
                 let one = field("consequence").map_or_else(|| NONE.to_string(), |one| self.expr(one, target.clone()));
                 let other = field("alternative").map_or_else(|| NONE.to_string(), |other| self.expr(other, target));
-                if one == other { one } else { format!("q({one};{other})") }
+                one_of(vec![one, other])
+            }
+            "switch_expression" => {
+                self.yields.push((Vec::new(), target));
+                children(node).into_iter().for_each(|one| self.visit(one));
+                self.yields.pop().map_or_else(|| NONE.to_string(), |(values, _)| one_of(values))
             }
             "assignment_expression" => {
                 let left = field("left").map_or_else(|| NONE.to_string(), |left| self.expr(left, None));
@@ -730,15 +831,20 @@ impl<'t> Reader<'_, 't> {
         }
     }
 
-    fn arguments(&mut self, list: Option<Node<'t>>, call: Option<usize>, out: &mut String) {
+    /// Adds the arguments of a call, and what its value is made for when a lambda among them may have its parameters from that.
+    fn arguments(&mut self, list: Option<Node<'t>>, call: Option<usize>, target: Option<Target>, out: &mut String) {
         for (index, one) in list.map(children).unwrap_or_default().into_iter().enumerate() {
             let one = self.expr(one, call.map(|call| Target::Argument(call, index)));
             out.push('|');
             out.push_str(&one);
         }
+        if let Some(target) = target.filter(|_| list.is_some_and(|list| self.text(list).contains("->"))) {
+            out.push_str("|>");
+            out.push_str(&target.written());
+        }
     }
 
-    fn invocation(&mut self, node: Node<'t>) -> String {
+    fn invocation(&mut self, node: Node<'t>, target: Option<Target>) -> String {
         let Some(name) = node.child_by_field_name("name") else { return NONE.to_string() };
         let call = self.call_index.get(&name.start_byte()).copied();
         let called = self.text(name);
@@ -783,18 +889,18 @@ impl<'t> Reader<'_, 't> {
             let types: Vec<String> = children(types).into_iter().map(|of| self.ty(of, true)).collect();
             out.push_str(&format!("|<{}>", types.join(",")));
         }
-        self.arguments(node.child_by_field_name("arguments"), call, &mut out);
+        self.arguments(node.child_by_field_name("arguments"), call, target, &mut out);
         let Some(call) = call else { return NONE.to_string() };
         self.exprs.push((call, out));
         format!("c({call})")
     }
 
-    fn creation(&mut self, node: Node<'t>) -> String {
+    fn creation(&mut self, node: Node<'t>, target: Option<Target>) -> String {
         let Some(of) = node.child_by_field_name("type") else { return NONE.to_string() };
         // outer.new T(): T is a member type of outer's type.
         let outer = children(node).into_iter().take_while(|part| part.id() != of.id()).find(|part| !part.kind().ends_with("annotation") && part.kind() != "type_arguments").map(|part| self.expr(part, None));
         let written = self.ty(of, true);
-        let value = outer.as_ref().map_or_else(|| format!("t({written})"), |outer| format!("i({outer};{written})"));
+        let mut value = outer.as_ref().map_or_else(|| format!("t({written})"), |outer| format!("i({outer};{written})"));
         let mut last = of;
         while !matches!(last.kind(), "type_identifier" | "identifier") {
             let parts = children(last);
@@ -803,11 +909,16 @@ impl<'t> Reader<'_, 't> {
         }
         let call = self.call_index.get(&last.start_byte()).copied();
         let mut out = format!("k({})", if outer.is_some() { &value } else { &written });
-        self.arguments(node.child_by_field_name("arguments"), call, &mut out);
+        self.arguments(node.child_by_field_name("arguments"), call, target, &mut out);
+        let body = child(node, "class_body");
         if let Some(call) = call {
             self.exprs.push((call, out));
+            // new T<>(...): the arguments say what the type arguments are.
+            if written.ends_with("<*>") && outer.is_none() && body.is_none() {
+                value = format!("c({call})");
+            }
         }
-        if let Some(body) = child(node, "class_body") {
+        if let Some(body) = body {
             // A method called on `new T() { }` right away may be one the body declares.
             let methods = self.methods(Some(body));
             self.anonymous(written.clone(), body);
@@ -823,9 +934,10 @@ impl<'t> Reader<'_, 't> {
         let locals = self.locals.len();
         let made = |index: usize| match &target {
             Some(Target::Argument(call, argument)) => format!("p({call};{argument};{index})"),
-            Some(Target::Typed(of)) => format!("z({of};{index})"),
+            Some(of) => format!("z({};{index})", of.written()),
             None => NONE.to_string(),
         };
+        let returned = target.clone().map(|of| Target::Returned(Box::new(of)));
         let (mut count, mut typed) = (0, true);
         if let Some(params) = node.child_by_field_name("parameters") {
             match params.kind() {
@@ -853,17 +965,28 @@ impl<'t> Reader<'_, 't> {
         }
         let Some(body) = node.child_by_field_name("body") else { return NONE.to_string() };
         let (kind, values) = if body.kind() == "block" {
-            self.returns.push(Some(Vec::new()));
+            self.returns.push(Some((Vec::new(), returned)));
             self.visit(body);
-            let values = self.returns.pop().flatten().unwrap_or_default();
+            let values = self.returns.pop().flatten().map(|(values, _)| values).unwrap_or_default();
             let thrown = children(body).last().is_some_and(|last| last.kind() == "throw_statement");
             (if !values.is_empty() { 'r' } else if thrown { 'b' } else { 'v' }, values)
         } else {
-            let value = self.expr(body, None);
+            let value = self.expr(body, returned);
             (if matches!(body.kind(), "method_invocation" | "object_creation_expression" | "assignment_expression" | "update_expression") { 'b' } else { 'r' }, vec![value])
         };
         self.locals.truncate(locals);
         format!("l({kind};{count};{}{})", if typed { 'x' } else { 'i' }, values.iter().map(|value| format!(";{value}")).collect::<String>())
+    }
+}
+
+/// The expression of a value that is any of these.
+fn one_of(mut values: Vec<String>) -> String {
+    let mut seen = HashSet::new();
+    values.retain(|value| seen.insert(value.clone()));
+    match &values[..] {
+        [] => NONE.to_string(),
+        [only] => only.clone(),
+        _ => format!("q({})", values.join(";")),
     }
 }
 

@@ -1060,29 +1060,32 @@ fn go_typed(db: &Connection, scope: Scope) -> rusqlite::Result<Vec<Typed>> {
 /// Java calls nothing above linked, by the types of their receivers and arguments with type arguments (`java_types.rs`).
 fn java_typed(db: &Connection, scope: Scope, linked: &HashSet<i64>) -> rusqlite::Result<Vec<Typed>> {
     let ours = written_in(&scope, lang::Resolver::Java);
+    // `super(...)` makes the superclass its class names.
+    let named = format!(" AND (c.name = ?1 OR c.name = 'super' AND EXISTS (SELECT 1 FROM typed t WHERE t.file = c.file AND t.name = '' AND t.rank = {SUPERCLASS} AND (t.type = ?1 OR substr(t.type, -length(?1) - 1) = '.' || ?1)))");
     let (calls, asked, name) = match scope {
-        Scope::Named(name) => ("call c", " AND c.name = ?1", Some(name)),
+        Scope::Named(name) => ("call c", &*named, Some(name)),
         Scope::Everything => ("call c", "", None),
         Scope::Chunk => (CHUNK, "", None),
     };
-    /// The columns of a call that `settled_sql` and `made_sql` below read, and whether it is `new T()`.
-    type Asked = (i64, String, Option<String>, Option<i64>, Option<i64>, bool);
+    /// The columns of a call that `settled_sql` and `made_sql` below read, and whether it is `new T()` or `super(...)`.
+    type Asked = (i64, String, Option<String>, Option<String>, Option<i64>, Option<i64>, bool);
     let rows: Vec<(i64, Asked)> = db
-        .prepare_cached(&format!("SELECT c.id, c.file, c.name, c.receiver, c.arity, c.free, substr(c.expr, 1, 2) = 'k(' FROM {calls} WHERE c.target IS NULL AND c.expr IS NOT NULL{asked}{ours}"))?
-        .query_map(rusqlite::params_from_iter(name), |row| Ok((row.get(0)?, (row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?, row.get(6)?))))?
+        .prepare_cached(&format!("SELECT c.id, c.file, c.name, c.receiver, c.via, c.arity, c.free, substr(c.expr, 1, 2) = 'k(' FROM {calls} WHERE c.target IS NULL AND c.expr IS NOT NULL{asked}{ours}"))?
+        .query_map(rusqlite::params_from_iter(name), |row| Ok((row.get(0)?, (row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?, row.get(6)?, row.get(7)?))))?
         .collect::<Result<_, _>>()?;
     // Calls other queries link (THROUGH_HOLDER, STATIC_IMPORTED, and for `new T()` IMPORTED and MEMBER_TYPE) are theirs.
     let settled_sql = format!("SELECT {} OR EXISTS (SELECT 1 FROM import i JOIN symbol s ON s.file = i.target AND s.name = c.name AND substr(i.spec, -length('.' || s.container || '.' || i.name)) = '.' || s.container || '.' || i.name
            WHERE i.file = c.file AND (c.name = i.name OR i.name = '*') AND {STATIC_IMPORTED_ONLY}) FROM call c WHERE c.id = ?1", receiver_settled());
     // A plain JOIN: the call is known here, and those two start from the definition.
-    let made_sql = format!("SELECT {} OR EXISTS (SELECT 1 FROM {} WHERE c.id = ?1 AND {IMPORTED_ONLY}) OR EXISTS (SELECT 1 FROM {} WHERE c.id = ?1 AND {MEMBER_TYPE_ONLY}) FROM call c WHERE c.id = ?1",
+    let made_sql = format!("SELECT {} OR EXISTS (SELECT 1 FROM {} WHERE c.id = ?1 AND {IMPORTED_ONLY} AND EXISTS (SELECT 1 FROM symbol s WHERE s.file = e.file AND s.name = e.local AND s.binding = 'module'))
+           OR EXISTS (SELECT 1 FROM {} WHERE c.id = ?1 AND {MEMBER_TYPE_ONLY}) FROM call c WHERE c.id = ?1",
         receiver_settled(), IMPORTED.replace("CROSS ", ""), MEMBER_TYPE.replace("CROSS ", ""));
     let mut rules = java_types::Rules::new(db);
     let mut settled: HashMap<Asked, bool> = HashMap::new();
     let mut out = Vec::new();
     for (call, asked) in rows {
-        let made = asked.5;
-        if linked.contains(&call) || !(if made { rules.has_type(&asked.1)? } else { rules.has_method(&asked.1)? }) {
+        let made = asked.6;
+        if linked.contains(&call) || !(if made { asked.1 == "super" || rules.has_type(&asked.1)? } else { rules.has_method(&asked.1)? }) {
             continue;
         }
         let Some(def) = rules.link(call)? else { continue };

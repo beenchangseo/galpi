@@ -6,7 +6,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::json;
 
 use crate::{
-    extract::fits,
+    extract::{SUPERCLASS, fits},
     index::{SPREADING, judge_some, waiting},
     lang::{self, Resolver},
     list::{Item, List},
@@ -214,15 +214,17 @@ impl<'a> Callers<'a> {
         Ok(sites)
     }
 
-    /// Sorts out the files met for the first time: those that wait and call a name of the asked definitions, then those with calls by a name that may stand for any other (`call_by_other_name`).
+    /// Sorts out the files met for the first time: those that wait and call a name of the asked definitions, a name one is imported as, or the constructor of a superclass named like one (Java's `super(...)`); then those with calls by a name that may stand for any other (`call_by_other_name`).
     fn sort_out(&mut self, asked: &str) -> rusqlite::Result<()> {
-        let mut calling = self.db.prepare_cached(
-            "SELECT file FROM (
-                 SELECT w.value AS file, 0 AS later FROM json_each(?2) w CROSS JOIN (SELECT DISTINCT s.name FROM json_each(?1) q CROSS JOIN symbol s WHERE s.id = q.value) n
-                     CROSS JOIN call c ON c.file = w.value AND c.name = n.name
+        let mut calling = self.db.prepare_cached(&format!(
+            "WITH RECURSIVE n(name) AS (SELECT s.name FROM json_each(?1) q CROSS JOIN symbol s WHERE s.id = q.value
+                 UNION SELECT i.local FROM n CROSS JOIN import i INDEXED BY import_renamed ON i.name = n.name WHERE i.local <> i.name AND instr(i.local, '.') = 0 AND instr(i.local, ':') = 0)
+             SELECT file FROM (
+                 SELECT w.value AS file, 0 AS later FROM json_each(?2) w CROSS JOIN n CROSS JOIN call c ON c.file = w.value AND c.name = n.name
+                 UNION ALL SELECT w.value, 0 FROM json_each(?2) w CROSS JOIN typed t ON t.file = w.value AND t.name = '' AND +t.rank = {SUPERCLASS} CROSS JOIN n ON t.type = n.name OR substr(t.type, -length(n.name) - 1) = '.' || n.name
                  UNION ALL SELECT w.value, 1 FROM json_each(?2) w CROSS JOIN call c INDEXED BY call_by_other_name ON c.file = w.value WHERE c.lexical = 1 AND c.receiver IS NOT NULL)
               GROUP BY file ORDER BY MIN(later), file",
-        )?;
+        ))?;
         let met: Vec<i64> = calling.query_map([asked, &json!(self.unmet).to_string()], |row| row.get(0))?.collect::<Result<_, _>>()?;
         let sorted = self.waiting.len() - self.unmet.len() - self.unsorted.len();
         let (now, over) = met.split_at(met.len().min(ON_THE_SPOT - sorted));
