@@ -11434,3 +11434,49 @@ fn rust_a_trait_beside_the_macro_that_derives_it() {
     bench.check(&mut index, &[base, made], "the macro again, and the other method is built");
     assert_eq!(found(&index), [of(4, 2), of(5, 4)]);
 }
+
+#[test]
+fn rust_what_iterators_and_paths_give() {
+    let mut bench = Bench::new("rust-iterators-paths");
+    bench.write("Cargo.toml", "[package]\nname = \"p\"\nversion = \"0.1.0\"\nedition = \"2021\"\n");
+    bench.write(
+        "src/name.rs",
+        "use proc_macro2::Ident;\n\
+         use syn::LitStr;\n\
+         pub struct Name;\n\
+         impl From<&Ident> for Name { fn from(_: &Ident) -> Name { Name } }\n\
+         impl From<&LitStr> for Name { fn from(_: &LitStr) -> Name { Name } }\n",
+    );
+    let lib = bench.write(
+        "src/lib.rs",
+        "pub mod name;\n\
+         use crate::name::Name;\n\
+         use syn::Ident;\n\
+         pub trait Shown { fn show(&self); }\n\
+         impl Shown for str { fn show(&self) {} }\n\
+         impl Shown for std::path::Path { fn show(&self) {} }\n\
+         pub struct Leaf;\n\
+         impl Leaf { fn show(&self) {} }\n\
+         fn calls(leaves: &[Leaf], path: &std::path::PathBuf, name: Ident) {\n\
+         \x20   let all = leaves.iter().enumerate();\n\
+         \x20   all.clone().for_each(|(_, leaf)| leaf.show());\n\
+         \x20   path.file_name().unwrap().to_str().unwrap().show();\n\
+         \x20   path.as_path().show();\n\
+         \x20   path.elsewhere().show();\n\
+         \x20   Name::from(&name);\n\
+         }\n",
+    );
+    let mut index = bench.open();
+    settle(&mut index);
+    // (line of the call, line of the definition)
+    let found = |index: &Index| -> Vec<(usize, usize)> {
+        let mut found: Vec<_> = confirmed(index.db()).unwrap().into_iter().filter(|(_, _, name, ..)| name == "show" || name == "from").filter_map(|(_, line, .., at)| Some((line, at?.0))).collect();
+        found.sort();
+        found
+    };
+    assert_eq!(found(&index), [(11, 8), (12, 5), (13, 6), (15, 4)]);
+    let text = fs::read_to_string(&lib).unwrap();
+    fs::write(&lib, text.replace("use syn::Ident;", "use syn::LitStr as Ident;")).unwrap();
+    bench.check(&mut index, &[lib], "another type of that crate");
+    assert_eq!(found(&index), [(11, 8), (12, 5), (13, 6), (15, 5)]);
+}

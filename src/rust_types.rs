@@ -1343,7 +1343,7 @@ impl<'a> Rules<'a> {
                             };
                             return Ok(self.same(&named("Pin", vec![inner])));
                         }
-                        ("MutexGuard" | "RwLockReadGuard" | "RwLockWriteGuard" | "Ref" | "RefMut" | "Iter", "clone") => {}
+                        ("MutexGuard" | "RwLockReadGuard" | "RwLockWriteGuard" | "Ref" | "RefMut", "clone") => {}
                         (_, "clone") => return Ok(self.same(of)),
                         // The traits a pointer hands on are its own.
                         ("Box" | "Rc" | "Arc" | "Pin" | "Cow", "fmt" | "eq" | "ne" | "cmp" | "partial_cmp" | "hash" | "description" | "source" | "cause") => return Ok(Look::Unsure),

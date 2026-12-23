@@ -16,6 +16,7 @@
 =RwLockWriteGuard parking_lot::RwLockWriteGuard parking_lot::MappedRwLockWriteGuard
 =MutexGuard parking_lot::MutexGuard parking_lot::MappedMutexGuard
 =either::Either itertools::Either
+=proc_macro2::Ident syn::Ident
 ^futures_core::Stream< poll_next size_hint
 ^futures_core::FusedStream<futures_core::Stream is_terminated
 #+prelude
@@ -390,14 +391,25 @@ split_once rsplit_once(_)->Option<(str,str)>
 split_at(_)->(str,str)
 chars bytes char_indices as_bytes len is_empty contains starts_with ends_with find rfind parse is_char_boundary eq_ignore_ascii_case as_ptr match_indices encode_utf16 is_ascii()->_
 #OsString deref=OsStr
+as_os_str()->OsStr
 #OsStr
 to_os_string()->OsString
+to_str()->Option<str>
+to_string_lossy()->Cow<str>
 #PathBuf deref=Path
 from new(_)->PathBuf
+as_path()->Path
 #Path
 new(_)->Path
 to_path_buf join with_extension with_file_name(_)->PathBuf
 parent()->Option<Path>
+file_name file_stem extension()->Option<OsStr>
+as_os_str()->OsStr
+to_str()->Option<str>
+to_string_lossy()->Cow<str>
+strip_prefix(_)->Result<Path,_>
+canonicalize()->Result<PathBuf,_>
+ancestors()->Iter<Path>
 #Poll<T>
 Ready(T)->Poll<T>
 is_ready is_pending()->bool
