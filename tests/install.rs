@@ -610,6 +610,27 @@ fn of_several_files_the_one_that_exists_is_edited() {
 }
 
 #[test]
+fn a_binary_of_a_package_manager_is_registered_by_its_lasting_path() {
+    let agent = &AGENTS[0];
+    // Homebrew and Scoop keep the version in the path of the file and link to the current one.
+    for (version, link, binary) in [("Cellar/galpi/1.0", "opt/galpi", "bin/galpi"), ("apps/galpi/1.0", "apps/galpi/current", "galpi")] {
+        let dir = scratch("packaged");
+        let real = dir.join(version).join(binary);
+        fs::create_dir_all(real.parent().unwrap()).unwrap();
+        fs::create_dir_all(dir.join("opt")).unwrap();
+        fs::copy(exe(), &real).unwrap();
+        std::os::unix::fs::symlink(dir.join(version), dir.join(link)).unwrap();
+        let config = config_of(agent, &dir);
+        fs::write(&config, "{}").unwrap();
+        let done = Command::new(&real).args(["install", "--agent", agent.name]).current_dir(dir.join("plain")).env_clear().env("HOME", dir.join("home")).env("GIT_CEILING_DIRECTORIES", &dir).output().unwrap();
+        assert!(done.status.success(), "{}", String::from_utf8_lossy(&done.stderr));
+        let lasting = fs::canonicalize(&dir).unwrap().join(link).join(binary);
+        assert_eq!(servers(agent, &fs::read_to_string(&config).unwrap())["galpi"]["command"], lasting.to_str().unwrap());
+        let _ = fs::remove_dir_all(dir);
+    }
+}
+
+#[test]
 fn comments_stay_at_the_line_they_were_written_on() {
     let agent = AGENTS.iter().find(|agent| agent.name == "gemini").unwrap();
     let entry = |indent: &str| format!("\"galpi\": {{\n{indent}  \"command\": \"/g\",\n{indent}  \"args\": [\n{indent}    \"serve\"\n{indent}  ]\n{indent}}}");

@@ -955,6 +955,19 @@ pub fn inspect() -> Result<Vec<AgentStatus>, Error> {
         .collect())
 }
 
+/// The path to write into the configs. A package manager keeps each version in a folder of its own, which goes away with the next one, and links the current version.
+fn lasting(exe: PathBuf) -> PathBuf {
+    let text = exe.to_string_lossy().replace('\\', "/");
+    for (versions, current) in [("/Cellar/galpi/", "/opt/galpi/"), ("/apps/galpi/", "/apps/galpi/current/")] {
+        let Some((before, (_, rest))) = text.split_once(versions).and_then(|(before, after)| Some((before, after.split_once('/')?))) else { continue };
+        let linked = PathBuf::from(format!("{before}{current}{rest}"));
+        if fs::canonicalize(&linked).is_ok_and(|found| found == exe) {
+            return linked;
+        }
+    }
+    exe
+}
+
 /// `galpi install` and `galpi uninstall`. `project` is the git worktree containing the current folder. `only` is a comma-separated list of agent names.
 pub fn run(install: bool, project: Option<&Path>, only: Option<&str>) -> Result<(), Error> {
     let home = home()?;
@@ -965,7 +978,7 @@ pub fn run(install: bool, project: Option<&Path>, only: Option<&str>) -> Result<
             .collect::<Result<_, _>>()?,
         None => AGENTS.iter().collect(),
     };
-    let command = fs::canonicalize(std::env::current_exe()?)?;
+    let command = lasting(fs::canonicalize(std::env::current_exe()?)?);
     let command = command.to_str().ok_or("the path of this executable is not UTF-8")?;
 
     let mut outcomes: Vec<(&Agent, PathBuf, Outcome)> = agents
