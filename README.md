@@ -4,9 +4,10 @@
 
 # galpi
 
-Find function definitions and confirmed callers in Claude Code and Codex, using a local index of your Git worktree.
+See who calls a function, what a change could affect, and which tests reach it.<br>
+Galpi answers your coding agent through MCP, using a local index of your Git worktree.
 
-<a href="#example"><img src="docs/galpi-teaser.gif" width="780" alt="Galpi demo showing the definition of Greeter.greet, one confirmed caller, and two candidates for one unresolved call."></a>
+<a href="#example"><img src="docs/galpi-teaser.gif" width="780" alt="Galpi demo showing the definition of Greeter.greet, one confirmed caller, and two candidates for one unconfirmed call."></a>
 
 [Quick start](#quick-start) &nbsp; [Benchmarks](measure/README.md) &nbsp; [한국어](README.ko.md)
 
@@ -23,15 +24,32 @@ codex "Use Galpi to show a function definition and its confirmed callers."
 
 For Claude Code, replace `codex` with `claude` on the second line. The installer registers Galpi with the agents it detects and checks the connection. Restart any running agent from this worktree.
 
+## What you can ask
+
+Agents ask through one tool, `find_symbol`. The same questions work in the terminal.
+
+| To learn | In the terminal |
+| --- | --- |
+| Who calls a symbol | `galpi find Greeter.greet` |
+| What a change to it can reach, callers of callers included | `galpi find Greeter.greet --show impact` |
+| Which test files reach it | `galpi find Greeter.greet --show tests` |
+| What it calls, and where that is defined | `galpi find greetUser --show calls` |
+| How one symbol reaches another | `galpi find "greetUser -> Greeter.greet"` |
+| What your changes since `main` touch | `galpi find --diff main` |
+
+The [reference](docs/reference.md#questions) lists all questions and what galpi does not find.
+
 ## Code graph tools
 
 | Tool | Where the index lives | Typical use |
 | --- | --- | --- |
-| Galpi | SQLite in each Git worktree | Look up a definition, its direct callers, and candidates for unresolved calls. |
-| [CodeGraph](https://github.com/colbymchenry/codegraph#how-it-works) | SQLite in the local project | Explore source, call paths, and change impact in a local project. |
-| [SpannerCG](https://github.com/cloudspannerecosystem/spannercg#get-started) | Shared Cloud Spanner or local Spanner Omni | Query call paths and change impact across indexed repositories. |
+| Galpi | SQLite in each Git worktree | Trace a symbol's callers, the potential impact of a change, the tests that reach it, and call paths between symbols. Unconfirmed calls include candidate targets. |
+| [CodeGraph](https://github.com/colbymchenry/codegraph#how-it-works) | SQLite in the local project | Explore source, call paths, change impact, and affected tests in a local project. |
+| [SpannerCG](https://github.com/cloudspannerecosystem/spannercg#get-started) | Shared Cloud Spanner or local Spanner Omni | Query call paths, change impact, and affected tests across indexed repositories. |
 
 ## Agent setup
+
+The installer recognizes [33 agents](docs/installation.md#agent-configuration) and registers Galpi with the ones it finds.
 
 ### Claude Code plugin
 
@@ -78,21 +96,6 @@ src/main.ts
 ```
 
 </details>
-
-## What you can ask
-
-Agents ask through one tool, `find_symbol`. The same questions work in the terminal.
-
-| To learn | In the terminal |
-| --- | --- |
-| Who calls a symbol | `galpi find Greeter.greet` |
-| What a change to it can reach, callers of callers included | `galpi find Greeter.greet --show impact` |
-| Which test files reach it | `galpi find Greeter.greet --show tests` |
-| What it calls, and where that is defined | `galpi find greetUser --show calls` |
-| How one symbol reaches another | `galpi find "greetUser -> Greeter.greet"` |
-| What your changes since `main` touch | `galpi find --diff main` |
-
-The [reference](docs/reference.md#questions) lists all questions and what galpi does not find.
 
 ## Language support
 
