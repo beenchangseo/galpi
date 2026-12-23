@@ -503,9 +503,12 @@ pub fn sql_like(column: &str, resolver: Resolver) -> String {
 pub const CONFTEST: &str = "conftest.py";
 
 /// SQL for whether path `conftest` is such a file and `below` is in its folder or below.
+/// Written as a range, so that the index on paths finds the files: a repository can have a thousand such files.
 pub fn sql_conftest(conftest: &str, below: &str) -> String {
     let (last, end) = (format!("substr({conftest}, -{})", CONFTEST.len() + 1), format!("length({conftest}) - {}", CONFTEST.len()));
-    format!("{last} IN ('{CONFTEST}', '/{CONFTEST}') AND substr({below}, 1, {end}) = substr({conftest}, 1, {end})")
+    // `0` comes right after `/`. At the top the range has no end.
+    let past = format!("CASE {end} WHEN 0 THEN char(1114111) ELSE substr({conftest}, 1, {end} - 1) || '0' END");
+    format!("{last} IN ('{CONFTEST}', '/{CONFTEST}') AND {below} >= substr({conftest}, 1, {end}) AND {below} < {past}")
 }
 
 /// SQL for the package file of the folder a Python file or its package is in: a module is a member of its package (`beside` in python_types.rs), which no import row says.
@@ -516,6 +519,25 @@ pub fn sql_package(column: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_conftest_stands_above_its_folder_and_nothing_else() {
+        let db = rusqlite::Connection::open_in_memory().unwrap();
+        let stands = |conftest: &str, path: &str| -> bool {
+            let sql = format!("SELECT {} FROM (SELECT ?1 AS c, ?2 AS p)", sql_conftest("c", "p"));
+            db.query_row(&sql, [conftest, path], |row| row.get(0)).unwrap()
+        };
+        for path in ["a/x.py", "a/b/x.py", "a/é.py", "a/conftest.py"] {
+            assert!(stands("a/conftest.py", path), "{path}");
+        }
+        for path in ["x.py", "a.py", "a0.py", "a-b/x.py", "ab/x.py", "b/a/x.py"] {
+            assert!(!stands("a/conftest.py", path), "{path}");
+        }
+        for path in ["x.py", "a/x.py", "힣/x.py"] {
+            assert!(stands("conftest.py", path), "{path}");
+        }
+        assert!(!stands("a/myconftest.py", "a/x.py"));
+    }
 
     #[test]
     fn extension_of_path_picks_language_and_grammar() {
