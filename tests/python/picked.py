@@ -1,4 +1,4 @@
-from typing import Callable, Generic, Optional, TypeVar, overload, Union, Any
+from typing import Callable, Concatenate, Generic, Literal, Optional, ParamSpec, TypeVar, overload, Union, Any
 import functools
 import contextlib
 
@@ -100,3 +100,24 @@ def role(of, x): ...
 def roles(x):
     role(Base2, x).twice()  #> Base2.twice role
     role(B, x).twice()  #> A.twice*2 role
+
+
+@overload
+def made(first: Literal[True]) -> A: ...
+@overload
+def made(first: Literal[False]) -> C: ...
+def made(first): ...
+
+
+def flags(on: bool):
+    made(on).twice()  #> A.twice*2 Base2.twice made
+
+
+P = ParamSpec("P")
+
+
+def lent(fn: Callable[Concatenate[A, T, P], R], given: T, *args: P.args, **kw: P.kwargs) -> R: ...
+
+
+def lend():
+    lent(lambda a, c, more: (a.plain(), c.plain()), C(), 1)  #> A.plain Base2.plain C lent

@@ -3309,7 +3309,8 @@ impl Rules<'_> {
                 continue;
             }
             let whole = self.arg(given, at)?;
-            let parts = each(&whole);
+            let either = self.builtin("bool", Vec::new())?;
+            let parts: Vec<Ty> = each(&whole).into_iter().flat_map(|part| if part == either { vec![Ty::Bool(true), Ty::Bool(false)] } else { vec![part] }).collect();
             if parts.len() < 2 {
                 continue;
             }
@@ -3954,8 +3955,12 @@ impl Rules<'_> {
                 self.fit(&pattern, &of, &mut vars, 0)?;
             }
             vars.extend(func.filled.iter().cloned());
-            let expected = Fill { vars: &vars, this: func.this.as_ref(), open: false }.of(&of);
-            return Ok(self.nth_parameter(&expected, nth));
+            let fill = Fill { vars: &vars, this: func.this.as_ref(), open: false };
+            // What stands before an unknown ParamSpec (`Concatenate[A, P]`) is lost once the whole is filled in.
+            return Ok(match self.nth_parameter(&of, nth) {
+                Ty::Unknown => self.nth_parameter(&fill.of(&of), nth),
+                written => fill.of(&written),
+            });
         }
         Ok(Ty::Unknown)
     }
