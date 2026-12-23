@@ -1401,6 +1401,29 @@ fn every_language_counts_the_uses_of_a_constant_a_type_and_a_function_passed_on(
     }
 }
 
+/// Such a name means what that function imports, whatever the file imports under the same name.
+#[test]
+fn names_a_python_function_imports_for_itself_are_uses() {
+    let files: &[(&str, &str)] = &[
+        ("pkg/__init__.py", ""),
+        ("pkg/base.py", "LIMIT = 5\n\n\nclass Base:\n    pass\n\n\ndef run():\n    pass\n"),
+        ("pkg/other.py", "LIMIT = 6\n"),
+        (
+            "pkg/app.py",
+            "from .other import LIMIT\nfrom .base import Base as Kept\n\n\ndef one():\n    from .base import LIMIT, Base as B\n    from . import base\n    print(LIMIT)\n    \
+             return [\n        B,\n        base.run,\n    ]\n\n\ndef two():\n    import pkg.base as whole\n    import pkg.base\n    print(LIMIT)\n    return [\n        \
+             whole.LIMIT,\n        pkg.base.run,\n    ]\n\n\ndef three():\n    try:\n        from .base import run\n    except ImportError:\n        run = None\n    return run\n",
+        ),
+        ("pkg/view.py", "def make(wrap):\n    def view():\n        pass\n\n    view.kind = 1\n    view = wrap(view)\n    return view\n"),
+    ];
+    for (name, file, counts) in [("LIMIT", "pkg/base.py", "2 read, 1 import"), ("LIMIT", "pkg/other.py", "1 read, 1 import"), ("Base", "pkg/base.py", "1 value, 2 import"), ("run", "pkg/base.py", "3 value, 1 import")] {
+        let answer = asked(&format!("own-import-{name}-{}", file.len()), files, json!({ "name": name, "file": file }));
+        assert_eq!(counted(&answer), format!("callers: 0 confirmed, 0 unconfirmed; other uses: {counts}"), "{answer}");
+    }
+    let answer = asked("own-import-view", files, json!({ "name": "view", "file": "pkg/view.py", "show": "uses" }));
+    assert_eq!(uses(&answer), ["pkg/view.py:5 value make", "pkg/view.py:6 value,write make", "pkg/view.py:7 value make"], "{answer}");
+}
+
 #[test]
 fn a_page_with_other_uses_also_goes_on_to_the_next_unconfirmed_call() {
     let app = "import { run } from './base';\nexport const a = [run];\nexport const b = [run];\nexport const c = [run];\nexport function go(x: any) {\n  x.run();\n  x.run();\n}\n";

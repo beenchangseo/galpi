@@ -44,7 +44,7 @@ fn owner(defs: &[Def], def: &Def) -> String {
 pub(crate) fn bound(local: &str) -> (&str, &'static str) {
     match local.split_once(':') {
         // An import inside a function is written with the name it has in its module.
-        Some((_, name)) => (name, INSIDE),
+        Some((_, name)) => (name.split('.').next().unwrap_or(name), INSIDE),
         None if local.is_empty() => (STAR, ""),
         None => (local.split('.').next().unwrap_or(""), ""),
     }

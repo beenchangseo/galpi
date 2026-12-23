@@ -898,13 +898,10 @@ impl Extractor {
         let mut read = structure(compiled(grammar), &tree, source, lang.receiver_type, lang.implicit, matches!(lang.imports, Imports::ModuleRecord));
         let Structure { mut symbols, mut calls, typed, imports: ts_imports, export_equals, export_aliases, ns_exports, named_at, mut uses, .. } = match lang.imports {
             Imports::Captures => {
-                // An import inside a function is there for its calls. No name is spelled like the local one it gets.
+                // An import inside a function is there for what the function does with it. No name is spelled like the local one it gets.
                 for (module, name) in crate::python_read::enrich(tree.root_node(), source, &mut read) {
-                    let what = Some(name.clone()).filter(|name| name != "*");
-                    if !read.imports.iter().any(|import| import.module == module && import.name == what) {
-                        let alias = Some(format!("{module}:{name}"));
-                        read.imports.push(Imported { module, name: what, alias, top: false, apart: false, at: 0 });
-                    }
+                    let alias = Some(format!("{module}:{name}"));
+                    read.imports.push(Imported { module, name: Some(name).filter(|name| name != "*"), alias, top: false, apart: false, at: 0 });
                 }
                 return python_facts(read);
             }
@@ -1876,6 +1873,8 @@ fn structure<'a>(rules: &'a Rules, tree: &tree_sitter::Tree, source: &'a str, re
     let mut carried: HashSet<usize> = HashSet::new();
     // In Python, a call says itself which import inside a function or class its name means (`Call::expr`), so those are not the file's.
     let own_imports = roles.contains(&Role::ImportFrom);
+    // Places of the names those bring, and the local name of their rows (`python_read::enrich`).
+    let mut brought_inside: HashMap<usize, String> = HashMap::new();
     // Names a function declares global. An assignment to such a name binds nothing in the function. A definition is the file's, and so is an import, which stays visible where it is written.
     let outermost_names: HashSet<(Option<usize>, &str)> = outermost_names.into_iter().map(|(name, at)| (scopes.around(at), name)).filter(|(scope, _)| scope.is_some()).collect();
     let mut brought_late: HashSet<&str> = HashSet::new();
@@ -1891,6 +1890,8 @@ fn structure<'a>(rules: &'a Rules, tree: &tree_sitter::Tree, source: &'a str, re
             }
             carried.insert(at);
             if own_imports && !outermost_names.contains(&(scope, local)) {
+                let from: String = if name.is_none() && alias.is_none() { local } else { module }.split_whitespace().collect();
+                brought_inside.insert(at, format!("{from}:{}", name.unwrap_or("*")));
                 continue;
             }
             top = own_imports;
@@ -2101,7 +2102,7 @@ fn structure<'a>(rules: &'a Rules, tree: &tree_sitter::Tree, source: &'a str, re
         .collect();
 
     // Finds where a name is bound, going from the inner scope outward. Returns the position of the bound name. Names not yet visible are skipped and outer scopes looked at.
-    let bound_at = |name: &str, here: Span| {
+    let nearest = |name: &str, here: Span| {
         let mut scope = scopes.around(here);
         // A scope that hides its names from inner scopes is checked only when looking up in that very scope.
         let mut inner = true;
@@ -2110,14 +2111,15 @@ fn structure<'a>(rules: &'a Rules, tree: &tree_sitter::Tree, source: &'a str, re
                 if let Some(&(_, name_at)) = bound.get(&(scope, name)).filter(|&&(from, _)| from <= here.0) {
                     let latest = shadowed_by.get(&(scope, name)).and_then(|hiding| hiding.iter().filter(|&&(from, _)| from <= here.0).max_by_key(|&&(from, at)| (from, at)));
                     let again = hidden_by.get(&(scope, name)).filter(|_| inner).and_then(|hiding| hiding.iter().filter(|&&(from, until, _)| from <= here.0 && here.0 < until).max());
-                    // A lambda written before the definitions a name is bound by runs after them.
-                    break Some(again.map(|&(.., at)| at).or(latest.map(|&(_, at)| at)).unwrap_or(name_at)).filter(|at| !carried.contains(at) || here.0 < *at && defined.contains(at));
+                    break Some(again.map(|&(.., at)| at).or(latest.map(|&(_, at)| at)).unwrap_or(name_at));
                 }
             }
             scope = scopes.parent[scope?];
             inner = false;
         }
     };
+    // A lambda written before the definitions a name is bound by runs after them.
+    let bound_at = |name: &str, here: Span| nearest(name, here).filter(|at| !carried.contains(at) || here.0 < *at && defined.contains(at));
     // Properties written as names alone (`Role::MemberNamed`) of objects held in variables: (holder, name, whether it is a spread name). In this file the property is the definition of that name.
     // One written before a spread value may be overwritten by it. Of the spread names, only an object's single spread is read.
     let mut named_members: Vec<(usize, &str, bool)> = Vec::new();
@@ -3805,6 +3807,12 @@ fn structure<'a>(rules: &'a Rules, tree: &tree_sitter::Tree, source: &'a str, re
     let own: HashSet<&str> = definitions.iter().map(|d| d.name).collect();
     let by_import: HashSet<&str> = use_names.iter().filter(|name| matches!(name.what, What::Module | What::Use(Kind::Import))).map(|name| name.name).collect();
     let mut uses: Vec<(String, Option<usize>, (usize, usize), Kind)> = Vec::new();
+    // What a function or class imports for itself (Python), also if it binds the name in another way too (`except ImportError: x = None`).
+    let own_import = |name: &str, here: Span| {
+        let at = Some(here).filter(|_| !brought_inside.is_empty()).and_then(|here| nearest(name, here))?;
+        let again = scope_of.get(&at).and_then(|scope| multi_bound.get(&(*scope, name)));
+        brought_inside.get(&at).or_else(|| again?.iter().find_map(|at| brought_inside.get(at)))
+    };
     for name in use_names {
         let kind = match name.what {
             What::Use(kind) => kind,
@@ -3834,23 +3842,29 @@ fn structure<'a>(rules: &'a Rules, tree: &tree_sitter::Tree, source: &'a str, re
             // Outer.Inner with Outer a type of this file.
             match type_in(first, here).filter(|_| matches!(name.among, Among::Types | Among::Bases) && path.len() == first.len() + 1 + name.name.len()) {
                 Some(outer) => uses.extend(outer.and_then(|outer| member_type(outer, name.name)).map(|index| (name.name.to_string(), Some(index), place, kind))),
-                None => uses.push((path.to_string(), None, place, kind)),
+                None => uses.push((own_import(first, here).map_or_else(|| path.to_string(), |of| format!("{of}{}", &path[first.len()..])), None, place, kind)),
             }
             continue;
         }
         // An import statement means what it imports, not a definition of that name in this file (written for when the import fails).
         if kind == Kind::Import {
-            uses.push((name.name.to_string(), None, place, kind));
+            uses.push((brought_inside.get(&name.at).map_or(name.name, String::as_str).to_string(), None, place, kind));
             continue;
         }
         if !unnamed && !by_import.contains(name.name) && !own.contains(name.name) {
+            continue;
+        }
+        if let Some(of) = own_import(name.name, here) {
+            // Not where another statement binds the name again.
+            uses.extend((!scope_of.contains_key(&name.at)).then(|| (of.clone(), None, place, kind)));
             continue;
         }
         let found = match name.among {
             Among::Values | Among::Both => {
                 // In a class body a name written before the member of that name is not that member.
                 let early = |at: &usize| *at > here.0 && symbol_at.get(at).is_some_and(|&index| matches!(symbols[index].binding, Some(Binding::Member | Binding::Shared | Binding::Static)));
-                let value = bound_at(name.name, here).filter(|at| !early(at)).map(|at| symbol_at.get(&at).copied()).or_else(|| unscoped_value(name.name, here).map(Some));
+                let at = if own_imports { nearest(name.name, here) } else { bound_at(name.name, here) };
+                let value = at.filter(|at| !early(at)).map(|at| symbol_at.get(&at).copied()).or_else(|| unscoped_value(name.name, here).map(Some));
                 value.or_else(|| if name.among == Among::Both { type_in(name.name, here) } else { None })
             }
             Among::Bases if varies(name.name) => Some(None),
@@ -3992,10 +4006,12 @@ fn python_facts(read: Structure) -> Facts {
     exports.extend(outermost(&symbols).filter(|export| !unexported.contains(&export.name)));
     // A name used after a dot (`a.b.X`): the longest imported name before it, the words after that as submodules, and the last word as imported from there under the whole name.
     uses.retain(|(name, target, ..)| {
-        if target.is_some() || !name.contains('.') {
+        // The local name of an import inside a function starts with its module, which may have dots.
+        let start = name.find(':').unwrap_or(0);
+        if target.is_some() || !name[start..].contains('.') {
             return true;
         }
-        let Some((module, at)) = name.rmatch_indices('.').map(|(at, _)| at).find_map(|at| Some((modules.get(&name[..at])?, at))) else { return false };
+        let Some((module, at)) = name[start..].rmatch_indices('.').map(|(at, _)| start + at).find_map(|at| Some((modules.get(&name[..at])?, at))) else { return false };
         let (rest, last) = name[at..].rsplit_once('.').unwrap_or_default();
         imports.push(Import { spec: format!("{module}{rest}"), name: last.to_string(), local: name.clone() });
         true

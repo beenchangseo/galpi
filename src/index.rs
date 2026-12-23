@@ -31,7 +31,7 @@ use crate::{
 };
 
 /// Raise this when the storage format changes. If it differs, the index is discarded and rebuilt.
-pub const FORMAT: &str = "34";
+pub const FORMAT: &str = "35";
 /// Number of calls the server tries to sort out in one `settle`. It cuts at file boundaries, so one file with many calls can exceed it. A long run delays applying edits that arrive meanwhile.
 pub const SETTLE: usize = 4000;
 /// Number of calls one worker takes when sorting in parallel. Workers open new connections and drop what they read after each write, so with little work not splitting is faster.
@@ -126,8 +126,8 @@ CREATE INDEX export_by_file ON export (file, name);
 CREATE INDEX export_by_from ON export (from_file, file);
 CREATE INDEX export_by_other ON export (from_other) WHERE from_other IS NOT NULL;
 -- Imported names. target, other are the file the import string points to; def_file, def_name the definition at the end of the re-export chain.
--- A member called through a whole-module import name (ns.f()) is one row too, except in Python. name is f, local is 'ns.f'.
--- What functions and classes of a Python file import has local 'module:name', after what is imported.
+-- A member called through a whole-module import name (ns.f()) is one row too. name is f, local is 'ns.f'. In Python only names used without a call have such a row.
+-- What functions and classes of a Python file import has local 'module:name', after what is imported ('module:name.f' for a member used through it).
 -- A Go import points to a package folder, not a file. That folder goes in other. The repository folder is ''; NULL if unresolved.
 -- A Go file writes a row with spec '' for each name called bare but not bound in that file. name and local are that name.
 -- If only one file of the same package exports that name, def_file, def_name are that definition. It is settled the same way as a bare call of an imported name.
@@ -144,6 +144,7 @@ CREATE INDEX export_by_other ON export (from_other) WHERE from_other IS NOT NULL
 --   Some rows are not import statements: spec is '' and name, local are a type name the file uses but does not declare (T in new T(), T.f()). Only files with a package line have them.
 --     def is the top-level type of that name in the same package, else the type from the only star-imported package that has it (`java_scope`). target and other are empty.
 --     So new T() and T.f() link the same way as calls through import {C}. Rows importing a member type are linked separately by MEMBER_TYPE in query.rs.
+--   Nor is a row whose local has a dot: a type or member reached through an imported type (Outer.Inner) or written with its package.
 -- late says that the import does not load the other file when this one loads (`extract::Late`). It holds for a re-export too. NULL if it does.
 CREATE TABLE import (file INTEGER NOT NULL, spec TEXT NOT NULL, name TEXT NOT NULL, local TEXT NOT NULL,
     target INTEGER, other TEXT, def_file INTEGER, def_name TEXT, late INTEGER);

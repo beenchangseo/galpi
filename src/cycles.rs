@@ -50,10 +50,10 @@ impl Nodes {
     /// Hands each import statement of `file` (of all files if none is given) to `each`: importing, imported, the name it brings, and how it loads.
     fn imports(&self, db: &Connection, file: Option<i64>, mut each: impl FnMut(usize, usize, &str, u8)) -> rusqlite::Result<()> {
         let of = if file.is_some() { "file = ?1" } else { "?1 IS NULL" };
-        // Rows for a call through an imported name (`ns.f`) are no statements. `import a.b.c` has rows for a and a.b too.
+        // Rows for a name used through an imported one (`ns.f`) are no statements. `import a.b.c` has rows for a and a.b too. Python keeps an import inside a function as `module:name`.
         let mut rows = db.prepare_cached(&format!(
             "SELECT file, name, local, target, other, def_file, def_name, late, spec LIKE 'mod %' FROM import i
-              WHERE {of} AND spec <> '' AND (name = '*' OR instr(local, '.') = 0)
+              WHERE {of} AND spec <> '' AND (name = '*' OR instr(substr(local, instr(local, ':') + 1), '.') = 0)
                 AND NOT (name = '*' AND local = spec AND EXISTS (SELECT 1 FROM import l WHERE l.file = i.file AND l.local > i.spec || '.' AND l.local < i.spec || '/' AND l.local = l.spec))"
         ))?;
         let mut rows = rows.query([file])?;
