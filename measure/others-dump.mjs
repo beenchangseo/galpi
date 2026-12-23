@@ -31,7 +31,8 @@ const owner = (classes, t) => {
     return best ?? t;
 };
 
-if (tool === 'codegraph') {
+// SpannerCG is a fork of CodeGraph. Its local .spannercg/spannercg.db has the same nodes, edges and files tables.
+if (tool === 'codegraph' || tool === 'spannercg') {
     const { DatabaseSync } = await import('node:sqlite');
     const db = new DatabaseSync(input, { readOnly: true });
     await emit({ files: db.prepare('SELECT path FROM files').all().map((r) => r.path) });

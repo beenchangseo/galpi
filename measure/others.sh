@@ -1,13 +1,13 @@
 #!/bin/sh
-# Compares the call links of other tools (CodeGraph, Gortex, Madar) against the same truth as galpi.
-# Usage: CODEGRAPH=<binary> GORTEX=<binary> MADAR=<binary> [TSGO=<folder containing tsgo>] sh measure/others.sh [output folder] [repository name...]
+# Compares the call links of other tools (CodeGraph, Gortex, SpannerCG, Madar) against the same truth as galpi.
+# Usage: CODEGRAPH=<binary> GORTEX=<binary> [SPANNERCG=<binary>] [MADAR=<binary>] [TSGO=<folder containing tsgo>] sh measure/others.sh [output folder] [repository name...]
 #   Run measure/calls.sh first. The compiler's answers and galpi's answers (target/measure-calls/) are read from there.
 #   Fetch the tools beforehand. With TSGO, Gortex is measured once more with the TypeScript language server (tsgo) attached.
 #   PYTHON=1 measures the Python repositories (run PYTHON=1 measure/calls.sh first). The language-server configuration is given as PYRIGHT=<folder containing pyright-langserver>.
 #   GO=1 measures the Go repositories (run GO=1 measure/calls.sh first). The language-server configuration is given as GOPLS=<folder containing gopls and go>.
 #   JAVA=1 measures the Java repositories. The truth is target/measure-calls-java/<name>.truth.jsonl (measure/truth-java.sh). There is no language-server configuration.
 #   RUST=1 measures the Rust repositories. The truth is target/measure-calls-rust/<name>.truth.jsonl (measure/truth-rust.sh). There is no language-server configuration.
-#   A repository without galpi's answer (<name>.calls.jsonl) is measured for the three tools only. Add the answer later and rerun with DUMPS=keep to get the galpi column.
+#   A repository without galpi's answer (<name>.calls.jsonl) is measured for the other tools only. Add the answer later and rerun with DUMPS=keep to get the galpi column.
 #   GORTEX_WAIT=<seconds> is how long to wait for Gortex's background resolution (default 60). DUMPS=keep reuses tool answers already extracted and only reprints the tables.
 #   Afterwards, reading the tables with measure/others-cells.py counts the cells where the engine does worse than another tool.
 # Nothing is written to the downloaded repositories. Each tool indexes its own copy.
@@ -26,7 +26,7 @@ out=${1:-"$root/target/measure-others$suffix"}
 [ $# -gt 0 ] && shift
 names=${*:-$(grep -v '^#' "$root/measure/corpus/$list.txt" | awk 'NF && $1 != "nest" { print $1 }')}
 mkdir -p "$out/home"
-export DO_NOT_TRACK=1 CODEGRAPH_TELEMETRY=0 CODEGRAPH_NO_UPDATE_CHECK=1
+export DO_NOT_TRACK=1 CODEGRAPH_TELEMETRY=0 CODEGRAPH_NO_UPDATE_CHECK=1 GORTEX_TELEMETRY=0 SPANNERCG_NO_UPDATE_CHECK=1
 
 copy() { # tool name, repository name
   [ -d "$out/$1/$2" ] || { mkdir -p "$out/$1" && cp -R "$root/.corpus/$2" "$out/$1/$2"; }
@@ -66,6 +66,12 @@ for name in $names; do
   copy codegraph "$name"
   HOME="$out/home" "$CODEGRAPH" init -y "$out/codegraph/$name"
   node --max-old-space-size=8192 "$here/others-dump.mjs" codegraph "$out/codegraph/$name/.codegraph/codegraph.db" "$out/codegraph.$name.jsonl"
+  if [ -n "${SPANNERCG:-}" ]; then
+    copy spannercg "$name"
+    HOME="$out/home" "$SPANNERCG" index -q "$out/spannercg/$name"
+    node --max-old-space-size=8192 "$here/others-dump.mjs" spannercg "$out/spannercg/$name/.spannercg/spannercg.db" "$out/spannercg.$name.jsonl"
+  fi
+  [ -n "${MADAR:-}" ] || continue
   copy madar "$name"
   # Madar 0.33.1 did not finish on vscode (default memory limit) or home-assistant (call stack limit). The rest is measured even if it fails.
   if HOME="$out/home" "$MADAR" generate "$out/madar/$name" --no-html; then
@@ -83,7 +89,7 @@ for name in $names; do
   # Tools that produced no answer are left out of the tables (unfinished index, or DUMPS=keep with nothing extracted).
   set --
   [ ! -s "$calls/$name.calls.jsonl" ] || set -- "galpi=$out/galpi.$name.jsonl" "galpi+candidates=$out/galpi-all.$name.jsonl"
-  for tool in codegraph madar; do
+  for tool in codegraph spannercg madar; do
     [ ! -s "$out/$tool.$name.jsonl" ] || set -- "$@" "$tool=$out/$tool.$name.jsonl"
   done
   [ ! -s "$out/gortex.$name.jsonl" ] || set -- "$@" "gortex=$out/gortex.$name.jsonl" "gortex(certain)=$out/gortex.$name.jsonl@$sure"

@@ -64,6 +64,10 @@ const REPOS = {
     'java-commons-lang': { edit: 'src/main/java/org/apache/commons/lang3/CharSetUtils.java', symbols: ['isJavaVersionAtLeast@src/main/java/org/apache/commons/lang3/SystemUtils.java', 'endsWithIgnoreCase@src/main/java/org/apache/commons/lang3/StringUtils.java', 'isValidAnnotationMemberType@src/main/java/org/apache/commons/lang3/AnnotationUtils.java'] },
     'java-junit': { edit: 'junit-vintage-engine/src/main/java/org/junit/vintage/engine/discovery/UniqueIdFilter.java', symbols: ['event@junit-platform-testkit/src/main/java/org/junit/platform/testkit/engine/EventConditions.java', 'getLocation@junit-platform-commons/src/main/java/org/junit/platform/commons/util/ClassLoaderUtils.java', 'removeExtension@junit-platform-commons/src/main/java/org/junit/platform/commons/util/SearchPathUtils.java'] },
     'java-rxjava': { edit: 'src/main/java/io/reactivex/rxjava3/internal/operators/completable/CompletableMergeArrayDelayError.java', symbols: ['throwIfFatal@src/main/java/io/reactivex/rxjava3/exceptions/Exceptions.java', 'isError@src/main/java/io/reactivex/rxjava3/internal/util/NotificationLite.java', 'isSubscription@src/main/java/io/reactivex/rxjava3/internal/util/NotificationLite.java'] },
+    'rust-fd': { edit: 'src/dir_entry.rs', symbols: ['sanitize_string@src/sanitize.rs', 'remove_extension@src/fmt/input.rs', 'batch@src/exec/job.rs'] },
+    'rust-ripgrep': { edit: 'crates/printer/src/jsont.rs', symbols: ['parse_low_raw@crates/core/flags/parse.rs', 'sparse@crates/regex/src/non_matching.rs', 'try_resolve_binary@crates/cli/src/decompress.rs'] },
+    'rust-tokio': { edit: 'tokio-stream/src/stream_ext/chunks_timeout.rs', symbols: ['sleep@tokio/src/time/sleep.rs', 'get_state@tokio/src/sync/notify.rs', 'can_read_output@tokio/src/runtime/task/harness.rs'] },
+    'rust-rust-analyzer': { edit: 'crates/ide-assists/src/handlers/replace_turbofish_with_explicit_type.rs', symbols: ['check_relevance@crates/ide-completion/src/render.rs', 'generic_args_sans_defaults@crates/hir-ide/src/display.rs', 'display_fmt_path@crates/hir-expand/src/mod_path.rs'] },
     'java-netty': { edit: 'codec-compression/src/main/java/io/netty/handler/codec/compression/Bzip2MoveToFrontTable.java', symbols: ['cached@common/src/main/java/io/netty/util/AsciiString.java', 'formatErrorMessage@codec-http2/src/main/java/io/netty/handler/codec/http2/Http2Exception.java', 'SSL_getTask@codec-classes-quic/src/main/java/io/netty/handler/codec/quic/BoringSSL.java'] },
 };
 
@@ -351,6 +355,39 @@ const codegraph = {
     stored: (ctx, probe) => sqlOne(codegraphDb(ctx), 'SELECT count(*) FROM nodes WHERE name = ?', probe) > 0,
 };
 
+const spannercgDb = (ctx) => path.join(ctx.copy, '.spannercg/spannercg.db');
+const spannercg = {
+    ...codegraph,
+    done: '`spannercg index -q` process ends (local graph only, no Spanner)',
+    asks: 'MCP `spannercg_callers` (symbol, file, limit), listed with SPANNERCG_MCP_TOOLS',
+    updates: 'server: file watching in the daemon `spannercg serve --mcp` starts. command: `spannercg sync`',
+    version: (ctx) => execFileSync(bin('SPANNERCG'), ['--version'], { env: ctx.env }).toString().trim(),
+    index: (ctx, capMs) => run(bin('SPANNERCG'), ['index', '-q', ctx.copy], { env: ctx.env, capMs }),
+    counts: (ctx) => ({
+        files: sqlOne(spannercgDb(ctx), 'SELECT count(*) FROM files'),
+        nodes: sqlOne(spannercgDb(ctx), 'SELECT count(*) FROM nodes'),
+        calls: sqlOne(spannercgDb(ctx), "SELECT count(*) FROM edges WHERE kind = 'calls'"),
+        errors: null,
+        self_ms: null,
+    }),
+    size: (ctx) => bytes([spannercgDb(ctx), `${spannercgDb(ctx)}-wal`]),
+    serve: () => [bin('SPANNERCG'), ['serve', '--mcp']],
+    down: async (ctx) => {
+        const dir = path.join(ctx.home, '.spannercg/run');
+        for (const name of fs.existsSync(dir) ? fs.readdirSync(dir) : []) {
+            const file = path.join(dir, name, 'daemon.pid');
+            const pid = fs.existsSync(file) && json(fs.readFileSync(file, 'utf8')).pid;
+            if (!pid || !alive(pid)) continue;
+            process.kill(pid, 'SIGTERM');
+            if (!(await until(() => !alive(pid), 5000))) process.kill(pid, 'SIGKILL');
+        }
+    },
+    callers: (ctx, symbol) => ['spannercg_callers', { symbol: symbol.name, file: symbol.file, limit: LIMIT }],
+    lookup: (ctx, probe) => ['spannercg_search', { query: probe, limit: 5 }],
+    sync: (ctx) => [bin('SPANNERCG'), ['sync', ctx.copy]],
+    stored: (ctx, probe) => sqlOne(spannercgDb(ctx), 'SELECT count(*) FROM nodes WHERE name = ?', probe) > 0,
+};
+
 const madarGraph = (ctx) => JSON.parse(fs.readFileSync(path.join(ctx.copy, 'out/graph.json'), 'utf8'));
 const madar = {
     done: '`madar generate --no-html` process ends',
@@ -592,7 +629,7 @@ const askAll = async (tool, ctx, client, symbols, capMs) => {
 };
 
 const probeText = (probe, file) =>
-    file.endsWith('.py') ? `\ndef ${probe}():\n    return 1\n` : file.endsWith('.go') ? `\nfunc ${probe}() int {\n\treturn 1\n}\n` : `\nfunction ${probe}() {\n  return 1\n}\n`;
+    file.endsWith('.rs') ? `\nfn ${probe}() -> i32 {\n    1\n}\n` : file.endsWith('.py') ? `\ndef ${probe}():\n    return 1\n` : file.endsWith('.go') ? `\nfunc ${probe}() int {\n\treturn 1\n}\n` : `\nfunction ${probe}() {\n  return 1\n}\n`;
 // Java has no top-level functions. A static method goes before the file's last closing brace (the end of the top-level class)
 const withProbe = (original, probe, file) =>
     file.endsWith('.java') ? original.replace(/\}\s*$/, () => `\n    static int ${probe}() {\n        return 1;\n    }\n}\n`) : original + probeText(probe, file);
@@ -859,7 +896,7 @@ const main = async () => {
     if (out.split(path.sep).includes('.corpus')) throw new Error('do not put the output folder inside the downloaded repositories');
     const runs = +(process.env.RUNS ?? 5);
     const capMs = +(process.env.CAP ?? 900) * 1000;
-    const every = { galpi, ...(process.env.GALPI_BASE ? { 'galpi-base': galpiAt('GALPI_BASE') } : {}), codegraph, gortex: gortex(false), ...(process.env.TSGO ? { 'gortex-lsp': gortex(true) } : {}), madar };
+    const every = { galpi, ...(process.env.GALPI_BASE ? { 'galpi-base': galpiAt('GALPI_BASE') } : {}), codegraph, ...(process.env.SPANNERCG ? { spannercg } : {}), gortex: gortex(false), ...(process.env.TSGO ? { 'gortex-lsp': gortex(true) } : {}), ...(process.env.MADAR ? { madar } : {}) };
     const only = process.env.TOOLS?.split(/\s+/).filter(Boolean);
     const tools = only ? Object.fromEntries(Object.entries(every).filter(([name]) => only.includes(name))) : every;
     fs.mkdirSync(path.join(out, 'logs'), { recursive: true });
@@ -868,7 +905,7 @@ const main = async () => {
         fs.mkdirSync(home, { recursive: true });
         // Unix socket paths cannot exceed 104 bytes. Gortex puts its socket under the home folder
         if (tool.startsWith('gortex') && gortexHome({ home }, 'cache/daemon.sock').length > 103) throw new Error(`the output folder path is too long for Gortex to open its socket: ${out}`);
-        const env = { ...process.env, HOME: home, DO_NOT_TRACK: '1', CODEGRAPH_TELEMETRY: '0', CODEGRAPH_NO_UPDATE_CHECK: '1' };
+        const env = { ...process.env, HOME: home, DO_NOT_TRACK: '1', CODEGRAPH_TELEMETRY: '0', CODEGRAPH_NO_UPDATE_CHECK: '1', GORTEX_TELEMETRY: '0', SPANNERCG_NO_UPDATE_CHECK: '1', SPANNERCG_MCP_TOOLS: 'explore,callers,search' };
         if (tool === 'gortex-lsp') env.PATH = `${path.resolve(process.env.TSGO)}${path.delimiter}${env.PATH}`;
         const work = path.join(out, 'work', tool);
         return { repo, home, env, copy: path.join(work, repo), db: path.join(work, `${repo}.sqlite`), log: (what) => path.join(out, 'logs', `${repo}.${tool}.${what}.log`) };
