@@ -10,7 +10,7 @@ use galpi::{
     index::{self, Error, Index, Scan, default_db},
     install,
     query::{self, Pending},
-    serve, uses,
+    serve, upgrade, uses,
 };
 
 /// The usage text. The agents come from the installer's table.
@@ -28,8 +28,10 @@ const USAGE: &str = "usage:
   galpi uses [--root <dir>] [--db <file>]          print each linked use that is not a call, one JSON array per line
   galpi install [--agent <name>[,<name>]]          register this server with the agents found here, then ask it a first query
   galpi uninstall [--agent <name>[,<name>]]        remove that registration
+  galpi upgrade [--check]                          replace this binary with the newest release; --check only tells if there is one
   galpi --version                                  print the version
 
+upgrade is the only command that uses the network.
 install and uninstall change only their own entry in each agent's config and keep the original next to it as <file>.galpi-backup.
 serve --limit fixes the response line limit at <n> and ignores the limit a request asks for.
 --root defaults to the git worktree that contains the current directory.
@@ -89,6 +91,13 @@ fn run() -> Result<(), Error> {
             return Err(usage());
         }
         return install::run(command == "install", root.as_deref(), only.as_deref());
+    }
+    if command == "upgrade" {
+        let check = args.iter().position(|arg| arg == "--check").map(|at| args.remove(at)).is_some();
+        if !args.is_empty() {
+            return Err(usage());
+        }
+        return upgrade::run(check);
     }
     if !matches!(command.as_str(), "index" | "find" | "edges" | "calls" | "uses") {
         return Err(usage());

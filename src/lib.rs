@@ -22,6 +22,7 @@ mod rust_macros;
 mod rust_read;
 mod rust_types;
 pub mod serve;
+pub mod upgrade;
 mod several;
 mod ts_read;
 mod ts_types;
