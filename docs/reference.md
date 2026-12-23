@@ -90,7 +90,7 @@ Every question goes to `galpi find` or to the MCP tool `find_symbol`. The middle
 | `file` | string | Path relative to the worktree. Selects one file when paired with a name. On its own, lists the definitions of that file or the files of that folder. |
 | `show` | string | `callers` (default), `calls`, `impact`, `tests`, `uses` or `cycles`. See [questions](#questions). |
 | `diff` | string | A commit or branch to compare the files on disk with. Takes the place of `name`. |
-| `root` | string | Absolute path of another Git worktree, or of a repository that already has an index. |
+| `root` | string | Absolute path of another worktree of the same repository, or of any repository that already has an index. |
 | `limit` | integer | Response line budget, default 60. Values below 20 cap content items within a 20-line reply. |
 | `cursor` | string | Continue the previous reply at the same graph revision. |
 | `source` | boolean | Include the definition's source. Defaults to `true`. |
@@ -116,6 +116,7 @@ Continue a paginated reply with its `cursor` and the same `name` and `file`. For
 | `unconfirmed: …` and `candidate …` | Calls whose target could not be established. The answer shows up to 10 possible definitions, subject to the line budget. |
 | `calls: …` | After the source, what the definition calls and where that is. `show: "calls"` lists all with their signatures. |
 | `tests: …` | The nearest test files, if none of them calls the definition directly. |
+| `imported or called by …` | How many other files import a file or a folder, or call something it defines. While a new index is still being linked, `calls through objects not counted yet` follows. |
 | `other uses: …` | Lines that name the definition without calling it, each with its kind. |
 | `more: …` | Omitted items and the cursor to continue. |
 
@@ -123,8 +124,8 @@ Continue a paginated reply with its `cursor` and the same `name` and `file`. For
 
 | Signal | What to do |
 | --- | --- |
-| `no_project` or `no project` from the CLI | Start the agent inside a Git worktree, name one with `root`, or give `galpi find` an explicit `--root`. Agents that start their servers outside a project, such as desktop apps, need `root` in every question. |
-| `bad_root` | `root` is neither a Git worktree nor a repository with an index. The message says how to make one. |
+| `no_project` or `no project` from the CLI | Start the agent inside a Git worktree, name one with `root`, or give `galpi find` an explicit `--root`. Agents that start their servers outside a project, such as desktop apps, need `root` in every question and an index made with `galpi index` before. |
+| `bad_root` | `root` is not in a Git worktree, or its repository has no index yet. The message says how to make one. |
 | `not_ready` | The first index is being built or a copied worktree index is being synced. Retry shortly or build it ahead of time with `galpi index`. |
 | `revision_changed` | Query again without a cursor. |
 | `bad_cursor` | Reuse the same name and file. For a per-file cursor, send the file printed alongside it. |
