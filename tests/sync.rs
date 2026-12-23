@@ -11393,3 +11393,44 @@ fn rust_a_type_of_an_inline_module_beside_a_use_of_its_name() {
     bench.check(&mut index, &[lib], "one use less");
     assert_eq!(found(&index), [of(6, "src/lib.rs", 5), of(10, "src/lib.rs", 5), of(11, "src/ser.rs", 3)]);
 }
+
+#[test]
+fn rust_a_trait_beside_the_macro_that_derives_it() {
+    let mut bench = Bench::new("rust-derive-name");
+    let package = |name: &str, more: &str| format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2021\"\n{more}");
+    bench.write("Cargo.toml", "[workspace]\nmembers = [\"made\", \"base\", \"app\"]\n");
+    bench.write("made/Cargo.toml", &package("made", "[lib]\nproc-macro = true\n"));
+    bench.write("made/src/lib.rs", "#[proc_macro_derive(Shown)]\npub fn derive_shown(input: TokenStream) -> TokenStream { input }\n");
+    bench.write("base/Cargo.toml", &package("base", ""));
+    let base = bench.write(
+        "base/src/lib.rs",
+        "pub trait Shown {\n\
+         \x20   fn show(&self) {}\n\
+         \x20   #[cfg(windows)]\n\
+         \x20   fn place(&self);\n\
+         \x20   #[cfg(not(windows))]\n\
+         \x20   fn place(&self) {}\n\
+         }\n",
+    );
+    bench.write("app/Cargo.toml", &package("app", "[dependencies]\nmade = { path = \"../made\" }\nbase = { path = \"../base\" }\n"));
+    bench.write("app/src/lib.rs", "use base::Shown;\nuse made::Shown;\nfn run<T: Shown>(it: &T) {\n    it.show();\n    it.place();\n}\n");
+    let mut index = bench.open();
+    settle(&mut index);
+    // (line of the call, file and line of the definition)
+    let found = |index: &Index| -> Vec<(usize, String, usize)> {
+        let mut found: Vec<_> = confirmed(index.db()).unwrap().into_iter().filter_map(|(_, line, _, _, to, _, at)| Some((line, to, at?.0))).collect();
+        found.sort();
+        found
+    };
+    let of = |line, at| (line, "base/src/lib.rs".to_string(), at);
+    assert_eq!(found(&index), [of(4, 2), of(5, 6)]);
+    // Two traits of one name say nothing.
+    let text = fs::read_to_string(&base).unwrap();
+    let made = bench.write("made/src/lib.rs", "pub trait Shown { fn show(&self) {} }\n");
+    bench.check(&mut index, &[made], "a trait instead of the macro");
+    assert_eq!(found(&index), []);
+    fs::write(&base, text.replace("windows", "unix")).unwrap();
+    let made = bench.write("made/src/lib.rs", "#[proc_macro_derive(Shown)]\npub fn derive_shown(input: TokenStream) -> TokenStream { input }\n");
+    bench.check(&mut index, &[base, made], "the macro again, and the other method is built");
+    assert_eq!(found(&index), [of(4, 2), of(5, 4)]);
+}

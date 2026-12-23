@@ -602,6 +602,19 @@ impl<'a> Rules<'a> {
         let mut defined: Vec<(i64, &str)> = rows.iter().filter_map(|(file, name, ..)| Some(((*file)?, last(name.as_deref()?)))).collect();
         defined.sort_unstable();
         defined.dedup();
+        // `use serde::Deserialize;` gives a trait and the macro that derives it.
+        if defined.len() > 1 {
+            let mut types = Vec::new();
+            for one in &defined {
+                if self.db.prepare_cached("SELECT EXISTS (SELECT 1 FROM symbol WHERE file = ?1 AND name = ?2 AND substr(written, 1, 1) IN ('S', 'A', 'T'))")?.query_row(params![one.0, one.1], |row| row.get(0))? {
+                    types.push(*one);
+                }
+            }
+            if types.is_empty() {
+                return Ok(None);
+            }
+            defined = types;
+        }
         match defined[..] {
             [(file, name)] => return Ok(Some(Id::Repo(file, name.into()))),
             [] => {}

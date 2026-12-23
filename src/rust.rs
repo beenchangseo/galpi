@@ -1162,7 +1162,7 @@ impl<'a> WalkCtx<'a> {
             self.record_zero_arg_macro(node);
             return;
         }
-        if matches!(kind, "function_item" | "struct_item" | "enum_item" | "trait_item" | "type_item" | "const_item" | "static_item") && self.cfg_off() {
+        if matches!(kind, "function_item" | "function_signature_item" | "struct_item" | "enum_item" | "trait_item" | "type_item" | "const_item" | "static_item") && self.cfg_off() {
             self.left_out.extend(self.symbols_of(node));
             if kind == "trait_item" {
                 self.leave_out_items(node);
