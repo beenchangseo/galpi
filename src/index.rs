@@ -16,6 +16,8 @@ use std::{
 use ignore::{IncrementalIgnore, WalkBuilder};
 use rusqlite::{Connection, ErrorCode, OpenFlags, OptionalExtension, Transaction, TransactionBehavior, config::DbConfig, params};
 
+use serde_json::json;
+
 use crate::{
     extract::{self, Binding, Extractor, Facts, Import, Late, MADE, NAMED, Symbol},
     lang::{self, Lang},
@@ -24,6 +26,7 @@ use crate::{
     query::{Confirmed, Judged, confirmed_with, judge, typed_links},
     rust_read::IMPL,
     rust::RustWorkspace,
+    ts_types::{names_from_outside, own_globals},
     typescript::TypeScriptImports,
 };
 
@@ -119,6 +122,7 @@ CREATE INDEX typed_by_holder ON typed (file, holder, name);
 CREATE TABLE typing (file INTEGER NOT NULL, name TEXT NOT NULL, text TEXT NOT NULL, PRIMARY KEY (file, name)) WITHOUT ROWID;
 -- Exported names. With local, defined in this file; with from_name, a re-export. name '*' is export * from.
 -- from_file is an indexed file; from_other is the path of a non-indexed file in the repository (declaration files, json, ...) or of a Python namespace package (a folder without __init__.py).
+--   For TypeScript and JavaScript also the path a file of the repository would have that is not there. Without either the import is of something outside the repository.
 -- A Go file writes one row with name '' holding its package name as local. Files in the same folder with the same such name form one package.
 -- A Java file also writes one row with name '' holding its package clause's name as local (no row without a package clause). Each top-level type is a row whose name and local are that name.
 --   A Java package is this name, not a folder. Files in several folders with different source roots can be one package.
@@ -1037,6 +1041,19 @@ impl Index {
             report.relinked += work.relink_rust(&rewritten, rust_names)?;
         }
 
+        // A name every file has from outside is of the repository when a file here defines it (`ts_types.rs`): any file may call it.
+        let own: String = tx
+            .prepare_cached(&format!(
+                "SELECT COALESCE(group_concat(name, ' '), '') FROM (SELECT n.value AS name FROM json_each(?1) n WHERE EXISTS
+                   (SELECT 1 FROM symbol s CROSS JOIN file f ON f.id = s.file WHERE s.name = n.value AND s.container IS NULL AND s.binding IS NOT 'local' AND {}) ORDER BY 1)",
+                lang::sql_like("f.path", lang::Resolver::Oxc)
+            ))?
+            .query_row([json!(names_from_outside().collect::<Vec<_>>()).to_string()], |row| row.get(0))?;
+        if own != own_globals(&tx)? {
+            tx.execute("INSERT OR REPLACE INTO meta (key, value) VALUES ('globals', ?1)", [own])?;
+            tx.execute(&format!("INSERT OR IGNORE INTO stale (file, seed) SELECT id, 0 FROM file WHERE {}", lang::sql_like("path", lang::Resolver::Oxc)), [])?;
+        }
+
         // 6. Files whose content changed and files whose imports were matched again must have their calls sorted out again. The sorting is done by 7 below or by `settle`.
         // A file whose rows other files read, and the imports those rows follow, are unchanged sorts out again only its own calls (seed 0).
         // Edits to bodies only are like that. Others widen to files that follow types through that file (seed 1).
@@ -1316,6 +1333,7 @@ impl Index {
                LEFT JOIN symbol k ON k.id = c.caller"
                 .to_string(),
             "SELECT 'loose_file', l.name, l.path, l.n, CASE WHEN f.path IS NOT l.path THEN '!broken' END FROM loose_file l LEFT JOIN file f ON f.id = l.file".to_string(),
+            "SELECT 'globals', value FROM meta WHERE key = 'globals'".to_string(),
         ];
         let mut lines = Vec::new();
         for sql in queries {
@@ -2572,7 +2590,11 @@ impl Work<'_> {
             }
             // Rust files are linked by `rust_links` and `resolve_rust_exports`.
             Some((_, lang::Resolver::Rust)) => return Ok(ImportTarget::Unresolved),
-            Some((_, lang::Resolver::Oxc)) | None => self.typescript.resolve(from, spec, &|rel| Ok(file_id(self.tx, rel)?.is_some()))?,
+            Some((_, lang::Resolver::Oxc)) | None => match self.typescript.resolve(from, spec, &|rel| Ok(file_id(self.tx, rel)?.is_some()))? {
+                // It still means something of the repository: a file not written yet, or gone.
+                None => return Ok(self.typescript.missing(self.root, from, spec).and_then(|path| Some(path.to_str()?.to_string())).map_or(ImportTarget::Unresolved, ImportTarget::Unindexed)),
+                found => found,
+            },
         };
         let Some(rel) = found.as_ref().and_then(|path| path.strip_prefix(self.root).ok()).and_then(Path::to_str) else { return Ok(ImportTarget::Unresolved) };
         if rel.split('/').any(lang::skips) {

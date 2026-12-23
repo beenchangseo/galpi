@@ -6388,6 +6388,36 @@ fn callers_of(index: &Index, name: &str, file: &str) -> Vec<String> {
     callers.map(|caller| format!("{}:{} {}", caller["file"].as_str().unwrap(), caller["line"], caller["certainty"].as_str().unwrap())).collect()
 }
 
+/// How many lines with a call of that name are left out of the answer because it is made on something from outside the repository.
+fn left_out(index: &Index, name: &str, file: &str) -> u64 {
+    let request = Request { name: Some(name.to_string()), file: Some(file.to_string()), limit: 100, ..Default::default() };
+    find(index.db(), index.root(), &request, &Pending::default(), || {}).unwrap()["total"]["left_out"].as_u64().unwrap()
+}
+
+/// A call on something from outside the repository is of no definition here. It is counted, not listed as one that may be. A name every file has from outside is the repository's own once a file here defines it.
+#[test]
+fn calls_on_what_is_from_outside_are_counted_and_not_listed() {
+    let mut bench = Bench::new("outside");
+    bench.write("lib/check.ts", "export class Check { toBe(x: number) {} static make() { return new Check(); } }\n");
+    bench.write("app/a.ts", "import { far } from 'far';\nexpect(1).toBe(2);\nfar.toBe(3); far.toBe(4);\nfar.toBe(5); given.toBe(6);\nfar(7).deep.toBe(8);\n");
+    bench.write("app/b.ts", "import { Check } from '../lib/check';\nimport { far } from 'far';\nCheck.make().toBe(1);\nfar(Check).toBe(2);\nfar.toBe(Check.make().toBe(3));\n");
+    let mut index = bench.open();
+    let at = |index: &Index, wanted: &[&str], left: u64| {
+        let all = [&["app/b.ts:3 confirmed", "app/b.ts:5 confirmed"], wanted].concat();
+        assert_eq!((callers_of(index, "toBe", "lib/check.ts"), left_out(index, "toBe", "lib/check.ts")), (all.iter().map(|line| line.to_string()).collect(), left));
+    };
+    at(&index, &["app/a.ts:4 unconfirmed", "app/b.ts:4 unconfirmed"], 3);
+    let own = bench.write("lib/expect.ts", "import { Check } from './check';\nexport function expect(x: number) { return new Check(); }\n");
+    bench.check(&mut index, &[own.clone()], "the repository defines the name itself");
+    at(&index, &["app/a.ts:2 unconfirmed", "app/a.ts:4 unconfirmed", "app/b.ts:4 unconfirmed"], 2);
+    fs::remove_file(&own).unwrap();
+    bench.check(&mut index, &[own], "that file is gone");
+    at(&index, &["app/a.ts:4 unconfirmed", "app/b.ts:4 unconfirmed"], 3);
+    let far = bench.write("app/a.ts", "import { far } from './far';\nfar.toBe(3);\n");
+    bench.check(&mut index, &[far], "the import leads to a file that is not there");
+    at(&index, &["app/a.ts:2 unconfirmed", "app/b.ts:4 unconfirmed"], 0);
+}
+
 /// The measurement (`measure/calls.sh`) extracts confirmed calls all at once and compares them with the compiler's answer. If the extract differs from the query's answer, the measurement measures the wrong thing.
 #[test]
 fn confirmed_calls_extracted_at_once_equal_the_confirmed_calls_the_query_answers() {
@@ -7351,11 +7381,12 @@ fn an_import_naming_a_workspace_package_leads_to_its_source_before_an_install_an
     let user = "packages/a/src/use.ts";
     bench.write(user, &format!("import {{ helper }} from '@x/b';\nimport {{ entry }} from '@x/c';\nimport {{ gone }} from '@x/gone';\nexport const use = () => helper(entry(gone()));\n{subpaths}"));
     let mut index = bench.open();
+    // An import that finds nothing in its package has the path it asks for.
     let told = |b: &str, two: &str| {
-        let c = ["@x/c/closed>", "@x/c/jsx>packages/c/jsx/index.d.ts", "@x/c/live>packages/c/lib/live.ts", "@x/c/made>", "@x/c/sub/one>packages/c/src/sub/one.ts"];
+        let c = ["@x/c/closed>packages/c/closed", "@x/c/jsx>packages/c/jsx/index.d.ts", "@x/c/live>packages/c/lib/live.ts", "@x/c/made>packages/c/made", "@x/c/sub/one>packages/c/src/sub/one.ts"];
         [vec![format!("@x/b>{b}")], c.map(String::from).to_vec(), vec![format!("@x/c/sub/two>{two}"), "@x/c>packages/c/src/index.ts".into(), "@x/gone>".into()]].concat()
     };
-    assert_eq!(leads(&index, user), told("packages/b/code/index.ts", ""));
+    assert_eq!(leads(&index, user), told("packages/b/code/index.ts", "packages/c/sub/two"));
     assert_eq!(callers_of(&index, "helper", "packages/b/code/index.ts"), ["packages/a/src/use.ts:4 confirmed"]);
     assert_eq!(callers_of(&index, "entry", "packages/c/src/index.ts"), ["packages/a/src/use.ts:4 confirmed"]);
 
@@ -7375,7 +7406,7 @@ fn an_import_naming_a_workspace_package_leads_to_its_source_before_an_install_an
     let twin = bench.write("packages/twin/package.json", r#"{ "name": "@x/b", "main": "index.ts" }"#);
     bench.write("packages/twin/index.ts", "export function helper() {}\n");
     bench.check(&mut index, &[twin.parent().unwrap().to_path_buf()], "second package of the same name added");
-    assert_eq!(leads(&index, user), after(""), "nothing tells the two apart");
+    assert_eq!(leads(&index, user), after("packages/b"), "nothing tells the two apart");
     bench.write("pnpm-workspace.yaml", "packages:\n  - 'packages/*'\n  - '!packages/twin'\n");
     bench.check(&mut index, &[listed], "the workspace leaves the second one out");
     assert_eq!(leads(&index, user), after("packages/b/code/index.ts"));
@@ -7526,7 +7557,7 @@ fn a_package_entry_that_is_built_leads_to_the_one_file_that_fits() {
             bench.write(&format!("packages/{name}/{file}"), "export function helper() {}\n");
         }
         uses += &format!("import {{ helper as {name} }} from '@x/{name}';\n");
-        wanted.push(format!("@x/{name}>{}", if target.is_empty() { String::new() } else { format!("packages/{name}/{target}") }));
+        wanted.push(format!("@x/{name}>packages/{name}{}", if target.is_empty() { String::new() } else { format!("/{target}") }));
     }
     wanted.sort();
     bench.write("use.ts", &uses);

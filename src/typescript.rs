@@ -2,7 +2,7 @@
 use std::{
     collections::BTreeSet,
     fs, io,
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
     sync::{Arc, Mutex},
 };
 
@@ -114,6 +114,23 @@ impl TypeScriptImports {
         }
     }
 
+    /// Where in the repository `root` an import that leads to no file would lead: next to the importing file, or by an alias, a base folder or a package of the repository. None for one from outside.
+    pub(super) fn missing(&self, root: &Path, from: &Path, spec: &str) -> Option<PathBuf> {
+        if spec.starts_with('.') {
+            return within(from.strip_prefix(root).ok()?.parent()?, Path::new(spec));
+        }
+        let aliased = || {
+            let paths = self.resolver.find_tsconfig(from).ok()??.resolve_path_alias_or_base_url(spec);
+            paths.iter().find_map(|path| {
+                // A base folder and the alias `*` take the name of every package too: one of the repository begins with a folder that is there.
+                let plain = path.ends_with(spec).then(|| path.ancestors().nth(Path::new(spec).components().count() - 1)).flatten();
+                let path = path.strip_prefix(root).ok()?;
+                (plain.is_none_or(Path::is_dir) && !path.iter().any(|part| part.to_str().is_none_or(lang::skips))).then(|| path.to_path_buf())
+            })
+        };
+        aliased().or_else(|| self.packages.as_ref()?.missing(from, spec))
+    }
+
     /// The folders a tsconfig writes its build to (`outDir`, `declarationDir`), and its `rootDir`.
     pub(super) fn build(&self, config: &Path) -> (Vec<PathBuf>, Option<PathBuf>) {
         let Ok(config) = self.resolver.resolve_tsconfig(config) else { return Default::default() };
@@ -147,6 +164,19 @@ impl TypeScriptImports {
     pub(super) fn take_reads(&self) -> BTreeSet<String> {
         std::mem::take(&mut *self.reading.lock().unwrap())
     }
+}
+
+/// The path `spec` leads to from a folder of the repository. None if it leaves the repository.
+fn within(folder: &Path, spec: &Path) -> Option<PathBuf> {
+    let mut path = folder.to_path_buf();
+    for part in spec.components() {
+        match part {
+            Component::Normal(name) => path.push(name),
+            Component::ParentDir if !path.pop() => return None,
+            _ => {}
+        }
+    }
+    Some(path)
 }
 
 /// How the import of the name `local` loads: the compiler keeps it only if the name is used as a value somewhere.

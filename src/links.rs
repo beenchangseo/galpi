@@ -77,9 +77,18 @@ fn reversed(kind: Kind) -> (String, String) {
     (names.join(" CROSS JOIN "), conditions.join(" AND "))
 }
 
-/// What the calls `calls` of one file reach, as (definition, call). A call that names several definitions of one holder (overloads) gives each.
-pub(crate) fn reached_by(db: &Connection, file: i64, resolver: Option<Resolver>, calls: &[i64]) -> rusqlite::Result<Vec<(i64, i64)>> {
-    let mut found = Vec::new();
+/// What calls of one file reach.
+#[derive(Default)]
+pub(crate) struct Linked {
+    /// (definition, call). A call that names several definitions of one holder (overloads) gives each.
+    pub found: Vec<(i64, i64)>,
+    /// Names and lines of the calls through an object nothing settles: any definition of that name may be the one called.
+    pub open: HashSet<(String, usize)>,
+}
+
+/// What the calls `calls` of one file reach.
+pub(crate) fn reached_by(db: &Connection, file: i64, resolver: Option<Resolver>, calls: &[i64]) -> rusqlite::Result<Linked> {
+    let Linked { mut found, mut open } = Linked::default();
     // Calls written alike link alike, and one function often repeats a call: only the first of each is looked up.
     let mut alike: HashMap<String, Vec<i64>> = HashMap::new();
     let mut written = db.prepare_cached("SELECT json_array(name, lexical, target, receiver, via, value IS NOT NULL, arity, free) FROM call WHERE id = ?1")?;
@@ -104,19 +113,31 @@ pub(crate) fn reached_by(db: &Connection, file: i64, resolver: Option<Resolver>,
     let mut settled: Vec<(i64, i64, String, String)> = Vec::new();
     if db.prepare_cached(&format!("SELECT EXISTS (SELECT 1 FROM stale WHERE file = ?1) OR {SPREADING}"))?.query_row([file], |row| row.get(0))? {
         let calls: HashSet<i64> = calls.iter().copied().collect();
+        let mut line = db.prepare_cached("SELECT line FROM call WHERE id = ?1")?;
         for (name, _, call, to) in judge_some(db, std::iter::once(&file))? {
-            settled.extend(to.filter(|_| calls.contains(&call)).map(|(def, _, holder)| (call, def, name, holder)));
+            match to {
+                Some((def, _, holder)) if calls.contains(&call) => settled.push((call, def, name, holder)),
+                Some(_) => {}
+                None => {
+                    open.insert((name, line.query_row([call], |row| row.get(0))?));
+                }
+            }
         }
     } else {
+        let calls = json!(calls).to_string();
         let mut tied = db.prepare_cached("SELECT call, def, name, holder FROM tied WHERE file = ?1 AND call IN (SELECT value FROM json_each(?2))")?;
-        settled = tied.query_map(params![file, json!(calls).to_string()], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)))?.collect::<Result<_, _>>()?;
+        settled = tied.query_map(params![file, calls], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)))?.collect::<Result<_, _>>()?;
+        let mut loose = db.prepare_cached(
+            "SELECT l.name, c.line FROM (SELECT DISTINCT c.name FROM json_each(?2) q CROSS JOIN call c ON c.id = q.value) n CROSS JOIN loose l ON l.name = n.name AND l.file = ?1 CROSS JOIN call c ON c.id = l.call",
+        )?;
+        open = loose.query_map(params![file, calls], |row| Ok((row.get(0)?, row.get(1)?)))?.collect::<Result<_, _>>()?;
     }
     for (call, def, name, holder) in settled {
         for symbol in members.query_map(params![def, name, holder], |row| row.get(0))? {
             found.push((symbol?, call));
         }
     }
-    Ok(found)
+    Ok(Linked { found, open })
 }
 
 /// One call that reaches a definition.
@@ -260,7 +281,7 @@ pub(crate) struct Reached {
 pub(crate) struct Calls {
     /// In the order the calls are written.
     pub confirmed: Vec<Reached>,
-    /// Calls that may reach a definition of the same name, as (name, lines). Names no indexed file defines, and names and objects imported from outside, are not here.
+    /// Calls that may reach a definition of the same name, as (name, lines). Names no indexed file defines, and names and objects from outside the repository, are not here.
     pub unconfirmed: Vec<(String, Vec<usize>)>,
 }
 
@@ -271,11 +292,11 @@ pub(crate) fn calls(db: &Connection, found: &[&Found]) -> rusqlite::Result<Calls
     // None when a whole file is asked about.
     let name: Option<String> = db.prepare_cached("SELECT name FROM symbol WHERE id = ?1")?.query_row([found[0].0], |row| row.get(0)).optional()?;
     let (first, last) = (found.iter().map(|row| row.6).min(), found.iter().map(|row| row.7).max());
-    let mut order: Vec<(i64, usize, String, Option<usize>)> = Vec::new();
+    let mut order: Vec<(i64, usize, String, Option<usize>, bool)> = Vec::new();
     // The rows of one file's calls were written together, so reading them in a row is several times faster than fetching each through the index.
     let mut calls = db.prepare_cached(
         "WITH own(first, last) AS (SELECT MIN(id), MAX(id) FROM call WHERE file = ?1)
-         SELECT c.id, c.line, c.name, c.arity, c.caller FROM own CROSS JOIN call c ON c.id BETWEEN own.first AND own.last WHERE c.file = ?1 AND c.line BETWEEN ?2 AND ?3",
+         SELECT c.id, c.line, c.name, c.arity, c.caller, c.lexical = 0 AND c.target IS NULL FROM own CROSS JOIN call c ON c.id BETWEEN own.first AND own.last WHERE c.file = ?1 AND c.line BETWEEN ?2 AND ?3",
     )?;
     // A definition of one line can share it with others (minified code). There a call of another definition of that line is not its own.
     let mut other = db.prepare_cached("SELECT container FROM symbol WHERE id = ?1 AND line = end_line")?;
@@ -290,19 +311,20 @@ pub(crate) fn calls(db: &Connection, found: &[&Found]) -> rusqlite::Result<Calls
             };
         }
         if inside {
-            order.push((row.get(0)?, line, row.get(2)?, row.get(3)?));
+            order.push((row.get(0)?, line, row.get(2)?, row.get(3)?, row.get(5)?));
         }
     }
     order.sort_by_key(|call| (call.1, call.0));
     let mut linked: HashMap<i64, Vec<i64>> = HashMap::new();
-    for (symbol, call) in reached_by(db, file, resolver, &order.iter().map(|call| call.0).collect::<Vec<_>>())? {
+    let Linked { found: links, open } = reached_by(db, file, resolver, &order.iter().map(|call| call.0).collect::<Vec<_>>())?;
+    for (symbol, call) in links {
         linked.entry(call).or_default().push(symbol);
     }
     let mut about = db.prepare_cached("SELECT f.path, s.container, s.name, s.kind, s.line, s.end_line, s.arity, s.params IS NOT NULL FROM symbol s JOIN file f ON f.id = s.file WHERE s.id = ?1")?;
     let mut confirmed: Vec<Reached> = Vec::new();
     let mut place: HashMap<(String, Option<String>, String), usize> = HashMap::new();
     let mut known: HashSet<(usize, &str)> = HashSet::new();
-    for (id, line, name, given) in &order {
+    for (id, line, name, given, _) in &order {
         let Some(symbols) = linked.get(id) else { continue };
         known.insert((*line, name));
         let mut reached: Vec<(Reached, bool)> = Vec::new();
@@ -336,8 +358,8 @@ pub(crate) fn calls(db: &Connection, found: &[&Found]) -> rusqlite::Result<Calls
             AND (i.local = COALESCE(c.receiver, c.name) OR i.name = '*' AND i.local = '' AND (i.spec = c.receiver OR i.spec LIKE '%/' || c.receiver)) WHERE c.id = ?1)",
     )?;
     let mut unconfirmed: Vec<(String, Vec<usize>)> = Vec::new();
-    for (id, line, name, _) in &order {
-        if known.contains(&(*line, name.as_str())) {
+    for (id, line, name, _, judged) in &order {
+        if known.contains(&(*line, name.as_str())) || *judged && !open.contains(&(name.clone(), *line)) {
             continue;
         }
         if let Some(seen) = unconfirmed.iter_mut().find(|seen| seen.0 == *name) {

@@ -11,13 +11,14 @@
 //! - How high steps stack and what they cost is counted as if none had been kept. Past `HIGHEST` or `COSTLIEST` the call links nowhere.
 //!
 //! These read only the rows of `typing` that `shape` (index.rs) covers, import rows of the files that write the names, and direct exports.
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::OnceLock;
 
 use rusqlite::{Connection, OptionalExtension, params};
 
 const LIBRARY: &str = include_str!("../rules/typescript-library.txt");
+const OUTSIDE: &str = include_str!("../rules/typescript-outside.txt");
 /// The file number of `LIBRARY`.
 const GLOBAL: i64 = 0;
 const HIGHEST: u32 = 2_500;
@@ -79,7 +80,7 @@ const FALSE: Ty = 12;
 /// `Type::Var(THIS_VAR)`: in what `raw` gives, the type the member was looked up on.
 const THIS: Ty = 13;
 const THIS_VAR: Var = 0;
-/// From outside the repository: its members are not known, but none is defined here.
+/// From outside the repository: its members are not known, but none is defined here, and what they give is from outside too.
 const AWAY: Ty = 14;
 
 const BASIC: [Type; 13] = [Type::Dark, Type::Any, Type::Unknown, Type::Never, Type::Undefined, Type::String, Type::Number, Type::Boolean, Type::Symbol, Type::BigInt, Type::Object, Type::True, Type::False];
@@ -88,6 +89,8 @@ const BASIC: [Type; 13] = [Type::Dark, Type::Any, Type::Unknown, Type::Never, Ty
 enum Type {
     Dark,
     Away,
+    /// From outside too, but given these types (`Box<Own>`, `far(own)`): it, and what its members give, may have members of them.
+    Lent(Rc<[Ty]>),
     Any,
     Unknown,
     Never,
@@ -398,6 +401,8 @@ enum By {
     All,
     /// An index signature.
     Index,
+    /// A type from outside the repository, of which it is not known what it has.
+    Away,
 }
 
 /// The nth definition of a name in a file.
@@ -616,6 +621,8 @@ pub(crate) struct Rules<'a> {
     replaced: HashMap<(Ty, Env), Ty>,
     kept: HashMap<Key, Kept>,
     symbols: HashMap<Def, Option<i64>>,
+    /// Names every file has from outside.
+    outside: HashSet<&'static str>,
     depth: u32,
     cost: u32,
     height: u32,
@@ -623,7 +630,17 @@ pub(crate) struct Rules<'a> {
     empty: Rc<[Var]>,
 }
 
-/// The definitions the calls refer to, for those these rules decide. `calls` are (call, its file, its name, what it is made on).
+/// Names every file has from outside the repository (`rules/typescript-outside.txt`).
+pub(crate) fn names_from_outside() -> impl Iterator<Item = &'static str> {
+    OUTSIDE.lines().filter(|line| !line.starts_with('#')).flat_map(str::split_whitespace)
+}
+
+/// Those of them the repository defines itself at the top level of a file, as the index has written them down (`sync`).
+pub(crate) fn own_globals(db: &Connection) -> rusqlite::Result<String> {
+    Ok(db.prepare_cached("SELECT value FROM meta WHERE key = 'globals'")?.query_row([], |row| row.get(0)).optional()?.unwrap_or_default())
+}
+
+/// What the calls these rules decide refer to: definitions, or none when it is something outside the repository. `calls` are (call, its file, its name, what it is made on).
 pub(crate) fn links(db: &Connection, calls: &[(i64, i64, String, String)]) -> rusqlite::Result<Vec<(i64, Vec<i64>)>> {
     struct Lent<'a>(&'a Connection);
     // SAFETY: the thread that lends the connection waits until the other is done, so one uses it at a time.
@@ -638,10 +655,7 @@ pub(crate) fn links(db: &Connection, calls: &[(i64, i64, String, String)]) -> ru
             let mut rules = Rules::new(lent.0);
             let mut out = Vec::new();
             for (call, file, name, expr) in calls {
-                let found = rules.link(*file, name, expr)?;
-                if !found.is_empty() {
-                    out.push((*call, found));
-                }
+                out.extend(rules.link(*file, name, expr)?.map(|found| (*call, found)));
             }
             Ok(out)
         };
@@ -746,12 +760,16 @@ impl<'a> Rules<'a> {
             replaced: HashMap::new(),
             kept: HashMap::new(),
             symbols: HashMap::new(),
+            outside: names_from_outside().collect(),
             depth: 0,
             cost: 0,
             height: 0,
             head: 0,
             empty,
         };
+        for own in own_globals(db).unwrap_or_default().split(' ') {
+            rules.outside.remove(own);
+        }
         for basic in BASIC.into_iter().chain([Type::Var(THIS_VAR), Type::Away]) {
             rules.ty(basic);
         }
@@ -772,8 +790,8 @@ impl<'a> Rules<'a> {
         rules
     }
 
-    /// The definitions the call named `name`, made on `expr` in `file`, refers to.
-    pub(crate) fn link(&mut self, file: i64, name: &str, expr: &str) -> rusqlite::Result<Vec<i64>> {
+    /// The definitions the call named `name`, made on `expr` in `file`, refers to. None when that is not known, an empty list when it is something outside the repository.
+    pub(crate) fn link(&mut self, file: i64, name: &str, expr: &str) -> rusqlite::Result<Option<Vec<i64>>> {
         if self.types.len() + self.kept.len() > KEPT {
             *self = Rules::new(self.db);
         }
@@ -781,12 +799,12 @@ impl<'a> Rules<'a> {
         match self.link_read(file, name, expr) {
             Ok(found) => Ok(found),
             Err(Stop::Sql(error)) => Err(error),
-            Err(Stop::Cycle | Stop::Deep) => Ok(Vec::new()),
+            Err(Stop::Cycle | Stop::Deep) => Ok(None),
         }
     }
 
-    fn link_read(&mut self, file: i64, name: &str, expr: &str) -> Read<Vec<i64>> {
-        let Some(block) = self.body(file)? else { return Ok(Vec::new()) };
+    fn link_read(&mut self, file: i64, name: &str, expr: &str) -> Read<Option<Vec<i64>>> {
+        let Some(block) = self.body(file)? else { return Ok(None) };
         let property = expr.starts_with('=');
         let value = self.read_value(block, &mut Cursor { text: expr, at: usize::from(property) });
         let (value, name) = match self.values[value as usize] {
@@ -798,9 +816,98 @@ impl<'a> Rules<'a> {
         for def in found.defs.iter().filter(|_| found.there == Some(true)) {
             out.extend(self.symbol(*def)?);
         }
+        if out.is_empty() {
+            let of = self.value(value)?;
+            return Ok(self.foreign(of, name)?.then(Vec::new));
+        }
         out.sort_unstable();
         out.dedup();
-        Ok(out)
+        Ok(Some(out))
+    }
+
+    /// Whether the member `name` of a value of type `of`, for which no definition here was found, is one of a type from outside the repository.
+    fn foreign(&mut self, of: Ty, name: Name) -> Read<bool> {
+        let shown = self.shown(of)?;
+        match self.types[shown as usize].clone() {
+            Type::Away | Type::String | Type::Text(_) | Type::Number | Type::Digits(_) | Type::Boolean | Type::True | Type::False | Type::Symbol | Type::BigInt | Type::Tuple(_) | Type::Listed(_) => Ok(true),
+            Type::Lent(given) => Ok(!self.lend(&given, name, 0)?),
+            Type::Instance(decl, _) | Type::Side(decl) | Type::Space(decl) | Type::Function(decl) | Type::EnumSide(decl) if self.decls[decl as usize].file == GLOBAL => Ok(true),
+            Type::Union(list) => {
+                let mut every = false;
+                for one in list.iter().filter(|one| **one != UNDEFINED) {
+                    every = self.foreign(*one, name)?;
+                    if !every {
+                        break;
+                    }
+                }
+                Ok(every)
+            }
+            Type::Var(_) | Type::At(..) | Type::Keys(_) | Type::Awaited(_) => {
+                let bound = self.bound(shown)?;
+                Ok(bound != shown && self.foreign(bound, name)?)
+            }
+            Type::Rest(of, _) => self.foreign(of, name),
+            _ => {
+                let found = self.find(shown, name)?;
+                Ok(found.there == Some(true) && (found.by == By::All || found.by == By::Away && self.foreign(found.ty, name)?))
+            }
+        }
+    }
+
+    /// Whether something from outside that was given these types may have a member `name` of the repository by them: one of them has it, or holds, gives or makes what has it. So it may if one is not known.
+    fn lend(&mut self, given: &[Ty], name: Name, depth: u8) -> Read<bool> {
+        for one in given {
+            let shown = self.shown(*one)?;
+            let (kept, has): (Vec<Ty>, bool) = match self.types[shown as usize].clone() {
+                _ if depth > 6 => (Vec::new(), true),
+                Type::Dark | Type::Any | Type::Unknown | Type::Var(_) | Type::At(..) | Type::Keys(_) | Type::Awaited(_) | Type::Written(..) | Type::Alias(..) => (Vec::new(), true),
+                Type::Away | Type::Never | Type::Undefined | Type::Object | Type::Symbol | Type::BigInt | Type::String | Type::Text(_) | Type::Number | Type::Digits(_) | Type::Boolean | Type::True | Type::False | Type::Enum(_) | Type::Case(..) => continue,
+                Type::Lent(list) | Type::Union(list) | Type::Both(list) => (list.to_vec(), false),
+                Type::Tuple(slots) | Type::Listed(slots) => (slots.iter().map(|(_, one)| *one).collect(), false),
+                Type::Instance(decl, args) => (args.to_vec(), self.decls[decl as usize].file != GLOBAL && self.gives_member(shown, name)?),
+                Type::Fn(..) | Type::Function(_) => (vec![self.given_by(shown)?], self.gives_member(shown, name)?),
+                Type::New(..) | Type::Side(_) => (vec![self.made_by(shown)?], self.gives_member(shown, name)?),
+                Type::Rest(of, _) => (vec![of], false),
+                Type::Shape(..) | Type::Made(..) | Type::Mapped(..) | Type::Space(_) | Type::EnumSide(_) | Type::Module(_) => (Vec::new(), self.gives_member(shown, name)?),
+            };
+            if has || self.lend(&kept, name, depth + 1)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Whether a type has a member that may be of the repository.
+    fn gives_member(&mut self, of: Ty, name: Name) -> Read<bool> {
+        let found = self.find(of, name)?;
+        Ok(match found.there {
+            Some(there) => there && !matches!(found.by, By::All | By::Away),
+            None => true,
+        })
+    }
+
+    /// Something from outside given these types.
+    fn lent(&mut self, given: Vec<Ty>) -> Ty {
+        let mut all: Vec<Ty> = Vec::new();
+        for one in given {
+            match &self.types[one as usize] {
+                Type::Away => {}
+                Type::Lent(list) => all.extend(list.iter()),
+                _ if self.is_simple(one) => {}
+                _ => all.push(one),
+            }
+        }
+        all.sort_unstable();
+        all.dedup();
+        match all.len() {
+            0 => AWAY,
+            1..=16 => self.ty(Type::Lent(Rc::from(all))),
+            _ => self.ty(Type::Lent(Rc::from([DARK]))),
+        }
+    }
+
+    fn is_away(&self, of: Ty) -> bool {
+        matches!(self.types[of as usize], Type::Away | Type::Lent(_))
     }
 
     /// The row of the definition `def`.
@@ -1560,16 +1667,16 @@ impl<'a> Rules<'a> {
             return Ok(known);
         }
         let text = self.text(local);
-        let row: Option<(String, Option<i64>, Option<i64>, Option<String>, String)> = self
+        let row: Option<(String, Option<i64>, Option<i64>, Option<String>, Option<String>)> = self
             .db
-            .prepare_cached("SELECT name, target, def_file, def_name, spec FROM import WHERE file = ?1 AND local = ?2 ORDER BY def_file IS NULL, spec, name LIMIT 1")?
+            .prepare_cached("SELECT name, target, def_file, def_name, CASE WHEN target IS NULL AND other IS NULL THEN spec END FROM import WHERE file = ?1 AND local = ?2 ORDER BY def_file IS NULL, spec, name LIMIT 1")?
             .query_row(params![file, &*text], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)))
             .optional()?;
         let found = row.map(|(name, target, def_file, def_name, spec)| Import {
             def: def_file.zip(def_name).map(|(file, name)| (file, self.name(&name))),
             whole: target.filter(|_| name == "*"),
-            // A path that leads nowhere may be to a file here that is not read.
-            away: target.is_none() && def_file.is_none() && spec.starts_with(|first: char| first.is_ascii_alphanumeric() || first == '@') && !spec.starts_with("@/"),
+            // A path that leads nowhere may be to a file here, by an alias no config file writes.
+            away: def_file.is_none() && spec.is_some_and(|spec| spec.starts_with(|first: char| first.is_ascii_alphanumeric() || first == '@') && !spec.starts_with("@/")),
         });
         self.imports.insert((file, local), found);
         Ok(found)
@@ -1601,16 +1708,18 @@ impl<'a> Rules<'a> {
         Ok(found)
     }
 
-    /// What a name the repository does not declare is: from outside when it is a global name or one imported from a package.
+    /// What a name the repository does not declare is: from outside when it is imported from a package, or a name every file has from outside.
     fn outside(&mut self, file: i64, text: Name) -> Read<Ty> {
         let whole = self.text(text);
         let first = self.name(whole.split('.').next().unwrap_or(""));
         if file == GLOBAL || self.decl(file, first)?.is_some() {
             return Ok(DARK);
         }
+        // Another name may be one a script of the repository gives every file.
         Ok(match self.import(file, first)? {
-            Some(import) if !import.away => DARK,
-            _ => AWAY,
+            Some(import) if import.away => AWAY,
+            None if self.outside.contains(&*self.text(first)) => AWAY,
+            _ => DARK,
         })
     }
 
@@ -1700,7 +1809,7 @@ impl<'a> Rules<'a> {
             let mut env = |env: Env| self.envs[env as usize].iter().for_each(|(_, ty)| add(*ty));
             match of {
                 Type::Written(_, own) | Type::Shape(_, own) | Type::Mapped(_, own) | Type::Fn(_, own) | Type::New(_, own) | Type::Made(_, own) => env(*own),
-                Type::Alias(_, args) | Type::Instance(_, args) | Type::Union(args) | Type::Both(args) => args.iter().for_each(|of| add(*of)),
+                Type::Alias(_, args) | Type::Instance(_, args) | Type::Union(args) | Type::Both(args) | Type::Lent(args) => args.iter().for_each(|of| add(*of)),
                 Type::Keys(of) | Type::Awaited(of) | Type::Rest(of, _) => add(*of),
                 Type::At(of, by) => {
                     add(*of);
@@ -1734,7 +1843,7 @@ impl<'a> Rules<'a> {
                 blocks.push(self.value_block[*value as usize]);
                 true
             }
-            Type::Alias(..) | Type::Instance(..) | Type::Keys(_) | Type::Awaited(_) | Type::Rest(..) | Type::At(..) | Type::Tuple(_) | Type::Listed(_) => true,
+            Type::Alias(..) | Type::Instance(..) | Type::Lent(_) | Type::Keys(_) | Type::Awaited(_) | Type::Rest(..) | Type::At(..) | Type::Tuple(_) | Type::Listed(_) => true,
             _ => false,
         };
         let blocks = if blocks.is_empty() {
@@ -1855,6 +1964,10 @@ impl<'a> Rules<'a> {
                 let list = list.iter().map(|one| self.replace(*one, env)).collect();
                 self.ty(Type::Both(list))
             }
+            Type::Lent(given) => {
+                let given = given.iter().map(|one| self.replace(*one, env)).collect();
+                self.lent(given)
+            }
             Type::Tuple(slots) => {
                 let slots = slots.iter().map(|(slot, one)| (*slot, self.replace(*one, env))).collect();
                 self.ty(Type::Tuple(slots))
@@ -1945,7 +2058,15 @@ impl<'a> Rules<'a> {
                     self.applied(decl, args)
                 }
                 Some(Thing::Case(decl, name)) => self.ty(Type::Case(decl, name)),
-                _ => self.outside(file, name)?,
+                _ => {
+                    let away = self.outside(file, name)?;
+                    if away == AWAY && !given.is_empty() {
+                        let given = given.iter().map(|one| self.closed(*one, env)).collect::<Read<Vec<Ty>>>()?;
+                        self.lent(given)
+                    } else {
+                        away
+                    }
+                }
             },
             Node::KeyOf(of) => {
                 let of = self.closed(of, env)?;
@@ -2251,7 +2372,7 @@ impl<'a> Rules<'a> {
         let shown = self.shown(of)?;
         match self.types[shown as usize] {
             Type::Any | Type::Never => return Ok(STRING),
-            Type::Dark | Type::Away => return Ok(DARK),
+            Type::Dark | Type::Away | Type::Lent(_) => return Ok(DARK),
             Type::Unknown => return Ok(NEVER),
             Type::Var(_) => return Ok(self.ty(Type::Keys(shown))),
             Type::Tuple(_) | Type::Listed(_) => return Ok(NUMBER),
@@ -2484,7 +2605,7 @@ impl<'a> Rules<'a> {
                     let one = self.mapped_at(mapped, env, NUMBER)?;
                     return Ok(self.ty(Type::Instance(decl, Rc::from([one]))));
                 }
-                Type::Away => return Ok(DARK),
+                Type::Away | Type::Lent(_) => return Ok(shown),
                 Type::Any | Type::Dark | Type::Never => return Ok(shown),
                 Type::Union(list) => {
                     // Over a union it holds for each member.
@@ -2564,7 +2685,21 @@ impl<'a> Rules<'a> {
 
     fn find_in(&mut self, of: Ty, name: Name) -> Read<Rc<Found>> {
         match self.types[of as usize].clone() {
-            Type::Dark | Type::Away | Type::Written(..) | Type::Alias(..) => Ok(Given::dark()),
+            Type::Dark | Type::Written(..) | Type::Alias(..) => Ok(Given::dark()),
+            Type::Away => Ok(Self::there_by(By::Away, AWAY)),
+            Type::Lent(given) => {
+                let mut all = given.to_vec();
+                for one in given.iter() {
+                    let found = self.find(*one, name)?;
+                    match found.there {
+                        Some(true) => all.push(found.ty),
+                        Some(false) => {}
+                        None => all.push(DARK),
+                    }
+                }
+                let ty = self.lent(all);
+                Ok(Self::there_by(By::Away, ty))
+            }
             Type::Any => Ok(Self::there(ANY)),
             Type::Unknown | Type::Never | Type::Undefined => Ok(Self::absent()),
             Type::String | Type::Text(_) => self.in_global("String", Vec::new(), name),
@@ -2628,9 +2763,8 @@ impl<'a> Rules<'a> {
                 self.find(list, name)
             }
             Type::Union(list) => {
-                let (mut types, mut defs, mut optional, mut by) = (Vec::new(), Vec::new(), false, By::Index);
-                let away = list.contains(&AWAY);
-                for one in list.iter().filter(|one| **one != UNDEFINED && **one != AWAY) {
+                let (mut types, mut defs, mut optional, mut by) = (Vec::new(), Vec::new(), false, By::Away);
+                for one in list.iter().filter(|one| **one != UNDEFINED) {
                     let found = self.find(*one, name)?;
                     match found.there {
                         Some(true) => {
@@ -2646,13 +2780,13 @@ impl<'a> Rules<'a> {
                     }
                 }
                 if types.is_empty() {
-                    return Ok(if away { Given::dark() } else { Self::absent() });
+                    return Ok(Self::absent());
                 }
-                let ty = if away { DARK } else { self.unite(types) };
+                let ty = self.unite(types);
                 Ok(Rc::new(Found { there: Some(true), ty, defs, optional, by }))
             }
             Type::Both(list) => {
-                let (mut types, mut defs, mut optional, mut dark, mut by) = (Vec::new(), Vec::new(), true, false, By::Index);
+                let (mut types, mut defs, mut optional, mut dark, mut by) = (Vec::new(), Vec::new(), true, false, By::Away);
                 for one in list.iter() {
                     let found = match self.types[*one as usize] {
                         Type::Instance(..) => {
@@ -2881,7 +3015,7 @@ impl<'a> Rules<'a> {
                 };
                 match found.there {
                     Some(true) if found.by == By::Name => return Ok(found),
-                    Some(true) if found.by == By::Index => inherited = inherited.or(Some(found)),
+                    Some(true) if found.by >= By::Index => inherited = inherited.or(Some(found)),
                     // It may have the member.
                     None => {
                         dark = true;
@@ -2954,7 +3088,7 @@ impl<'a> Rules<'a> {
     /// What `new` of a value makes.
     fn made_by(&mut self, of: Ty) -> Read<Ty> {
         let shown = self.shown(of)?;
-        if matches!(shown, ANY | AWAY) {
+        if shown == ANY || self.is_away(shown) {
             return Ok(shown);
         }
         let Some(forms) = self.forms(shown, true)? else { return Ok(DARK) };
@@ -3180,6 +3314,7 @@ impl<'a> Rules<'a> {
         let Value::Object(members) = self.values[value as usize].clone() else { return Ok(Given::dark()) };
         let file = self.blocks[self.value_block[value as usize] as usize].file;
         let mut maybe: Vec<Rc<Found>> = Vec::new();
+        let mut away: Option<Rc<Found>> = None;
         for held in members.iter().rev() {
             if held.how == b'*' {
                 let of = self.value(held.value)?;
@@ -3189,6 +3324,9 @@ impl<'a> Rules<'a> {
                 }
                 let found = self.find(of, name)?;
                 match found.there {
+                    // Whether it has the name is not known: what is written before may still be the one.
+                    Some(true) if found.by == By::Away => away = away.or(Some(found)),
+                    Some(true) if away.is_some() => return Ok(Given::dark()),
                     Some(true) if found.optional => maybe.push(found),
                     Some(true) if maybe.is_empty() => return Ok(found),
                     Some(true) => {
@@ -3202,6 +3340,9 @@ impl<'a> Rules<'a> {
             }
             if held.name != name {
                 continue;
+            }
+            if away.is_some() {
+                return Ok(Given::dark());
             }
             let ty = self.value(held.value)?;
             let ty = match (held.how, &self.types[ty as usize]) {
@@ -3226,6 +3367,9 @@ impl<'a> Rules<'a> {
             }
             maybe.push(found);
             break;
+        }
+        if let Some(away) = away {
+            return Ok(if maybe.is_empty() { away } else { Given::dark() });
         }
         if maybe.is_empty() {
             return self.in_object(name);
@@ -3416,7 +3560,7 @@ impl<'a> Rules<'a> {
         if a == b {
             return Ok(true);
         }
-        if a == UNDEFINED || self.is_unit(a) && self.is_unit(b) || matches!(a, DARK | AWAY | ANY | UNKNOWN) || matches!(b, DARK | AWAY | UNDEFINED | UNKNOWN | OBJECT) {
+        if a == UNDEFINED || self.is_unit(a) && self.is_unit(b) || matches!(a, DARK | ANY | UNKNOWN) || matches!(b, DARK | UNDEFINED | UNKNOWN | OBJECT) || self.is_away(a) || self.is_away(b) {
             return Ok(false);
         }
         if let (Type::Instance(from, _), Type::Instance(to, _)) = (self.types[a as usize].clone(), self.types[b as usize].clone())
@@ -3515,6 +3659,7 @@ impl<'a> Rules<'a> {
         let shown = self.shown(of)?;
         match self.types[shown as usize].clone() {
             Type::Any => return Ok(ANY),
+            Type::Away | Type::Lent(_) => return Ok(shown),
             Type::Dark => return Ok(DARK),
             Type::String | Type::Text(_) => return Ok(STRING),
             Type::Tuple(slots) => return Ok(self.unite(slots.iter().map(|(_, one)| *one).collect())),
@@ -3575,7 +3720,7 @@ impl<'a> Rules<'a> {
         match self.types[shown as usize] {
             Type::Dark => return Ok(Seen::Dark),
             // It may be made from what the language has, not from what is declared here.
-            Type::Away => return Ok(if self.decls[decl as usize].file == GLOBAL { Seen::Dark } else { Seen::No }),
+            Type::Away | Type::Lent(_) => return Ok(if self.decls[decl as usize].file == GLOBAL { Seen::Dark } else { Seen::No }),
             Type::Instance(own, ref args) if own == decl => return Ok(Seen::Yes(args.clone())),
             _ => {}
         }
@@ -3648,7 +3793,7 @@ impl<'a> Rules<'a> {
         let shown = self.shown(of)?;
         let plain = |rules: &Self, sigs: &[SigId], env: Env| sigs.iter().map(|&sig| Form { sig: Some(sig), env, made: None, vars: rules.sigs[sig as usize].vars.clone(), dark: false }).collect::<Vec<_>>();
         Ok(match self.types[shown as usize].clone() {
-            Type::Dark | Type::Away | Type::Any => None,
+            Type::Dark | Type::Away | Type::Lent(_) | Type::Any => None,
             Type::Fn(sigs, env) if !new => Some(plain(self, &sigs, env)),
             Type::New(sigs, env) if new => Some(plain(self, &sigs, env)),
             Type::Function(decl) => {
@@ -3805,7 +3950,8 @@ impl<'a> Rules<'a> {
         let shown = self.shown(wanted)?;
         let list: Vec<Ty> = match self.types[shown as usize].clone() {
             Type::Union(list) => list.to_vec(),
-            Type::Dark | Type::Away => return Ok(Some(DARK)),
+            Type::Away | Type::Lent(_) => return Ok(Some(shown)),
+            Type::Dark => return Ok(Some(DARK)),
             _ => vec![shown],
         };
         let needed = of.params.iter().filter(|param| !param.optional && !param.rest).count();
@@ -4448,8 +4594,19 @@ impl<'a> Rules<'a> {
     /// The type a call gives.
     fn called(&mut self, call: ValueId) -> Read<Ty> {
         let of = self.call_of(call);
-        if of.new && self.value(of.callee)? == AWAY {
-            return Ok(AWAY);
+        let callee = self.value(of.callee)?;
+        if self.is_away(callee) {
+            // Only what it is given can bring something of the repository into it.
+            let mut given = vec![callee];
+            for node in &of.types {
+                given.push(self.closed(*node, 0)?);
+            }
+            for (_, value) in &of.given {
+                let ty = self.value(*value)?;
+                // A path may be to a file of the repository: `jest.requireActual('./own')`.
+                given.push(if matches!(self.types[ty as usize], Type::Text(path) if self.text(path).starts_with('.')) { DARK } else { ty });
+            }
+            return Ok(self.lent(given));
         }
         if let Some(ty) = self.called_through(&of)? {
             return Ok(ty);
@@ -4613,6 +4770,7 @@ impl<'a> Rules<'a> {
                 }
             }
             Type::Instance(decl, args) => match self.seen_as(source, decl)? {
+                Seen::Yes(_) if self.narrows(source, decl, shown, var)? => self.infer_members(shown, source, var, found, against, depth)?,
                 Seen::Yes(given) => {
                     for (arg, given) in args.iter().zip(given.iter()) {
                         self.infer(*arg, *given, var, found, against, depth + 1)?;
@@ -4739,6 +4897,29 @@ impl<'a> Rules<'a> {
             found.given.push((found.rank + 1, against, left));
         }
         Ok(())
+    }
+
+    /// Whether a class writes the type of a property again that `target`, the class `decl` it extends, gives by `var`. The compiler goes by the members then, not by what the class passes to its base.
+    fn narrows(&mut self, source: Ty, decl: DeclId, target: Ty, var: Var) -> Read<bool> {
+        let mut at = source;
+        while let Type::Instance(own, args) = self.types[at as usize].clone()
+            && own != decl
+        {
+            let parts = self.decls[own as usize].parts.clone();
+            let class = parts.iter().enumerate().find_map(|(part, of)| if let Kind::Class { lines, base, order, .. } = &of.kind { Some((part, lines, *base, order)) } else { None });
+            let Some((part, lines, base, order)) = class else { return Ok(false) };
+            for &(fixed, name) in order {
+                if !fixed && lines[&(fixed, name)].iter().any(|line| matches!(self.line(*line).what, What::Typed(_))) {
+                    let wanted = self.find(target, name)?.ty;
+                    if self.mentions(wanted, var) {
+                        return Ok(true);
+                    }
+                }
+            }
+            let env = self.part_env(own, part, &args);
+            at = self.base(base, env)?;
+        }
+        Ok(false)
     }
 
     /// By the members both have.
@@ -4902,12 +5083,7 @@ impl<'a> Rules<'a> {
             }),
             Value::Prop(name, of) => {
                 let found = self.taken(of, name)?;
-                if found.there == Some(true) {
-                    return Ok(found.ty);
-                }
-                // `window.localStorage`
-                let named = matches!(self.values[of as usize], Value::Name(_) | Value::Prop(..));
-                Ok(if named && self.value(of)? == AWAY { AWAY } else { DARK })
+                Ok(if found.there == Some(true) { found.ty } else { DARK })
             }
             Value::Index(of, by) => {
                 let (of, by) = (self.value(of)?, self.value(by)?);
@@ -5155,7 +5331,7 @@ impl<'a> Rules<'a> {
                 let to = match self.types[shown as usize] {
                     Type::Side(decl) => self.applied(decl, Vec::new()),
                     _ => match self.made_by(shown)? {
-                        AWAY => AWAY,
+                        away if self.is_away(away) => away,
                         DARK | ANY => {
                             let found = self.find(shown, self.common.prototype)?;
                             if found.there == Some(true) && found.ty != ANY { found.ty } else { return Ok(if guard.holds { DARK } else { of }) }
@@ -5178,7 +5354,7 @@ impl<'a> Rules<'a> {
                 for one in self.members_of(shown) {
                     let mut stays = false;
                     for given in &given {
-                        stays |= matches!(*given, DARK | AWAY | ANY) || self.fits(*given, one, 0)? != Some(false);
+                        stays |= matches!(*given, DARK | ANY) || self.is_away(*given) || self.fits(*given, one, 0)? != Some(false);
                     }
                     if stays {
                         left.push(one);
@@ -5413,7 +5589,7 @@ impl<'a> Rules<'a> {
                 Seen::No => Some(false),
                 Seen::Dark => None,
             }),
-            Type::Away => Ok(if self.is_simple(one) { Some(false) } else { None }),
+            Type::Away | Type::Lent(_) => Ok(if self.is_simple(one) { Some(false) } else { None }),
             _ => Ok(if self.is_simple(one) || self.is_simple(other) { Some(false) } else { self.fits(one, other, 0)? }),
         }
     }
@@ -5463,7 +5639,7 @@ impl<'a> Rules<'a> {
         };
         let shown = self.shown(of)?;
         Ok(match &self.types[shown as usize] {
-            Type::Dark | Type::Away => None,
+            Type::Dark | Type::Away | Type::Lent(_) => None,
             Type::Any | Type::Unknown | Type::Undefined => Some(true),
             Type::Union(list) => Some(list.contains(&UNDEFINED)),
             _ => Some(false),
@@ -5547,7 +5723,7 @@ impl<'a> Rules<'a> {
         if a == ANY {
             return Ok(Some(b != NEVER));
         }
-        if matches!(a, DARK | AWAY) || matches!(b, DARK | AWAY) {
+        if a == DARK || b == DARK || self.is_away(a) || self.is_away(b) {
             return Ok(None);
         }
         let (left, right) = (self.types[a as usize].clone(), self.types[b as usize].clone());
@@ -6507,7 +6683,7 @@ export async function use(r: R, s: S, q: Q, rs: R[], box: Box<R>, map: Map<strin
     }
 
     /// Whole files. A line's comment `//=` names what its calls link to, each with the line (`file:line` in another file). A line without one links nothing.
-    const FILES: [(&str, &str); 3] = [
+    const FILES: [(&str, &str); 4] = [
         (
             "a.ts",
             "import { sent, made } from './b';
@@ -6666,6 +6842,21 @@ export function button(props, flag, a, b) {
 export function plain() { made.act(); } //= act b.ts:1
 ",
         ),
+        // A subclass that writes the type of a property again says what is inferred from it, not what it passes to its base.
+        (
+            "d.ts",
+            "export interface Plain { listen(): void }
+export interface Narrow extends Plain { listen(): void }
+export class Base<A = any, T = Plain> { kind: T; use(a: A) {} }
+export class Sub extends Base<string> { kind: Narrow; }
+export class Low extends Sub {}
+type From<B extends Base> = B extends Base<any, infer T> ? T : Plain;
+export function make<B extends Base, T extends Plain = From<B>>(of: B): T { return null!; }
+make(new Sub()).listen(); //= make 7, Sub 4, listen 2
+make(new Low()).listen(); //= make 7, Low 5, listen 2
+make(new Base()).listen(); //= make 7, Base 3, listen 1
+",
+        ),
     ];
 
     #[test]
@@ -6695,6 +6886,86 @@ export function plain() { made.act(); } //= act b.ts:1
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(links.difference(&wanted).collect::<Vec<_>>(), Vec::<&(String, usize, String)>::new(), "links nobody asked for");
         assert_eq!(wanted.difference(&links).collect::<Vec<_>>(), Vec::<&(String, usize, String)>::new(), "links that are missing");
+    }
+
+    /// Calls of `act` on what is from outside are not left open, unless it was given something of this repository that has an `act`: then it may be that one.
+    #[test]
+    fn calls_on_values_from_outside_are_not_left_open() {
+        const OWN: &str = "export class Own { act() {} each() {} }\nexport class Bare { other() {} own: Own }\nexport class Held extends Far { own() {} }\nimport { Far } from 'far';\n";
+        const USE: &str = "import { far, Far, Box, type Kit } from 'far';
+import * as all from 'far/all';
+import { lost } from '@app/lost';
+import { near } from './near';
+import { Own, Held, Bare } from './own';
+declare const bare: Bare, boxed: Box<Bare>, box: Box<Own>, kit: Kit, own: Own, held: Held, both: Kit | string, half: Kit | Own;
+declare const kept: { far: Far, list: string[] }, faced: Box<Kit>;
+export function all_of(any, text: string, typed: Kit, item: Kit['deep'], T: Far) {
+    far.act();
+    far.deep.er.act();
+    all.act();
+    all.deep.act();
+    new Far().act();
+    typed.act();
+    typed.deep.act();
+    kept.far.act();
+    kept.list.act();
+    text.act();
+    [1, 2].act();
+    both.act();
+    held.act();
+    faced.act();
+    document.act();
+    ({ ...far, other: 1 }).act();
+    window.act(); //= open
+    undeclared.act(); //= open
+    ({ act: own.act, ...far }).act(); //= open
+    const list = ['x'], more = far.make({ list, one: far.one(2) });
+    more.act();
+    for (const one of more.items) one.act();
+    lost.act(); //= open
+    near.act(); //= open
+    any.act(); //= open
+    far().act();
+    far.make(1, { deep: ['x'] }).deep[0].act();
+    boxed.act();
+    boxed.item.act();
+    far(bare).act();
+    far(bare).deep(1).er.act();
+    new Box(bare).item.act();
+    far(() => bare)().act();
+    (await far.make(boxed, [bare])).act();
+    box.act(); //= open
+    boxed.own.act(); //= open
+    far(() => own)().act(); //= open
+    far([own]).deep(1).er.act(); //= open
+    far(Own).act(); //= open
+    far(any).act(); //= open
+    far.actual('./own').act(); //= open
+    box.item.act(); //= open
+    new Box(own).item.act(); //= open
+    far(own).act(); //= open
+    far<Own>().act(); //= open
+    (await box).act(); //= open
+    half.act();
+    [far(own)].map(one => one.act()); //= open
+}
+";
+        let dir = std::env::temp_dir().join(format!("galpi-ts-outside-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("tsconfig.json"), "{ \"compilerOptions\": { \"paths\": { \"@app/*\": [\"./*\"] } } }").unwrap();
+        std::fs::write(dir.join("own.ts"), OWN).unwrap();
+        std::fs::write(dir.join("use.ts"), USE).unwrap();
+        let mut index = Index::open(&dir, &dir.join("index.sqlite")).unwrap();
+        index.sync(Scan::Everything).unwrap();
+        while !index.settle(usize::MAX, SHARE).unwrap() {}
+        let db = index.db();
+        let open: Vec<usize> = db.prepare("SELECT c.line FROM loose l JOIN call c ON c.id = l.call WHERE l.name = 'act' ORDER BY 1").unwrap().query_map([], |row| row.get(0)).unwrap().map(Result::unwrap).collect();
+        let lines: Vec<&str> = USE.lines().collect();
+        let wanted: Vec<&str> = lines.iter().copied().filter(|line| line.ends_with("//= open")).collect();
+        assert_eq!(open.iter().map(|line| lines[line - 1]).collect::<Vec<_>>(), wanted);
+        drop(index);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Shows how a call of an index is worked out. DB is the index, AT its file:line, NAME the called name, DEPTH how deep to go (12).
@@ -6999,7 +7270,7 @@ impl Rules<'_> {
             }
         }
         if let Value::Prop(name, of) = self.values[value as usize]
-            && matches!(self.value(value), Ok(DARK | AWAY | ANY))
+            && self.value(value).is_ok_and(|ty| matches!(ty, DARK | ANY) || self.is_away(ty))
         {
             let of = self.value(of).unwrap_or(DARK);
             let of = self.shown(of).unwrap_or(DARK);
@@ -7111,6 +7382,7 @@ impl Rules<'_> {
         match &self.types[ty as usize] {
             Type::Dark => "DARK".into(),
             Type::Away => "AWAY".into(),
+            Type::Lent(given) => format!("LENT<{}>", list(&given, ", ")),
             Type::Any => "any".into(),
             Type::Unknown => "unknown".into(),
             Type::Never => "never".into(),
