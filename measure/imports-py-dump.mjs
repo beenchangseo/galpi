@@ -8,11 +8,11 @@ import { DatabaseSync } from 'node:sqlite';
 
 const [dbPath, outPath] = process.argv.slice(2);
 const db = new DatabaseSync(dbPath, { readOnly: true });
-// Rows the engine added to follow calls and type names (rows recording m.f as imported) are not import statements: the called name has a dot and the row is not a whole-module import.
+// Rows the engine added to follow calls and type names (rows recording m.f as imported) are not import statements: the called name has a dot and the row is not a whole-module import. An import inside a function is kept as 'module:name', so only a dot after the colon counts.
 const rows = db.prepare(`
     SELECT f.path AS file, i.spec, i.name, t.path AS target, i.other, d.path AS def, i.def_name
       FROM import i JOIN file f ON f.id = i.file LEFT JOIN file t ON t.id = i.target LEFT JOIN file d ON d.id = i.def_file
-     WHERE f.path LIKE '%.py' AND NOT (instr(i.local, '.') > 0 AND i.name <> '*')
+     WHERE f.path LIKE '%.py' AND NOT (instr(substr(i.local, instr(i.local, ':') + 1), '.') > 0 AND i.name <> '*')
      ORDER BY f.path`).all();
 const files = new Map(db.prepare("SELECT path FROM file WHERE path LIKE '%.py' ORDER BY path").all().map((r) => [r.path, { targets: new Set(), star: new Set(), unresolved: new Set(), imports: 0 }]));
 for (const r of rows) {
