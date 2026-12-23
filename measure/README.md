@@ -242,13 +242,14 @@ Measured on 2026-12-23 with [perf.sh](perf.sh) on an Apple M4 with 24 GB of memo
 - Most queries take under 1 ms longer. The slowest measured, 5,558 callers of `toDisposable` in vscode, takes 25 ms, before 20.
 - vscode was not measured with the other tools.
 
-**After a class gets a new member**, 0.3.0 judges the calls of every file that leans on the class again, where 0.2.1 looks only for files that name the member. It does so in the background on one core. Calls that still wait are judged when somebody asks, so answers are right meanwhile but slower.
+**After a class gets a new member**, 0.3.0 does more work than 0.2.1 in TypeScript and Python. In TypeScript it judges the calls of every file that leans on the class again. In Python it looks for the files the member matters to, which takes long in a very large repository. It does so in the background on one core. Calls that still wait are judged when somebody asks, so answers are right meanwhile but slower.
 
-| New member in | Files that wait | Until done | A default answer meanwhile / at rest |
+| New member in | Files that wait | Until done, if nobody asks | A default answer meanwhile / at rest |
 | --- | ---: | ---: | ---: |
-| `Model` of outline | 1,453 | 0.6 s | 55 / 10 ms (`save`) |
-| `StateMachine` of home-assistant (21,183 files) | 1 | 1.8 s | 276 / 13 ms (`async_set`) |
-| `DisposableStore` of vscode | 9,743 | 18.8 s | 447 / 34 ms (`toDisposable`) |
+| `Model` of outline (TypeScript) | 1,453 | 0.6 s | 55 / 10 ms (`save`) |
+| `DisposableStore` of vscode (TypeScript) | 9,743 | 18.8 s | 447 / 34 ms (`toDisposable`) |
+| `StateMachine` of home-assistant (Python, 21,183 files) | 1 | 1.8 s | 276 / 13 ms (`async_set`) |
+| `Matcher` of prometheus (Go), `ByteBuf` of netty (Java), `Module` of rust-analyzer (Rust) | 0 | | |
 
 With 0.2.1 no file waits after these edits. With 0.3.0 none waits after an edit inside a function body (tried in vscode and home-assistant).
 
