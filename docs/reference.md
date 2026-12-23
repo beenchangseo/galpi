@@ -118,6 +118,7 @@ Continue a paginated reply with its `cursor` and the same `name` and `file`. For
 | `tests: …` | The nearest test files, if none of them calls the definition directly. |
 | `imported or called by …` | How many other files import a file or a folder, or call something it defines. While a new index is still being linked, `calls through objects not counted yet` follows. |
 | `other uses: …` | Lines that name the definition without calling it, each with its kind. |
+| `taken out: …` | In an answer to `diff`: a definition that is gone, with the calls that find no definition now, the unconfirmed calls of that name and the files that still import it. A call that reaches another definition now, such as the method of a base class, is not listed. |
 | `more: …` | Omitted items and the cursor to continue. |
 
 ### Query errors
