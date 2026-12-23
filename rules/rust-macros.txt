@@ -62,4 +62,7 @@ mod std {
     macro_rules! matches {
         ($value:expr, $pattern:pat if $guard:expr $(,)?) => { match $value { $pattern if $guard => true, _ => false } };
     }
+    macro_rules! thread_local {
+        ($($(#[$($about:tt)*])* $vis:vis static $name:ident : $of:ty = $value:expr);* $(;)?) => { $($(#[$($about)*])* $vis static $name: std::thread::LocalKey<$of> = $value;)* };
+    }
 }

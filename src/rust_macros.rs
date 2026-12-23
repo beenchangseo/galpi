@@ -140,7 +140,7 @@ fn listed(text: &str) -> impl Iterator<Item = &'static Listed> {
             })
             .collect()
     });
-    // The only one of the standard library asks for a guard. Looking for that first saves walking the tree of most files.
+    // `matches` asks for a guard. Looking for that first saves walking the tree of most files.
     let guarded = |name: &str| {
         text.match_indices(name).filter_map(|(at, _)| text[at + name.len()..].strip_prefix("!(")).any(|rest| {
             let mut depth = 1;
@@ -151,7 +151,11 @@ fn listed(text: &str) -> impl Iterator<Item = &'static Listed> {
             rest[..end.unwrap_or(0)].contains(" if ")
         })
     };
-    READ.iter().filter(move |one| if one.standard() { guarded(one.name) } else { text.contains(&one.path) })
+    READ.iter().filter(move |one| match one.name {
+        "matches" => guarded(one.name),
+        name if one.standard() => text.contains(name),
+        _ => text.contains(&one.path),
+    })
 }
 
 /// The names macros defined in this file are called by there. `use _ids as ids;` gives one another name. Those of `LISTED` that it uses count as defined.

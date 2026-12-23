@@ -11306,3 +11306,53 @@ fn rust_features_and_the_machine_say_which_of_two_is_meant() {
     bench.check(&mut index, &[lib], "the other ones are built");
     assert_eq!(found(&index), [of(9, "make", 9), of(11, "make", 11), of(18, "at", 9), of(19, "find", 9), of(21, "custom", 6)]);
 }
+
+#[test]
+fn rust_constants_of_a_block_a_module_and_a_thread_have_types() {
+    let mut bench = Bench::new("rust-constants");
+    bench.write("Cargo.toml", "[package]\nname = \"p\"\nversion = \"0.1.0\"\nedition = \"2021\"\n");
+    let lib = bench.write(
+        "src/lib.rs",
+        "pub struct Slot;\n\
+         impl Slot { const fn new() -> Slot { Slot } fn show(&self) {} fn with(&self, _: impl Fn(&Slot)) {} }\n\
+         pub struct Other;\n\
+         impl Other { fn show(&self) {} }\n\
+         fn block() {\n\
+         \x20   ONCE.show();\n\
+         \x20   static ONCE: Slot = Slot::new();\n\
+         \x20   fn inner() { ONCE.show(); }\n\
+         \x20   { const ONCE: Other = Other; ONCE.show(); }\n\
+         \x20   ONCE.with(|slot| slot.show());\n\
+         }\n\
+         mod inside {\n\
+         \x20   use super::Other;\n\
+         \x20   static ONCE: Other = Other;\n\
+         \x20   fn run() { ONCE.show(); }\n\
+         }\n\
+         fn outside() { ONCE.show(); }\n\
+         thread_local! {\n\
+         \x20   static HERE: Slot = const { Slot::new() };\n\
+         \x20   static THERE: Other = Other;\n\
+         }\n\
+         fn threads() {\n\
+         \x20   HERE.with(|slot| slot.show());\n\
+         \x20   THERE.with(|other| other.show());\n\
+         }\n",
+    );
+    let mut index = bench.open();
+    settle(&mut index);
+    // (line of the call, name, line of the definition)
+    let found = |index: &Index| -> Vec<(usize, String, usize)> {
+        let mut found: Vec<_> = confirmed(index.db()).unwrap().into_iter().filter(|(_, _, name, ..)| name == "show" || name == "with").filter_map(|(_, line, name, .., at)| Some((line, name, at?.0))).collect();
+        found.sort();
+        found
+    };
+    let of = |line, name: &str, at| (line, name.to_string(), at);
+    // `HERE.with(..)` is the thread's own, not that of `Slot`.
+    let expected = [of(6, "show", 2), of(8, "show", 2), of(9, "show", 4), of(10, "show", 2), of(10, "with", 2), of(15, "show", 4), of(23, "show", 2), of(24, "show", 4)];
+    assert_eq!(found(&index), expected);
+    let text = fs::read_to_string(&lib).unwrap();
+    fs::write(&lib, text.replace("static HERE: Slot", "static HERE: Other")).unwrap();
+    bench.check(&mut index, &[lib], "the thread holds another type");
+    assert_eq!(found(&index)[6..], [of(23, "show", 4), of(24, "show", 4)]);
+}

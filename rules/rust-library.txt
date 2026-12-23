@@ -444,6 +444,9 @@ catch_unwind<T>(Fn()->T)->Result<T,_>
 AssertUnwindSafe<T>(T)->T
 #std::thread
 spawn<T>(Fn()->T)->std::thread::JoinHandle<T>
+#std::thread::LocalKey<T>
+with<R>(Fn(T)->R)->R
+try_with<R>(Fn(T)->R)->Result<R,_>
 #std::thread::JoinHandle<T>
 join()->Result<T,_>
 #futures::stream

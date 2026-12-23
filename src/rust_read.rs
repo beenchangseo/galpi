@@ -307,7 +307,9 @@ impl<'t> Reader<'_, 't> {
     }
 
     fn function(&mut self, node: Node<'t>) {
-        let (around, locals, borrowed, this) = (self.header.take(), std::mem::take(&mut self.locals), self.borrowed, std::mem::replace(&mut self.this, "s()".to_string()));
+        // Of what the function around names, only constants reach into this one.
+        let constants = self.locals.iter().filter(|(name, _)| name.starts_with(|c: char| c.is_ascii_uppercase())).cloned().collect();
+        let (around, locals, borrowed, this) = (self.header.take(), std::mem::replace(&mut self.locals, constants), self.borrowed, std::mem::replace(&mut self.this, "s()".to_string()));
         let head = around.clone().unwrap_or_else(|| "f||||".to_string());
         let generics = self.part(node.child_by_field_id(FIELDS.type_parameters));
         let mut params = Vec::new();
@@ -431,6 +433,16 @@ impl<'t> Reader<'_, 't> {
             _ => return false,
         }
         true
+    }
+
+    /// Names the constants of a block or module: they are there from its start.
+    fn constants(&mut self, items: &[Node<'t>]) {
+        for item in items.iter().filter(|item| matches!(item.kind(), "const_item" | "static_item")) {
+            if let Some(name) = item.child_by_field_id(FIELDS.name) {
+                let of = self.part(item.child_by_field_id(FIELDS.of_type));
+                self.locals.push((self.text(name), format!("t({of})").into()));
+            }
+        }
     }
 
     /// `value` where the place asks for a type.
@@ -682,12 +694,21 @@ impl<'t> Reader<'_, 't> {
             "block" => {
                 let parts = self.children(node);
                 let ends = parts.last().is_some_and(|last| last.kind() == "expression_statement" && self.text(*last).ends_with(';'));
+                self.constants(&parts);
                 let mut last = NONE.to_string();
                 for (at, part) in parts.iter().enumerate() {
                     last = self.asking(*part, if at + 1 == parts.len() && !ends { asked.clone() } else { String::new() });
                 }
                 self.locals.truncate(mark);
                 if ends { NONE.to_string() } else { last }
+            }
+            // Of an inline module. The constants of the file itself are symbols.
+            "declaration_list" => {
+                let items = self.children(node);
+                self.constants(&items);
+                items.into_iter().for_each(|item| drop(self.value(item)));
+                self.locals.truncate(mark);
+                NONE.to_string()
             }
             "expression_statement" | "unsafe_block" | "const_block" => {
                 let mut last = NONE.to_string();
