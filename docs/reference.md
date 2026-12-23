@@ -40,26 +40,57 @@ From the worktree, run `galpi find Greeter.greet`. The typed receiver in `greetU
 
 | Command | Purpose |
 | --- | --- |
-| `galpi find <name>` | Refresh the index and look up a symbol. Use `--file <path>` to select one file or use it on its own to list that file's definitions. |
+| `galpi find <name>` | Refresh the index and look up a symbol. `--file`, `--show` and `--diff` ask the other [questions](#questions). |
 | `galpi index` | Build or refresh the index. A running MCP server watches files and keeps its index current. |
 | `galpi serve` | Start the MCP server over stdio. |
 | `galpi status` | Inspect binary version, worktree index health, and agent registrations read-only (`--json` for machine output). Registrations are read from each agent's user-level config only; a plugin or a project `.mcp.json` that serves galpi is not shown. |
 | `galpi install`, `galpi uninstall` | Change agent registration. See [installation](installation.md). |
-| `galpi edges`, `galpi calls` | Dump import edges or definitions and calls as JSON Lines for measurement. |
+| `galpi upgrade [--check]` | Replace the binary with the newest release, or only tell if there is one. See [upgrading](installation.md#upgrade). |
+| `galpi edges`, `galpi calls`, `galpi uses` | Dump import edges, definitions and calls, or the uses that are no calls as JSON Lines for measurement. |
 | `galpi --version` | Print the binary version. |
 
-`find`, `index`, `serve`, `status`, `edges`, and `calls` default to the enclosing Git worktree and `<worktree>/.galpi/index.sqlite`. Use `--root <dir>` to select an explicit root or `--db <file>` for an explicit index path. `status` opens the index read-only and never creates `.galpi/` or modifies agent configs.
+`find`, `index`, `serve`, `status`, `edges`, `calls`, and `uses` default to the enclosing Git worktree and `<worktree>/.galpi/index.sqlite`. Use `--root <dir>` to select an explicit root or `--db <file>` for an explicit index path. `status` opens the index read-only and never creates `.galpi/` or modifies agent configs.
 
 `find` accepts `--limit`, `--cursor`, `--no-source`, and `--no-snippets`. These map to the MCP settings below. A CLI cursor needs a file-backed index. `serve --limit <n>` sets the limit for that server and overrides limits sent in requests.
 
+## Questions
+
+Every question goes to `galpi find` or to the MCP tool `find_symbol`. The middle column shows the command, the right one the arguments of the tool.
+
+| To learn | `galpi find …` | MCP arguments |
+| --- | --- | --- |
+| What a symbol is and who calls it | `Greeter.greet` | `name: "Greeter.greet"` |
+| The same for several symbols | `"make_response, jsonify"` | `name: "make_response, jsonify"` |
+| What it calls, and where that is defined | `dispatch_request --show calls` | `show: "calls"` |
+| Callers of its callers, before changing it | `dispatch_request --show impact` | `show: "impact"` |
+| Which test files reach it | `dispatch_request --show tests` | `show: "tests"` |
+| Where it is named without a call | `Flask --show uses` | `show: "uses"` |
+| How one symbol reaches another | `"wsgi_app -> dispatch_request"` | `name: "wsgi_app -> dispatch_request"` |
+| A symbol whose name you do not know | `"request dispatch"` | `name: "request dispatch"` |
+| What a file defines | `--file src/flask/ctx.py` | `file: "src/flask/ctx.py"` |
+| What a folder holds, most used first | `--file src/flask` | `file: "src/flask"`, or `"."` for the top |
+| Import cycles | `--show cycles` | `show: "cycles"`, with a `file` those through it |
+| What changed since a commit, and who calls it | `--diff main` | `diff: "main"` |
+| Which tests to run for those changes | `--diff main --show tests` | `diff: "main", show: "tests"` |
+| The same in another worktree | `--root <dir>` | `root: "<dir>"` |
+
+- `impact`, `tests` and `->` follow confirmed calls. Unconfirmed calls they had to leave out are counted in a `not followed:` line.
+- `uses` covers types, `extends` and `implements`, values passed or read, and imports. It answers for definitions that a file can name directly, not for members of a class.
+- `cycles` counts an import only if it loads the other file when this one loads. Type-only imports and imports inside functions are named in a note.
+- `diff` compares the files on disk with the commit. It goes with `file` and with `show` set to `callers`, `impact` or `tests`.
+- Test files are told by their path or module, as listed in [`rules/tests.txt`](../rules/tests.txt).
+
 ## MCP tool
 
-`find_symbol` is a read-only tool. Send `name`, `file`, or both.
+`find_symbol` is a read-only tool. Send `name`, `file`, or both, or `diff`.
 
 | Argument | Type | Purpose |
 | --- | --- | --- |
-| `name` | string | Symbol name, optionally qualified as `Owner.name`. |
-| `file` | string | Path relative to the worktree. Selects one file when paired with a name. On its own, lists definitions in that file. |
+| `name` | string | Symbol name, optionally qualified as `Owner.name`. `A, B` asks for several, `A -> B` for the calls between two, and words in any order for names made of them. |
+| `file` | string | Path relative to the worktree. Selects one file when paired with a name. On its own, lists the definitions of that file or the files of that folder. |
+| `show` | string | `callers` (default), `calls`, `impact`, `tests`, `uses` or `cycles`. See [questions](#questions). |
+| `diff` | string | A commit or branch to compare the files on disk with. Takes the place of `name`. |
+| `root` | string | Absolute path of another Git worktree, or of a repository that already has an index. |
 | `limit` | integer | Response line budget, default 60. Values below 20 cap content items within a 20-line reply. |
 | `cursor` | string | Continue the previous reply at the same graph revision. |
 | `source` | boolean | Include the definition's source. Defaults to `true`. |
@@ -80,16 +111,20 @@ Continue a paginated reply with its `cursor` and the same `name` and `file`. For
 | `path:lines kind name` | Definition and location. |
 | `call path:line …` | A confirmed call site can appear before the definition's source. |
 | `number\| …` | Source line of the definition. |
-| `callers: …` | Total confirmed and unconfirmed call sites. |
+| `callers: …` | Total confirmed and unconfirmed call sites. `N more on library types` counts calls of the same name that are known to be on a type from outside the repository (TypeScript and JavaScript). They are not listed. `other uses` counts the uses that are no calls. |
 | A file path followed by numbered lines | Call sites in that file. A file that changed since indexing is marked as such. |
 | `unconfirmed: …` and `candidate …` | Calls whose target could not be established. The answer shows up to 10 possible definitions, subject to the line budget. |
+| `calls: …` | After the source, what the definition calls and where that is. `show: "calls"` lists all with their signatures. |
+| `tests: …` | The nearest test files, if none of them calls the definition directly. |
+| `other uses: …` | Lines that name the definition without calling it, each with its kind. |
 | `more: …` | Omitted items and the cursor to continue. |
 
 ### Query errors
 
 | Signal | What to do |
 | --- | --- |
-| `no_project` or `no project` from the CLI | Start the agent inside a Git worktree or give `galpi find` an explicit `--root`. |
+| `no_project` or `no project` from the CLI | Start the agent inside a Git worktree, name one with `root`, or give `galpi find` an explicit `--root`. Agents that start their servers outside a project, such as desktop apps, need `root` in every question. |
+| `bad_root` | `root` is neither a Git worktree nor a repository with an index. The message says how to make one. |
 | `not_ready` | The first index is being built or a copied worktree index is being synced. Retry shortly or build it ahead of time with `galpi index`. |
 | `revision_changed` | Query again without a cursor. |
 | `bad_cursor` | Reuse the same name and file. For a per-file cursor, send the file printed alongside it. |
@@ -105,14 +140,21 @@ Continue a paginated reply with its `cursor` and the same `name` and `file`. For
 | Java | `.java` | Package and type names, enclosing or inherited methods, constructors, static imports and typed receivers. |
 | Rust | `.rs` | Crate and module trees, `use`/`pub use` re-exports, inherent and trait impls, typed receivers and macro-argument calls. |
 
-- **TypeScript and JavaScript.** Import resolution follows tsconfig paths, inheritance, project references and package exports. Declaration files and installed modules are outside the index. Calls through inferred callback types, union or intersection types, and narrowing can differ from compiler results.
-- **Python.** Import resolution uses relative imports and source roots from `pyproject.toml`, `setup.py`, or `setup.cfg`. C3 order is used for multiple inheritance. Python's installed packages, stub files and `__all__` behavior are outside this analysis.
-- **Go.** Call links use one build, `linux/amd64` with `CGO_ENABLED=0`, shown in the reply as `analysis:`. Import resolution uses `go.mod` and `go.work`. Embedded methods are linked to a unique method at the shallowest depth. The index skips symbolic links.
-- **Java.** Package declarations determine source roots. Overloads are resolved by argument count and known argument types. External ancestors and missing types can leave calls unconfirmed. Java build files are outside the analysis.
-- **Rust.** Crate roots, workspace dependencies and `[patch.crates-io]` come from `Cargo.toml`. Module resolution follows `mod` declarations, `#[path]` overrides, `use`/`pub use` re-exports, `extern crate` and zero-argument item macros. Inherent methods shadow same-named trait-impl methods, and calls inside macro arguments are scanned as call sites. Build scripts (`build.rs`), procedural macro expansion, `#[cfg]` evaluation and external crates are outside this analysis.
+- **TypeScript and JavaScript.** Import resolution follows tsconfig paths, inheritance, project references and package exports, and leads imports of the repository's own packages to their source, installed or not. Types are followed through type arguments, unions, intersections, conditions, overloads and callback parameters. Declaration files and installed modules are outside the index.
+- **Python.** Import resolution uses relative imports and source roots from `pyproject.toml`, `setup.py`, or `setup.cfg`. Types come from annotations and, where none is written, from the values the code gives: assignments, returns, containers, conditions, decorators and pytest fixtures. C3 order is used for multiple inheritance. Installed packages, stub files and `__all__` are outside this analysis.
+- **Go.** Call links use one build, `linux/amd64` with `CGO_ENABLED=0`, shown in the reply as `analysis:`. Import resolution uses `go.mod` and `go.work`. Embedded methods are linked to a unique method at the shallowest depth. Type parameters are filled from the arguments of the call. The index skips symbolic links.
+- **Java.** Package declarations determine source roots. Overloads are resolved by argument count and known argument types, lambdas and method references included. The public interface of the JDK, its desktop packages aside, and of a few test and logging libraries is built in. An ancestor from any other library can leave calls unconfirmed. Java build files are outside the analysis.
+- **Rust.** Crate roots, workspace dependencies and `[patch.crates-io]` come from `Cargo.toml`. Module resolution follows `mod` declarations, `#[path]` overrides, `use`/`pub use` re-exports, `extern crate` and zero-argument item macros. Inherent methods shadow same-named trait-impl methods. `macro_rules!` macros are written out in the file that defines them, and calls inside macro arguments are scanned as call sites. Of `#[cfg]` twins the one for x86-64 Linux with every feature counts. Macros defined in other files, build scripts (`build.rs`), procedural macros and most external crates are outside this analysis.
+
+### Known limits
+
+- A call through an interface, a trait or a base class is linked to the method that type declares. Its implementations and overrides do not list the call, so a method that is only reached that way shows no callers.
+- A component exported through a wrapper, such as `export default observer(Avatar)`, shows that line under `other uses` and no callers.
+- `.vue`, `.svelte` and `.astro` files are not read. A function used only from their templates or scripts shows no callers.
+- `callers: 0 confirmed, 0 unconfirmed` is not proof that code is unused. Check `other uses` and search for the name before removing anything.
 
 See the [benchmark notes](../measure/README.md) for measurements and known differences from compiler or language server results.
 
 ## Index and refresh
 
-The engine reads source with tree-sitter and language-specific rules under [`rules/`](../rules/). It resolves imports and stores definitions and call links in each worktree's SQLite index. The index directory contains a `.gitignore` so the generated files stay out of Git. The server batches file changes and reads from the same index. A new worktree can start from a sibling index and answer queries after syncing to its own files.
+The engine reads source with tree-sitter and language-specific rules under [`rules/`](../rules/). It resolves imports and stores definitions and call links in each worktree's SQLite index. The index directory contains a `.gitignore` so the generated files stay out of Git. The server batches file changes and reads from the same index. A new worktree can start from a sibling index and answer queries after syncing to its own files. An index written in another storage format is rebuilt on first open.
