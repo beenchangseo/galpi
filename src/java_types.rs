@@ -206,8 +206,8 @@ struct Info {
     vars: Vec<(Rc<str>, Ty)>,
     superclass: Option<Ty>,
     interfaces: Vec<Ty>,
-    /// Field name → (type as written, is a record component).
-    fields: HashMap<String, (String, bool)>,
+    /// Field name → (type as written, which component of a record it is).
+    fields: HashMap<String, (String, Option<usize>)>,
     scope: Scope,
 }
 
@@ -969,7 +969,7 @@ impl<'a> Rules<'a> {
                 }
                 let class = !matches!(of.kind, "interface" | "annotation") && !above.is_empty();
                 let superclass = class.then(|| above.remove(0));
-                let fields = of.members.iter().filter_map(|line| line.strip_prefix('.')?.split_once(' ')).map(|(name, of)| (name.to_string(), (of.to_string(), false))).collect();
+                let fields = of.members.iter().filter_map(|line| line.strip_prefix('.')?.split_once(' ')).map(|(name, of)| (name.to_string(), (of.to_string(), None))).collect();
                 Ok(Some(Info { kind: of.kind.to_string(), vars, superclass, interfaces: above, fields, scope: Scope::Library }))
             }
             Id::Repo(file, name) if name.starts_with('#') => {
@@ -1029,9 +1029,11 @@ impl<'a> Rules<'a> {
                 }
                 let fields = parts
                     .filter_map(|field| field.split_once(' '))
-                    .map(|(name, of)| match name.strip_prefix('*') {
-                        Some(component) => (component.to_string(), (of.to_string(), true)),
-                        None => (name.to_string(), (of.to_string(), false)),
+                    .enumerate()
+                    .map(|(at, (name, of))| match name.strip_prefix('*') {
+                        // Components come first.
+                        Some(component) => (component.to_string(), (of.to_string(), Some(at))),
+                        None => (name.to_string(), (of.to_string(), None)),
                     })
                     .collect();
                 Ok(Some(Info { kind: kind.clone(), vars, superclass, interfaces, fields, scope: Scope::File(*file, Some(name.clone())) }))
@@ -1308,6 +1310,20 @@ impl<'a> Rules<'a> {
                     method.access = access.and_then(|mark| mark.chars().next()).unwrap_or(' ');
                     out.push(Rc::new(method));
                 }
+                // A record's canonical constructor takes its components (JLS 8.10.4), written in short (without parameters) or not at all.
+                if let Some(info) = self.info(id)?.filter(|info| name == "new" && info.kind == "record") {
+                    let mut components: Vec<(usize, &str)> = info.fields.values().filter_map(|(of, at)| Some(((*at)?, of.as_str()))).collect();
+                    components.sort();
+                    let mut params = Vec::new();
+                    for (_, of) in components {
+                        params.push(self.parse(&info.scope.clone(), of, false)?);
+                    }
+                    out.retain(|one| one.read);
+                    if !out.iter().any(|one| one.params == params) {
+                        let read = !params.contains(&Ty::Unknown);
+                        out.push(Rc::new(Method { id: None, vars: Vec::new(), params, rest: false, returns: Ty::Unknown, fixed: false, bare: false, access: ' ', read }));
+                    }
+                }
             }
             Id::Outside(_) => {}
         }
@@ -1378,7 +1394,7 @@ impl<'a> Rules<'a> {
                     "enum" if name == "values" => found.push(Rc::new(made(Ty::Array(Rc::new(Ty::Class(at.clone(), Rc::new([])))), Vec::new(), true))),
                     "enum" if name == "valueOf" => found.push(Rc::new(made(Ty::Class(at.clone(), Rc::new([])), vec![listed("java.lang.String", Vec::new())], true))),
                     "record" => {
-                        if let Some((written, true)) = of.fields.get(name) {
+                        if let Some((written, Some(_))) = of.fields.get(name) {
                             if !found.iter().any(|method| method.params.is_empty()) {
                                 let of_type = self.parse(&of.scope.clone(), written, false)?;
                                 found.push(Rc::new(made(of_type, Vec::new(), false)));
@@ -2133,9 +2149,23 @@ impl<'a> Rules<'a> {
             let taken = |count: usize| if one.method.rest { count + 1 >= one.params.len() } else { count == one.params.len() };
             if named && !one.method.fixed { !params.is_empty() && taken(params.len() - 1) } else { taken(params.len()) }
         };
-        let mut found = members.candidates.iter().filter(fits).map(|one| if mentions(&one.returns) { Ty::Unknown } else { upper(&one.returns) });
-        let first = found.next().unwrap_or(Ty::Unknown);
-        Ok(if found.all(|other| other == first) { first } else { Ty::Unknown })
+        let mut found = Vec::new();
+        for one in members.candidates.iter().filter(fits) {
+            let mut returns = one.returns.clone();
+            // A generic method's type parameters come from what it is given (JLS 15.13.1).
+            if mentions(&returns) {
+                let mut solved = Solved::new();
+                for (index, given) in params.iter().skip(usize::from(named && !one.method.fixed)).enumerate() {
+                    let given = if let Ty::Primitive(of) = given { boxed(of) } else { given.clone() };
+                    self.bound(&taken(one, index).unwrap_or(Ty::Unknown), &given, &mut solved)?;
+                }
+                let answers = self.answers(one, &solved, false)?;
+                returns = filled(&returns, &|mark, name| (mark == '^').then(|| answers.get(name).map_or(Ty::Unknown, |(of, _)| of.clone())));
+            }
+            found.push(upper(&returns));
+        }
+        let first = found.first().cloned().unwrap_or(Ty::Unknown);
+        Ok(if found.iter().all(|other| *other == first) { first } else { Ty::Unknown })
     }
 
     fn unknown(&self, of: &Ty, solved: &mut Solved) {
@@ -2290,8 +2320,12 @@ impl<'a> Rules<'a> {
         Ok(Ty::Unknown)
     }
 
-    /// The least upper bound of `types` (JLS 4.10.4): the one of them every other is, or the one ancestor they share below all others they share. Unknown when they share several.
+    /// The least upper bound of `types` (JLS 4.10.4): the one of them every other is, or the lowest ancestor they share. Unknown when they share several that are not above each other.
     fn joined(&mut self, types: &[Ty]) -> Read<Ty> {
+        self.joined_at(types, 0)
+    }
+
+    fn joined_at(&mut self, types: &[Ty], depth: usize) -> Read<Ty> {
         for one in types {
             let mut whole = true;
             for other in types {
@@ -2301,39 +2335,67 @@ impl<'a> Rules<'a> {
                 return Ok(one.clone());
             }
         }
-        let Some(Ty::Class(id, args)) = types.first() else { return Ok(Ty::Unknown) };
+        // `Class<A>` and `Class<B>` where A is a Comparable<A> and B a Comparable<B>: the bound has no end.
+        let Some(Ty::Class(id, args)) = types.first().filter(|_| depth < 2) else { return Ok(Ty::Unknown) };
         let lineage = self.lineage(id)?;
         if lineage.unread_class || lineage.unread_interface || lineage.unread_here {
             return Ok(Ty::Unknown);
         }
-        let vars = self.info(id)?.map(|info| info.vars.clone()).unwrap_or_default();
-        let with = given(&vars, args);
         let mut shared: Vec<(Id, Ty)> = Vec::new();
-        for (up, over) in lineage.chain.iter().chain(&lineage.interfaces).skip(1) {
-            let one = Ty::Class(up.clone(), over.iter().map(|of| filled(of, &with)).collect());
-            let mut every = Vec::new();
+        'ancestors: for (up, _) in lineage.chain.iter().chain(&lineage.interfaces) {
+            if is_object(&Ty::Class(up.clone(), Rc::new([]))) {
+                continue;
+            }
+            let Some(mut mine) = self.seen_as(id, args, up)?.0 else { return Ok(Ty::Unknown) };
             for other in &types[1..] {
-                every.push(self.sub(other, &one)?);
-            }
-            match all(every) {
-                // An ancestor of one already found is above it.
-                Some(true) if !is_object(&one) => {
-                    let mut above = false;
-                    for (below, _) in &shared {
-                        above |= self.seen_as(below, &(Rc::new([]) as Args), up)?.0.is_some();
-                    }
-                    if !above {
-                        shared.push((up.clone(), one));
-                    }
+                let Ty::Class(other, others) = other else { return Ok(Ty::Unknown) };
+                match self.seen_as(other, others, up)? {
+                    (Some(theirs), _) => mine = self.shared_args(&mine, &theirs, depth)?,
+                    (None, true) => continue 'ancestors,
+                    (None, false) => return Ok(Ty::Unknown),
                 }
-                Some(_) => {}
-                None => return Ok(Ty::Unknown),
             }
+            let none = Rc::new([]) as Args;
+            let mut below = false;
+            for (found, _) in &shared {
+                below |= self.seen_as(found, &none, up)?.0.is_some();
+            }
+            if below {
+                continue;
+            }
+            let mut kept = Vec::new();
+            for one in shared {
+                if self.seen_as(up, &none, &one.0)?.0.is_none() {
+                    kept.push(one);
+                }
+            }
+            shared = kept;
+            shared.push((up.clone(), Ty::Class(up.clone(), mine)));
         }
         Ok(match &shared[..] {
+            [] => object(),
             [(_, only)] => only.clone(),
             _ => Ty::Unknown,
         })
+    }
+
+    /// Type arguments that contain both lists of one generic type's arguments.
+    fn shared_args(&mut self, one: &Args, other: &Args, depth: usize) -> Read<Args> {
+        if one.len() != other.len() {
+            return Ok(Rc::new([]));
+        }
+        let mut out = Vec::new();
+        for (one, other) in one.iter().zip(other.iter()) {
+            out.push(match (one, other) {
+                _ if one == other => one.clone(),
+                (Ty::Wild('-', _), _) | (_, Ty::Wild('-', _)) => Ty::Unknown,
+                _ => match self.joined_at(&[upper(one), upper(other)], depth + 1)? {
+                    Ty::Unknown => Ty::Unknown,
+                    of => Ty::Wild('+', Rc::new(of)),
+                },
+            });
+        }
+        Ok(out.into())
     }
 
     // Choosing a method.
@@ -2673,8 +2735,8 @@ impl<'a> Rules<'a> {
                 Ty::Array(_) => Some(params.len() == 1),
                 Ty::Class(id @ Id::Repo(..), _) => {
                     let methods = self.of_type(id, "new")?;
-                    // Without a constructor a class has one that takes nothing, and a record one that takes its components.
-                    let made = methods.is_empty() && (params.is_empty() || self.info(id)?.is_none_or(|info| info.kind != "class"));
+                    // Without a constructor a class has one that takes nothing.
+                    let made = methods.is_empty() && params.is_empty();
                     Some(made || methods.iter().any(|one| !one.read || if one.rest { params.len() + 1 >= one.params.len() } else { params.len() == one.params.len() }))
                 }
                 _ => Some(true),
@@ -2909,6 +2971,8 @@ class F {
     static void spread(int count, byte[]... all) {}
     static <T> void filled(T one, Function<Integer, T[]> by) {}
     static <T> void filled(T one, Supplier<T> by) {}
+    static void kind(Class<?> of) {}
+    static void kind(String of) {}
     static void timed(Runnable by) {}
     static <T> void timed(java.util.concurrent.Callable<T> by) {}
     static void caught(MainError e) {}
@@ -2930,6 +2994,8 @@ class Nest { static class In { In() {} In(int x) {} } class Held { void h() {} }
 interface Nested { class Held { void n() {} } }
 class Holder<A, B> { Holder(A a, Function<A, B> by) {} A in() { return null; } B out() { return null; } }
 class Other extends R {}
+record Whole(R one, Function<R, Q> by) {}
+record Short(Function<R, Q> by) { Short { by.apply(null); } Short(String name) { this(x -> null); } }
 class MainError extends RuntimeException { void main() {} }
 class OneError extends MainError {}
 class OtherError extends MainError {}
@@ -3104,6 +3170,10 @@ class Use<T extends R & Mark> {
                 ("M.call(q::toR).r();", "r", "class R "),
                 ("M.call(R::new).r();", "r", "class R "),
                 ("box.map(R::missing).get().q();", "q", ""),
+                // A generic method's result follows what the reference is given.
+                ("box.map(M::same).get().r();", "r", "class R "),
+                ("rs.stream().map(List::of).forEach(x -> x.get(0).r());", "r", "class R "),
+                ("box.map(M::bounded).get().r();", "r", ""),
             ],
         );
     }
@@ -3453,6 +3523,11 @@ class Use {
                 ("Long l = null; F.wide(yes ? 0 : l);", "wide", "static void wide(long x)"),
                 ("List.of(List.of(r), List.of(r, s)).forEach(x -> x.get(0).r());", "r", "class R "),
                 ("java.util.stream.Stream.of(List.of(r), List.of(r, s)).flatMap(Collection::stream).toList().get(0).r();", "r", "class R "),
+                // Class<S> and Class<Other> are both a Class<? extends R>, Class<S> and Class<Q> only a Class<?>.
+                ("List.of(S.class, Other.class).forEach(x -> M.made(x).r());", "r", "class R "),
+                ("List.of(S.class, Q.class).forEach(x -> F.kind(x));", "kind", "static void kind(Class<?> of)"),
+                ("new Whole(r, x -> x.toQ());", "toQ", "class R "),
+                ("new Short(x -> x.toQ());", "toQ", "class R "),
                 // A variable's type is settled where it is declared.
                 ("var few = List.of(s); var more = List.of(s, s); F.listed(few);", "listed", ""),
                 ("var few = List.of(r); var more = List.of(r, r); F.listed(List.of(few, more).get(0));", "listed", "static void listed(List<R> all)"),
