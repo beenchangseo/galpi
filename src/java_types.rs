@@ -295,6 +295,26 @@ struct Function<'e> {
     gives: HashSet<Rc<str>>,
 }
 
+/// How an expression's value is read. A lambda's written body has a type only once its parameters have, and those may come from what the expression around it is made for.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum Reading {
+    /// It is made for nothing: a call is made on it, or a `var` holds it.
+    Alone,
+    /// An argument, as far as it says itself. A lambda whose parameters what the argument is made for still decides is left out: Java leaves it out to choose the method (JLS 15.12.2.2).
+    /// So choosing a method never asks for something that depends on the choice.
+    Own,
+    /// An argument, with those lambdas.
+    Whole,
+}
+
+/// What `infer` is asked for.
+enum Sought<'t> {
+    /// The value of the call, made for `to` when that is given.
+    Value(Reading, Option<&'t Ty>),
+    /// What argument `.0` is made for: to be left open where that may still change (`.1`), or for the parameters of the lambda it is.
+    Argument(usize, bool),
+}
+
 #[derive(Default)]
 struct Bounds {
     equal: Vec<Ty>,
@@ -319,7 +339,8 @@ pub(crate) struct Rules<'a> {
     /// The type an unchosen call has all the same (`shared`): of the last `pick`, and by call.
     alike: Option<Ty>,
     undecided: HashMap<i64, Ty>,
-    values: HashMap<(i64, bool), Ty>,
+    /// The flag says that a lambda was left out (`Reading::Own`).
+    values: HashMap<(i64, Reading), (Ty, bool)>,
     /// What `wanted` found, by its call, argument and `open`.
     asked: HashMap<(i64, usize, bool), Ty>,
     packages: HashMap<i64, Option<String>>,
@@ -331,6 +352,8 @@ pub(crate) struct Rules<'a> {
     depth: usize,
     /// `DEEPEST` stopped a reading: what comes of it is not kept.
     cut: bool,
+    /// A lambda was left out of the value being read.
+    apart: bool,
 }
 
 type Read<T> = rusqlite::Result<T>;
@@ -479,6 +502,7 @@ impl<'a> Rules<'a> {
             declared: HashMap::new(),
             depth: 0,
             cut: false,
+            apart: false,
         }
     }
 
@@ -1586,26 +1610,26 @@ impl<'a> Rules<'a> {
         Ok(at.parse::<usize>().ok().and_then(|at| self.ordinals[&file].get(at).copied()))
     }
 
-    /// The type of an expression in the row's file, and whether it names a type instead of a value. `alone`: no target type takes part (the expression is what a call is made on, or a var's value).
-    fn eval(&mut self, row: &Row, expr: &str, alone: bool) -> Read<(Ty, bool)> {
+    /// The type of an expression in the row's file, and whether it names a type instead of a value.
+    fn eval(&mut self, row: &Row, expr: &str, how: Reading) -> Read<(Ty, bool)> {
         if self.depth > DEEPEST {
             self.cut = true;
             return Ok((Ty::Unknown, false));
         }
         self.depth += 1;
-        let found = self.eval_read(row, expr, alone);
+        let found = self.eval_read(row, expr, how);
         self.depth -= 1;
         found
     }
 
-    fn value(&mut self, row: &Row, expr: &str, alone: bool) -> Read<Ty> {
-        Ok(match self.eval(row, expr, alone)? {
+    fn value(&mut self, row: &Row, expr: &str, how: Reading) -> Read<Ty> {
+        Ok(match self.eval(row, expr, how)? {
             (of, false) => of,
             _ => Ty::Unknown,
         })
     }
 
-    fn eval_read(&mut self, row: &Row, expr: &str, alone: bool) -> Read<(Ty, bool)> {
+    fn eval_read(&mut self, row: &Row, expr: &str, how: Reading) -> Read<(Ty, bool)> {
         let (letter, inner) = opened(expr);
         let scope = Scope::File(row.file, row.within.clone());
         let value = |of: Ty| Ok((of, false));
@@ -1614,18 +1638,18 @@ impl<'a> Rules<'a> {
             't' => value(self.parse(&scope, inner, false)?),
             's' => match (self.parse(&scope, inner, false)?, inner.rsplit_once('.')) {
                 // A qualified name's last part may be a field (JLS 6.5.2).
-                (Ty::Unknown, Some((of, name))) if !inner.contains('<') => self.eval_read(row, &format!("f(s({of});{name})"), alone),
+                (Ty::Unknown, Some((of, name))) if !inner.contains('<') => self.eval_read(row, &format!("f(s({of});{name})"), how),
                 (of, _) => Ok((of, true)),
             },
             'c' => match self.ordinal(row.file, inner)? {
-                Some(call) => value(self.call_value(call, alone)?),
+                Some(call) => value(self.call_value(call, how)?),
                 None => value(Ty::Unknown),
             },
-            'a' => value(match self.value(row, inner, true)? {
+            'a' => value(match self.value(row, inner, Reading::Alone)? {
                 Ty::Array(of) => (*of).clone(),
                 _ => Ty::Unknown,
             }),
-            'e' => value(match self.value(row, inner, true)? {
+            'e' => value(match self.value(row, inner, Reading::Alone)? {
                 Ty::Array(of) => (*of).clone(),
                 of => {
                     let Some(&at) = library().by_name.get("java.lang.Iterable") else { return value(Ty::Unknown) };
@@ -1640,11 +1664,11 @@ impl<'a> Rules<'a> {
                 }
             }),
             'i' => value(self.created(row, expr)?),
-            'x' if parts.len() == 2 => value(match (self.value(row, parts[0], true)?, self.value(row, parts[1], true)?) {
+            'x' if parts.len() == 2 => value(match (self.value(row, parts[0], Reading::Alone)?, self.value(row, parts[1], Reading::Alone)?) {
                 (Ty::Class(id, args), Ty::Class(to, _)) => self.seen_as(&id, &args, &to)?.0.map_or(Ty::Unknown, |args| Ty::Class(to, args)),
                 _ => Ty::Unknown,
             }),
-            'x' => value(match self.value(row, inner, true)? {
+            'x' => value(match self.value(row, inner, Reading::Alone)? {
                 Ty::Class(id, args) => {
                     let vars = self.info(&id)?.map(|info| info.vars.clone()).unwrap_or_default();
                     match self.lineage(&id)?.chain.get(1) {
@@ -1659,7 +1683,7 @@ impl<'a> Rules<'a> {
             }),
             'f' => {
                 let [of, name] = parts[..] else { return value(Ty::Unknown) };
-                let (of, named) = self.eval(row, of, true)?;
+                let (of, named) = self.eval(row, of, Reading::Alone)?;
                 if let (Ty::Array(_), "length") = (&of, name) {
                     return value(Ty::Primitive("int"));
                 }
@@ -1671,17 +1695,17 @@ impl<'a> Rules<'a> {
                 }
             }
             'n' => self.name(row, &parts),
-            'w' => value(self.value(row, inner, true)?),
+            'w' => value(self.value(row, inner, Reading::Alone)?),
             'q' => {
                 let mut values = Vec::new();
                 for part in &parts {
-                    values.push(self.value(row, part, alone)?);
+                    values.push(self.value(row, part, how)?);
                 }
-                value(self.any_of(values, alone)?)
+                value(self.any_of(values, how == Reading::Alone)?)
             }
             'o' => {
                 let [operator, one, other] = parts[..] else { return value(Ty::Unknown) };
-                let (one, other) = (self.value(row, one, true)?, self.value(row, other, true)?);
+                let (one, other) = (self.value(row, one, Reading::Alone)?, self.value(row, other, Reading::Alone)?);
                 let string = listed("java.lang.String", Vec::new());
                 if operator == "+" && (one == string || other == string) {
                     return value(string);
@@ -1698,8 +1722,8 @@ impl<'a> Rules<'a> {
             'p' | 'z' | 'y' => {
                 let (of, index) = match parts[..] {
                     [call, argument, index] => (self.wanted(row, call, argument, false)?, index),
-                    [of, index] => (self.value(row, of, true)?, index),
-                    [of] => (self.value(row, of, true)?, ""),
+                    [of, index] => (self.value(row, of, Reading::Alone)?, index),
+                    [of] => (self.value(row, of, Reading::Alone)?, ""),
                     _ => return value(Ty::Unknown),
                 };
                 let Some((params, returns)) = self.function(&of)?.0 else { return value(Ty::Unknown) };
@@ -1764,14 +1788,14 @@ impl<'a> Rules<'a> {
         if let Some(known) = self.asked.get(&(call, argument, open)) {
             return Ok(known.clone());
         }
-        let before = std::mem::replace(&mut self.cut, false);
+        let (before, apart) = (std::mem::replace(&mut self.cut, false), self.apart);
         let mut found = Ty::Unknown;
         if let (Some(choice), Some(called)) = (self.choose(call)?, self.row(call)?) {
             let candidate = &choice.candidate;
             found = taken(candidate, argument).unwrap_or(Ty::Unknown);
             if mentions(&found) {
                 let mut solved = Solved::new();
-                self.infer(&called, candidate, Some(argument), None, &mut solved)?;
+                self.infer(&called, candidate, Sought::Argument(argument, open), &mut solved)?;
                 let answers = if open { self.still_open(candidate, &solved)? } else { self.answers(candidate, &solved, true)? };
                 found = filled(&found, &|mark, name| (mark == '^').then(|| answers.get(name).map_or(Ty::Unknown, |(of, _)| of.clone())));
             }
@@ -1780,6 +1804,7 @@ impl<'a> Rules<'a> {
             self.asked.insert((call, argument, open), found.clone());
         }
         self.cut |= before;
+        self.apart = apart;
         Ok(found)
     }
 
@@ -1812,7 +1837,7 @@ impl<'a> Rules<'a> {
             let of = match level.get(..2) {
                 Some("C:") => self.parse(&Scope::File(row.file, row.within.clone()), &format!("{}<@>", &level[2..]), false)?,
                 Some("A:") => self.parse(&scope, &level[2..], false)?,
-                _ => return self.eval(row, level, true),
+                _ => return self.eval(row, level, Reading::Alone),
             };
             let found = match self.instance(&of) {
                 Some((id, args)) => self.field(&id, &args, name)?,
@@ -1848,8 +1873,9 @@ impl<'a> Rules<'a> {
     }
 
     /// The type of the value a call returns.
-    fn call_value(&mut self, call: i64, alone: bool) -> Read<Ty> {
-        if let Some(known) = self.values.get(&(call, alone)) {
+    fn call_value(&mut self, call: i64, how: Reading) -> Read<Ty> {
+        if let Some((known, apart)) = self.values.get(&(call, how)) {
+            self.apart |= apart;
             return Ok(known.clone());
         }
         // `a().b().c()`: from the start of the chain, so its length does not nest.
@@ -1857,40 +1883,39 @@ impl<'a> Rules<'a> {
         while let Some(row) = self.row(chain[chain.len() - 1])? {
             let Some(before) = row.expr.as_deref().and_then(|expr| split(expr, '|')[0].strip_prefix("c(")?.strip_suffix(')')).map(str::to_string) else { break };
             match self.ordinal(row.file, &before)? {
-                Some(before) if !self.values.contains_key(&(before, true)) && !chain.contains(&before) => chain.push(before),
+                Some(before) if !self.values.contains_key(&(before, Reading::Alone)) && !chain.contains(&before) => chain.push(before),
                 _ => break,
             }
         }
         while chain.len() > 1 {
             if let Some(before) = chain.pop() {
-                self.call_value_kept(before, true)?;
+                self.call_value_kept(before, Reading::Alone)?;
             }
         }
-        self.call_value_kept(call, alone)
+        self.call_value_kept(call, how)
     }
 
-    fn call_value_kept(&mut self, call: i64, alone: bool) -> Read<Ty> {
-        let before = std::mem::replace(&mut self.cut, false);
-        self.values.insert((call, alone), Ty::Unknown);
-        let found = self.call_value_read(call, alone)?;
-        if self.cut {
-            self.values.remove(&(call, alone));
-        } else {
-            self.values.insert((call, alone), found.clone());
+    fn call_value_kept(&mut self, call: i64, how: Reading) -> Read<Ty> {
+        let (before, apart) = (std::mem::replace(&mut self.cut, false), std::mem::replace(&mut self.apart, false));
+        // `Whole` differs from `Own` only by the lambdas left out.
+        let own = if how == Reading::Whole { Some(self.call_value(call, Reading::Own)?) } else { self.common(call)? };
+        let found = match own.filter(|_| !self.apart) {
+            Some(of) => of,
+            None => {
+                self.apart = false;
+                self.call_value_for(call, how, None)?
+            }
+        };
+        if !self.cut {
+            self.values.insert((call, how), (found.clone(), self.apart));
         }
         self.cut |= before;
+        self.apart |= apart;
         Ok(found)
     }
 
-    fn call_value_read(&mut self, call: i64, alone: bool) -> Read<Ty> {
-        match self.common(call)? {
-            Some(of) => Ok(of),
-            None => self.call_value_for(call, alone, None),
-        }
-    }
-
     /// The type of a call's value, made for `to` when that is given.
-    fn call_value_for(&mut self, call: i64, alone: bool, to: Option<&Ty>) -> Read<Ty> {
+    fn call_value_for(&mut self, call: i64, how: Reading, to: Option<&Ty>) -> Read<Ty> {
         let Some(row) = self.row(call)? else { return Ok(Ty::Unknown) };
         let Some(choice) = self.choose(call)? else {
             return match (self.undecided.get(&call), made(&row)) {
@@ -1904,9 +1929,9 @@ impl<'a> Rules<'a> {
             return Ok(upper(&candidate.returns));
         }
         let mut solved = Solved::new();
-        self.infer(&row, candidate, None, to, &mut solved)?;
-        let mut answers = self.answers(candidate, &solved, alone)?;
-        if !alone {
+        self.infer(&row, candidate, Sought::Value(how, to), &mut solved)?;
+        let mut answers = self.answers(candidate, &solved, how == Reading::Alone)?;
+        if how != Reading::Alone {
             let open = self.still_open(candidate, &solved)?;
             // The value itself is what the arguments give, whatever it is made for. Inside type arguments that may change it (`List<Number> l = Arrays.asList(1)`).
             answers = match &candidate.returns {
@@ -1939,7 +1964,7 @@ impl<'a> Rules<'a> {
             _ if matches!(opened(expr).0, 'b' | 'k') => return Ok(None),
             _ => {}
         }
-        let of = self.value(&row, expr, true)?;
+        let of = self.value(&row, expr, Reading::Alone)?;
         Ok(match (&*row.name, &of) {
             // JLS 4.3.2.
             ("getClass", Ty::Class(id, _)) => Some(listed("java.lang.Class", vec![Ty::Wild('+', Rc::new(Ty::Class(id.clone(), Rc::new([]))))])),
@@ -1951,9 +1976,8 @@ impl<'a> Rules<'a> {
 
     // Inference (JLS 18.2, 18.4, 18.5.2).
 
-    /// Collects what the arguments, and the type `to` that the call is made for when it is given, say about the method's type parameters.
-    /// Argument `until` is left out: its own type depends on what is found. Then what the call is made for is read here.
-    fn infer(&mut self, row: &Row, candidate: &Candidate, until: Option<usize>, to: Option<&Ty>, solved: &mut Solved) -> Read<()> {
+    /// Collects what the arguments, and what the call is made for, say about the method's type parameters.
+    fn infer(&mut self, row: &Row, candidate: &Candidate, sought: Sought, solved: &mut Solved) -> Read<()> {
         let Some(expr) = row.expr.clone() else { return Ok(()) };
         let mut pieces = split(&expr, '|');
         pieces.remove(0);
@@ -1972,9 +1996,16 @@ impl<'a> Rules<'a> {
             }
             return Ok(());
         }
+        // The argument whose own type depends on what is found, and how the others are read.
+        let (until, others) = match sought {
+            Sought::Value(Reading::Own, _) => (None, Reading::Own),
+            Sought::Value(..) => (None, Reading::Whole),
+            Sought::Argument(index, _) => (Some(index), Reading::Own),
+        };
         let mut functions: Vec<Function> = Vec::new();
         let mut calls: Vec<(i64, Ty)> = Vec::new();
-        let mut needed = HashSet::new();
+        // The type parameters `until` needs, and those it then says something about.
+        let (mut needed, mut given) = (HashSet::new(), HashSet::new());
         for (index, piece) in pieces.iter().enumerate() {
             let Some(mut of) = taken(candidate, index).filter(mentions) else { continue };
             let (letter, inner) = opened(piece);
@@ -1992,7 +2023,7 @@ impl<'a> Rules<'a> {
                     None => named(&of, &mut needs),
                 }
                 if until == Some(index) {
-                    needed = needs;
+                    (needed, given) = (needs, gives);
                 } else {
                     functions.push(Function { piece, of, function, needs, gives });
                 }
@@ -2002,7 +2033,13 @@ impl<'a> Rules<'a> {
                 named(&of, &mut needed);
                 continue;
             }
-            let mut value = self.value(row, piece, false)?;
+            let apart = std::mem::replace(&mut self.apart, false);
+            let mut value = self.value(row, piece, others)?;
+            // What a lambda left out would say about the parameter another needs is not known.
+            if until.is_some() && self.apart {
+                self.unknown(&of, solved);
+            }
+            self.apart |= apart;
             // An array passed for a varargs parameter is the parameter itself.
             if candidate.method.rest && index + 1 == candidate.params.len() && pieces.len() == index + 1 && matches!(value, Ty::Array(_)) {
                 if let Some(last) = candidate.params.last() {
@@ -2018,16 +2055,22 @@ impl<'a> Rules<'a> {
                 None => self.bound(&of, &value, solved)?,
             }
         }
-        if let Some(to) = to {
-            self.meets(&candidate.returns, to, solved)?;
-        } else if let (Some(target), true) = (target, until.is_some()) {
-            let to = self.value(row, target, true)?;
-            self.meets(&candidate.returns, &to, solved)?;
+        // What the call is made for can still say something about these.
+        let mut open = HashSet::new();
+        named(&candidate.returns, &mut open);
+        open.retain(|name| !solved.get(name).is_some_and(|bounds| bounds.equal.iter().any(|of| *of != Ty::Unknown)));
+        match (&sought, target) {
+            (Sought::Value(_, Some(to)), _) => self.meets(&candidate.returns, to, solved)?,
+            (Sought::Argument(_, whole), Some(target)) if *whole || !needed.is_disjoint(&open) => {
+                let to = self.value(row, target, Reading::Alone)?;
+                self.meets(&candidate.returns, &to, solved)?;
+            }
+            _ => {}
         }
         for (call, of) in calls {
-            let open = self.still_open(candidate, solved)?;
-            let to = filled(&of, &|mark, name| (mark == '^').then(|| open.get(name).map_or(Ty::Unknown, |(of, _)| of.clone())));
-            let mut value = self.call_value_for(call, false, Some(&to))?;
+            let known = self.still_open(candidate, solved)?;
+            let to = filled(&of, &|mark, name| (mark == '^').then(|| known.get(name).map_or(Ty::Unknown, |(of, _)| of.clone())));
+            let mut value = self.call_value_for(call, others, Some(&to))?;
             if let Ty::Primitive(one) = value {
                 value = boxed(one);
             }
@@ -2036,11 +2079,11 @@ impl<'a> Rules<'a> {
         // Each after those that say something about what it needs (JLS 18.5.2.2).
         while !functions.is_empty() {
             let waits = |needs: &HashSet<Rc<str>>| functions.iter().any(|one| !one.gives.is_disjoint(needs));
-            let free = functions.iter().position(|one| !waits(&one.needs));
+            let free = functions.iter().position(|one| !waits(&one.needs) && one.needs.is_disjoint(&given));
             if until.is_some() && (free.is_none() || !waits(&needed)) {
                 break;
             }
-            let Function { piece, of, function, .. } = functions.remove(free.unwrap_or(0));
+            let Function { piece, of, function, needs, gives } = functions.remove(free.unwrap_or(0));
             let Some((params, returns)) = function else {
                 self.unknown(&of, solved);
                 continue;
@@ -2051,8 +2094,13 @@ impl<'a> Rules<'a> {
             let (letter, inner) = opened(piece);
             let parts = split(inner, ';');
             if letter == 'l' {
+                if others == Reading::Own && until.is_none() && (free.is_none() || !needs.is_disjoint(&open)) {
+                    self.apart = true;
+                    open.extend(gives);
+                    continue;
+                }
                 for value in parts.iter().skip(3) {
-                    let mut value = self.value(row, value, false)?;
+                    let mut value = self.value(row, value, if until.is_some() { Reading::Whole } else { others })?;
                     if let Ty::Primitive(one) = value {
                         value = boxed(one);
                     }
@@ -2121,7 +2169,7 @@ impl<'a> Rules<'a> {
 
     /// The type a method reference returns when it takes `params`.
     fn referred(&mut self, row: &Row, of: &str, name: &str, params: &[Ty]) -> Read<Ty> {
-        let (of, named) = self.eval(row, of, true)?;
+        let (of, named) = self.eval(row, of, Reading::Alone)?;
         if name == "new" {
             return Ok(match of {
                 Ty::Class(id, args) if args.is_empty() && self.info(&id)?.is_none_or(|info| !info.vars.is_empty()) => Ty::Class(id, Rc::new([Ty::Unknown])),
@@ -2408,20 +2456,18 @@ impl<'a> Rules<'a> {
             self.cut = true;
             return Ok(None);
         }
-        let before = std::mem::replace(&mut self.cut, false);
-        self.choices.insert(call, None);
+        let (before, apart) = (std::mem::replace(&mut self.cut, false), self.apart);
         self.depth += 1;
         let found = self.choose_read(call);
         self.depth -= 1;
         let found = found?.map(Rc::new);
         let alike = self.alike.take().filter(|_| found.is_none());
-        if self.cut {
-            self.choices.remove(&call);
-        } else {
+        if !self.cut {
             self.choices.insert(call, found.clone());
         }
         self.undecided.extend(alike.map(|of| (call, of)));
         self.cut |= before;
+        self.apart = apart;
         Ok(found)
     }
 
@@ -2459,7 +2505,7 @@ impl<'a> Rules<'a> {
                 Ok(self.pick(&row, candidates, &arguments)?.map(|candidate| Choice { candidate, link: None }))
             }
             _ => {
-                let (of, named) = self.eval(&row, pieces[0], true)?;
+                let (of, named) = self.eval(&row, pieces[0], Reading::Alone)?;
                 let Some((id, args)) = self.instance(&of) else { return Ok(None) };
                 let members = self.members(&id, &args, &row.name, row.file)?;
                 self.choose_in(&row, &id, members, &arguments, named)
@@ -2567,7 +2613,7 @@ impl<'a> Rules<'a> {
             read.push(match letter {
                 'l' if parts.len() >= 3 => Argument::Lambda { kind: parts[0].chars().next().unwrap_or('b'), count: parts[1].parse().unwrap_or(0), typed: parts[2] == "x", values: parts[3..].to_vec() },
                 'm' if parts.len() == 2 => Argument::Reference { of: parts[0], name: parts[1] },
-                _ => Argument::Value(self.value(row, one, false)?),
+                _ => Argument::Value(self.value(row, one, Reading::Own)?),
             });
         }
         // Per candidate and phase (strict, loose, variable arity): whether it applies.
@@ -2640,11 +2686,11 @@ impl<'a> Rules<'a> {
     /// The type `new` makes: the one written, or for `outer.new T()` (`i(E;T)`) the member type T of outer's type (JLS 15.9.1). `super(...)` (`x(E)`) makes the superclass.
     fn created(&mut self, row: &Row, of: &str) -> Read<Ty> {
         if of.starts_with("x(") {
-            return self.value(row, of, true);
+            return self.value(row, of, Reading::Alone);
         }
         let Some(inner) = of.strip_prefix("i(").and_then(|of| of.strip_suffix(')')) else { return self.parse(&Scope::File(row.file, row.within.clone()), of, false) };
         let [outer, name] = split(inner, ';')[..] else { return Ok(Ty::Unknown) };
-        let outer = self.value(row, outer, true)?;
+        let outer = self.value(row, outer, Reading::Alone)?;
         let Some((outer, _)) = self.instance(&outer) else { return Ok(Ty::Unknown) };
         let Some(id) = self.nested(&outer, name.split('<').next().unwrap_or(name))? else { return Ok(Ty::Unknown) };
         let generic = self.info(&id)?.is_some_and(|info| !info.vars.is_empty());
@@ -2705,7 +2751,7 @@ impl<'a> Rules<'a> {
         }
         let mut each = Vec::new();
         for value in values {
-            let value = self.value(row, value, false)?;
+            let value = self.value(row, value, Reading::Own)?;
             each.push(match value {
                 Ty::Primitive("void") => Some(false),
                 Ty::Unknown if opened(split(row.expr.as_deref().unwrap_or(""), '|')[0]).0 == 'u' => None,
@@ -2728,7 +2774,7 @@ impl<'a> Rules<'a> {
             (Some(function), _) => function,
             (None, never) => return Ok(if never { Some(false) } else { None }),
         };
-        let (from, named) = self.eval(row, from, true)?;
+        let (from, named) = self.eval(row, from, Reading::Alone)?;
         if name == "new" {
             return Ok(match &from {
                 // T[]::new takes the length (JLS 15.13.1).
@@ -2858,11 +2904,11 @@ impl<'a> Rules<'a> {
             // Parameters without types: only a subtype is more specific.
             Argument::Lambda { typed: false, count, .. } if *count > 0 => return Ok(Some(false)),
             Argument::Lambda { values, .. } => match values.first() {
-                Some(value) => Some(self.value(row, value, false)?),
+                Some(value) => Some(self.value(row, value, Reading::Own)?),
                 None => None,
             },
             Argument::Reference { of, name } => {
-                let (from, _) = self.eval(row, of, true)?;
+                let (from, _) = self.eval(row, of, Reading::Alone)?;
                 let Some((id, args)) = self.instance(&from) else { return Ok(None) };
                 match &self.members(&id, &args, name, row.file)?.candidates[..] {
                     [only] => Some(only.returns.clone()),
@@ -2916,6 +2962,7 @@ mod tests {
         index::{Index, SHARE, Scan},
         query::confirmed,
     };
+    use std::collections::HashMap;
 
     /// Types every test uses. A name says what a value of the type can do: only R has r(), only Q has q().
     const TYPES: &str = "package p;
@@ -2964,7 +3011,7 @@ class F {
     static R apart(R x) { return null; }
     static Q apart(Q x) { return null; }
     static void away(String x) {}
-    static void away(javax.security.auth.Subject x) {}
+    static void away(org.ext.A x) {}
     static void listed(List<R> all) {}
     static void listed(Collection<String> all) {}
     static void spread(int count, R... all) {}
@@ -3053,6 +3100,14 @@ class Rest { static R rest(@Deprecated Object x, final R @p.Mark ... all) { retu
         let mut index = Index::open(&dir, &dir.join("index.sqlite")).unwrap();
         index.sync(Scan::Everything).unwrap();
         while !index.settle(usize::MAX, SHARE).unwrap() {}
+        // Whichever call is asked for first, each has the same link.
+        let calls: Vec<i64> = index.db().prepare("SELECT id FROM call WHERE expr IS NOT NULL").unwrap().query_map([], |row| row.get(0)).unwrap().collect::<Result<_, _>>().unwrap();
+        let all = |first: Option<&i64>| {
+            let mut rules = super::Rules::new(index.db());
+            first.into_iter().chain(&calls).map(|&call| (call, rules.link(call).unwrap())).collect::<HashMap<_, _>>()
+        };
+        let whole = all(None);
+        calls.iter().for_each(|call| assert_eq!(all(Some(call)), whole, "{what}: call {call} asked for first"));
         let links = confirmed(index.db()).unwrap().into_iter().filter(|link| link.0 == "p/Use.java").collect();
         drop(index);
         let _ = std::fs::remove_dir_all(&dir);
@@ -3523,6 +3578,9 @@ class Use {
                 ("Long l = null; F.wide(yes ? 0 : l);", "wide", "static void wide(long x)"),
                 ("List.of(List.of(r), List.of(r, s)).forEach(x -> x.get(0).r());", "r", "class R "),
                 ("java.util.stream.Stream.of(List.of(r), List.of(r, s)).flatMap(Collection::stream).toList().get(0).r();", "r", "class R "),
+                // The overload is chosen without the lambda, whose parameter nothing outside `map` decides.
+                ("F.near(box.map(x -> x.toQ().toR()));", "toR", "class Q "),
+                ("F.near(box.map(x -> x.toQ().toR()));", "near", "static void near(Object x)"),
                 // Class<S> and Class<Other> are both a Class<? extends R>, Class<S> and Class<Q> only a Class<?>.
                 ("List.of(S.class, Other.class).forEach(x -> M.made(x).r());", "r", "class R "),
                 ("List.of(S.class, Q.class).forEach(x -> F.kind(x));", "kind", "static void kind(Class<?> of)"),
