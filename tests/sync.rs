@@ -5927,12 +5927,12 @@ fn targeted_edit(dice: &mut Dice, flavor: &Flavor, index: &Index) -> Option<(&'s
                  UNION ALL SELECT f.path, s.line, substr(s.written, instr(s.written, ')') + 1) AS result FROM symbol s JOIN file f ON f.id = s.file WHERE f.path LIKE '%.go' AND s.kind IN ('function', 'method') AND result <> ''
                  ORDER BY 1, 2, 3",
             );
-            if flavor.ext == "py" {
-                // The index has no column for Python's return types. The line of the definition has them.
+            if let Some(end) = [("py", ':'), ("ts", ' ')].iter().find_map(|(ext, end)| (*ext == flavor.ext).then_some(*end)) {
+                // The index has no column for the return types of these languages. The line of the definition has them.
                 returning = rows("SELECT f.path, s.line, '' FROM symbol s JOIN file f ON f.id = s.file WHERE s.kind IN ('function', 'method') ORDER BY 1, 2");
                 returning.retain_mut(|(path, line, returns)| {
                     let text = fs::read_to_string(root.join(path)).unwrap_or_default();
-                    let written = text.lines().nth(*line - 1).and_then(|at| at.split_once(flavor.returns)?.1.split(':').next().map(str::to_string));
+                    let written = text.lines().nth(*line - 1).and_then(|at| at.split_once(flavor.returns)?.1.split(end).next().map(str::to_string));
                     *returns = written.unwrap_or_default();
                     !returns.is_empty()
                 });
