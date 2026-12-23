@@ -12,7 +12,7 @@ use serde_json::{Value, json};
 
 use crate::{
     extract::{Binding, Extractor, Facts, Symbol},
-    lang,
+    lang::{self, Resolver},
     links::{Callers, full, reached_by},
     list::{Item, List},
     overview,
@@ -24,6 +24,8 @@ use crate::{
 const FILES: usize = 3;
 /// Calls by one name that are looked at for a definition that was taken out.
 const CALLS: usize = 200;
+/// What a call is made on, as its file names it. For Python only the call's expression has it: `translation.activate;'de'`, with `&` and the module before it where a function imports it, with `$` for the class around.
+const MADE_ON: &str = "COALESCE(c.receiver, NULLIF(ltrim(substr(c.expr, 1, NULLIF(instr(c.expr, '.' || c.name || ';'), 0) - 1), '&$'), ''), c.via)";
 
 /// A file that differs between a commit and the disk.
 #[derive(Default)]
@@ -427,11 +429,13 @@ fn left(db: &Connection, gone: &Touched, unmet: &BTreeMap<String, Vec<Unmet>>, m
     let parts: Vec<&str> = path.split('/').map(|part| part.split('.').next().unwrap_or(part)).collect();
     // The file and its folder: what is reached through a module is reached by one of these names.
     let ends = &parts[parts.len().saturating_sub(2)..];
-    // An import that names no indexed file is known only by its text. It ends in the definition itself (Rust, Java), or in a file or folder, which then has to be gone.
+    let java = lang::of(path).is_some_and(|lang| lang.resolver == Resolver::Java);
+    // An import that names no indexed file is known only by its text. It ends in the definition itself (Rust, Java), or in a file or folder, which then has to be gone. One of Java has the whole name of the class.
     let means = |by: &str, import: &Unmet| {
         let end = import.spec.rsplit(['/', '.', ':']).next().unwrap_or_default();
         match import.target {
             Some(target) => Some(target) == *file,
+            None if java => format!("{}.", import.spec).contains(&format!("{}.", ends.join("."))),
             None if end == import.name && names.contains(&import.name) => by == path || parts.iter().any(|part| part.len() > 2 && import.spec.contains(part)),
             None => file.is_none() && (ends.contains(&end) || Path::new(&import.spec).file_stem().is_some_and(|stem| ends.iter().any(|end| stem == *end))),
         }
@@ -442,45 +446,85 @@ fn left(db: &Connection, gone: &Touched, unmet: &BTreeMap<String, Vec<Unmet>>, m
         Some(other) => Some(other) == folder.as_deref() || path.strip_prefix(other).is_some_and(|rest| rest.is_empty() || rest.starts_with('.') || rest.starts_with("/index.") || rest.starts_with('/') && !import.spec.starts_with('.')),
         None => means(by, import),
     };
-    let imported = unmet.iter().filter(|(by, imports)| imports.iter().any(|import| names.contains(&import.name) && means(by, import))).map(|(by, _)| by.as_str());
-    // Whether a call's name, or the object it is made on, was imported from outside the repository.
-    let outside = |by: &str, name: &str| unmet.get(by).is_some_and(|imports| imports.iter().any(|import| (import.local == name || import.spec == name) && import.target.is_none() && import.other.is_none() && !means(by, import)));
+    let imported: Vec<&str> = unmet.iter().filter(|(by, imports)| imports.iter().any(|import| names.contains(&import.name) && means(by, import))).map(|(by, _)| by.as_str()).collect();
+    // Whether a call's name, or the first name of what it is made on, was imported from outside the repository.
+    let outside = |by: &str, on: &str| {
+        let module = on.rfind(':').map_or(0, |at| at + 1);
+        let first = on[module..].find('.').map_or(on, |at| &on[..module + at]);
+        unmet.get(by).is_some_and(|imports| imports.iter().any(|import| [&import.local, &import.spec].iter().any(|name| *name == on || *name == first) && import.target.is_none() && import.other.is_none() && !means(by, import)))
+    };
 
-    // First those in its file, by its bare name, or through its holder or module. Those through other names are not of a static member.
+    // `near`: 2 when it is made on the holder, the module or something imported from there, 1 for a bare call that can reach the file. Those come first. Any other call through an object may still be one of it, and so may a bare call of a member or, in Java, of what a class inherits.
     let same = lang::of(path).map_or_else(|| "1".to_string(), |lang| lang::sql_like("f.path", lang.resolver));
     let mut called = db.prepare_cached(&format!(
-        "SELECT c.id, c.file, f.path, c.line, COALESCE(c.receiver, c.name),
-                c.file IS ?2 OR c.lexical = 1 AND ?3 OR EXISTS (SELECT 1 FROM json_each(?4) n WHERE COALESCE(c.receiver, c.via) = n.value OR COALESCE(c.receiver, c.via) LIKE '%.' || n.value OR COALESCE(c.receiver, c.via) LIKE '%:' || n.value)
-                  OR EXISTS (SELECT 1 FROM import i WHERE i.file = c.file AND i.local = c.receiver AND (i.target = ?2 OR i.other = ?7)) AS near, c.lexical = 0
+        "SELECT c.id, c.file, f.path, c.line, CASE c.lexical WHEN 1 THEN c.name ELSE COALESCE({MADE_ON}, c.name) END,
+                CASE WHEN EXISTS (SELECT 1 FROM json_each(?4) n WHERE {MADE_ON} = n.value OR {MADE_ON} LIKE '%.' || n.value OR {MADE_ON} LIKE '%:' || n.value)
+                  OR EXISTS (SELECT 1 FROM import i WHERE i.file = c.file AND i.local = {MADE_ON} AND (i.target = ?2 OR i.def_file = ?2 OR i.other = ?7)) THEN 2
+                WHEN c.lexical = 1 AND (c.file IS ?2 OR ?3 OR f.path IN (SELECT value FROM json_each(?8))) THEN 1 ELSE 0 END AS near, c.lexical = 0
            FROM call c CROSS JOIN file f ON f.id = c.file
-          WHERE c.name = ?1 AND c.target IS NULL AND (near OR ?5 OR ?3 AND c.receiver IS NOT NULL) AND {same} ORDER BY near DESC, f.path, c.line LIMIT ?6",
+          WHERE c.name = ?1 AND c.target IS NULL AND (near OR c.lexical = 0 OR ?5) AND {same} ORDER BY near > 0 DESC, f.path, c.line LIMIT ?6",
     ))?;
     let through = holder.map_or(ends.to_vec(), |holder| vec![holder]);
-    let calls: Vec<(i64, i64, String, usize, String, bool)> =
-        called.query_map(params![name, file, holder.is_none(), json!(through).to_string(), member, CALLS, folder], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(6)?)))?.collect::<Result<_, _>>()?;
-    let mut places = Vec::new();
+    let calls: Vec<(i64, i64, String, usize, String, i64, bool)> = called
+        .query_map(params![name, file, holder.is_none(), json!(through).to_string(), *member || java, CALLS, folder, json!(imported).to_string()], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?, row.get(6)?))
+        })?
+        .collect::<Result<_, _>>()?;
+    // A member of a class that extends another may be called where the type's other names come from a library: `ts_types.rs` counts such a call as one of the library.
+    let heir = match holder {
+        Some(holder) if *member => db.prepare_cached("SELECT text FROM typing WHERE file = ?1 AND name = ?2")?.query_row(params![file, holder], |row| row.get::<_, String>(0)).optional()?.is_some_and(|text| extends(&text)),
+        _ => false,
+    };
+    let (mut lost, mut open, mut library) = (Vec::new(), Vec::new(), Vec::new());
     let mut calling: HashSet<&str> = HashSet::new();
     for calls in calls.chunk_by(|a, b| a.1 == b.1) {
         let linked = reached_by(db, calls[0].1, lang::of(&calls[0].2).map(|lang| lang.resolver), &calls.iter().map(|call| call.0).collect::<Vec<_>>())?;
         let known: HashSet<i64> = linked.found.into_iter().map(|link| link.1).collect();
-        for call in calls.iter().filter(|call| !known.contains(&call.0) && (!call.5 || linked.open.contains(&(name.to_string(), call.3))) && !outside(&call.2, &call.4)) {
-            places.push(format!("{}:{}", call.2, call.3));
-            calling.insert(&call.2);
+        for (id, _, by, line, on, near, object) in calls {
+            if known.contains(id) || outside(by, on) {
+                continue;
+            }
+            if *object && *near < 2 && !linked.open.contains(&(name.to_string(), *line)) {
+                if heir {
+                    library.push(format!("{by}:{line}"));
+                }
+                continue;
+            }
+            if *near > 0 {
+                calling.insert(by);
+            }
+            let places = if *near > 0 && !member { &mut lost } else { &mut open };
+            places.push(format!("{by}:{line}"));
         }
     }
-    places.dedup();
-    let more = if calls.len() == CALLS { "at least " } else { "" };
-    let importing: Vec<String> = imported.filter(|by| !calling.contains(by)).map(str::to_string).collect();
+    for places in [&mut lost, &mut open, &mut library] {
+        places.dedup();
+    }
+    let importing: Vec<String> = imported.iter().filter(|by| !calling.contains(*by)).map(|by| by.to_string()).collect();
+    // Only the last ones were cut.
+    let least = |last: bool| if last && calls.len() == CALLS { "at least " } else { "" };
     let mut left = Vec::new();
-    if !places.is_empty() {
-        let (ending, finds) = if places.len() == 1 { ("", "finds") } else { ("s", "find") };
-        let what = if *member { format!("unconfirmed call{ending} of that name") } else { format!("call{ending} of that name {finds} no definition") };
-        left.push(format!("{more}{} {what}: {}", places.len(), some(&places, most)));
+    if !lost.is_empty() {
+        let what = if lost.len() == 1 { "call of that name finds" } else { "calls of that name find" };
+        left.push(format!("{}{} {what} no definition: {}", least(open.is_empty()), lost.len(), some(&lost, most)));
+    }
+    if !open.is_empty() {
+        left.push(format!("{}{} of that name: {}", least(true), count(open.len(), "unconfirmed call"), some(&open, most)));
+    }
+    if !library.is_empty() {
+        left.push(format!("{}{} of that name on library types or what extends them: {}", least(true), count(library.len(), "call"), some(&library, most)));
     }
     if !importing.is_empty() {
         left.push(format!("still imported by {}", some(&importing, most)));
     }
-    Ok(if left.is_empty() { "no call or import of that name is left, other uses are not known".to_string() } else { left.join("; ") })
+    // Calls that find another definition by that name, such as the one of a base class, are not told.
+    Ok(if left.is_empty() { "no call or import of that name lost its definition, other uses are not known".to_string() } else { left.join("; ") })
+}
+
+/// Whether a class extends something, by its row in `typing` (`ts_read.rs`): `C<vars>#n;`, then `^Base` or `=value`.
+fn extends(text: &str) -> bool {
+    let head = text.lines().next().unwrap_or_default();
+    head.starts_with('C') && head.match_indices([';']).any(|(at, _)| head[at + 1..].starts_with(['^', '=']) && head[..at].trim_end_matches(|c: char| c.is_ascii_digit()).ends_with('#'))
 }
 
 #[cfg(test)]

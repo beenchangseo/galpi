@@ -1837,8 +1837,49 @@ fn a_change_names_what_still_calls_a_member_that_is_gone() {
     assert_eq!(
         gone(&ask()),
         [
-            "  taken out: class Store; no call or import of that name is left, other uses are not known",
+            "  taken out: class Store; no call or import of that name lost its definition, other uses are not known",
             "  taken out: variable store; still imported by src/alias.ts, src/base.ts, src/near.ts",
+        ]
+    );
+}
+
+/// What still calls a function that is gone: through its module in Python, by a static import or an inherited name in Java, through a value nobody typed in TypeScript.
+/// A call on something from outside, or by a name imported from there, is not one of it.
+#[test]
+fn a_change_names_what_still_calls_a_function_that_is_gone() {
+    let dir = scratch("diff-gone-function");
+    let java = |package: &str, imports: &str, body: &str| format!("package {package};\n{imports}{body}");
+    committed(
+        &dir,
+        &[
+            ("app/__init__.py", ""),
+            ("app/text.py", "def clean(x):\n    return x\n\ndef keep(x):\n    return x\n"),
+            ("app/use.py", "import far\nfrom app import text\nfrom app.text import clean\n\ndef a(x):\n    return text.clean(x)\n\ndef b(x):\n    return clean(x)\n\ndef c(x):\n    from app import text as t\n    return t.clean(x)\n\ndef d(x):\n    return far.clean(x) + far.deep.clean(x)\n"),
+            ("j/org/shop/Base.java", &java("org.shop", "", "public class Base {\n    public static int tax(int x) { return x; }\n    public static int same() { return 1; }\n}\n")),
+            ("j/org/shop/Below.java", &java("org.shop", "", "class Below extends Base {\n    int a() { return tax(1); }\n}\n")),
+            ("j/org/other/Uses.java", &java("org.other", "import static org.shop.Base.tax;\n", "class Uses {\n    int a() { return tax(1); }\n}\n")),
+            ("j/org/other/Away.java", &java("org.other", "import static org.away.Base.tax;\n", "class Away {\n    int a() { return tax(1); }\n}\n")),
+            ("t/mail.ts", "export class Mail {\n  static open(x: string) {\n    return x;\n  }\n}\n"),
+            ("t/use.ts", "declare const loaded: any;\nexport const a = () => loaded.open('a');\n"),
+            // What a library type is an ancestor of, and a class whose base has a member of that name.
+            ("t/base.ts", "export class Base {\n  run(x: string) {\n    return x;\n  }\n}\n"),
+            ("t/task.ts", "import { Queue } from 'queue';\nimport { Base } from './base';\nexport class Task extends Base {\n  run(x: string) {\n    return x + x;\n  }\n}\nexport class Line extends Queue {\n  push(x: string) {\n    return x;\n  }\n}\n"),
+            ("t/runs.ts", "import { Task, Line } from './task';\nnew Task().run('a');\nnew Line().push('a');\n[1].push(2);\n"),
+        ],
+    );
+    fs::write(dir.join("app/text.py"), "def keep(x):\n    return x\n").unwrap();
+    fs::write(dir.join("j/org/shop/Base.java"), java("org.shop", "", "public class Base {\n    public static int same() { return 1; }\n}\n")).unwrap();
+    fs::write(dir.join("t/mail.ts"), "export class Mail {\n}\n").unwrap();
+    fs::write(dir.join("t/task.ts"), "import { Queue } from 'queue';\nimport { Base } from './base';\nexport class Task extends Base {\n}\nexport class Line extends Queue {\n}\n").unwrap();
+    let answer = Client::handshake(&dir, &[]).find_settled(json!({ "diff": "HEAD" }));
+    assert_eq!(
+        body(&answer).into_iter().filter(|line| line.contains("taken out: ")).collect::<Vec<_>>(),
+        [
+            "  taken out: function clean; 3 calls of that name find no definition: app/use.py:6, app/use.py:9, app/use.py:13",
+            "  taken out: method Base.tax; 1 call of that name finds no definition: j/org/other/Uses.java:4; 1 unconfirmed call of that name: j/org/shop/Below.java:3",
+            "  taken out: method Mail.open; 1 unconfirmed call of that name: t/use.ts:2",
+            "  taken out: method Task.run; no call or import of that name lost its definition, other uses are not known",
+            "  taken out: method Line.push; 2 calls of that name on library types or what extends them: t/runs.ts:3, t/runs.ts:4",
         ]
     );
 }
@@ -1882,7 +1923,7 @@ fn a_change_since_a_commit_is_told_by_definition_with_what_calls_it() {
             "also lines outside of definitions in src/cart.ts; moved src/old.ts to src/name.ts; not indexed README.md",
             "src/drop.ts (deleted)",
             "  taken out: function drop; 1 call of that name finds no definition: src/keep.ts:2",
-            "  taken out: function sent, now in src/extra.ts; no call or import of that name is left, other uses are not known",
+            "  taken out: function sent, now in src/extra.ts; no call or import of that name lost its definition, other uses are not known",
             "src/extra.ts (new)",
             "  2-4 new function extra: no caller found",
             "  5-7 new function sent: no caller found",
