@@ -63,12 +63,14 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      # version.txt tells `galpi upgrade` the newest version. SHA256SUMS holds the checksum of every archive.
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+      # version.txt tells `galpi upgrade` the newest version. SHA256SUMS holds the checksum of every archive and is signed with the identity of this workflow, without a key.
       - run: |
           mkdir files sums
           gh release download "$TAG" --pattern '*.sha256' --dir sums
           cd files
           cat ../sums/*.sha256 > SHA256SUMS
+          cosign sign-blob --yes --bundle SHA256SUMS.sigstore.json SHA256SUMS
           echo "$TAG" > version.txt
           ../.github/packages.sh "$TAG" SHA256SUMS
           gh release upload "$TAG" *
