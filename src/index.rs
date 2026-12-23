@@ -14,7 +14,7 @@ use std::{
 };
 
 use ignore::{IncrementalIgnore, WalkBuilder};
-use rusqlite::{Connection, ErrorCode, OpenFlags, OptionalExtension, Transaction, TransactionBehavior, config::DbConfig, params};
+use rusqlite::{Connection, ErrorCode, OpenFlags, OptionalExtension, Transaction, TransactionBehavior, config::DbConfig, ffi, params};
 
 use serde_json::json;
 
@@ -616,6 +616,15 @@ fn current_format(db: &Connection, path: &Path) -> Result<bool, Error> {
     Ok(format.as_deref() == Some(FORMAT))
 }
 
+/// Fails once another version of galpi has rebuilt the index in its format. A server of the replaced version may still run. It must not read that index as its own, nor write rows into it.
+fn same_format(db: &Connection) -> rusqlite::Result<()> {
+    if meta(db, "format")?.as_deref() == Some(FORMAT) {
+        return Ok(());
+    }
+    let reason = "another version of galpi rebuilt this index: restart the agent to run that version here too";
+    Err(rusqlite::Error::SqliteFailure(ffi::Error::new(ffi::SQLITE_SCHEMA), Some(reason.into())))
+}
+
 fn initialize(db: &mut Connection, root: &Path, path: &Path) -> Result<(), Error> {
     // An earlier server may have created the tables and taken the write for its first refresh. Waiting long for the write would leave no chance to read tables that already fit.
     db.busy_timeout(Duration::ZERO)?;
@@ -683,6 +692,7 @@ pub enum View<'a> {
 /// Checks within one read snapshot whether the graph is `root`'s. The fingerprint is read in the same snapshot, so a `sync` that ends after the check does not mix into the answer.
 pub fn view<'a>(db: &'a Connection, root: &Path) -> rusqlite::Result<View<'a>> {
     let tx = db.unchecked_transaction()?;
+    same_format(&tx)?;
     if meta(&tx, "root")?.as_deref() == Some(&*root.to_string_lossy()) {
         return Ok(View::Mine(tx));
     }
@@ -748,6 +758,7 @@ impl Index {
         let root = &self.root;
         self.typescript.begin();
         let tx = self.db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        same_format(&tx)?;
         // A graph matched to files in another folder. Notifications cannot say which files differ, so every file is checked.
         // Checking happens inside the write lock, so of two processes that opened the same file only the one that writes first matches it.
         let foreign = meta(&tx, "root")?.as_deref() != Some(&*root.to_string_lossy());
@@ -1298,6 +1309,7 @@ impl Index {
         // The graph of a SQLite connection without a file cannot be read from another connection.
         let share = if self.db.path() == Some("") { usize::MAX } else { share };
         let tx = self.db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        same_format(&tx)?;
         let done = settle_some(&tx, calls, share)?;
         tx.commit()?;
         Ok(done)

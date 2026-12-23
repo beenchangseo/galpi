@@ -10,8 +10,13 @@ use galpi::{
     index::{self, Error, Index, Scan, default_db},
     install,
     query::{self, Pending},
-    serve, uses,
+    serve, upgrade, uses,
 };
+
+/// The usage text. The agents come from the installer's table.
+fn usage() -> Error {
+    format!("{USAGE}\nagents: {}", install::known()).into()
+}
 
 const USAGE: &str = "usage:
   galpi serve [--root <dir>] [--db <file>] [--limit <n>]   MCP server on stdin/stdout
@@ -23,8 +28,10 @@ const USAGE: &str = "usage:
   galpi uses [--root <dir>] [--db <file>]          print each linked use that is not a call, one JSON array per line
   galpi install [--agent <name>[,<name>]]          register this server with the agents found here, then ask it a first query
   galpi uninstall [--agent <name>[,<name>]]        remove that registration
+  galpi upgrade [--check]                          replace this binary with the newest release; --check only tells if there is one
   galpi --version                                  print the version
 
+upgrade is the only command that uses the network.
 install and uninstall change only their own entry in each agent's config and keep the original next to it as <file>.galpi-backup.
 serve --limit fixes the response line limit at <n> and ignores the limit a request asks for.
 --root defaults to the git worktree that contains the current directory.
@@ -61,7 +68,7 @@ fn run() -> Result<(), Error> {
             None => None,
         };
         if !args.is_empty() {
-            return Err(USAGE.into());
+            return Err(usage());
         }
         return serve::run(root.as_deref(), db.as_deref(), limit);
     }
@@ -73,7 +80,7 @@ fn run() -> Result<(), Error> {
             false
         };
         if !args.is_empty() {
-            return Err(USAGE.into());
+            return Err(usage());
         }
         return print_status(root.as_deref(), db.as_deref(), json_out);
     }
@@ -81,12 +88,19 @@ fn run() -> Result<(), Error> {
         // Agents start the server without a folder argument. The self-check must run under the same condition, so it takes no folder.
         let only = option(&mut args, "--agent")?;
         if !args.is_empty() || std::env::args().any(|arg| matches!(arg.as_str(), "--root" | "--db")) {
-            return Err(USAGE.into());
+            return Err(usage());
         }
         return install::run(command == "install", root.as_deref(), only.as_deref());
     }
+    if command == "upgrade" {
+        let check = args.iter().position(|arg| arg == "--check").map(|at| args.remove(at)).is_some();
+        if !args.is_empty() {
+            return Err(usage());
+        }
+        return upgrade::run(check);
+    }
     if !matches!(command.as_str(), "index" | "find" | "edges" | "calls" | "uses") {
-        return Err(USAGE.into());
+        return Err(usage());
     }
     // If the folder to bind to is unknown, do not guess.
     let root = root.ok_or("no project: run inside a git worktree or pass --root <dir>")?;
@@ -135,7 +149,7 @@ fn run() -> Result<(), Error> {
             }
             // What remains is a single name. Unknown options are not read as a name.
             if args.len() > 1 || args.iter().any(|arg| arg.starts_with("--")) {
-                return Err(USAGE.into());
+                return Err(usage());
             }
             arguments.extend(args.pop().map(|name| ("name".to_string(), name.into())));
             let answer = query::find(index.db(), index.root(), &serve::request(&arguments, None)?, &Pending::default(), || {})?;
@@ -144,7 +158,7 @@ fn run() -> Result<(), Error> {
         "edges" if args.is_empty() => print_edges(&index)?,
         "calls" if args.is_empty() => print_calls(&index)?,
         "uses" if args.is_empty() => print_uses(&index)?,
-        _ => return Err(USAGE.into()),
+        _ => return Err(usage()),
     }
     Ok(())
 }
@@ -258,8 +272,10 @@ fn print_status(root: Option<&std::path::Path>, db: Option<&std::path::Path>, as
     }
     // Only the user-level config each agent reads is checked. A plugin or a project `.mcp.json` can still serve galpi when this says not registered.
     println!("agents (user-level config only; plugins and project .mcp.json are not checked):");
+    let absent: Vec<&str> = agents.iter().filter(|agent| agent.status == "not_found").map(|agent| agent.name).collect();
     for a in &agents {
         match a.status {
+            "not_found" => {}
             "registered" => {
                 let cmd = a.command.as_deref().unwrap_or("");
                 let args = a.args.as_deref().map(|v| v.join(" ")).unwrap_or_default();
@@ -270,10 +286,12 @@ fn print_status(root: Option<&std::path::Path>, db: Option<&std::path::Path>, as
                 println!("  {}: missing binary ({}) [{}]", a.name, a.command.as_deref().unwrap_or(""), a.config.display());
             }
             "not_registered" => println!("  {}: not registered [{}]", a.name, a.config.display()),
-            "not_found" => println!("  {}: not found", a.name),
             "unreadable" => println!("  {}: unreadable ({}) [{}]", a.name, a.error.as_deref().unwrap_or("error"), a.config.display()),
             other => println!("  {}: {other}", a.name),
         }
+    }
+    if !absent.is_empty() {
+        println!("  not found: {}", absent.join(", "));
     }
     Ok(())
 }
