@@ -1559,7 +1559,7 @@ fn a_change_is_followed_to_indirect_callers_and_to_the_tests_that_reach_it() {
     let impact = client.find_settled(json!({ "name": "query", "show": "impact" }));
     let want = [
         "src/db.ts:1-1 function query",
-        "impact: 2 direct and 2 indirect callers in 3 files, and 1 test files; 1 more import query",
+        "impact: 2 direct and 2 indirect callers in 3 files, and 1 test file; 1 more import query",
         "not followed: unconfirmed calls of load (1)",
         "directly",
         "  src/repo.ts Repo:3, Repo.load:4",
@@ -1571,10 +1571,10 @@ fn a_change_is_followed_to_indirect_callers_and_to_the_tests_that_reach_it() {
     ];
     assert_eq!(body(&impact), want);
     let (_, tests) = client.find(json!({ "name": "query", "show": "tests" }));
-    let want = ["tests: 1 files reach it by calls; 1 more import query", "not followed: unconfirmed calls of load (1)", "3 calls away", "  src/service.test.ts 2, 3 > service", "import query, no call found", "  src/db.test.ts"];
+    let want = ["tests: reached by calls from 1 file; 1 more import query", "not followed: unconfirmed calls of load (1)", "3 calls away", "  src/service.test.ts 2, 3 > service", "import query, no call found", "  src/db.test.ts"];
     assert_eq!(body(&tests)[1..], want);
     let (_, tests) = client.find(json!({ "name": "connect", "show": "tests" }));
-    assert_eq!(body(&tests)[1..], ["tests: 1 files reach it by calls", "3 calls away", "  test_job.py test_main:4 > main"]);
+    assert_eq!(body(&tests)[1..], ["tests: reached by calls from 1 file", "3 calls away", "  test_job.py test_main:4 > main"]);
 
     // The usual answer says where the nearest test is if it does not show one among the callers.
     let (_, answer) = client.find(json!({ "name": "connect" }));
@@ -1696,7 +1696,7 @@ fn a_folder_tells_what_is_in_it_and_a_file_who_uses_it() {
     assert_eq!(body(&asked(json!({ "file": "src/lib/dates.test.ts" })))[0], "src/lib/dates.test.ts: 0 definitions");
     let impact = asked(json!({ "file": "src/lib/dates.ts", "show": "impact" }));
     let want = [
-        "src/lib/dates.ts: impact: 2 direct and 0 indirect callers in 2 files, and 1 test files; 1 more import it",
+        "src/lib/dates.ts: impact: 2 direct and 0 indirect callers in 2 files, and 1 test file; 1 more import it",
         "directly",
         "  src/app.ts app:3 > parse",
         "  src/page.ts page:3 > parse",
@@ -1938,7 +1938,7 @@ fn a_change_since_a_commit_is_told_by_definition_with_what_calls_it() {
     );
     // The same change, followed to indirect callers and to the tests to run.
     let impact = ask(json!({ "diff": "HEAD", "show": "impact" }));
-    assert_eq!(body(&impact)[0], format!("{since}: definitions 3 changed, 3 new, 3 taken out, in 4 files; impact: 1 direct and 0 indirect callers in 1 files, and 1 test files"));
+    assert_eq!(body(&impact)[0], format!("{since}: definitions 3 changed, 3 new, 3 taken out, in 4 files; impact: 1 direct and 0 indirect callers in 1 file, and 1 test file"));
     assert!(body(&impact)[1].ends_with("; taken out, their callers are not here: drop, sent, gone"), "{impact}");
     let tests = ask(json!({ "diff": "HEAD", "show": "tests" }));
     assert_eq!(body(&tests)[2..], ["2 calls away", "  src/cart.test.ts 3 > total"]);

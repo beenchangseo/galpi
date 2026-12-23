@@ -7,6 +7,7 @@ use std::{
 use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::{
+    diff::count,
     lang::{self, Resolver},
     links::{Callers, full},
     list::{Item, List},
@@ -389,7 +390,7 @@ impl Walk {
         let files = |test: bool| self.steps.iter().filter(|step| step.test == test).map(|step| &step.path).collect::<HashSet<_>>().len();
         let mut groups = Self::by_distance(&shown, None);
         let more = importing.beyond(&shown, false, &mut groups);
-        List { summary: format!("impact: {direct} direct and {} indirect callers in {} files, and {} test files{more}", shown.len() - direct, files(false), files(true)), note: self.note(), groups }
+        List { summary: format!("impact: {direct} direct and {} indirect callers in {}, and {}{more}", shown.len() - direct, count(files(false), "file"), count(files(true), "test file")), note: self.note(), groups }
     }
 
     /// Test files that reach the definition, each at its shortest distance, then those that only import it.
@@ -404,7 +405,7 @@ impl Walk {
             more = format!("; {} more changed{more}", own.len());
             groups.insert(0, ("changed".to_string(), own));
         }
-        List { summary: format!("tests: {} files reach it by calls{more}", nearest.len()), note: self.note(), groups }
+        List { summary: format!("tests: reached by calls from {}{more}", count(nearest.len(), "file")), note: self.note(), groups }
     }
 
     /// Why there may be more than was found.
