@@ -928,7 +928,12 @@ impl<'a> Reader<'a, '_> {
                 let from = node.child(1).is_some_and(|word| word.kind() == "from");
                 let of = children(node).first().map_or("'n".to_string(), |&inner| self.short(inner));
                 self.top().yields.push(if from { format!("!e({of})") } else { of.clone() }.into());
-                if from { format!("!v(r,{of})") } else { "?".to_string() }
+                match self.kind() {
+                    _ if from => format!("!v(r,{of})"),
+                    // What is sent in, if the function's written type says it.
+                    Kind::Function(def) if !self.functions[&def].head[2].is_empty() => format!("!v(s,!t({}))", self.functions[&def].head[2]),
+                    _ => "?".to_string(),
+                }
             }
             "slice" => {
                 self.walk(node);
@@ -1345,6 +1350,15 @@ impl<'a> Reader<'a, '_> {
     }
 }
 
+/// A pattern without what only wraps it: `(p)` is p.
+fn bare(mut node: Node) -> Node {
+    while node.kind() == "case_pattern" || node.kind() == "tuple_pattern" && node.child_count() == 3 && node.named_child_count() == 1 {
+        let Some(inner) = node.named_child(0) else { break };
+        node = inner;
+    }
+    node
+}
+
 /// The elements of a container, as few as tell whether they are of one type.
 fn few(mut parts: Vec<Name>) -> String {
     let mut seen = HashSet::new();
@@ -1734,50 +1748,113 @@ impl<'a> Reader<'a, '_> {
 
     fn matched(&mut self, node: Node<'a>) {
         let mut walker = node.walk();
-        let subjects: Vec<Node> = node.children_by_field_name("subject", &mut walker).collect();
-        let of: Name = match &subjects[..] {
-            [subject] => self.short(*subject).into(),
-            _ => {
-                let parts: Vec<String> = subjects.iter().map(|subject| self.short(*subject)).collect();
-                format!("({})", parts.join(",")).into()
-            }
-        };
-        let key = subjects.first().filter(|_| subjects.len() == 1).and_then(|subject| self.key(*subject));
+        let mut subjects: Vec<Node> = node.children_by_field_name("subject", &mut walker).collect();
+        let tuple = subjects.len() > 1 || subjects[0].kind() == "tuple" && children(subjects[0]).iter().all(|part| part.kind() != "list_splat");
+        if let ([only], true) = (&subjects[..], tuple) {
+            subjects = children(*only);
+        }
+        // A case says of the names in `match a, b:` what it says of the parts.
+        let keys: Vec<Option<String>> = subjects.iter().map(|subject| self.key(*subject)).collect();
+        let mut of: Vec<Name> = subjects.iter().map(|subject| self.short(*subject).into()).collect();
+        let mut left = vec![false; of.len()];
         let (mark, dead) = (self.mark(), self.top().dead);
         let mut ways = Vec::new();
         let mut every = false;
         for case in node.child_by_field_name("body").map(children).unwrap_or_default() {
-            let patterns: Vec<Node> = children(case).into_iter().filter(|child| child.kind() == "case_pattern").collect();
+            let mut patterns: Vec<Node> = children(case).into_iter().filter(|child| child.kind() == "case_pattern").map(bare).collect();
             let guard = case.child_by_field_name("guard");
-            if let [pattern] = patterns[..] {
-                let narrowed = self.pattern(pattern, &of);
-                every |= guard.is_none() && matches!(self.str(pattern), "_");
-                if let (Some(key), Some(narrowed)) = (&key, narrowed) {
-                    self.put(key, Some(narrowed));
-                }
-            } else {
-                for (at, pattern) in patterns.iter().enumerate() {
-                    self.pattern(*pattern, &format!("!v({at}/{},{of})", patterns.len()).into());
+            for at in (0..of.len()).filter(|&at| left[at]) {
+                if let Some(key) = &keys[at] {
+                    self.put(key, Some(of[at].clone()));
                 }
             }
+            if let ([only], true) = (&patterns[..], tuple) {
+                if matches!(only.kind(), "tuple_pattern" | "list_pattern") {
+                    patterns = children(*only).into_iter().map(bare).collect();
+                }
+            }
+            let starred = patterns.iter().any(|part| part.kind() == "splat_pattern");
+            if patterns.len() == of.len() && !starred {
+                for (at, pattern) in patterns.iter().enumerate() {
+                    if let (Some(known), Some(key)) = (self.pattern(*pattern, &of[at]), &keys[at]) {
+                        self.put(key, Some(known));
+                    }
+                }
+                // Later cases see what it leaves. Of several parts, only one can have been the reason that it did not fit.
+                let open: Vec<usize> = (0..of.len()).filter(|&at| !self.fits_all(patterns[at])).collect();
+                every |= guard.is_none() && open.is_empty();
+                if let ([at], None) = (&open[..], guard) {
+                    if let Some(classes) = self.asked(patterns[*at]) {
+                        of[*at] = held(format!("!n(x,{},{classes})", of[*at]));
+                        left[*at] = true;
+                    }
+                }
+            } else {
+                let whole: Name = if tuple { format!("({})", of.join(",")).into() } else { of[0].clone() };
+                match patterns[..] {
+                    [only] => drop(self.pattern(only, &whole)),
+                    _ => self.taken_apart(&patterns, &whole),
+                }
+                every |= guard.is_none() && patterns.len() == 1 && self.fits_all(patterns[0]);
+            }
             if let Some(guard) = guard.and_then(|guard| guard.named_child(0)) {
-                self.value(guard);
+                self.condition(guard);
                 self.narrow(guard, true);
             }
             self.body_of(case, "consequence");
             ways.push(self.undo(mark, dead));
         }
         if !every {
-            ways.push(Changes::default());
+            for at in (0..of.len()).filter(|&at| left[at]) {
+                if let Some(key) = &keys[at] {
+                    self.put(key, Some(of[at].clone()));
+                }
+            }
+            ways.push(self.undo(mark, dead));
         }
         self.merge(ways);
     }
 
+    fn fits_all(&self, node: Node<'a>) -> bool {
+        match node.kind() {
+            "as_pattern" => node.named_child(0).is_some_and(|inner| self.fits_all(bare(inner))),
+            "dotted_name" => node.named_child_count() == 1,
+            _ => self.str(node) == "_",
+        }
+    }
+
+    /// The classes a pattern asks for, if it asks for nothing else.
+    fn asked(&self, node: Node<'a>) -> Option<String> {
+        match node.kind() {
+            "as_pattern" => self.asked(bare(node.named_child(0)?)),
+            "class_pattern" if node.named_child_count() == 1 => Some(self.dotted(node.named_child(0)?)),
+            "union_pattern" => {
+                let every: Option<Vec<String>> = children(node).into_iter().map(|part| self.asked(bare(part))).collect();
+                Some(format!("({})", every?.join(",")))
+            }
+            _ => None,
+        }
+    }
+
+    /// Binds the names of patterns for the elements of `of`.
+    fn taken_apart(&mut self, parts: &[Node<'a>], of: &Name) {
+        let star = parts.iter().position(|part| bare(*part).kind() == "splat_pattern");
+        for (at, part) in parts.iter().enumerate() {
+            let one = match star {
+                None => format!("!v({at}/{},{of})", parts.len()),
+                Some(star) if at < star => format!("{of}[{at}]"),
+                Some(star) if at > star => format!("{of}[-{}]", parts.len() - at),
+                Some(_) => format!("[!e({of})]"),
+            };
+            self.pattern(*part, &held(one));
+        }
+    }
+
     /// Binds the names of a pattern `of` is matched with. Returns what `of` is known to be when it fits, if more than before.
     fn pattern(&mut self, node: Node<'a>, of: &Name) -> Option<Name> {
+        let node = bare(node);
         let parts = children(node);
         match node.kind() {
-            "case_pattern" => self.pattern(*parts.first()?, of),
             "dotted_name" => {
                 if parts.len() == 1 {
                     let name = self.str(node);
@@ -1809,17 +1886,15 @@ impl<'a> Reader<'a, '_> {
                 (classes.len() == parts.len()).then(|| held(format!("!n(i,{of},({}))", classes.join(","))))
             }
             "list_pattern" | "tuple_pattern" => {
-                let starred = parts.iter().any(|part| part.kind() == "splat_pattern" || part.named_child(0).is_some_and(|inner| inner.kind() == "splat_pattern"));
-                for (at, part) in parts.iter().enumerate() {
-                    let one = if starred { "?".into() } else { held(format!("!v({at}/{},{of})", parts.len())) };
-                    self.pattern(*part, &one);
-                }
+                self.taken_apart(&parts, of);
                 None
             }
             _ => {
                 for part in parts {
                     if part.kind() == "identifier" {
-                        self.assign_name(self.str(part), part.start_byte(), "?".into());
+                        // `*rest` is given what it stands for, a `**rest` is not.
+                        let of = if node.kind() == "splat_pattern" { of.clone() } else { "?".into() };
+                        self.assign_name(self.str(part), part.start_byte(), of);
                     } else {
                         self.pattern(part, &"?".into());
                     }

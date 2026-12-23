@@ -316,6 +316,8 @@ pub(crate) struct Rules<'a> {
     kept: HashMap<Key, Kept>,
     /// Values being read.
     open: Vec<Key>,
+    /// Those of them that count as unknown where they are needed again, not as nothing.
+    blank: Vec<Key>,
     /// The outermost of them that was needed again.
     lowest: usize,
     /// Values read while one they depend on was open, with the outermost such.
@@ -437,13 +439,19 @@ fn each(of: &Ty) -> Vec<Ty> {
 
 /// Whether part of it is unknown.
 fn partly_unknown(of: &Ty) -> bool {
-    match of {
-        Ty::Unknown => true,
-        Ty::Inst(_, args) | Ty::Tuple(args) | Ty::Union(args) | Ty::Both(args) => args.iter().any(partly_unknown),
-        Ty::Type(inner) | Ty::Property(inner) => partly_unknown(inner),
-        Ty::Callable(params, returned) => partly_unknown(returned) || params.list.iter().flat_map(|list| list.iter()).any(partly_unknown),
-        _ => false,
-    }
+    holds(of, &Ty::Unknown)
+}
+
+/// Whether `what` is part of it.
+fn holds(of: &Ty, what: &Ty) -> bool {
+    let within = |part: &Ty| holds(part, what);
+    of == what
+        || match of {
+            Ty::Inst(_, args) | Ty::Tuple(args) | Ty::Union(args) | Ty::Both(args) => args.iter().any(within),
+            Ty::Type(inner) | Ty::Property(inner) => within(inner),
+            Ty::Callable(params, returned) => within(returned) || params.list.iter().flat_map(|list| list.iter()).any(within),
+            _ => false,
+        }
 }
 
 fn has_vars(of: &Ty) -> bool {
@@ -562,6 +570,7 @@ impl<'a> Rules<'a> {
             seen: HashMap::new(),
             kept: HashMap::new(),
             open: Vec::new(),
+            blank: Vec::new(),
             lowest: usize::MAX,
             loops: Vec::new(),
             parts: HashMap::new(),
@@ -950,7 +959,7 @@ impl<'a> Rules<'a> {
     }
 
     /// Reads a value once. `make` reads it.
-    fn keep(&mut self, key: Key, make: impl FnOnce(&mut Self) -> Read<Ty>) -> Read<Ty> {
+    fn keep(&mut self, key: Key, make: impl Fn(&mut Self) -> Read<Ty>) -> Read<Ty> {
         if let Some(kept) = self.kept.get(&key) {
             if kept.around.as_ref().is_none_or(|around| !self.open.iter().any(|open| around.contains(open))) {
                 return Ok(kept.ty.clone());
@@ -958,7 +967,7 @@ impl<'a> Rules<'a> {
         }
         if let Some(at) = self.open.iter().position(|open| *open == key) {
             self.lowest = self.lowest.min(at);
-            return Ok(Ty::Never);
+            return Ok(if self.blank.contains(&key) { Ty::Unknown } else { Ty::Never });
         }
         if let Some((ty, lowest)) = self.parts.get(&key) {
             self.lowest = self.lowest.min(*lowest);
@@ -972,17 +981,18 @@ impl<'a> Rules<'a> {
         self.open.push(key.clone());
         let before = std::mem::replace(&mut self.lowest, usize::MAX);
         let mark = self.loops.len();
-        let made = make(self);
+        let mut made = make(self);
+        let mut since = self.since(mark, at);
+        // What only leads back to itself is read again as if it were unknown there.
+        if self.lowest == at && matches!(made, Ok(Ty::Never)) {
+            self.blank.push(key.clone());
+            made = make(self);
+            self.blank.pop();
+            since = self.since(mark, at);
+        }
         self.open.pop();
         let lowest = std::mem::replace(&mut self.lowest, before);
         let ty = made?;
-        // What was read without this value is read again with it.
-        let since: Vec<Key> = self.loops[mark..].to_vec();
-        for key in &since {
-            if self.parts.get(key).is_some_and(|(_, lowest)| *lowest >= at) {
-                self.parts.remove(key);
-            }
-        }
         if lowest >= at {
             self.loops.truncate(mark);
             self.kept.insert(key, Kept { ty: ty.clone(), around: (lowest == at || !since.is_empty()).then(|| since.into_iter().collect()) });
@@ -992,6 +1002,17 @@ impl<'a> Rules<'a> {
             self.parts.insert(key, (ty.clone(), lowest));
         }
         Ok(ty)
+    }
+
+    /// What was read since `mark` on the way back to the value at `at`. It is read again when that value is known.
+    fn since(&mut self, mark: usize, at: usize) -> Vec<Key> {
+        let since: Vec<Key> = self.loops[mark..].to_vec();
+        for key in &since {
+            if self.parts.get(key).is_some_and(|(_, lowest)| *lowest >= at) {
+                self.parts.remove(key);
+            }
+        }
+        since
     }
 
     /// A function after its decorators, from the innermost out.
@@ -1110,6 +1131,7 @@ impl<'a> Rules<'a> {
                 let parts: Vec<Ty> = parts.iter().map(|part| self.wide(part)).collect::<Read<_>>()?;
                 union(parts)
             }
+            Ty::Tuple(parts) => Ty::Tuple(parts.iter().map(|part| self.wide(part)).collect::<Read<_>>()?),
             of => of.clone(),
         })
     }
@@ -2122,9 +2144,11 @@ impl Rules<'_> {
             }
             "a" => {
                 let of = self.value(part(1), at)?;
-                if part(1).starts_with(['[', '{']) || partly_unknown(&of) || of == Ty::Never {
+                let display = part(1).starts_with(['[', '{']);
+                let any = matches!(of, Ty::Inst(..) | Ty::Union(_)) && holds(&of, &Ty::Any);
+                if display || any || partly_unknown(&of) || of == Ty::Never {
                     let declared = self.value(part(0), at)?;
-                    if declared == Ty::Unknown || partly_unknown(&declared) && !partly_unknown(&of) {
+                    if declared == Ty::Unknown || !partly_unknown(&of) && (partly_unknown(&declared) || !display && holds(&declared, &Ty::Any)) {
                         return Ok(of);
                     }
                     // Where only its arguments are unknown, it is one of the declared types it fits.
@@ -2676,28 +2700,31 @@ impl Rules<'_> {
         let mut every = Vec::new();
         for part in each(of) {
             let waited = self.called(&part, "__await__", Vec::new())?.unwrap_or(Ty::Unknown);
-            every.push(self.ended(&waited)?);
+            every.push(self.generated(&waited, 2)?);
         }
         Ok(union(every))
     }
 
-    /// What a generator returns when it ends.
-    fn ended(&mut self, of: &Ty) -> Read<Ty> {
-        let Some(generator) = self.listed("typing", "Generator")? else { return Ok(Ty::Unknown) };
+    /// What a generator is sent (`nth` 1) or returns when it ends (2).
+    fn generated(&mut self, of: &Ty, nth: usize) -> Read<Ty> {
         let mut every = Vec::new();
         for part in each(of) {
-            every.push(match self.upcast(&part, generator)? {
-                Some(Some(args)) => args.get(2).cloned().unwrap_or(Ty::Unknown),
-                _ => Ty::Unknown,
-            });
+            let mut found = Ty::Unknown;
+            for class in ["Generator", "AsyncGenerator"] {
+                let Some(class) = self.listed("typing", class)? else { continue };
+                if let Some(Some(args)) = self.upcast(&part, class)? {
+                    found = args.get(nth).cloned().unwrap_or(Ty::Unknown);
+                }
+            }
+            every.push(found);
         }
         Ok(union(every))
     }
 
-    /// Part of a value taken apart: `1/3` the second of three, `-1/3` the last, `k` and `v` the keys and values of a mapping, `r` what a generator returns.
+    /// Part of a value taken apart: `1/3` the second of three, `-1/3` the last, `k` and `v` the keys and values of a mapping, `s` and `r` what a generator is sent and returns.
     fn unpacked(&mut self, which: &str, of: &Ty) -> Read<Ty> {
-        if which == "r" {
-            return self.ended(of);
+        if let "s" | "r" = which {
+            return self.generated(of, 1 + usize::from(which == "r"));
         }
         let Some((nth, count)) = which.split_once('/') else {
             let Some(mapping) = self.listed("typing", "Mapping")? else { return Ok(Ty::Unknown) };
