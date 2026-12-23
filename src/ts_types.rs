@@ -830,7 +830,7 @@ impl<'a> Rules<'a> {
         let shown = self.shown(of)?;
         match self.types[shown as usize].clone() {
             Type::Away | Type::String | Type::Text(_) | Type::Number | Type::Digits(_) | Type::Boolean | Type::True | Type::False | Type::Symbol | Type::BigInt | Type::Tuple(_) | Type::Listed(_) => Ok(true),
-            Type::Lent(given) => Ok(!self.lend(&given, name, 0)?),
+            Type::Lent(given) => Ok(!self.lend(&given, name)?),
             Type::Instance(decl, _) | Type::Side(decl) | Type::Space(decl) | Type::Function(decl) | Type::EnumSide(decl) if self.decls[decl as usize].file == GLOBAL => Ok(true),
             Type::Union(list) => {
                 let mut every = false;
@@ -849,18 +849,38 @@ impl<'a> Rules<'a> {
             Type::Rest(of, _) => self.foreign(of, name),
             _ => {
                 let found = self.find(shown, name)?;
-                Ok(found.there == Some(true) && (found.by == By::All || found.by == By::Away && self.foreign(found.ty, name)?))
+                Ok(found.there == Some(true) && (found.by == By::All || found.by == By::Away && self.unlent(found.ty, name)?))
             }
         }
     }
 
-    /// Whether something from outside that was given these types may have a member `name` of the repository by them: one of them has it, or holds, gives or makes what has it. So it may if one is not known.
-    fn lend(&mut self, given: &[Ty], name: Name, depth: u8) -> Read<bool> {
-        for one in given {
-            let shown = self.shown(*one)?;
+    /// Whether something from outside gives a member `name` of this type and nothing it was given has one: the type of a member from outside holds what its owner was given.
+    fn unlent(&mut self, of: Ty, name: Name) -> Read<bool> {
+        match self.types[of as usize].clone() {
+            Type::Away | Type::Undefined => Ok(true),
+            Type::Lent(given) => Ok(!self.lend(&given, name)?),
+            Type::Union(list) | Type::Both(list) => {
+                for one in list.iter() {
+                    if !self.unlent(*one, name)? {
+                        return Ok(false);
+                    }
+                }
+                Ok(true)
+            }
+            _ => Ok(false),
+        }
+    }
+
+    /// Whether something from outside that was given these types may have a member `name` of the repository by them: one of them has it, or holds, gives or makes what has it. So it may if one is not known, or if there is no end to them.
+    fn lend(&mut self, given: &[Ty], name: Name) -> Read<bool> {
+        let mut all = given.to_vec();
+        let mut at = 0;
+        while let Some(&one) = all.get(at) {
+            at += 1;
+            let shown = self.shown(one)?;
             let (kept, has): (Vec<Ty>, bool) = match self.types[shown as usize].clone() {
-                _ if depth > 6 => (Vec::new(), true),
-                Type::Dark | Type::Any | Type::Unknown | Type::Var(_) | Type::At(..) | Type::Keys(_) | Type::Awaited(_) | Type::Written(..) | Type::Alias(..) => (Vec::new(), true),
+                _ if at > 100 => return Ok(true),
+                Type::Dark | Type::Any | Type::Unknown | Type::Var(_) | Type::At(..) | Type::Keys(_) | Type::Awaited(_) | Type::Written(..) | Type::Alias(..) => return Ok(true),
                 Type::Away | Type::Never | Type::Undefined | Type::Object | Type::Symbol | Type::BigInt | Type::String | Type::Text(_) | Type::Number | Type::Digits(_) | Type::Boolean | Type::True | Type::False | Type::Enum(_) | Type::Case(..) => continue,
                 Type::Lent(list) | Type::Union(list) | Type::Both(list) => (list.to_vec(), false),
                 Type::Tuple(slots) | Type::Listed(slots) => (slots.iter().map(|(_, one)| *one).collect(), false),
@@ -870,8 +890,13 @@ impl<'a> Rules<'a> {
                 Type::Rest(of, _) => (vec![of], false),
                 Type::Shape(..) | Type::Made(..) | Type::Mapped(..) | Type::Space(_) | Type::EnumSide(_) | Type::Module(_) => (Vec::new(), self.gives_member(shown, name)?),
             };
-            if has || self.lend(&kept, name, depth + 1)? {
+            if has {
                 return Ok(true);
+            }
+            for one in kept {
+                if !all.contains(&one) {
+                    all.push(one);
+                }
             }
         }
         Ok(false)
