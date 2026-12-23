@@ -1,4 +1,12 @@
 import nowhere
+import sys
+
+if sys.version_info >= (3, 11):
+    from typing import assert_never
+else:
+    def assert_never(value): ...
+if sys.version_info < (3, 11):
+    def only_old(): ...
 
 
 class A:

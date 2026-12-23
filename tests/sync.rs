@@ -6590,7 +6590,7 @@ fn python_calls_link_to_what_their_lines_say() {
         ($($path:literal)*) => { [$(($path, include_str!(concat!("python/", $path)))),*] };
     }
     const FILES: &[(&str, &str)] = &files![
-        "shapes.py" "use.py" "inferred.py" "exports.py" "exported.py" "picked.py" "named.py" "bound.py" "later.py" "later_used.py" "itself.py" "itself_used.py" "decorated.py" "made.py"
+        "shapes.py" "use.py" "inferred.py" "exports.py" "exported.py" "picked.py" "named.py" "bound.py" "later.py" "later_used.py" "itself.py" "itself_used.py" "decorated.py" "made.py" "checked.py"
         "outer.py" "pkg/__init__.py" "pkg/inner.py" "pkg/mapper.py" "pkg/tools.py" "pkg/settings.py" "pkg/loose.py"
         "conftest.py" "fixed.py" "suite/conftest.py" "suite/test_given.py" "suite/deep/test_deep.py"
     ];

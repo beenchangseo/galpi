@@ -1616,8 +1616,8 @@ impl Rules<'_> {
                 }
             }
             Ty::Both(parts) => {
-                for part in parts.iter() {
-                    let before = out.len();
+                let before = out.len();
+                for part in self.holder(parts, name)?.iter().chain(parts.iter()) {
                     self.targets(part, name, out)?;
                     if out.len() > before {
                         break;
@@ -1647,23 +1647,17 @@ impl Rules<'_> {
                         self.targets(&Ty::Type(part.clone().into()), name, out)?;
                     }
                 }
-                // The first that has it.
                 Ty::Both(parts) => {
-                    let before = out.len();
-                    for part in parts.iter() {
-                        self.targets(&Ty::Type(part.clone().into()), name, out)?;
-                        if out.len() > before {
-                            break;
-                        }
-                    }
+                    let parts: Vec<Ty> = parts.iter().map(|part| Ty::Type(part.clone().into())).collect();
+                    self.targets(&Ty::Both(parts.into()), name, out)?;
                 }
                 _ => {}
             },
             Ty::Super(class, after, _) => drop(self.declared(*class, name, Some(*after), out)?),
             Ty::Module(id) => {
                 let file = self.file(*id)?;
-                let mut defs = self.inside(*id, None, name)?;
-                // Definitions that say their type count, or else every value and import.
+                let mut defs = self.both(*id, None, name)?.0;
+                // Definitions that say their type count, or else every value and import, and last those in branches type checkers skip.
                 if defs.iter().any(|&def| file.defs[def as usize].says()) {
                     defs.retain(|&def| file.defs[def as usize].says());
                 } else {
@@ -1713,6 +1707,23 @@ impl Rules<'_> {
             }
         }
         Ok(false)
+    }
+
+    /// The part of an intersection that has the member a class below all of them inherits: the first with it, unless a later one has it from a class further down.
+    fn holder(&mut self, parts: &[Ty], name: &str) -> Read<Option<Ty>> {
+        let mut found: Option<(&Ty, Class)> = None;
+        for part in parts {
+            let of = if let Ty::Type(inner) = part { inner } else { part };
+            let Ty::Inst(class, _) = of else { continue };
+            let Slot::At { of, .. } = self.slot(*class, name, None)? else { continue };
+            if match found {
+                Some((_, known)) => of != known && self.below_class(of, known)? == Some(true),
+                None => true,
+            } {
+                found = Some((part, of));
+            }
+        }
+        Ok(found.map(|(part, _)| part.clone()))
     }
 
     /// The definitions a call of plain name `name` refers to, written as `of`.
@@ -2113,10 +2124,23 @@ impl Rules<'_> {
                 let of = self.value(part(1), at)?;
                 if part(1).starts_with(['[', '{']) || partly_unknown(&of) || of == Ty::Never {
                     let declared = self.value(part(0), at)?;
-                    if declared != Ty::Unknown && !(partly_unknown(&declared) && !partly_unknown(&of)) {
-                        return Ok(declared);
+                    if declared == Ty::Unknown || partly_unknown(&declared) && !partly_unknown(&of) {
+                        return Ok(of);
                     }
-                    return Ok(of);
+                    // Where only its arguments are unknown, it is one of the declared types it fits.
+                    let mut every = Vec::new();
+                    for one in each(&of) {
+                        let Ty::Inst(class, _) = one else { return Ok(declared) };
+                        for to in each(&declared) {
+                            if self.fits(&to, &one, 0)? != Fit::No {
+                                every.push(match to {
+                                    Ty::Inst(above, _) if above != class && self.below_class(class, above)? == Some(true) => self.narrower(&to, class, above)?,
+                                    to => to,
+                                });
+                            }
+                        }
+                    }
+                    return Ok(if every.is_empty() { declared } else { union(every) });
                 }
                 // What does not fit the declared type is taken as that type.
                 let mut every = Vec::new();
@@ -2443,7 +2467,7 @@ impl Rules<'_> {
                 _ => None,
             },
             Ty::Both(parts) => {
-                for part in parts.iter() {
+                for part in self.holder(parts, name)?.iter().chain(parts.iter()) {
                     let found = self.member_of(part, name)?;
                     if found.as_ref().is_some_and(|found| *found != Ty::Unknown) {
                         return Ok(found);
@@ -2954,17 +2978,16 @@ impl Rules<'_> {
             "I" | "X" => {
                 let by = self.value(by, at)?;
                 let Some(classes) = self.checked(&by)? else { return Ok(of.clone()) };
-                let mut every = Vec::new();
+                let (mut made, mut every) = (Vec::new(), Vec::new());
                 for part in each(of) {
                     match &part {
-                        Ty::Type(inner) => {
-                            let kept = self.kept_by(inner, &classes, how == "I")?;
-                            every.extend(each(&kept).into_iter().map(|one| Ty::Type(one.into())));
-                        }
+                        Ty::Type(inner) => made.push((**inner).clone()),
                         Ty::Unknown | Ty::Any if how == "I" => every.extend(classes.iter().map(|one| Ty::Type(one.clone().into()))),
                         _ => every.push(part),
                     }
                 }
+                let kept = self.kept_by(&union(made), &classes, how == "I")?;
+                every.extend(each(&kept).into_iter().map(|one| Ty::Type(one.into())));
                 Ok(union(every))
             }
             _ => {
@@ -2977,7 +3000,7 @@ impl Rules<'_> {
 
     /// What is left of a value known to be (`yes`), or not to be, an instance of one of `classes`.
     fn kept_by(&mut self, of: &Ty, classes: &[Ty], yes: bool) -> Read<Ty> {
-        let mut every = Vec::new();
+        let (mut every, mut mixed) = (Vec::new(), Vec::new());
         for part in each(of) {
             if matches!(part, Ty::Unknown | Ty::Any) {
                 if yes { every.extend(classes.iter().cloned()) } else { every.push(part) }
@@ -3017,11 +3040,12 @@ impl Rules<'_> {
             match (yes, above) {
                 (true, true) | (false, false) => every.push(part),
                 (true, false) if !below.is_empty() => every.extend(below),
-                (true, false) => every.extend(beside),
+                (true, false) => mixed.extend(beside),
                 (false, true) => {}
             }
         }
-        Ok(union(every))
+        // It is of a class below two unrelated ones only if it can be nothing else.
+        Ok(union(if every.is_empty() { mixed } else { every }))
     }
 
     /// An instance of `class`, a class below the known one, with the type arguments the known one gives it.
