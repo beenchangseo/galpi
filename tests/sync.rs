@@ -11356,3 +11356,40 @@ fn rust_constants_of_a_block_a_module_and_a_thread_have_types() {
     bench.check(&mut index, &[lib], "the thread holds another type");
     assert_eq!(found(&index)[6..], [of(23, "show", 4), of(24, "show", 4)]);
 }
+
+#[test]
+fn rust_a_type_of_an_inline_module_beside_a_use_of_its_name() {
+    let mut bench = Bench::new("rust-inline-name");
+    bench.write("Cargo.toml", "[package]\nname = \"p\"\nversion = \"0.1.0\"\nedition = \"2021\"\n");
+    bench.write("src/ser.rs", "pub trait Map { fn entry(&self) {} }\npub struct Cell;\nimpl Cell { pub fn entry(&self) {} }\n");
+    let lib = bench.write(
+        "src/lib.rs",
+        "pub mod ser;\n\
+         use crate::ser::{Cell, Map};\n\
+         mod content {\n\
+         \x20   pub struct Map;\n\
+         \x20   impl Map { pub fn entry(&self) {} }\n\
+         \x20   fn inside(map: &Map) { map.entry(); }\n\
+         }\n\
+         fn bound<M: Map>(map: &M) { map.entry(); }\n\
+         fn path(map: &content::Map, cell: &Cell) {\n\
+         \x20   map.entry();\n\
+         \x20   cell.entry();\n\
+         }\n",
+    );
+    let mut index = bench.open();
+    settle(&mut index);
+    // (line of the call, file and line of the definition)
+    let found = |index: &Index| -> Vec<(usize, String, usize)> {
+        let mut found: Vec<_> = confirmed(index.db()).unwrap().into_iter().filter(|(_, _, name, ..)| name == "entry").filter_map(|(_, line, _, _, to, _, at)| Some((line, to, at?.0))).collect();
+        found.sort();
+        found
+    };
+    let of = |line, file: &str, at| (line, file.to_string(), at);
+    assert_eq!(found(&index), [of(6, "src/lib.rs", 5), of(8, "src/ser.rs", 1), of(10, "src/lib.rs", 5), of(11, "src/ser.rs", 3)]);
+    // Without the `use`, the name means nothing outside the module.
+    let text = fs::read_to_string(&lib).unwrap();
+    fs::write(&lib, text.replace("use crate::ser::{Cell, Map};", "use crate::ser::Cell;")).unwrap();
+    bench.check(&mut index, &[lib], "one use less");
+    assert_eq!(found(&index), [of(6, "src/lib.rs", 5), of(10, "src/lib.rs", 5), of(11, "src/ser.rs", 3)]);
+}

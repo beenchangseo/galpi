@@ -582,10 +582,10 @@ impl<'a> Rules<'a> {
     fn resolved(&mut self, file: i64, path: &str) -> Read<Option<Id>> {
         let listed = |name: &str| library().get_key_value(name).map(|(name, _)| Id::Library(name));
         if !path.contains("::") {
-            let here: bool = self
-                .db
-                .prepare_cached("SELECT EXISTS (SELECT 1 FROM symbol WHERE file = ?1 AND name = ?2 AND substr(written, 1, 1) IN ('S', 'A', 'T'))")?
-                .query_row(params![file, path], |row| row.get(0))?;
+            // A type of an inline module is written with its path where a `use` gives the rest of the file another one of that name.
+            const HERE: &str = "SELECT EXISTS (SELECT 1 FROM symbol WHERE file = ?1 AND name = ?2 AND substr(written, 1, 1) IN ('S', 'A', 'T')
+                AND (binding IS NOT 'static' OR NOT EXISTS (SELECT 1 FROM import WHERE file = ?1 AND local = ?2 AND spec <> '')))";
+            let here: bool = self.db.prepare_cached(HERE)?.query_row(params![file, path], |row| row.get(0))?;
             if here {
                 return Ok(Some(Id::Repo(file, path.into())));
             }

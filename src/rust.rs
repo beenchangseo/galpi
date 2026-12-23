@@ -788,7 +788,7 @@ struct WalkCtx<'a> {
     on_self: HashSet<usize>,
 }
 
-/// A `use` inside a block or an inline module: the name it binds, the path, and the lines of the block.
+/// A `use` inside a block or an inline module, or a type of an inline module: the name it binds, the path, and the lines of the block.
 pub(crate) struct BlockUse {
     pub(crate) local: String,
     pub(crate) spec: String,
@@ -797,7 +797,7 @@ pub(crate) struct BlockUse {
     pub(crate) clear: bool,
     /// The name of its export row.
     row: String,
-    /// An inline module's own `use`, which other modules can reach. It counts here only where the name means something else in the rest of the file.
+    /// An inline module's own `use` or type, which other modules can reach. It counts here only where the name means something else in the rest of the file.
     module: bool,
 }
 
@@ -1796,6 +1796,10 @@ impl<'a> WalkCtx<'a> {
         self.exports.push(Export { name: full.clone(), local: Some(full.clone()), from: None });
         // Members and written types of a type are held by its bare name, so a second row leads there.
         if matches!(item.kind(), "struct_item" | "enum_item" | "trait_item" | "type_item" | "union_item") {
+            if let Some(body) = item.parent() {
+                let lines = (body.start_position().row + 1, body.end_position().row + 1);
+                self.block_uses.push(BlockUse { local: name.clone(), spec: format!("self::{full}"), lines, clear: true, row: String::new(), module: true });
+            }
             self.exports.push(Export { name: full, local: Some(name), from: None });
         }
     }
