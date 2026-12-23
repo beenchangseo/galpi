@@ -3640,6 +3640,18 @@ class Use {
         check_with("import static org.mockito.Mockito.*;import org.mockito.*;", "published", &with("class R "));
         check_with("import static org.example.Mockito.*;import org.example.*;", "unlisted", &with(""));
         check("unimported", &with(""));
+        check_with(
+            "import static org.assertj.core.api.Assertions.*;import org.assertj.core.api.*;",
+            "asserted",
+            &[
+                ("assertThat(rs).allSatisfy(x -> x.r());", "r", "class R "),
+                ("assertThat(rs.stream()).map(x -> x.toQ()).first().satisfies(y -> y.q());", "q", "class Q "),
+                ("new Condition<R>(x -> x.toQ() == null, \"no Q\");", "toQ", "class R "),
+            ],
+        );
+        // What protoc writes: past the superclass, a bare call has the methods of the class around too.
+        let written = |of: &str| format!("new Near() {{ void in() {{ new {of}() {{ void go() {{ pair(); }} }}; }} }};");
+        check_with("import com.google.protobuf.*;", "generated", &[(&written("AbstractParser<Message>"), "pair", "class Near "), (&written("Unlisted"), "pair", "")]);
         // Assert's members are known, so its star import leaves `same` to M.
         check_with("import static org.junit.Assert.*;import static p.M.*;", "assert", &[("same(r).r();", "r", "class R "), ("assertThrows(Error.class, null).getMessage();", "assertThrows", "")]);
     }
