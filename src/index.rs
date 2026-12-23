@@ -61,18 +61,15 @@ CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL) WITHOUT ROWID;
 CREATE TABLE file (id INTEGER PRIMARY KEY AUTOINCREMENT, path TEXT NOT NULL UNIQUE, hash INTEGER NOT NULL, unreadable INTEGER NOT NULL, shape INTEGER NOT NULL);
 -- Definitions. binding is where the name is bound: module (file top level), local (inside a function or block),
 -- member (a member called on instances of container), static (a member called directly on the container name), shared (both; Python methods), type (a TypeScript interface at the file's top level, which is not a value). NULL for definitions not reachable by name.
--- returns is the name of the type a function or method returns. As written; at query time it is followed through this file's imports to the defining file.
+-- returns is the name of the type a Java method or a Rust function returns. As written; at query time it is followed through this file's imports to the defining file.
 --   '<k>' is a member returning its class's type parameter at position k, which the walk fills from the classes it climbed (FILLED in query.rs).
--- passes is 1 for a function that returns the same type as its first argument (add<T>(o: T): T). The type of the argument value is that call's arg.
--- It is 2 for a function that returns its own first type parameter: a call that writes a type argument (arg '<X>') returns that one, and only one that writes none returns `returns`. 3 is a later type parameter, whose argument is not read.
--- 5 is for a function that returns an instance of the class its first argument names (get<T>(key: T): InstanceType<T>), 6 for a function with properties of type '^' or a type that makes its own first type parameter, and 7 for a class with properties of type '^<k>' (typed).
--- 4 is as 2, only for calls that give the fewest arguments arity accepts: the overloads needing more return something else.
+-- passes is 1 for a Rust function that returns the same type as its first argument (fn add<T>(o: T) -> T). The type of the argument value is that call's arg.
 -- arity is the argument count a method takes, in languages that tell overloads apart by count (Java). With varargs it is the parameter count negated (accepts one fewer and up).
 --   NULL when the parameter list could not be read (accepts any count), and for other languages and definitions.
 -- params holds the parameter types written on a method, for languages that tell overloads apart by parameter types (Java). Joined with commas as written, without whitespace; varargs get a trailing ....
 --   Same-named methods in an ancestor and a descendant override each other only if this text is equal. NULL when the list could not be read, and for other languages and definitions.
 -- access is the access of a Java method that is not public: '-' private, '#' protected, '~' package; otherwise NULL.
--- written is what a Java, Rust or Go type, method, function or (Go) variable writes, with type parameters and type arguments (`java.rs`, `rust_read.rs`, `go_read.rs`), and what a Python class, function or top-level variable writes, with the values it gives where it writes no type (`python_read.rs`). NULL for other languages.
+-- written is what a Java, Rust or Go type, method, function or (Go) variable writes, with type parameters and type arguments (`java.rs`, `rust_read.rs`, `go_read.rs`), and what a Python class, function or top-level variable writes, with the values it gives where it writes no type (`python_read.rs`). NULL for TypeScript and JavaScript, which have table typing.
 CREATE TABLE symbol (id INTEGER PRIMARY KEY, file INTEGER NOT NULL, name TEXT NOT NULL, kind TEXT NOT NULL,
     container TEXT, binding TEXT, line INTEGER NOT NULL, end_line INTEGER NOT NULL, returns TEXT, passes INTEGER NOT NULL, arity INTEGER, params TEXT, access TEXT, written TEXT);
 CREATE INDEX symbol_by_file ON symbol (file, name);
@@ -84,15 +81,16 @@ CREATE INDEX symbol_by_value ON symbol (file) WHERE substr(written, 1, 1) = '=';
 -- receiver is, for a call through an object, the name when the object is a single name not bound in this file. If imported, it is linked through imports at query time.
 --   On a bare Python call of a name a function or class binds, what that name is defined or imported as, or '' if expr says it. Such a call is not of what the file imports.
 --   It is also a top-level class of this file when the call reaches a static member through the class's ancestors (C.f() lacking C's own static f).
--- via is the name when the object is an instance of the type written with that name, and field is the property name when the object is a property of that instance (x in this.x.f()).
--- Members are looked up in that type and its ancestors at query time (typed).
+-- via is the name when the object is an instance of the type written with that name, and field is the property name when the object is a property of that instance (x in this.x.f(); Java, Rust).
+--   Members are looked up in that type and its ancestors at query time (typed).
+--   For a bare TypeScript call of a name that holds a value it is '=', and after it the name written there if what it calls has another: const { f: g } = x; g() calls f (`HELD` in extract.rs).
 -- value is the call when the object is the value that call in the same file returned (f() in f().g()). The member is looked up in the returns of the definition that call links to.
--- arg is the type name of the first argument (T in new T(), a name with a written type), '<X>' for the first type argument a call writes, or '^X' for a first argument that is an imported name or a class X of the file. As written; at query time it is followed through this file's imports.
--- arity is the argument count written in a Java method call, or in a TypeScript or JavaScript call whose value is called on. NULL when the argument list could not be read, and for other calls.
+-- arg is the type name of the first argument in a Rust call (a name with a written type). As written; at query time it is followed through this file's imports.
+-- arity is the argument count written in a Java method call. NULL when the argument list could not be read, and for other calls.
 -- Java bare method calls, this.f() and this(...) get a same-file target when exactly one method of that name in the enclosing type fits the argument count.
 -- free is 1 for a Java bare method call when no enclosing or outer type declares that name and none can hold members the engine does not read; otherwise NULL.
 --   Only these calls link to statically imported methods (STATIC_IMPORTED in query.rs).
--- outer is 'super' for a Python call through super(), whose via is the class the walk starts after; otherwise NULL.
+-- outer is NULL everywhere: Python calls through super() are written in expr.
 -- expr is what a call is made on: with its arguments for Java, Rust, Go and Python (`java.rs`, `rust_read.rs`, `go_read.rs`, `python_read.rs`), for a call through an object in TypeScript and JavaScript as `ts_read.rs` describes. NULL for other languages.
 CREATE TABLE call (id INTEGER PRIMARY KEY, file INTEGER NOT NULL, line INTEGER NOT NULL, name TEXT NOT NULL, lexical INTEGER NOT NULL,
     caller INTEGER, target INTEGER, receiver TEXT, via TEXT, field TEXT, value INTEGER, arg TEXT, arity INTEGER, free INTEGER, outer TEXT, expr TEXT);
@@ -106,15 +104,11 @@ CREATE INDEX call_by_reference ON call (file) WHERE instr(expr, 'm(') > 0;
 CREATE INDEX call_by_other_name ON call (file) WHERE lexical = 1 AND receiver IS NOT NULL;
 -- Types written in the source. type is the type name written on property name of class holder. A property whose type is not written as one name has type ''.
 -- If name is '', it is an ancestor holder names with extends.
--- A name '<k>' is the type argument at position k that class holder passes to the class it extends. Its type '<j>' is holder's own type parameter at position j.
--- A name starting with ':' is a static property of class holder (TypeScript, JavaScript): C.p.f() reads it, instances do not.
--- A type '^' is an instance of the class the first argument names in the call that returned holder's value, and '^<k>' one of the class passed for holder's own type parameter at position k.
---   A row '<k>' of type '^X' passes the class X itself (typeof X).
--- A row '^' holds what a class of that type makes: '<0>' for a type whose construct signature makes its first type parameter, and the type argument Y for a function returning X<Y>.
+-- A name starting with ':' is a static property of class holder (TypeScript, JavaScript).
 -- Names are as written. At query time they are followed through this file's imports to the defining file.
 -- A name '<impl>' is a Rust trait impl of holder, written out in type (`rust_read.rs`). With rank 1, holder is a trait and the impl is for a type parameter.
 -- A row of holder '.' says only that a Java file writes a type with its package (`NAMED` in extract.rs).
--- rank is the order in which an ancestor (name '') is named. Written from 1 only in languages that look up members in order (Python); otherwise 0.
+-- rank says more of an ancestor (name ''), with the numbers `SUPERCLASS`, `SAME` and `EITHER` of extract.rs; otherwise 0.
 CREATE TABLE typed (file INTEGER NOT NULL, holder TEXT NOT NULL, name TEXT NOT NULL, type TEXT NOT NULL, rank INTEGER NOT NULL);
 CREATE INDEX typed_by_holder ON typed (file, holder, name);
 -- What each name a TypeScript or JavaScript file declares is: a class with its members, an interface, an alias, a function, a variable, an enum. text is as `ts_read.rs` describes.

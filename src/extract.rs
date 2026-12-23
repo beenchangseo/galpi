@@ -3720,7 +3720,10 @@ fn structure<'a>(rules: &'a Rules, tree: &tree_sitter::Tree, source: &'a str, re
             one
         };
         // A property written in the class body is left out: its value may be a descriptor (`x = relationship()`), and reading the property gives what that hands out.
-        for (&(holder, name), places) in &field_places {
+        // In the order written: classes of one name share a row.
+        let mut fields: Vec<_> = field_places.iter().collect();
+        fields.sort_unstable();
+        for (&(holder, name), places) in fields {
             let places: Vec<usize> = places.iter().copied().filter(|at| !scope_of.contains_key(at)).collect();
             let known = |row: &Typed| row.holder == definitions[holder].name && row.name == name;
             if typed.iter().any(|row| known(row) && !row.of.is_empty()) {
