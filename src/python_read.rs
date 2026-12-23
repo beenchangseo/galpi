@@ -314,39 +314,41 @@ fn rejoined(one: &str, other: &str) -> Option<String> {
     if one == other {
         return Some(one.to_string());
     }
-    let check = |text: &str| -> Option<[String; 3]> {
-        let inner = enclosed(text, "!n").or_else(|| enclosed(text, "!p"))?;
-        let (how, rest) = inner.split_once(',')?;
+    // The check, and whether it held: yes, no, or either (`!p`).
+    let check = |text: &str| -> Option<([String; 3], Option<bool>)> {
+        let either = enclosed(text, "!p");
+        let (how, rest) = either.or_else(|| enclosed(text, "!n"))?.split_once(',')?;
         let parts = split(rest, ',');
-        let how = match how {
-            "x" => "i",
-            "X" => "I",
-            "G" => "g",
-            "C" => "c",
-            how => how,
+        let (how, held) = match how {
+            "x" => ("i", false),
+            "X" => ("I", false),
+            "G" => ("g", false),
+            "C" => ("c", false),
+            how => (how, true),
         };
-        Some([how.to_string(), parts.first()?.to_string(), parts.get(1..)?.join(",")])
+        Some(([how.to_string(), parts.first()?.to_string(), parts.get(1..)?.join(",")], either.is_none().then_some(held)))
     };
     let (first, second) = (check(one), check(other));
     for (known, other) in [(&first, other), (&second, one)] {
-        if let Some([how, of, by]) = known {
+        if let Some(([how, of, by], held)) = known {
             if of == other {
-                return Some(format!("!p({how},{of},{by})"));
+                // What it is not adds nothing to what it may be.
+                return Some(if *held == Some(false) { other.to_string() } else { format!("!p({how},{of},{by})") });
             }
         }
     }
-    if let (Some(first), Some(second)) = (&first, &second) {
+    if let (Some((first, _)), Some((second, _))) = (&first, &second) {
         if first == second {
             return Some(format!("!p({})", first.join(",")));
         }
     }
-    // A second check of what a first one left: `elif`.
+    // A second check of what a first one left: `elif`. One that held one way only is not folded in, or it would add what it ruled out.
+    // A check by a function is: any call in a condition may be one, but few are, and the text would double each time.
     for (known, other) in [(&first, other), (&second, one)] {
-        if let Some([how, of, by]) = known {
-            if of.len() > 3 && (of.starts_with("!n(") || of.starts_with("!p(")) {
-                if let Some(of) = rejoined(of, other) {
-                    return Some(format!("!p({how},{of},{by})"));
-                }
+        let Some(([how, of, by], held)) = known else { continue };
+        if (held.is_none() || how == "g") && (of.starts_with("!n(") || of.starts_with("!p(")) {
+            if let Some(of) = rejoined(of, other) {
+                return Some(if *held == Some(false) { of } else { format!("!p({how},{of},{by})") });
             }
         }
     }
@@ -846,7 +848,7 @@ impl<'a> Reader<'a, '_> {
             "conditional_expression" => {
                 let parts = children(node);
                 let [then, condition, other] = parts[..] else { return "?".to_string() };
-                self.value(condition);
+                self.condition(condition);
                 let (mut first, mut second) = (String::new(), String::new());
                 self.fork(
                     |this| {
@@ -926,7 +928,12 @@ impl<'a> Reader<'a, '_> {
                 let from = node.child(1).is_some_and(|word| word.kind() == "from");
                 let of = children(node).first().map_or("'n".to_string(), |&inner| self.short(inner));
                 self.top().yields.push(if from { format!("!e({of})") } else { of.clone() }.into());
-                if from { format!("!v(r,{of})") } else { "?".to_string() }
+                match self.kind() {
+                    _ if from => format!("!v(r,{of})"),
+                    // What is sent in, if the function's written type says it.
+                    Kind::Function(def) if !self.functions[&def].head[2].is_empty() => format!("!v(s,!t({}))", self.functions[&def].head[2]),
+                    _ => "?".to_string(),
+                }
             }
             "slice" => {
                 self.walk(node);
@@ -1112,7 +1119,7 @@ impl<'a> Reader<'a, '_> {
                 }
                 "if_clause" => {
                     if let Some(condition) = part.named_child(0) {
-                        self.value(condition);
+                        self.condition(condition);
                         self.narrow(condition, true);
                     }
                 }
@@ -1138,6 +1145,25 @@ impl<'a> Reader<'a, '_> {
         };
         self.levels.pop();
         text
+    }
+
+    /// Reads a condition. What a part says of a name goes no further than the parts after it: `narrow` says it to what follows. A name the condition assigns keeps its value.
+    fn condition(&mut self, node: Node<'a>) {
+        match node.kind() {
+            "boolean_operator" => {
+                let (Some(left), Some(right), Some(op)) = (node.child_by_field_name("left"), node.child_by_field_name("right"), node.child_by_field_name("operator")) else { return };
+                self.condition(left);
+                let (mark, dead, from) = (self.mark(), self.top().dead, self.top().assigned.len());
+                self.narrow(left, op.kind() == "and");
+                self.condition(right);
+                let assigned: Vec<Name> = self.top().assigned[from..].iter().map(|(name, ..)| name.clone()).collect();
+                let mut after = self.undo(mark, dead);
+                after.vars.retain(|name, _| assigned.contains(name));
+                self.merge(vec![Changes { dead, ..Changes::default() }, after]);
+            }
+            "not_operator" | "parenthesized_expression" => children(node).into_iter().for_each(|inner| self.condition(inner)),
+            _ => drop(self.value(node)),
+        }
     }
 
     /// Narrows names to what a condition says of them when it holds (`yes`) or does not.
@@ -1212,7 +1238,15 @@ impl<'a> Reader<'a, '_> {
         }
     }
 
-    fn narrow_to(&mut self, node: Node<'a>, how: &str, class: &str) {
+    fn narrow_to(&mut self, mut node: Node<'a>, how: &str, class: &str) {
+        // `isinstance(x := f(), A)` says it of x.
+        while let Some(inner) = match node.kind() {
+            "parenthesized_expression" => node.named_child(0),
+            "named_expression" => node.child_by_field_name("name"),
+            _ => None,
+        } {
+            node = inner;
+        }
         let Some(key) = self.key(node) else { return };
         let of = self.value(node);
         let text = format!("!n({how},{of},{class})");
@@ -1285,7 +1319,13 @@ impl<'a> Reader<'a, '_> {
                 for child in every {
                     match child.is_named() {
                         true => self.written_in(child, literal, out),
-                        false => out.push_str(child.kind()),
+                        false => {
+                            // `Union[A, B,]`
+                            if child.kind() == "]" && out.ends_with(',') {
+                                out.pop();
+                            }
+                            out.push_str(child.kind());
+                        }
                     }
                 }
             }
@@ -1308,6 +1348,15 @@ impl<'a> Reader<'a, '_> {
     fn def_kind(&self, value: &str) -> Option<char> {
         self.tag_at.get(value.strip_prefix('@')?).map(|&at| self.defs[at].kind)
     }
+}
+
+/// A pattern without what only wraps it: `(p)` is p.
+fn bare(mut node: Node) -> Node {
+    while node.kind() == "case_pattern" || node.kind() == "tuple_pattern" && node.child_count() == 3 && node.named_child_count() == 1 {
+        let Some(inner) = node.named_child(0) else { break };
+        node = inner;
+    }
+    node
 }
 
 /// The elements of a container, as few as tell whether they are of one type.
@@ -1410,7 +1459,7 @@ impl<'a> Reader<'a, '_> {
             "while_statement" => {
                 let Some(condition) = node.child_by_field_name("condition") else { return };
                 self.looped(node, |this| {
-                    this.value(condition);
+                    this.condition(condition);
                     this.narrow(condition, true);
                 });
                 if always(self, condition) != Some(true) {
@@ -1469,9 +1518,10 @@ impl<'a> Reader<'a, '_> {
                 level.dead = true;
             }
             "assert_statement" => {
-                self.walk(node);
-                if let Some(condition) = node.named_child(0) {
-                    self.narrow(condition, true);
+                if let Some((condition, said)) = children(node).split_first() {
+                    self.condition(*condition);
+                    said.iter().for_each(|said| drop(self.value(*said)));
+                    self.narrow(*condition, true);
                 }
             }
             "delete_statement" => {
@@ -1553,7 +1603,7 @@ impl<'a> Reader<'a, '_> {
     /// An if or elif with what follows it.
     fn branches(&mut self, node: Node<'a>, rest: &[Node<'a>]) {
         let Some(condition) = node.child_by_field_name("condition") else { return };
-        self.value(condition);
+        self.condition(condition);
         let known = always(self, condition);
         let (mark, dead) = (self.mark(), self.top().dead);
         self.narrow(condition, true);
@@ -1698,50 +1748,113 @@ impl<'a> Reader<'a, '_> {
 
     fn matched(&mut self, node: Node<'a>) {
         let mut walker = node.walk();
-        let subjects: Vec<Node> = node.children_by_field_name("subject", &mut walker).collect();
-        let of: Name = match &subjects[..] {
-            [subject] => self.short(*subject).into(),
-            _ => {
-                let parts: Vec<String> = subjects.iter().map(|subject| self.short(*subject)).collect();
-                format!("({})", parts.join(",")).into()
-            }
-        };
-        let key = subjects.first().filter(|_| subjects.len() == 1).and_then(|subject| self.key(*subject));
+        let mut subjects: Vec<Node> = node.children_by_field_name("subject", &mut walker).collect();
+        let tuple = subjects.len() > 1 || subjects[0].kind() == "tuple" && children(subjects[0]).iter().all(|part| part.kind() != "list_splat");
+        if let ([only], true) = (&subjects[..], tuple) {
+            subjects = children(*only);
+        }
+        // A case says of the names in `match a, b:` what it says of the parts.
+        let keys: Vec<Option<String>> = subjects.iter().map(|subject| self.key(*subject)).collect();
+        let mut of: Vec<Name> = subjects.iter().map(|subject| self.short(*subject).into()).collect();
+        let mut left = vec![false; of.len()];
         let (mark, dead) = (self.mark(), self.top().dead);
         let mut ways = Vec::new();
         let mut every = false;
         for case in node.child_by_field_name("body").map(children).unwrap_or_default() {
-            let patterns: Vec<Node> = children(case).into_iter().filter(|child| child.kind() == "case_pattern").collect();
+            let mut patterns: Vec<Node> = children(case).into_iter().filter(|child| child.kind() == "case_pattern").map(bare).collect();
             let guard = case.child_by_field_name("guard");
-            if let [pattern] = patterns[..] {
-                let narrowed = self.pattern(pattern, &of);
-                every |= guard.is_none() && matches!(self.str(pattern), "_");
-                if let (Some(key), Some(narrowed)) = (&key, narrowed) {
-                    self.put(key, Some(narrowed));
-                }
-            } else {
-                for (at, pattern) in patterns.iter().enumerate() {
-                    self.pattern(*pattern, &format!("!v({at}/{},{of})", patterns.len()).into());
+            for at in (0..of.len()).filter(|&at| left[at]) {
+                if let Some(key) = &keys[at] {
+                    self.put(key, Some(of[at].clone()));
                 }
             }
+            if let ([only], true) = (&patterns[..], tuple) {
+                if matches!(only.kind(), "tuple_pattern" | "list_pattern") {
+                    patterns = children(*only).into_iter().map(bare).collect();
+                }
+            }
+            let starred = patterns.iter().any(|part| part.kind() == "splat_pattern");
+            if patterns.len() == of.len() && !starred {
+                for (at, pattern) in patterns.iter().enumerate() {
+                    if let (Some(known), Some(key)) = (self.pattern(*pattern, &of[at]), &keys[at]) {
+                        self.put(key, Some(known));
+                    }
+                }
+                // Later cases see what it leaves. Of several parts, only one can have been the reason that it did not fit.
+                let open: Vec<usize> = (0..of.len()).filter(|&at| !self.fits_all(patterns[at])).collect();
+                every |= guard.is_none() && open.is_empty();
+                if let ([at], None) = (&open[..], guard) {
+                    if let Some(classes) = self.asked(patterns[*at]) {
+                        of[*at] = held(format!("!n(x,{},{classes})", of[*at]));
+                        left[*at] = true;
+                    }
+                }
+            } else {
+                let whole: Name = if tuple { format!("({})", of.join(",")).into() } else { of[0].clone() };
+                match patterns[..] {
+                    [only] => drop(self.pattern(only, &whole)),
+                    _ => self.taken_apart(&patterns, &whole),
+                }
+                every |= guard.is_none() && patterns.len() == 1 && self.fits_all(patterns[0]);
+            }
             if let Some(guard) = guard.and_then(|guard| guard.named_child(0)) {
-                self.value(guard);
+                self.condition(guard);
                 self.narrow(guard, true);
             }
             self.body_of(case, "consequence");
             ways.push(self.undo(mark, dead));
         }
         if !every {
-            ways.push(Changes::default());
+            for at in (0..of.len()).filter(|&at| left[at]) {
+                if let Some(key) = &keys[at] {
+                    self.put(key, Some(of[at].clone()));
+                }
+            }
+            ways.push(self.undo(mark, dead));
         }
         self.merge(ways);
     }
 
+    fn fits_all(&self, node: Node<'a>) -> bool {
+        match node.kind() {
+            "as_pattern" => node.named_child(0).is_some_and(|inner| self.fits_all(bare(inner))),
+            "dotted_name" => node.named_child_count() == 1,
+            _ => self.str(node) == "_",
+        }
+    }
+
+    /// The classes a pattern asks for, if it asks for nothing else.
+    fn asked(&self, node: Node<'a>) -> Option<String> {
+        match node.kind() {
+            "as_pattern" => self.asked(bare(node.named_child(0)?)),
+            "class_pattern" if node.named_child_count() == 1 => Some(self.dotted(node.named_child(0)?)),
+            "union_pattern" => {
+                let every: Option<Vec<String>> = children(node).into_iter().map(|part| self.asked(bare(part))).collect();
+                Some(format!("({})", every?.join(",")))
+            }
+            _ => None,
+        }
+    }
+
+    /// Binds the names of patterns for the elements of `of`.
+    fn taken_apart(&mut self, parts: &[Node<'a>], of: &Name) {
+        let star = parts.iter().position(|part| bare(*part).kind() == "splat_pattern");
+        for (at, part) in parts.iter().enumerate() {
+            let one = match star {
+                None => format!("!v({at}/{},{of})", parts.len()),
+                Some(star) if at < star => format!("{of}[{at}]"),
+                Some(star) if at > star => format!("{of}[-{}]", parts.len() - at),
+                Some(_) => format!("[!e({of})]"),
+            };
+            self.pattern(*part, &held(one));
+        }
+    }
+
     /// Binds the names of a pattern `of` is matched with. Returns what `of` is known to be when it fits, if more than before.
     fn pattern(&mut self, node: Node<'a>, of: &Name) -> Option<Name> {
+        let node = bare(node);
         let parts = children(node);
         match node.kind() {
-            "case_pattern" => self.pattern(*parts.first()?, of),
             "dotted_name" => {
                 if parts.len() == 1 {
                     let name = self.str(node);
@@ -1773,17 +1886,15 @@ impl<'a> Reader<'a, '_> {
                 (classes.len() == parts.len()).then(|| held(format!("!n(i,{of},({}))", classes.join(","))))
             }
             "list_pattern" | "tuple_pattern" => {
-                let starred = parts.iter().any(|part| part.kind() == "splat_pattern" || part.named_child(0).is_some_and(|inner| inner.kind() == "splat_pattern"));
-                for (at, part) in parts.iter().enumerate() {
-                    let one = if starred { "?".into() } else { held(format!("!v({at}/{},{of})", parts.len())) };
-                    self.pattern(*part, &one);
-                }
+                self.taken_apart(&parts, of);
                 None
             }
             _ => {
                 for part in parts {
                     if part.kind() == "identifier" {
-                        self.assign_name(self.str(part), part.start_byte(), "?".into());
+                        // `*rest` is given what it stands for, a `**rest` is not.
+                        let of = if node.kind() == "splat_pattern" { of.clone() } else { "?".into() };
+                        self.assign_name(self.str(part), part.start_byte(), of);
                     } else {
                         self.pattern(part, &"?".into());
                     }
@@ -1829,7 +1940,9 @@ impl<'a> Reader<'a, '_> {
                     (first.to_string(), "*".to_string(), first)
                 }
             };
-            let value: Name = if inside { format!("&{from}:{what}").into() } else { local.into() };
+            // A plain name means the function or class of that name, if the file has one too.
+            let again = self.tag_at.contains_key(local) && self.defs.iter().any(|def| def.above.is_none() && def.name == local);
+            let value: Name = if inside || again { format!("&{from}:{what}").into() } else { local.into() };
             self.imports.push((from, what, local.to_string(), inside));
             self.forget(local);
             self.top().assigned.push((local.into(), at, value.clone()));

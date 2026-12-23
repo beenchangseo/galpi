@@ -12,3 +12,5 @@ def far():
     exports.one.b()  #> B.b
     exports.nine.a()  #> A.a
     exports.two.a()  #> A.a
+    exports.assert_never(one)
+    exports.only_old()  #> only_old

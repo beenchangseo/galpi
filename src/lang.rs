@@ -499,6 +499,15 @@ pub fn sql_like(column: &str, resolver: Resolver) -> String {
     if parts.is_empty() { "0".to_string() } else { format!("({})", parts.join(" OR ")) }
 }
 
+/// The file whose fixtures pytest gives the tests in its folder and below, which no import row says.
+pub const CONFTEST: &str = "conftest.py";
+
+/// SQL for whether path `conftest` is such a file and `below` is in its folder or below.
+pub fn sql_conftest(conftest: &str, below: &str) -> String {
+    let (last, end) = (format!("substr({conftest}, -{})", CONFTEST.len() + 1), format!("length({conftest}) - {}", CONFTEST.len()));
+    format!("{last} IN ('{CONFTEST}', '/{CONFTEST}') AND substr({below}, 1, {end}) = substr({conftest}, 1, {end})")
+}
+
 /// SQL for the package file of the folder a Python file or its package is in: a module is a member of its package (`beside` in python_types.rs), which no import row says.
 pub fn sql_package(column: &str) -> String {
     format!("(rtrim(replace({column} || ';', '/__init__.py;', ';'), replace({column} || ';', '/', '')) || '__init__.py')")

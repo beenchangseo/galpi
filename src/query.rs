@@ -954,19 +954,23 @@ fn python_typed(db: &Connection, scope: Scope) -> rusqlite::Result<Vec<Typed>> {
     const TYPED: &str = "SELECT c.id, s.id, k.container, k.name, f.path, c.line, c.name, c.lexical, d.path, s.name, s.line, s.end_line, c.file, s.file
            FROM call c CROSS JOIN symbol s ON s.id = ?2 CROSS JOIN file f ON f.id = c.file CROSS JOIN file d ON d.id = s.file LEFT JOIN symbol k ON k.id = c.caller WHERE c.id = ?1";
     let ours = written_in(&scope, lang::Resolver::Python);
-    let (calls, asked, name) = match scope {
-        Scope::Named(name) => ("call c", " AND c.name = ?1", Some(name)),
-        Scope::Everything => ("call c", "", None),
-        Scope::Chunk => (CHUNK, "", None),
+    // The names files import a definition as, one renaming after another.
+    const KNOWN: &str = "WITH RECURSIVE known(name) AS (SELECT ?1
+           UNION SELECT i.local FROM known k CROSS JOIN import i INDEXED BY import_renamed ON i.name = k.name WHERE i.local <> i.name AND instr(i.local, '.') = 0 AND instr(i.local, ':') = 0) ";
+    let (known, calls, asked, name) = match scope {
+        Scope::Named(name) => (KNOWN, "call c", " AND c.name IN (SELECT name FROM known)", Some(name)),
+        Scope::Everything => ("", "call c", "", None),
+        Scope::Chunk => ("", CHUNK, "", None),
     };
     let mut rows: Vec<(i64, String)> = db
-        .prepare_cached(&format!("SELECT c.id, c.name FROM {calls} WHERE c.target IS NULL AND c.expr IS NOT NULL AND (c.lexical = 0 OR c.receiver IS NOT NULL OR NOT EXISTS (SELECT 1 FROM import i WHERE i.file = c.file AND i.local = c.name AND i.def_file IS NOT NULL)){asked}{ours}"))?
+        .prepare_cached(&format!("{known}SELECT c.id, c.name FROM {calls} WHERE c.target IS NULL AND c.expr IS NOT NULL AND (c.lexical = 0 OR c.receiver IS NOT NULL OR NOT EXISTS (SELECT 1 FROM import i WHERE i.file = c.file AND i.local = c.name AND i.def_file IS NOT NULL)){asked}{ours}"))?
         .query_map(rusqlite::params_from_iter(name), |row| Ok((row.get(0)?, row.get(1)?)))?
         .collect::<Result<_, _>>()?;
-    // A function may import a definition under another name. Few calls are of such names.
-    if let Scope::Named(name) = scope {
-        let renamed = format!("SELECT c.id, c.name FROM call c INDEXED BY call_by_other_name WHERE c.lexical = 1 AND c.receiver IS NOT NULL AND c.name <> ?1 AND c.target IS NULL AND c.expr IS NOT NULL{ours}");
-        for row in db.prepare_cached(&renamed)?.query_map([name], |row| Ok((row.get(0)?, row.get(1)?)))? {
+    // No row has the name a function or class imports a definition as. A call of such a name says what was imported (`&module:name`).
+    if let Some(name) = name {
+        let within = format!("{known}SELECT c.id, c.name FROM call c INDEXED BY call_by_other_name WHERE c.lexical = 1 AND c.receiver IS NOT NULL AND c.target IS NULL
+              AND EXISTS (SELECT 1 FROM known k WHERE instr(c.receiver || c.expr, ':' || k.name) > 0){ours}");
+        for row in db.prepare_cached(&within)?.query_map([name], |row| Ok((row.get(0)?, row.get(1)?)))? {
             rows.push(row?);
         }
     }
