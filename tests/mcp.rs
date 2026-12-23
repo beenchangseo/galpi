@@ -1654,13 +1654,25 @@ fn a_folder_tells_what_is_in_it_and_a_file_who_uses_it() {
             ("src/lib/unused.ts", "export function unused() {}\n"),
             ("src/app.ts", "import { parse } from './lib';\nimport money from './lib/deep/money';\nexport function app() { return parse('1') && money(1); }\n"),
             ("src/page.ts", "import { parse } from './lib/dates';\nimport { app } from './app';\nexport function page() { return parse('2') && app(); }\n"),
+            ("src/store.ts", "export class Store {\n  save() {}\n}\n"),
+            ("src/keep.ts", "import { Store } from './store';\nexport const keep = { store: new Store() };\n"),
+            // It names neither the class nor its file.
+            ("src/far.ts", "import { keep } from './keep';\nkeep.store.save();\n"),
             ("rules/rules.go", "package rules\n\ntype Limits struct{}\n\nfunc Load() Limits { return Limits{} }\n"),
             ("cmd/main.go", "package main\n\nimport \"example.org/x/rules\"\n\nfunc show(l rules.Limits) {}\n"),
             ("go.mod", "module example.org/x\n\ngo 1.22\n"),
         ],
     );
     let mut client = Client::handshake(&dir, &[]);
-    let folder = client.find_settled(json!({ "file": "src/lib/" }));
+    let began = Instant::now();
+    let folder = loop {
+        let folder = client.find_settled(json!({ "file": "src/lib/" }));
+        if !folder.contains("not counted yet") {
+            break folder;
+        }
+        assert!(began.elapsed() < WAIT, "calls through objects were not sorted out: {folder}");
+        std::thread::sleep(Duration::from_millis(20));
+    };
     let want = [
         "src/lib: 5 files, 1 of them tests",
         "imported or called from outside by 2 files (src/app.ts, src/page.ts)",
@@ -1673,13 +1685,14 @@ fn a_folder_tells_what_is_in_it_and_a_file_who_uses_it() {
     ];
     assert_eq!(body(&folder), want);
     let mut asked = |arguments: Value| client.find(arguments).1;
-    assert_eq!(body(&asked(json!({ "file": "." })))[0], ".: 9 files, 1 of them tests");
+    assert_eq!(body(&asked(json!({ "file": "." })))[0], ".: 12 files, 1 of them tests");
     assert_eq!(body(&asked(json!({ "file": "src/missing" }))), ["src/missing is not in the index"]);
     // A Go file imports a package, and may name a type of it without a call.
     assert_eq!(body(&asked(json!({ "file": "rules" })))[1], "imported or called from outside by 1 file (cmd/main.go)");
 
     assert_eq!(body(&asked(json!({ "file": "src/lib/dates.ts" })))[0], "src/lib/dates.ts: 4 definitions; imported or called by 3 files and 1 test file");
     assert_eq!(body(&asked(json!({ "file": "src/lib/unused.ts" })))[0], "src/lib/unused.ts: 1 definitions; imported or called by no indexed file");
+    assert_eq!(body(&asked(json!({ "file": "src/store.ts" })))[0], "src/store.ts: 2 definitions; imported or called by 2 files");
     assert_eq!(body(&asked(json!({ "file": "src/lib/dates.test.ts" })))[0], "src/lib/dates.test.ts: 0 definitions");
     let impact = asked(json!({ "file": "src/lib/dates.ts", "show": "impact" }));
     let want = [

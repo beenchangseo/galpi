@@ -36,15 +36,22 @@ fn used_by(mut users: Vec<(String, usize)>, most: usize) -> String {
     }
 }
 
-/// Hands every use of the files the SQL `files` selects to `each`: (used file, name, using file). No name when a whole file is used. Uses of one name follow each other.
-fn uses(db: &Connection, files: &str, of: &dyn ToSql, mut each: impl FnMut(i64, Option<&str>, i64) -> rusqlite::Result<()>) -> rusqlite::Result<()> {
+/// What is said after a count of users while calls through objects wait to be sorted out after an edit.
+fn not_yet(db: &Connection) -> rusqlite::Result<&'static str> {
+    let waiting = db.prepare_cached("SELECT EXISTS (SELECT 1 FROM stale)")?.query_row([], |row| row.get(0))?;
+    Ok(if waiting { "; calls through objects not counted yet" } else { "" })
+}
+
+/// Hands every use of the files the SQL `files` selects to `each`: (used file, name, using file). No name when a whole file is used, and none for calls through an object, which only `calls` asks for. Uses of one name follow each other.
+fn uses(db: &Connection, files: &str, of: &dyn ToSql, calls: bool, mut each: impl FnMut(i64, Option<&str>, i64) -> rusqlite::Result<()>) -> rusqlite::Result<()> {
     // The indexes hold every column asked for, in this order, so nothing is fetched or sorted.
     let mut named = db.prepare_cached(&format!("SELECT def_file, def_name, file FROM import WHERE def_file IN ({files}) ORDER BY def_file, def_name, file"))?;
     let mut rows = named.query([of])?;
     while let Some(row) = rows.next()? {
         each(row.get(0)?, row.get_ref(1)?.as_str_or_null()?.filter(|name| !matches!(*name, "" | "*")), row.get(2)?)?;
     }
-    for whole in [format!("SELECT target, file FROM import WHERE target IN ({files})"), format!("SELECT from_file, file FROM export WHERE from_file IN ({files})")] {
+    let imports = [format!("SELECT target, file FROM import WHERE target IN ({files})"), format!("SELECT from_file, file FROM export WHERE from_file IN ({files})")];
+    for whole in imports.into_iter().chain(calls.then(|| format!("SELECT DISTINCT def, file FROM tied WHERE def IN ({files})"))) {
         let mut whole = db.prepare_cached(&whole)?;
         let mut rows = whole.query([of])?;
         while let Some(row) = rows.next()? {
@@ -54,11 +61,11 @@ fn uses(db: &Connection, files: &str, of: &dyn ToSql, mut each: impl FnMut(i64, 
     Ok(())
 }
 
-/// Which files use the file `id`: their paths and how many of its names each uses.
-pub(crate) fn users(db: &Connection, id: i64) -> rusqlite::Result<Vec<(String, usize)>> {
+/// Which files import the file `id`, or with `calls` call something of it too: their paths and how many of its names each brings.
+pub(crate) fn users(db: &Connection, id: i64, calls: bool) -> rusqlite::Result<Vec<(String, usize)>> {
     let mut users: BTreeMap<i64, usize> = BTreeMap::new();
     let mut last = None;
-    uses(db, "?1", &id, |_, name, user| {
+    uses(db, "?1", &id, calls, |_, name, user| {
         if user != id {
             let names = users.entry(user).or_default();
             // A name can have several rows in one file (`X` and `X.f`), which follow each other.
@@ -74,8 +81,9 @@ pub(crate) fn users(db: &Connection, id: i64) -> rusqlite::Result<Vec<(String, u
 
 /// How many files use the file `id`, for the first line about it: `imported or called by 12 files and 4 test files`. Nothing for a test that no file uses.
 pub(crate) fn file_used_by(db: &Connection, id: i64, path: &str) -> rusqlite::Result<Option<String>> {
-    let users = users(db, id)?;
-    Ok((!users.is_empty() || !is_test(path, None)).then(|| format!("imported or called by {}", used_by(users, 0))))
+    let users = users(db, id, true)?;
+    let not_yet = not_yet(db)?;
+    Ok((!users.is_empty() || !is_test(path, None)).then(|| format!("imported or called by {}{not_yet}", used_by(users, 0))))
 }
 
 /// What is asked about a whole file, other than its outline.
@@ -88,7 +96,7 @@ pub(crate) fn file(db: &Connection, id: i64, path: &str, show: Show) -> rusqlite
             .query_map([id], |row| Ok((row.get(0)?, id, path.to_string(), row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?, 0)))?
             .collect::<Result<_, _>>()?;
         let walk = walk::callers(db, &found.iter().collect::<Vec<_>>(), &HashSet::from([id]))?;
-        let importing = Importing { what: "it".to_string(), paths: users(db, id)?.into_iter().map(|user| user.0).collect() };
+        let importing = Importing { what: "it".to_string(), paths: users(db, id, false)?.into_iter().map(|user| user.0).collect() };
         if show == Show::Tests { walk.tests(importing, &BTreeSet::new()) } else { walk.impact(importing) }
     };
     list.summary.insert_str(0, &format!("{path}: "));
@@ -153,7 +161,7 @@ pub(crate) fn folder(db: &Connection, asked: &str, show: Show) -> rusqlite::Resu
     }
     let mut outside: BTreeMap<i64, usize> = BTreeMap::new();
     let mut last: (i64, String, i64) = Default::default();
-    uses(db, INSIDE, &prefix, |used, name, user| {
+    uses(db, INSIDE, &prefix, true, |used, name, user| {
         let (defines, uses) = (&files[&used], &files[&user]);
         let Some(at) = defines.at else { return Ok(()) };
         // A name can have several rows in one file (`X` and `X.f`), which follow each other.
@@ -256,7 +264,7 @@ pub(crate) fn folder(db: &Connection, asked: &str, show: Show) -> rusqlite::Resu
         note: match (prefix.is_empty(), show == Show::Callers) {
             (_, false) => Some("`show` is for a name or a file; this is what the folder holds".to_string()),
             (true, true) => None,
-            (false, true) => Some(format!("imported or called from outside by {}", used_by(users, USERS))),
+            (false, true) => Some(format!("imported or called from outside by {}{}", used_by(users, USERS), not_yet(db)?)),
         },
         groups: vec![("(how many other files import or call it, tests not counted)".to_string(), items.into_iter().map(|(_, _, text)| Item { text, quote: None }).collect())],
     }))

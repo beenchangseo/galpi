@@ -285,7 +285,7 @@ pub(crate) fn answer(tx: &Connection, root: &Path, request: &Request, asked: &st
         if let Some(file) = file.filter(|_| loose && !change.old.is_empty()) {
             outside.push(change.path.clone());
             // A value that is no definition changed, or an import: whatever imports the file may see it.
-            importing.extend(overview::users(tx, file)?.into_iter().map(|user| user.0));
+            importing.extend(overview::users(tx, file, false)?.into_iter().map(|user| user.0));
         }
         let (heading, others, text) = match (change.old.as_str(), change.path.as_str()) {
             ("", path) => (format!("{path} (new)"), Some(&mut new), path.to_string()),
