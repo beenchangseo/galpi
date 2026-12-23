@@ -100,7 +100,7 @@ The same 307,645 links of the 28 repositories, missed / wrong in percent:
 | Median of the 28 | 3.20 / 0.02 | 0.03 / 0.04 |
 | All links together | 11.30 / 0.14 | 0.96 / 0.13 |
 
-0.3.0 finds 304,693 of the links where 0.2.1 found 272,885. The number of wrong links stayed the same (391, before 395), but they are spread differently: the share rose in seven repositories, most in immich (0.00 to 0.45%), flask (0.00 to 0.39%, two links) and junit (0.03 to 0.30%).
+0.3.0 finds 304,693 of the links where 0.2.1 found 272,885. The number of wrong links hardly changed (391, before 395), but they are spread differently: the share rose in seven repositories, most in immich (0.00 to 0.45%), flask (0.00 to 0.39%, two links) and junit (0.03 to 0.30%).
 
 ## Repositories the rules were not written against
 
@@ -214,8 +214,8 @@ Measured on 2026-12-23 with [perf.sh](perf.sh) on an Apple M4 with 24 GB of memo
 |  | Edit to answer (ms) | **132** | 381 | 353 | not run |
 |  | Refresh by command (ms) | **181** | 1,160 | 607 | not run |
 
-- galpi has the lowest number in every row but one. Its first index of tokio and rust-analyzer is level with SpannerCG's: the ranges of the five rounds overlap.
-- The exception is the callers of a symbol. CodeGraph's middle query is faster in flask, outline and netty, by up to 0.9 ms, and SpannerCG's slowest is faster in flask (0.5 against 0.6 ms). galpi's slowest query takes at most 1.4 ms, SpannerCG's 10.2 and CodeGraph's 129.6.
+- galpi has the lowest number in 33 of the 36 rows. In four of them its rounds overlap those of another tool, so take them as level: the first index of tokio (CodeGraph and SpannerCG), rust-analyzer (SpannerCG) and flask (SpannerCG, through one slow round of galpi), and edit to answer in ripgrep (Gortex).
+- The other three rows are callers of a symbol. CodeGraph's middle query is faster in flask, outline and netty, by up to 0.9 ms. SpannerCG's slowest is faster in flask (0.5 against 0.6 ms). Over all repositories measured, the slowest query takes galpi 1.4 ms, SpannerCG 10.2, Gortex 17.4 and CodeGraph 129.6.
 - Gortex found no callers of one symbol in flask, and SpannerCG none of one in ripgrep. Those cells cover the other two symbols. Gortex was not run on tokio and rust-analyzer, to keep the measurement short.
 - One more first index of each repository of the accuracy tables, in turns and without Gortex: galpi is the fastest in 27 of 29 (nest counts with and without its packages linked). It takes 1.07 times as long as the fastest in tokio and 1.06 times in rust-analyzer. Over all of them CodeGraph takes 1.78 and SpannerCG 1.61 times as long as galpi (medians).
 - A new session gets its first right answer after 8 to 10 ms from galpi, 425 to 703 ms from CodeGraph and 263 to 427 ms from SpannerCG (outline, netty and rust-analyzer, index present).
