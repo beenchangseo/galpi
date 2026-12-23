@@ -49,6 +49,8 @@ pub struct Build {
     pub machines: &'static [&'static str],
     /// Import paths of packages missing from this build. A file that imports one is left out of the build.
     pub absent: &'static [&'static str],
+    /// First parts of the standard library's import paths. What a file uses of these packages is in no repository, so it is not kept.
+    pub library: &'static [&'static str],
 }
 
 impl Build {
@@ -193,6 +195,8 @@ pub struct Grammar {
     pub language: fn() -> Language,
     /// Concatenated and compiled in the order written.
     pub rules: &'static [Rule],
+    /// The rules for uses that are not calls (`uses.rs`), compiled apart. In the order written: the last rule that captures a name decides.
+    pub uses: &'static [Rule],
 }
 
 /// (name, content) of one rule. The name is used to report a broken rule.
@@ -263,18 +267,26 @@ const PYTHON: Rule = rule!("python.scm");
 const GO: Rule = rule!("go.scm");
 const JAVA: Rule = rule!("java.scm");
 const RUST: Rule = rule!("rust.scm");
+const SHARED_USES: Rule = rule!("uses/javascript.scm");
+const JAVASCRIPT_USES: Rule = rule!("uses/javascript-only.scm");
+const TYPESCRIPT_USES: Rule = rule!("uses/typescript.scm");
+const JSX_USES: Rule = rule!("uses/jsx.scm");
+const PYTHON_USES: Rule = rule!("uses/python.scm");
+const GO_USES: Rule = rule!("uses/go.scm");
+const JAVA_USES: Rule = rule!("uses/java.scm");
+const RUST_USES: Rule = rule!("uses/rust.scm");
 
 pub static LANGS: &[Lang] = &[
     // JavaScript and TypeScript. They import each other and resolve with the same config, so they are one language. Only the grammar differs by extension.
     Lang {
         grammars: &[
-            Grammar { extensions: &["ts", "mts", "cts"], language: || ts::LANGUAGE_TYPESCRIPT.into(), rules: &[JS_LOCALS, TS_LOCALS, JS_TAGS, TS_TAGS, SHARED, TYPESCRIPT] },
-            Grammar { extensions: &["tsx"], language: || ts::LANGUAGE_TSX.into(), rules: &[JS_LOCALS, TS_LOCALS, JS_TAGS, TS_TAGS, SHARED, TYPESCRIPT, JSX] },
-            Grammar { extensions: &["js", "jsx", "mjs", "cjs"], language: || js::LANGUAGE.into(), rules: &[JS_LOCALS, JS_TAGS, SHARED, JAVASCRIPT, JSX] },
+            Grammar { extensions: &["ts", "mts", "cts"], language: || ts::LANGUAGE_TYPESCRIPT.into(), rules: &[JS_LOCALS, TS_LOCALS, JS_TAGS, TS_TAGS, SHARED, TYPESCRIPT], uses: &[SHARED_USES, TYPESCRIPT_USES] },
+            Grammar { extensions: &["tsx"], language: || ts::LANGUAGE_TSX.into(), rules: &[JS_LOCALS, TS_LOCALS, JS_TAGS, TS_TAGS, SHARED, TYPESCRIPT, JSX], uses: &[SHARED_USES, TYPESCRIPT_USES, JSX_USES] },
+            Grammar { extensions: &["js", "jsx", "mjs", "cjs"], language: || js::LANGUAGE.into(), rules: &[JS_LOCALS, JS_TAGS, SHARED, JAVASCRIPT, JSX], uses: &[SHARED_USES, JAVASCRIPT_USES, JSX_USES] },
         ],
         skip_suffixes: &[".d.ts", ".d.mts", ".d.cts"],
         skip_dirs: &["node_modules"],
-        config: &["package.json", "package-lock.json", "pnpm-lock.yaml", "yarn.lock", "bun.lock", "tsconfig*.json", "jsconfig*.json"],
+        config: &["package.json", "package-lock.json", "pnpm-lock.yaml", "yarn.lock", "bun.lock", "pnpm-workspace.yaml", "lerna.json", "tsconfig*.json", "jsconfig*.json"],
         markers: &[],
         imports: Imports::ModuleRecord,
         resolver: Resolver::Oxc,
@@ -287,7 +299,7 @@ pub static LANGS: &[Lang] = &[
     },
     // Python.
     Lang {
-        grammars: &[Grammar { extensions: &["py"], language: || tree_sitter_python::LANGUAGE.into(), rules: &[PYTHON] }],
+        grammars: &[Grammar { extensions: &["py"], language: || tree_sitter_python::LANGUAGE.into(), rules: &[PYTHON], uses: &[PYTHON_USES] }],
         skip_suffixes: &[],
         skip_dirs: &[],
         config: &[],
@@ -305,7 +317,7 @@ pub static LANGS: &[Lang] = &[
     // Go. Reads definitions, call sites and import statements, and resolves imports to folders in the repository. Names bind only within a file. Across files, links go only through package top-level names (`scope` in `index.rs`). Method calls are linked by the types written on receivers, parameters and variables declared inside functions, and by the type of the first value a call returns (SIBLING in `query.rs`).
     Lang {
         // The rules shipped with the grammar library (tags.scm) are not used. They count differently from the call-site contract (measure/truth-go/main.go).
-        grammars: &[Grammar { extensions: &["go"], language: || tree_sitter_go::LANGUAGE.into(), rules: &[GO] }],
+        grammars: &[Grammar { extensions: &["go"], language: || tree_sitter_go::LANGUAGE.into(), rules: &[GO], uses: &[GO_USES] }],
         skip_suffixes: &[],
         // vendor is not listed. Skipped folders apply to every language, so other languages' vendor folders would drop out of the index too.
         skip_dirs: &[],
@@ -337,12 +349,17 @@ pub static LANGS: &[Lang] = &[
             ],
             // cgo is off, so files that import C are left out.
             absent: &["C"],
+            library: &[
+                "archive", "bufio", "bytes", "cmp", "compress", "container", "context", "crypto", "database", "debug", "embed", "encoding", "errors", "expvar", "flag", "fmt", "go", "hash", "html",
+                "image", "index", "io", "iter", "log", "maps", "math", "mime", "net", "os", "path", "plugin", "reflect", "regexp", "runtime", "slices", "sort", "strconv", "strings", "structs", "sync",
+                "syscall", "testing", "text", "time", "unicode", "unique", "unsafe", "weak",
+            ],
         }),
     },
     // Java. Reads definitions, call sites, package and import statements, and resolves imports to the repository file that declares the type, or to a package (`JavaTypes` in `index.rs`). Calls link to enclosing types, ancestors, type names, the written types of receivers and static imports; the argument count picks among same-named methods (`rules/java.scm`).
     Lang {
         // The rules shipped with the grammar library (tags.scm) are not used. They count differently from the call-site contract (measure/truth-java/Truth.java).
-        grammars: &[Grammar { extensions: &["java"], language: || tree_sitter_java::LANGUAGE.into(), rules: &[JAVA] }],
+        grammars: &[Grammar { extensions: &["java"], language: || tree_sitter_java::LANGUAGE.into(), rules: &[JAVA], uses: &[JAVA_USES] }],
         skip_suffixes: &[],
         skip_dirs: &[],
         // Build files (pom.xml, build.gradle) are not read. Source roots and packages are found from the package clause each file declares.
@@ -384,7 +401,7 @@ pub static LANGS: &[Lang] = &[
     // Rust. Reads definitions, call sites (including calls inside macro arguments), `mod`/`#[path]`/`use`/`pub use` trees, `impl` blocks, traits, and types.
     // Resolves imports through Cargo.toml workspaces, crate roots, module trees, and `pub use` re-exports (`rust.rs`).
     Lang {
-        grammars: &[Grammar { extensions: &["rs"], language: || tree_sitter_rust::LANGUAGE.into(), rules: &[RUST] }],
+        grammars: &[Grammar { extensions: &["rs"], language: || tree_sitter_rust::LANGUAGE.into(), rules: &[RUST], uses: &[RUST_USES] }],
         skip_suffixes: &[],
         skip_dirs: &[],
         config: &["Cargo.toml"],
@@ -409,197 +426,6 @@ impl Lang {
     }
 }
 
-/// Java: java.lang public top-level type names a file means without importing them, for choosing overloads by argument type (`overload.rs`).
-/// Every stable Java SE 21 `java.lang` type (preview APIs excluded), verified with `javap`. A name listed here that a file neither declares, imports nor finds in its package is java.lang's:
-/// another type of that name from a star import would make the name ambiguous, which javac rejects (JLS 6.4.1).
-pub const JAVA_LANG: &[&str] = &[
-    "AbstractMethodError",
-    "Appendable",
-    "ArithmeticException",
-    "ArrayIndexOutOfBoundsException",
-    "ArrayStoreException",
-    "AssertionError",
-    "AutoCloseable",
-    "Boolean",
-    "BootstrapMethodError",
-    "Byte",
-    "CharSequence",
-    "Character",
-    "Class",
-    "ClassCastException",
-    "ClassCircularityError",
-    "ClassFormatError",
-    "ClassLoader",
-    "ClassNotFoundException",
-    "ClassValue",
-    "CloneNotSupportedException",
-    "Cloneable",
-    "Comparable",
-    "Deprecated",
-    "Double",
-    "Enum",
-    "EnumConstantNotPresentException",
-    "Error",
-    "Exception",
-    "ExceptionInInitializerError",
-    "Float",
-    "FunctionalInterface",
-    "IllegalAccessError",
-    "IllegalAccessException",
-    "IllegalArgumentException",
-    "IllegalCallerException",
-    "IllegalMonitorStateException",
-    "IllegalStateException",
-    "IllegalThreadStateException",
-    "IncompatibleClassChangeError",
-    "IndexOutOfBoundsException",
-    "InheritableThreadLocal",
-    "InstantiationError",
-    "InstantiationException",
-    "Integer",
-    "InternalError",
-    "InterruptedException",
-    "Iterable",
-    "LayerInstantiationException",
-    "LinkageError",
-    "Long",
-    "MatchException",
-    "Math",
-    "Module",
-    "ModuleLayer",
-    "NegativeArraySizeException",
-    "NoClassDefFoundError",
-    "NoSuchFieldError",
-    "NoSuchFieldException",
-    "NoSuchMethodError",
-    "NoSuchMethodException",
-    "NullPointerException",
-    "Number",
-    "NumberFormatException",
-    "Object",
-    "OutOfMemoryError",
-    "Override",
-    "Package",
-    "Process",
-    "ProcessBuilder",
-    "ProcessHandle",
-    "Readable",
-    "Record",
-    "ReflectiveOperationException",
-    "Runnable",
-    "Runtime",
-    "RuntimeException",
-    "RuntimePermission",
-    "SafeVarargs",
-    "SecurityException",
-    "SecurityManager",
-    "Short",
-    "StackOverflowError",
-    "StackTraceElement",
-    "StackWalker",
-    "StrictMath",
-    "String",
-    "StringBuffer",
-    "StringBuilder",
-    "StringIndexOutOfBoundsException",
-    "SuppressWarnings",
-    "System",
-    "Thread",
-    "ThreadDeath",
-    "ThreadGroup",
-    "ThreadLocal",
-    "Throwable",
-    "TypeNotPresentException",
-    "UnknownError",
-    "UnsatisfiedLinkError",
-    "UnsupportedClassVersionError",
-    "UnsupportedOperationException",
-    "VerifyError",
-    "VirtualMachineError",
-    "Void",
-    "WrongThreadException",
-];
-/// Java: the subset of `JAVA_LANG` that are interfaces (not classes). Every other entry in `JAVA_LANG` is a class, so a lambda or method reference can never convert to it (JLS 15.27.3).
-pub const JAVA_LANG_INTERFACES: &[&str] = &[
-    "Appendable",
-    "AutoCloseable",
-    "CharSequence",
-    "Cloneable",
-    "Comparable",
-    "Deprecated",
-    "FunctionalInterface",
-    "Iterable",
-    "Override",
-    "ProcessHandle",
-    "Readable",
-    "Runnable",
-    "SafeVarargs",
-    "SuppressWarnings",
-];
-/// Java: direct supertypes of non-final `java.lang` classes in Java SE 21 (`javap`). Used for subtyping among known `java.lang` types (`overload.rs`).
-pub const JAVA_LANG_SUPER: &[(&str, &[&str])] = &[
-    ("java.lang.Throwable", &["java.io.Serializable"]),
-    ("java.lang.Exception", &["java.lang.Throwable"]),
-    ("java.lang.RuntimeException", &["java.lang.Exception"]),
-    ("java.lang.Error", &["java.lang.Throwable"]),
-    ("java.lang.AssertionError", &["java.lang.Error"]),
-    ("java.lang.LinkageError", &["java.lang.Error"]),
-    ("java.lang.VirtualMachineError", &["java.lang.Error"]),
-    ("java.lang.ThreadDeath", &["java.lang.Error"]),
-    ("java.lang.IncompatibleClassChangeError", &["java.lang.LinkageError"]),
-    ("java.lang.BootstrapMethodError", &["java.lang.LinkageError"]),
-    ("java.lang.ClassCircularityError", &["java.lang.LinkageError"]),
-    ("java.lang.ClassFormatError", &["java.lang.LinkageError"]),
-    ("java.lang.ExceptionInInitializerError", &["java.lang.LinkageError"]),
-    ("java.lang.NoClassDefFoundError", &["java.lang.LinkageError"]),
-    ("java.lang.UnsatisfiedLinkError", &["java.lang.LinkageError"]),
-    ("java.lang.VerifyError", &["java.lang.LinkageError"]),
-    ("java.lang.UnsupportedClassVersionError", &["java.lang.ClassFormatError"]),
-    ("java.lang.AbstractMethodError", &["java.lang.IncompatibleClassChangeError"]),
-    ("java.lang.IllegalAccessError", &["java.lang.IncompatibleClassChangeError"]),
-    ("java.lang.InstantiationError", &["java.lang.IncompatibleClassChangeError"]),
-    ("java.lang.NoSuchFieldError", &["java.lang.IncompatibleClassChangeError"]),
-    ("java.lang.NoSuchMethodError", &["java.lang.IncompatibleClassChangeError"]),
-    ("java.lang.InternalError", &["java.lang.VirtualMachineError"]),
-    ("java.lang.OutOfMemoryError", &["java.lang.VirtualMachineError"]),
-    ("java.lang.StackOverflowError", &["java.lang.VirtualMachineError"]),
-    ("java.lang.UnknownError", &["java.lang.VirtualMachineError"]),
-    ("java.lang.ReflectiveOperationException", &["java.lang.Exception"]),
-    ("java.lang.CloneNotSupportedException", &["java.lang.Exception"]),
-    ("java.lang.InterruptedException", &["java.lang.Exception"]),
-    ("java.lang.ClassNotFoundException", &["java.lang.ReflectiveOperationException"]),
-    ("java.lang.IllegalAccessException", &["java.lang.ReflectiveOperationException"]),
-    ("java.lang.InstantiationException", &["java.lang.ReflectiveOperationException"]),
-    ("java.lang.NoSuchFieldException", &["java.lang.ReflectiveOperationException"]),
-    ("java.lang.NoSuchMethodException", &["java.lang.ReflectiveOperationException"]),
-    ("java.lang.ArithmeticException", &["java.lang.RuntimeException"]),
-    ("java.lang.ArrayStoreException", &["java.lang.RuntimeException"]),
-    ("java.lang.ClassCastException", &["java.lang.RuntimeException"]),
-    ("java.lang.EnumConstantNotPresentException", &["java.lang.RuntimeException"]),
-    ("java.lang.IllegalArgumentException", &["java.lang.RuntimeException"]),
-    ("java.lang.IllegalCallerException", &["java.lang.RuntimeException"]),
-    ("java.lang.IllegalMonitorStateException", &["java.lang.RuntimeException"]),
-    ("java.lang.IllegalStateException", &["java.lang.RuntimeException"]),
-    ("java.lang.IndexOutOfBoundsException", &["java.lang.RuntimeException"]),
-    ("java.lang.LayerInstantiationException", &["java.lang.RuntimeException"]),
-    ("java.lang.NegativeArraySizeException", &["java.lang.RuntimeException"]),
-    ("java.lang.NullPointerException", &["java.lang.RuntimeException"]),
-    ("java.lang.SecurityException", &["java.lang.RuntimeException"]),
-    ("java.lang.TypeNotPresentException", &["java.lang.RuntimeException"]),
-    ("java.lang.UnsupportedOperationException", &["java.lang.RuntimeException"]),
-    ("java.lang.IllegalThreadStateException", &["java.lang.IllegalArgumentException"]),
-    ("java.lang.NumberFormatException", &["java.lang.IllegalArgumentException"]),
-    ("java.lang.ArrayIndexOutOfBoundsException", &["java.lang.IndexOutOfBoundsException"]),
-    ("java.lang.StringIndexOutOfBoundsException", &["java.lang.IndexOutOfBoundsException"]),
-    ("java.lang.Number", &["java.io.Serializable"]),
-    ("java.lang.Enum", &["java.lang.Comparable", "java.io.Serializable", "java.lang.constant.Constable"]),
-    ("java.lang.Thread", &["java.lang.Runnable"]),
-    ("java.lang.InheritableThreadLocal", &["java.lang.ThreadLocal"]),
-    ("java.lang.Package", &["java.lang.reflect.AnnotatedElement"]),
-];
-/// Java: `java.lang` base classes that declare zero static methods in Java SE 21 (`javap`).
-/// A statically imported class extending one of these inherits no static methods from it.
-pub const JAVA_STATICS_EMPTY: &[&str] = &["Object", "Throwable", "Exception", "RuntimeException", "Error"];
 /// Java: primitive types and their box classes (JLS 5.1.7).
 pub const JAVA_BOXES: &[(&str, &str)] = &[
     ("boolean", "java.lang.Boolean"),
@@ -611,46 +437,6 @@ pub const JAVA_BOXES: &[(&str, &str)] = &[
     ("float", "java.lang.Float"),
     ("double", "java.lang.Double"),
 ];
-/// Java: final classes of java.lang in Java SE 21 (`javap`), each with every supertype it has.
-/// A final class has no subtype but itself, so these decide both ways. A supertype missing here would make a method that applies look as if it did not.
-pub const JAVA_FINAL: &[(&str, &[&str])] = &[
-    ("java.lang.String", &["java.lang.Object", "java.lang.CharSequence", "java.lang.Comparable", "java.io.Serializable", "java.lang.constant.Constable", "java.lang.constant.ConstantDesc"]),
-    ("java.lang.StringBuffer", &["java.lang.Object", "java.lang.Appendable", "java.lang.CharSequence", "java.lang.Comparable", "java.io.Serializable"]),
-    ("java.lang.StringBuilder", &["java.lang.Object", "java.lang.Appendable", "java.lang.CharSequence", "java.lang.Comparable", "java.io.Serializable"]),
-    ("java.lang.Integer", &["java.lang.Object", "java.lang.Number", "java.lang.Comparable", "java.io.Serializable", "java.lang.constant.Constable", "java.lang.constant.ConstantDesc"]),
-    ("java.lang.Long", &["java.lang.Object", "java.lang.Number", "java.lang.Comparable", "java.io.Serializable", "java.lang.constant.Constable", "java.lang.constant.ConstantDesc"]),
-    ("java.lang.Float", &["java.lang.Object", "java.lang.Number", "java.lang.Comparable", "java.io.Serializable", "java.lang.constant.Constable", "java.lang.constant.ConstantDesc"]),
-    ("java.lang.Double", &["java.lang.Object", "java.lang.Number", "java.lang.Comparable", "java.io.Serializable", "java.lang.constant.Constable", "java.lang.constant.ConstantDesc"]),
-    ("java.lang.Short", &["java.lang.Object", "java.lang.Number", "java.lang.Comparable", "java.io.Serializable", "java.lang.constant.Constable"]),
-    ("java.lang.Byte", &["java.lang.Object", "java.lang.Number", "java.lang.Comparable", "java.io.Serializable", "java.lang.constant.Constable"]),
-    ("java.lang.Character", &["java.lang.Object", "java.lang.Comparable", "java.io.Serializable", "java.lang.constant.Constable"]),
-    ("java.lang.Boolean", &["java.lang.Object", "java.lang.Comparable", "java.io.Serializable", "java.lang.constant.Constable"]),
-    ("java.lang.Void", &["java.lang.Object"]),
-    ("java.lang.Math", &["java.lang.Object"]),
-    ("java.lang.StrictMath", &["java.lang.Object"]),
-    ("java.lang.System", &["java.lang.Object"]),
-    ("java.lang.ProcessBuilder", &["java.lang.Object"]),
-    ("java.lang.StackWalker", &["java.lang.Object"]),
-    ("java.lang.ModuleLayer", &["java.lang.Object"]),
-    ("java.lang.Module", &["java.lang.Object", "java.lang.reflect.AnnotatedElement"]),
-    ("java.lang.StackTraceElement", &["java.lang.Object", "java.io.Serializable"]),
-    ("java.lang.MatchException", &["java.lang.Object", "java.lang.Throwable", "java.lang.Exception", "java.lang.RuntimeException", "java.io.Serializable"]),
-    ("java.lang.WrongThreadException", &["java.lang.Object", "java.lang.Throwable", "java.lang.Exception", "java.lang.RuntimeException", "java.io.Serializable"]),
-    (
-        "java.lang.Class",
-        &[
-            "java.lang.Object",
-            "java.io.Serializable",
-            "java.lang.reflect.GenericDeclaration",
-            "java.lang.reflect.AnnotatedElement",
-            "java.lang.reflect.Type",
-            "java.lang.invoke.TypeDescriptor",
-            "java.lang.invoke.TypeDescriptor.OfField",
-            "java.lang.constant.Constable",
-        ],
-    ),
-];
-
 /// The language that indexes this path. None if the file is not indexed.
 pub fn of(path: &str) -> Option<&'static Lang> {
     LANGS.iter().find(|lang| lang.grammar(path).is_some())
@@ -683,6 +469,9 @@ fn named(patterns: &[&str], name: &str) -> bool {
     })
 }
 
+/// Python's constructor. Calling the class runs it.
+pub(crate) const PYTHON_CONSTRUCTOR: &str = "__init__";
+
 /// Standard Rust file names and suffix used by `rust::RustWorkspace` (kept in `lang.rs` so extensions live in one file).
 pub(crate) const RUST_EXT: &str = ".rs";
 pub(crate) const RUST_LIB: &str = "src/lib.rs";
@@ -690,6 +479,13 @@ pub(crate) const RUST_MAIN: &str = "src/main.rs";
 pub(crate) const RUST_MOD: &str = "mod.rs";
 pub(crate) const RUST_BUILD: &str = "build.rs";
 pub(crate) const RUST_MAIN_FILE: &str = "main.rs";
+
+/// Extensions of JavaScript and TypeScript files in the order the compiler tries them, used by `node_packages`. Declaration files are not indexed.
+pub(crate) const TS_SOURCES: [&str; 4] = ["ts", "tsx", "mts", "cts"];
+pub(crate) const TS_DECLARATIONS: [&str; 3] = ["d.ts", "d.mts", "d.cts"];
+pub(crate) const JS_SOURCES: [&str; 4] = ["js", "jsx", "mjs", "cjs"];
+/// The file an npm package or a folder stands for if its package.json names none.
+pub(crate) const JS_ENTRY: &str = "index.js";
 
 /// SQL predicate matching `file` rows (under column/alias `column`, e.g. `"path"` or `"f.path"`) whose extension belongs to `resolver`.
 pub fn sql_like(column: &str, resolver: Resolver) -> String {
@@ -703,9 +499,45 @@ pub fn sql_like(column: &str, resolver: Resolver) -> String {
     if parts.is_empty() { "0".to_string() } else { format!("({})", parts.join(" OR ")) }
 }
 
+/// The file whose fixtures pytest gives the tests in its folder and below, which no import row says.
+pub const CONFTEST: &str = "conftest.py";
+
+/// SQL for whether path `conftest` is such a file and `below` is in its folder or below.
+/// Written as a range, so that the index on paths finds the files: a repository can have a thousand such files.
+pub fn sql_conftest(conftest: &str, below: &str) -> String {
+    let (last, end) = (format!("substr({conftest}, -{})", CONFTEST.len() + 1), format!("length({conftest}) - {}", CONFTEST.len()));
+    // `0` comes right after `/`. At the top the range has no end.
+    let past = format!("CASE {end} WHEN 0 THEN char(1114111) ELSE substr({conftest}, 1, {end} - 1) || '0' END");
+    format!("{last} IN ('{CONFTEST}', '/{CONFTEST}') AND {below} >= substr({conftest}, 1, {end}) AND {below} < {past}")
+}
+
+/// SQL for the package file of the folder a Python file or its package is in: a module is a member of its package (`beside` in python_types.rs), which no import row says.
+pub fn sql_package(column: &str) -> String {
+    format!("(rtrim(replace({column} || ';', '/__init__.py;', ';'), replace({column} || ';', '/', '')) || '__init__.py')")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_conftest_stands_above_its_folder_and_nothing_else() {
+        let db = rusqlite::Connection::open_in_memory().unwrap();
+        let stands = |conftest: &str, path: &str| -> bool {
+            let sql = format!("SELECT {} FROM (SELECT ?1 AS c, ?2 AS p)", sql_conftest("c", "p"));
+            db.query_row(&sql, [conftest, path], |row| row.get(0)).unwrap()
+        };
+        for path in ["a/x.py", "a/b/x.py", "a/é.py", "a/conftest.py"] {
+            assert!(stands("a/conftest.py", path), "{path}");
+        }
+        for path in ["x.py", "a.py", "a0.py", "a-b/x.py", "ab/x.py", "b/a/x.py"] {
+            assert!(!stands("a/conftest.py", path), "{path}");
+        }
+        for path in ["x.py", "a/x.py", "힣/x.py"] {
+            assert!(stands("conftest.py", path), "{path}");
+        }
+        assert!(!stands("a/myconftest.py", "a/x.py"));
+    }
 
     #[test]
     fn extension_of_path_picks_language_and_grammar() {
@@ -743,7 +575,7 @@ mod tests {
 
     #[test]
     fn config_files_skipped_folders_and_module_files_are_told_by_name() {
-        let config = ["package.json", "package-lock.json", "pnpm-lock.yaml", "yarn.lock", "bun.lock", "tsconfig.json", "tsconfig.build.json", "jsconfig.json"];
+        let config = ["package.json", "package-lock.json", "pnpm-lock.yaml", "yarn.lock", "bun.lock", "pnpm-workspace.yaml", "lerna.json", "tsconfig.json", "tsconfig.build.json", "jsconfig.json"];
         let markers = ["pyproject.toml", "setup.py", "setup.cfg"];
         for name in config.iter().chain(&markers).chain(&["go.mod", "go.work", "Cargo.toml"]) {
             assert!(is_config(name), "{name}");

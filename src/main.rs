@@ -1,5 +1,6 @@
 use std::{
     collections::HashMap,
+    io::Write,
     path::PathBuf,
     process::{Command, ExitCode},
     time::Instant,
@@ -9,20 +10,28 @@ use galpi::{
     index::{self, Error, Index, Scan, default_db},
     install,
     query::{self, Pending},
-    serve,
+    serve, upgrade, uses,
 };
+
+/// The usage text. The agents come from the installer's table.
+fn usage() -> Error {
+    format!("{USAGE}\nagents: {}", install::known()).into()
+}
 
 const USAGE: &str = "usage:
   galpi serve [--root <dir>] [--db <file>] [--limit <n>]   MCP server on stdin/stdout
   galpi index [--root <dir>] [--db <file>]         build or refresh the index
-  galpi find [<name>] [--file <path>] [--limit <n>] [--cursor <c>] [--no-source] [--no-snippets] [--root <dir>] [--db <file>]
+  galpi find [<name>] [--file <path>] [--show <what>] [--diff <commit>] [--limit <n>] [--cursor <c>] [--no-source] [--no-snippets] [--root <dir>] [--db <file>]
   galpi status [--root <dir>] [--db <file>] [--json] show index and agent registration status without modifying anything
   galpi edges [--root <dir>] [--db <file>]         print each file's import edges, one JSON object per line
   galpi calls [--root <dir>] [--db <file>]         print each file's definitions and calls, one JSON object per line
+  galpi uses [--root <dir>] [--db <file>]          print each linked use that is not a call, one JSON array per line
   galpi install [--agent <name>[,<name>]]          register this server with the agents found here, then ask it a first query
   galpi uninstall [--agent <name>[,<name>]]        remove that registration
+  galpi upgrade [--check]                          replace this binary with the newest release; --check only tells if there is one
   galpi --version                                  print the version
 
+upgrade is the only command that uses the network.
 install and uninstall change only their own entry in each agent's config and keep the original next to it as <file>.galpi-backup.
 serve --limit fixes the response line limit at <n> and ignores the limit a request asks for.
 --root defaults to the git worktree that contains the current directory.
@@ -59,7 +68,7 @@ fn run() -> Result<(), Error> {
             None => None,
         };
         if !args.is_empty() {
-            return Err(USAGE.into());
+            return Err(usage());
         }
         return serve::run(root.as_deref(), db.as_deref(), limit);
     }
@@ -71,7 +80,7 @@ fn run() -> Result<(), Error> {
             false
         };
         if !args.is_empty() {
-            return Err(USAGE.into());
+            return Err(usage());
         }
         return print_status(root.as_deref(), db.as_deref(), json_out);
     }
@@ -79,12 +88,19 @@ fn run() -> Result<(), Error> {
         // Agents start the server without a folder argument. The self-check must run under the same condition, so it takes no folder.
         let only = option(&mut args, "--agent")?;
         if !args.is_empty() || std::env::args().any(|arg| matches!(arg.as_str(), "--root" | "--db")) {
-            return Err(USAGE.into());
+            return Err(usage());
         }
         return install::run(command == "install", root.as_deref(), only.as_deref());
     }
-    if !matches!(command.as_str(), "index" | "find" | "edges" | "calls") {
-        return Err(USAGE.into());
+    if command == "upgrade" {
+        let check = args.iter().position(|arg| arg == "--check").map(|at| args.remove(at)).is_some();
+        if !args.is_empty() {
+            return Err(usage());
+        }
+        return upgrade::run(check);
+    }
+    if !matches!(command.as_str(), "index" | "find" | "edges" | "calls" | "uses") {
+        return Err(usage());
     }
     // If the folder to bind to is unknown, do not guess.
     let root = root.ok_or("no project: run inside a git worktree or pass --root <dir>")?;
@@ -119,7 +135,7 @@ fn run() -> Result<(), Error> {
         }
         "find" => {
             let mut arguments = serde_json::Map::new();
-            for key in ["file", "cursor"] {
+            for key in ["file", "cursor", "show", "diff"] {
                 arguments.extend(option(&mut args, &format!("--{key}"))?.map(|value| (key.to_string(), value.into())));
             }
             if let Some(limit) = option(&mut args, "--limit")? {
@@ -133,7 +149,7 @@ fn run() -> Result<(), Error> {
             }
             // What remains is a single name. Unknown options are not read as a name.
             if args.len() > 1 || args.iter().any(|arg| arg.starts_with("--")) {
-                return Err(USAGE.into());
+                return Err(usage());
             }
             arguments.extend(args.pop().map(|name| ("name".to_string(), name.into())));
             let answer = query::find(index.db(), index.root(), &serve::request(&arguments, None)?, &Pending::default(), || {})?;
@@ -141,7 +157,8 @@ fn run() -> Result<(), Error> {
         }
         "edges" if args.is_empty() => print_edges(&index)?,
         "calls" if args.is_empty() => print_calls(&index)?,
-        _ => return Err(USAGE.into()),
+        "uses" if args.is_empty() => print_uses(&index)?,
+        _ => return Err(usage()),
     }
     Ok(())
 }
@@ -255,8 +272,10 @@ fn print_status(root: Option<&std::path::Path>, db: Option<&std::path::Path>, as
     }
     // Only the user-level config each agent reads is checked. A plugin or a project `.mcp.json` can still serve galpi when this says not registered.
     println!("agents (user-level config only; plugins and project .mcp.json are not checked):");
+    let absent: Vec<&str> = agents.iter().filter(|agent| agent.status == "not_found").map(|agent| agent.name).collect();
     for a in &agents {
         match a.status {
+            "not_found" => {}
             "registered" => {
                 let cmd = a.command.as_deref().unwrap_or("");
                 let args = a.args.as_deref().map(|v| v.join(" ")).unwrap_or_default();
@@ -267,10 +286,12 @@ fn print_status(root: Option<&std::path::Path>, db: Option<&std::path::Path>, as
                 println!("  {}: missing binary ({}) [{}]", a.name, a.command.as_deref().unwrap_or(""), a.config.display());
             }
             "not_registered" => println!("  {}: not registered [{}]", a.name, a.config.display()),
-            "not_found" => println!("  {}: not found", a.name),
             "unreadable" => println!("  {}: unreadable ({}) [{}]", a.name, a.error.as_deref().unwrap_or("error"), a.config.display()),
             other => println!("  {}: {other}", a.name),
         }
+    }
+    if !absent.is_empty() {
+        println!("  not found: {}", absent.join(", "));
     }
     Ok(())
 }
@@ -300,30 +321,37 @@ fn print_edges(index: &Index) -> Result<(), Error> {
 }
 
 /// Prints definitions and calls for every indexed file. Each call carries the definitions it is linked to as resolved. Used by the measurement that compares against a compiler's resolution.
-/// A definition is [name, first line, last line]; a call is [line, name, called by bare name, resolved definitions].
+/// A definition is [name, first line, last line]; a call is [line, name as written, called by bare name, resolved definitions].
 fn print_calls(index: &Index) -> Result<(), Error> {
     let db = index.db();
     let mut reached: HashMap<(String, usize, String, bool), Vec<serde_json::Value>> = HashMap::new();
-    for (file, line, name, lexical, to_file, to_name, lines) in query::confirmed(db)? {
+    for (file, line, name, lexical, to_file, to_name, lines) in index.links()? {
         reached.entry((file, line, name, lexical)).or_default().push(serde_json::json!([to_file, to_name, lines.map(|l| l.0), lines.map(|l| l.1)]));
     }
     let mut symbols = db.prepare("SELECT name, line, end_line FROM symbol WHERE file = ?1 ORDER BY line, name")?;
-    let mut calls = db.prepare("SELECT DISTINCT line, name, lexical FROM call WHERE file = ?1 ORDER BY 1, 2, 3")?;
+    // A call of a name an object pattern gives a property has that name after `=` (`HELD` in extract.rs).
+    let mut calls = db.prepare("SELECT DISTINCT line, name, lexical, CASE WHEN via GLOB '=?*' THEN substr(via, 2) ELSE name END FROM call WHERE file = ?1 ORDER BY 1, 4, 3")?;
     let files: Vec<(i64, String)> =
         db.prepare("SELECT id, path FROM file ORDER BY path")?.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?.collect::<Result<_, _>>()?;
     for (id, path) in files {
         let symbols: Vec<serde_json::Value> = symbols
             .query_map([id], |row| Ok(serde_json::json!([row.get::<_, String>(0)?, row.get::<_, usize>(1)?, row.get::<_, usize>(2)?])))?
             .collect::<Result<_, _>>()?;
-        let calls: Vec<(usize, String, bool)> = calls.query_map([id], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?.collect::<Result<_, _>>()?;
+        let calls: Vec<(usize, String, bool, String)> = calls.query_map([id], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)))?.collect::<Result<_, _>>()?;
         let calls: Vec<serde_json::Value> = calls
             .into_iter()
-            .map(|(line, name, lexical)| {
-                let to = reached.remove(&(path.clone(), line, name.clone(), lexical)).unwrap_or_default();
-                serde_json::json!([line, name, lexical, to])
-            })
+            .map(|(line, name, lexical, written)| serde_json::json!([line, written, lexical, reached.get(&(path.clone(), line, name, lexical)).map_or(&[][..], Vec::as_slice)]))
             .collect();
         println!("{}", serde_json::json!({ "file": path, "symbols": symbols, "calls": calls }));
+    }
+    Ok(())
+}
+
+/// Prints the uses the index links outside calls. Measurements against compiler answers read this.
+fn print_uses(index: &Index) -> Result<(), Error> {
+    let mut out = std::io::BufWriter::new(std::io::stdout().lock());
+    for found in uses::linked(index.db())? {
+        writeln!(out, "{}", serde_json::json!(found))?;
     }
     Ok(())
 }

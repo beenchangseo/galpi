@@ -24,8 +24,8 @@
 (method_declaration parameters: (formal_parameters (formal_parameter type: (_) @param)))
 (method_declaration parameters: (formal_parameters (formal_parameter dimensions: (_) @param)))
 (method_declaration parameters: (formal_parameters (spread_parameter [(type_identifier) (scoped_type_identifier) (generic_type) (array_type) (integral_type) (floating_point_type) (boolean_type)] @param) @param.rest))
-; An element declared in an annotation type (String value() default "") is a method to javac.
-(annotation_type_element_declaration name: (identifier) @name) @definition.method
+; An element declared in an annotation type (String value() default "") is a method to javac. It takes no arguments: its name, which has no children, is its empty parameter list (@arity, @params).
+(annotation_type_element_declaration name: (identifier) @name @arity @params) @definition.method
 (constructor_declaration name: (identifier) @name) @definition.constructor
 ; A record's compact constructor (R { ... }) is a constructor too.
 (compact_constructor_declaration name: (identifier) @name) @definition.constructor
@@ -41,8 +41,15 @@
 (interface_declaration (extends_interfaces) body: (interface_body) @members.open)
 (enum_declaration interfaces: (_) body: (enum_body) @members.open)
 (annotation_type_body) @members.open
-; A record has compiler-made accessors and a canonical constructor the engine does not read (@members.hidden). this(...) may call that constructor, so it is not linked either.
+; A record has compiler-made accessors and a canonical constructor the engine does not read (@members.hidden). this(...) may call that constructor, so it is not linked.
+; A call in its body that does not link in this file is looked up in the record by the query, which links only methods the record declares (`inherited` in query.rs).
 (record_declaration body: (class_body) @members.hidden)
+(record_declaration interfaces: (_) body: (class_body) @members.open)
+; A record component is a field of the record (its list holds fields, @members.fields) and has an accessor of the same name taking no arguments that returns the component's type (@field.call).
+(record_declaration parameters: (formal_parameters) @members.fields)
+(record_declaration parameters: (formal_parameters (formal_parameter name: (identifier) @field)))
+((record_declaration parameters: (formal_parameters (formal_parameter type: [(type_identifier) @type (scoped_type_identifier) @type (generic_type . [(type_identifier) (scoped_type_identifier)] @type)] name: (identifier) @field @field.call !dimensions)))
+  (#match? @type "^[\\w$.]+$"))
 ; Methods and classes declared static are members called through the type name. Constructors are also called through the type name (new T()), not an instance.
 ; Nested interfaces, enums, records and annotation types, and classes inside interfaces, are static even without the static keyword.
 (method_declaration (modifiers "static")) @static
@@ -85,10 +92,10 @@
 (explicit_constructor_invocation object: (_) constructor: (_) @name arguments: (argument_list) @reference.call)
 ; new T(...). The name is the last name of the type. Type arguments (T<A>, T<>) and annotations (new @A T()) are stripped. Creating an anonymous class is a call site too.
 ; A type written as one name is a bare call. With type arguments the name's parent is generic_type, so that node is captured as @reference.call.
-; Creation through an enclosing object (outer.new T()) is a node that does not start with new. It is not a bare call.
-((object_creation_expression type: (type_identifier) @name) @reference.call (#match? @reference.call "^new"))
-((object_creation_expression type: (generic_type . (type_identifier) @name) @reference.call) @_new (#match? @_new "^new"))
-((object_creation_expression type: [(type_identifier) @name (generic_type . (type_identifier) @name)] arguments: (argument_list) @reference.call) @_new (#not-match? @_new "^new"))
+; Creation through an enclosing object (outer.new T()) is a node whose first child is not new. It is not a bare call.
+(object_creation_expression . "new" type: (type_identifier) @name) @reference.call
+(object_creation_expression . "new" type: (generic_type . (type_identifier) @name) @reference.call)
+(object_creation_expression "." "new" type: [(type_identifier) @name (generic_type . (type_identifier) @name)] arguments: (argument_list) @reference.call)
 ; A type written with dots (new a.b.T(), new Outer.Inner<A>()) is not a bare call.
 (object_creation_expression type: [
   (scoped_type_identifier (type_identifier) @name .)
@@ -222,44 +229,6 @@
 
 ; Fields: an unbound name in the body of a type that names ancestors (@members.open above) may be an ancestor's field. It is looked up in that type and never in an outer type.
 
-; Argument types, for choosing among overloads that fit the argument count (`args` of a call, `overload.rs`). Each argument of a method call is @argument.
-; A literal gives its type (@argument.is.<type>; a string or class literal is java.lang's, whatever the file names String or Class). new T(...) and (T) x give the written T (@argument.type of @argument.typed).
-; A single name gives the type its declaration wrote (@argument.name): a parameter, local, enhanced-for, catch or try resource variable, or a field of an enclosing class (@declared).
-; Any other argument (a call, a lambda, an operator, a parenthesized expression) has an unknown type.
-(argument_list (_) @argument)
-((argument_list [(decimal_integer_literal) (hex_integer_literal) (octal_integer_literal) (binary_integer_literal)] @argument.is.int) (#not-match? @argument.is.int "[lL]$"))
-((argument_list [(decimal_integer_literal) (hex_integer_literal) (octal_integer_literal) (binary_integer_literal)] @argument.is.long) (#match? @argument.is.long "[lL]$"))
-((argument_list (unary_expression operator: ["-" "+"] operand: [(decimal_integer_literal) (hex_integer_literal) (octal_integer_literal) (binary_integer_literal)]) @argument.is.int) (#not-match? @argument.is.int "[lL]$"))
-((argument_list (unary_expression operator: ["-" "+"] operand: [(decimal_integer_literal) (hex_integer_literal) (octal_integer_literal) (binary_integer_literal)]) @argument.is.long) (#match? @argument.is.long "[lL]$"))
-((argument_list [(decimal_floating_point_literal) (hex_floating_point_literal)] @argument.is.float) (#match? @argument.is.float "[fF]$"))
-((argument_list [(decimal_floating_point_literal) (hex_floating_point_literal)] @argument.is.double) (#not-match? @argument.is.double "[fF]$"))
-((argument_list (unary_expression operator: ["-" "+"] operand: [(decimal_floating_point_literal) (hex_floating_point_literal)]) @argument.is.float) (#match? @argument.is.float "[fF]$"))
-((argument_list (unary_expression operator: ["-" "+"] operand: [(decimal_floating_point_literal) (hex_floating_point_literal)]) @argument.is.double) (#not-match? @argument.is.double "[fF]$"))
-(argument_list [(true) (false)] @argument.is.boolean)
-(argument_list (character_literal) @argument.is.char)
-(argument_list (string_literal) @argument.is.java.lang.String)
-(argument_list (class_literal) @argument.is.java.lang.Class)
-(argument_list (null_literal) @argument.is.null)
-; An anonymous class (new T() { }) is a subtype of T and of nothing else T is not, so it chooses like T.
-(argument_list (object_creation_expression type: (_) @argument.type) @argument.typed)
-(argument_list (cast_expression type: (_) @argument.type) @argument.typed)
-(argument_list (identifier) @argument.name)
-(argument_list [(lambda_expression) (method_reference)] @argument.is._func)
-(argument_list (instanceof_expression) @argument.is.boolean)
-; Declared types of names, as written (primitives, arrays and type arguments too). A varargs parameter (T... x) is T[] (@declared.rest). Dimensions written after the name (int x[]) are not read.
-; Fields are @declared.field: found from the enclosing class (`field_of` in extract.rs), not by scope.
-(formal_parameter type: (_) @declared.type name: (identifier) @declared !dimensions)
-(spread_parameter [(type_identifier) (scoped_type_identifier) (generic_type) (array_type) (integral_type) (floating_point_type) (boolean_type)] @declared.type (variable_declarator name: (identifier) @declared.rest !dimensions))
-((local_variable_declaration type: (_) @declared.type declarator: (variable_declarator name: (identifier) @declared !dimensions)) (#not-eq? @declared.type "var"))
-((enhanced_for_statement type: (_) @declared.type name: (identifier) @declared !dimensions) (#not-eq? @declared.type "var"))
-(catch_formal_parameter (catch_type . (_) @declared.type .) name: (identifier) @declared !dimensions)
-((resource type: (_) @declared.type name: (identifier) @declared !dimensions) (#not-eq? @declared.type "var"))
-((local_variable_declaration type: (type_identifier) @_var declarator: (variable_declarator name: (identifier) @declared !dimensions value: (object_creation_expression type: (_) @declared.type)))
-  (#eq? @_var "var"))
-(instanceof_expression right: (_) @declared.type name: (identifier) @declared)
-(type_pattern . (_) @declared.type (identifier) @declared)
-(field_declaration type: (_) @declared.type declarator: (variable_declarator name: (identifier) @declared.field !dimensions))
-(constant_declaration type: (_) @declared.type declarator: (variable_declarator name: (identifier) @declared.field !dimensions))
 ; A type variable stands for its first bound (@bound.first of @bound.of), or Object without one (JLS 4.6). Its scope is the declaration that declares it (@generic.scope above).
 (type_parameter (type_identifier) @bound.of (type_bound . (_) @bound.first))
 ; A method's access (JLS 6.6.1): private is seen only inside its top-level class, protected and package access (no access modifier in a class or enum body) inside the package.
@@ -271,14 +240,20 @@
 (class_body (method_declaration (modifiers) @_modifiers) @access.package (#not-match? @_modifiers "(^|[ \t\n])(public|protected|private)([ \t\n]|$)"))
 (enum_body_declarations (method_declaration (modifiers) @_modifiers) @access.package (#not-match? @_modifiers "(^|[ \t\n])(public|protected|private)([ \t\n]|$)"))
 
-; Returned values. A method returns the type written before its name (@returns), with type arguments erased (Flowable<T> is Flowable). Arrays, primitive types and void are not read.
+; Returned values. A method returns the type written before its name (@returns), with type arguments erased (Flowable<T> is Flowable). Arrays and void are not read.
 ; A type parameter (<T> T f(), T of the class) is a different type at each call and is dropped (`structure` in extract.rs), as are same-named methods of one type returning different types.
 ; A call whose object is another call (g().f(), x.g().f()) looks f up in the type the definition g links to returns. That definition is the one Java's rules choose (`inherited` in query.rs).
-((method_declaration type: [(type_identifier) @type (scoped_type_identifier) @type (generic_type . [(type_identifier) (scoped_type_identifier)] @type)] !dimensions) @returns
+; An annotation type element returns its type the same way (Class<?> value()).
+(([(method_declaration type: [(type_identifier) @type (scoped_type_identifier) @type (generic_type . [(type_identifier) (scoped_type_identifier)] @type)] !dimensions)
+   (annotation_type_element_declaration type: [(type_identifier) @type (scoped_type_identifier) @type (generic_type . [(type_identifier) (scoped_type_identifier)] @type)] !dimensions)] @returns)
   (#match? @type "^[\\w$.]+$"))
+; A primitive return type is kept too, so a value that is not an object is told from one of an unread type.
+; No member is looked up in it; a walk that reaches it stops there.
+([(method_declaration type: [(integral_type) (floating_point_type) (boolean_type)] @type !dimensions)
+  (annotation_type_element_declaration type: [(integral_type) (floating_point_type) (boolean_type)] @type !dimensions)] @returns)
 (method_invocation name: (identifier) @chain.name) @chain.call
 ; new T(...) is a T. An anonymous class (new T() { }) is a T too unless its body declares the called method (`extract.rs` filters overrides).
-((object_creation_expression type: [(type_identifier) @base.new (generic_type . (type_identifier) @base.new)] arguments: (argument_list)) @base.at (#match? @base.at "^new"))
+(object_creation_expression . "new" type: [(type_identifier) @base.new (generic_type . (type_identifier) @base.new)] arguments: (argument_list)) @base.at
 ; var x = <call> is what that call returns.
 ((local_variable_declaration type: (type_identifier) @_var declarator: (variable_declarator name: (identifier) @valued !dimensions value: (method_invocation) @value))
   (#eq? @_var "var"))

@@ -79,6 +79,21 @@ src/main.ts
 
 </details>
 
+## What you can ask
+
+Agents ask through one tool, `find_symbol`. The same questions work in the terminal.
+
+| To learn | In the terminal |
+| --- | --- |
+| Who calls a symbol | `galpi find Greeter.greet` |
+| What a change to it can reach, callers of callers included | `galpi find Greeter.greet --show impact` |
+| Which test files reach it | `galpi find Greeter.greet --show tests` |
+| What it calls, and where that is defined | `galpi find greetUser --show calls` |
+| How one symbol reaches another | `galpi find "greetUser -> Greeter.greet"` |
+| What your changes since `main` touch | `galpi find --diff main` |
+
+The [reference](docs/reference.md#questions) lists all questions and what galpi does not find.
+
 ## Language support
 
 Galpi indexes TypeScript, JavaScript, Python, Go, Java, and Rust. Each Git worktree has its own SQLite index at `.galpi/index.sqlite`. The MCP server updates that index as files change.

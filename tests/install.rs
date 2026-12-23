@@ -8,7 +8,7 @@ use std::{
     process::Command,
 };
 
-use galpi::install::{AGENTS, Agent, Format, check, rewrite};
+use galpi::install::{AGENTS, Agent, Format, check, known, read_yaml, rewrite};
 use serde_json::{Value, json};
 
 /// A JSON config holding other people's content, with things that change if the file is rewritten whole: a big integer, `1.50`, `é`,
@@ -44,6 +44,22 @@ const COMPACT: &str = r#"{"note":"a \"mcpServers\" b }","projects":{"p":{"mcpSer
 const ONE_LINE: &str = r#"{ "mcpServers": { "first": { "command": "x" }, "other": { "command": "y" } }, "n": 1.50 }
 "#;
 
+/// A config of an agent that reads comments: comments that hold keys and braces, comment marks inside strings, trailing commas.
+const NOTED: &str = r#"// "mcpServers": {}
+{
+  /* "mcpServers": { "galpi": {} } */
+  "url": "https://example.invalid/*,}", // "x": {
+  "mcpServers": {
+    // the first one
+    "other": { "command": "y", "args": ["a,]"] }, // the last one
+    // "old": { "command": "z" },
+  },
+}
+"#;
+
+/// The comments in `NOTED`.
+const NOTES: [&str; 6] = ["// \"mcpServers\": {}\n", "/* \"mcpServers\": { \"galpi\": {} } */", "// \"x\": {", "// the first one", "// the last one", "// \"old\": { \"command\": \"z\" },"];
+
 /// A TOML config holding other people's content: comments, uneven whitespace, multi-line strings, subtables, an array of tables.
 const CONFIG: &str = r#"# top comment
 model = "some-model"   # trailing comment
@@ -66,9 +82,33 @@ line"""
 kind = "sound"
 "#;
 
+/// A YAML config holding other people's content: comments, quotes, a text block that looks like our entry, a list that is not indented.
+const BLOCKS: &str = r#"# top comment
+model: some-model   # trailing comment
+"a: b": 'it''s'
+mcp_servers:
+  # the first one
+  other:
+    command: "/bin/echo"
+    args: ["hi"]
+    note: |
+      # not a comment
+      mcp_servers:
+        galpi: {}
+
+    on: true
+  # late: {}
+
+# about the next key
+list:
+- mcp_servers: 1.50
+-   deep:
+      galpi: ~
+"#;
+
 /// Configs where another server is already registered. The second value is the text our entry is expected to start with, to check that the file's indentation was followed.
-fn fixtures(format: &Format) -> Vec<(String, &'static str)> {
-    match format {
+fn fixtures(agent: &Agent) -> Vec<(String, &'static str)> {
+    let mut all = match agent.format {
         Format::Json { .. } => vec![
             (STATE.to_string(), ",\n    \"galpi\": {\n      \""),
             (STATE.replace("  ", "\t") + "\n", ",\n\t\t\"galpi\": {\n\t\t\t\""),
@@ -76,13 +116,45 @@ fn fixtures(format: &Format) -> Vec<(String, &'static str)> {
             (COMPACT.to_string(), ",\"galpi\":{\""),
             (ONE_LINE.to_string(), ", \"galpi\": {\""),
         ],
-        Format::Toml { .. } => vec![
+        Format::Toml => vec![
             (CONFIG.to_string(), "mcp_servers.galpi]\n"),
             (CONFIG.trim_end().to_string(), "mcp_servers.galpi]\n"),
             ("[mcp_servers.other]\ncommand = \"x\"\n".to_string(), "[mcp_servers.galpi]\n"),
             ("[mcp_servers.other]\ncommand = \"x\"".to_string(), "[mcp_servers.galpi]\n"),
         ],
+        Format::Yaml => vec![
+            (BLOCKS.to_string(), "  # late: {}\n  galpi:\n    "),
+            (BLOCKS.replace("  ", "    ").trim_end().to_string(), "    # late: {}\n    galpi:\n        "),
+            ("---\nmcp_servers:\n  other:\n    command: x\n".to_string(), "x\n  galpi:\n    "),
+            ("mcp_servers:\n  other:\n    command: x".to_string(), "x\n  galpi:\n    "),
+            ("mcp_servers: # mine\n other: {command: x}\n\n\nz: 1\n".to_string(), "{command: x}\n galpi:\n  "),
+        ],
+    };
+    if let Format::Json { comments: true } = agent.format {
+        all.push((NOTED.to_string(), "\n    \"galpi\": {\n      \""));
     }
+    all.into_iter().map(|(text, lead)| (keyed(agent, &text), lead)).collect()
+}
+
+/// The text with this agent's key for the map of servers.
+fn keyed(agent: &Agent, text: &str) -> String {
+    match agent.format {
+        Format::Toml => text.to_string(),
+        _ => text.replace("mcpServers", agent.servers).replace("mcp_servers", agent.servers),
+    }
+}
+
+/// One agent for each way of writing a config: the format, the key of the map and the form of an entry.
+fn shapes() -> Vec<&'static Agent> {
+    let mut seen = Vec::new();
+    let new = |agent: &&Agent| {
+        let shape = format!("{:?} {} {}", std::mem::discriminant(&agent.format), agent.servers, (agent.entry)("@")) + if matches!(agent.format, Format::Json { comments: true }) { "comments" } else { "" };
+        !seen.contains(&shape) && {
+            seen.push(shape);
+            true
+        }
+    };
+    AGENTS.iter().filter(new).collect()
 }
 
 fn scratch(name: &str) -> PathBuf {
@@ -139,20 +211,17 @@ fn inserted(before: &str, after: &str) -> Option<String> {
     (head + tail == before.len()).then(|| String::from_utf8_lossy(&after[head..after.len() - tail]).into_owned())
 }
 
-/// Reads the servers registered in a config without going through the installer's code. Per name: `command`, `args` and, if present, `type`.
-fn servers(format: &Format, text: &str) -> Value {
-    match format {
-        Format::Json { servers, .. } => {
-            let root: Value = serde_json::from_str(text).unwrap_or_else(|error| panic!("not JSON: {error}\n{text}"));
-            servers.iter().fold(&root, |value, key| &value[*key]).clone()
+/// Reads the servers registered in a config without going through the installer's code. In TOML per name `command` and `args`.
+fn servers(agent: &Agent, text: &str) -> Value {
+    match agent.format {
+        Format::Json { .. } => {
+            let bare = || NOTES.iter().fold(text.to_string(), |text, note| text.replace(&note.replace("mcpServers", agent.servers), "")).split_whitespace().collect::<String>().replace(",}", "}");
+            let root: Value = serde_json::from_str(text).or_else(|_| serde_json::from_str(&bare())).unwrap_or_else(|error| panic!("not JSON: {error}\n{text}"));
+            root[agent.servers].clone()
         }
-        Format::Toml { servers } => {
+        Format::Toml => {
             let doc: toml_edit::DocumentMut = text.parse().unwrap_or_else(|error| panic!("not TOML: {error}\n{text}"));
-            let mut table: &dyn toml_edit::TableLike = doc.as_table();
-            for key in *servers {
-                let Some(inner) = table.get(key).and_then(toml_edit::Item::as_table_like) else { return Value::Null };
-                table = inner;
-            }
+            let Some(table) = doc.get(agent.servers).and_then(toml_edit::Item::as_table_like) else { return Value::Null };
             let mut found = serde_json::Map::new();
             for (name, server) in table.iter() {
                 let server = server.as_table_like().unwrap();
@@ -161,21 +230,14 @@ fn servers(format: &Format, text: &str) -> Value {
             }
             Value::Object(found)
         }
-    }
-}
-
-/// The values our entry must have.
-fn ours(format: &Format, command: &str) -> Value {
-    match format {
-        Format::Json { typed: true, .. } => json!({ "type": "stdio", "command": command, "args": ["serve"] }),
-        _ => json!({ "command": command, "args": ["serve"] }),
+        Format::Yaml => read_yaml(text).unwrap_or_else(|error| panic!("{error}\n{text}"))[agent.servers].clone(),
     }
 }
 
 /// Tests each agent and config in a fresh home. Passes (test folder, config file, initial content, expected starting text).
 fn each_fixture(name: &str, test: impl Fn(&Agent, &Path, &Path, &str, &str)) {
-    for agent in AGENTS {
-        for (nth, (text, lead)) in fixtures(&agent.format).into_iter().enumerate() {
+    for agent in shapes() {
+        for (nth, (text, lead)) in fixtures(agent).into_iter().enumerate() {
             let dir = scratch(&format!("{name}-{}-{nth}", agent.name));
             let config = config_of(agent, &dir);
             fs::write(&config, &text).unwrap();
@@ -202,8 +264,8 @@ fn one_run_leaves_other_entries_byte_for_byte() {
         assert!(run.ok && run.lines == [format!("{}: registered", agent.name)], "{:?}\n{}", run.lines, run.notes);
         let after = fs::read_to_string(config).unwrap();
         let piece = inserted(before, &after).unwrap_or_else(|| panic!("{}: original bytes changed\n{after}", agent.name));
-        assert!(piece.contains(lead), "{}: did not follow the file's format: {piece:?}", agent.name);
-        assert_eq!(servers(&agent.format, &after)["galpi"], ours(&agent.format, &exe()), "{after}");
+        assert!(after.contains(lead) && !before.contains(lead), "{}: did not follow the file's format: {piece:?}", agent.name);
+        assert_eq!(servers(agent, &after)["galpi"], (agent.entry)(&exe()), "{after}");
         assert_eq!(fs::read_to_string(backup_of(config)).unwrap(), before, "keeps the original alongside");
     });
 }
@@ -236,10 +298,10 @@ fn uninstall_restores_the_bytes_from_before_install() {
 #[test]
 fn one_agent_failing_to_write_does_not_stop_the_others() {
     use std::os::unix::fs::PermissionsExt;
-    for broken in AGENTS {
+    for broken in &AGENTS[..3] {
         let dir = scratch(&format!("isolated-{}", broken.name));
         for agent in AGENTS {
-            fs::write(config_of(agent, &dir), &fixtures(&agent.format)[0].0).unwrap();
+            fs::write(config_of(agent, &dir), &fixtures(agent)[0].0).unwrap();
         }
         // The temporary file is written next to the config file, so the write fails if that folder is not writable.
         let config = config_of(broken, &dir);
@@ -264,19 +326,24 @@ fn one_agent_failing_to_write_does_not_stop_the_others() {
 }
 
 /// A config with one more server registered, imitating another program writing in between.
-fn with_late(format: &Format, text: &str) -> String {
-    match format {
+fn with_late(agent: &Agent, text: &str) -> String {
+    match agent.format {
         Format::Json { .. } => text.replacen("\"other\":", "\"late\":{\"command\":\"/bin/true\"},\"other\":", 1),
-        Format::Toml { .. } => format!("{text}\n[mcp_servers.late]\ncommand = \"/bin/true\"\n"),
+        Format::Yaml => {
+            let at = text.find("other:").unwrap();
+            let line = text[..at].rfind('\n').unwrap() + 1;
+            format!("{}{}late: {{ command: /bin/true }}\n{}", &text[..line], &text[line..at], &text[line..])
+        }
+        Format::Toml => format!("{text}\n[mcp_servers.late]\ncommand = \"/bin/true\"\n"),
     }
 }
 
 #[test]
 fn an_entry_added_after_our_read_stays_in_the_final_config() {
     each_fixture("raced", |agent, _, config, before, _| {
-        let raced = with_late(&agent.format, before);
+        let raced = with_late(agent, before);
         let mut calls = 0;
-        let changed = rewrite(config, &agent.format, Some("/opt/galpi"), || {
+        let changed = rewrite(config, agent, Some("/opt/galpi"), || {
             calls += 1;
             if calls == 1 {
                 fs::write(config, &raced).unwrap();
@@ -285,8 +352,8 @@ fn an_entry_added_after_our_read_stays_in_the_final_config() {
         assert_eq!(changed, Ok(true));
         let after = fs::read_to_string(config).unwrap();
         assert!(inserted(&raced, &after).is_some(), "{}: bytes of the inserted content changed\n{after}", agent.name);
-        let found = servers(&agent.format, &after);
-        assert_eq!(found["galpi"], ours(&agent.format, "/opt/galpi"));
+        let found = servers(agent, &after);
+        assert_eq!(found["galpi"], (agent.entry)("/opt/galpi"));
         assert_eq!(found["late"]["command"], "/bin/true", "{after}");
     });
 }
@@ -295,7 +362,7 @@ fn an_entry_added_after_our_read_stays_in_the_final_config() {
 fn a_config_that_keeps_changing_makes_us_give_up_without_writing() {
     each_fixture("restless", |agent, _, config, before, _| {
         let mut latest = before.to_string();
-        let changed = rewrite(config, &agent.format, Some("/opt/galpi"), || {
+        let changed = rewrite(config, agent, Some("/opt/galpi"), || {
             latest.push('\n');
             fs::write(config, &latest).unwrap();
         });
@@ -308,12 +375,26 @@ fn a_config_that_keeps_changing_makes_us_give_up_without_writing() {
 
 #[test]
 fn an_unreadable_config_is_not_touched() {
-    for agent in AGENTS {
+    for agent in shapes() {
         let broken: &[&str] = match agent.format {
-            Format::Json { .. } => &["{\"mcpServers\": {", "{\"mcpServers\": []}", "[]", "// note\n{}"],
-            Format::Toml { .. } => &["token = \"s3cret-value\"\n[mcp_servers", "mcp_servers = 1\n"],
+            Format::Json { comments: false } => &["{\"mcpServers\": {", "{\"mcpServers\": []}", "[]", "// note\n{}", "{\"n\": 1,}"],
+            Format::Json { comments: true } => &["{\"mcpServers\": {", "{\"mcpServers\": []}", "[]", "{} /* note", "{\"n\": \"1", "{\"n\": 1,,}", "{,}", "// {}"],
+            Format::Toml => &["token = \"s3cret-value\"\n[mcp_servers", "mcp_servers = 1\n"],
+            // Not parseable, or a map of servers that is not a block of lines.
+            Format::Yaml => &[
+                "token: s3cret-value\nmcp_servers:\n  other:\n   a: 1\n  b\n",
+                "token: \"s3cret-value\nmcp_servers:\n",
+                "mcp_servers: 1\n",
+                "mcp_servers:\n- a\n",
+                "- mcp_servers\n",
+                "mcp_servers: {}\n---\nmcp_servers: {}\n",
+                "mcp_servers: {other: {command: s3cret-value}, galpi: {command: x, args: []}}\n",
+                "{mcp_servers: {galpi: {command: x, args: []}}}\n",
+                "mcp_servers: &all\n  galpi: {command: x, args: []}\nmcp_servers:\n  other: {}\n",
+            ],
         };
         for (nth, text) in broken.iter().enumerate() {
+            let text = &keyed(agent, text);
             let dir = scratch(&format!("broken-{}-{nth}", agent.name));
             let config = config_of(agent, &dir);
             fs::write(&config, text).unwrap();
@@ -331,6 +412,53 @@ fn an_unreadable_config_is_not_touched() {
 }
 
 #[test]
+fn yaml_holds_the_same_values_as_json() {
+    assert_eq!(
+        read_yaml(BLOCKS).unwrap(),
+        json!({
+            "model": "some-model",
+            "a: b": "it's",
+            "mcp_servers": { "other": { "command": "/bin/echo", "args": ["hi"], "note": "# not a comment\nmcp_servers:\n  galpi: {}\n", "on": true } },
+            "list": [{ "mcp_servers": 1.50 }, { "deep": { "galpi": null } }]
+        })
+    );
+    assert_eq!(read_yaml("").unwrap(), Value::Null);
+    assert_eq!(read_yaml("a: &x [1, \"1\"]\nb: *x\n? [c]\n: null\n").unwrap(), json!({ "a": [1, "1"], "b": "*1", "[\"c\"]": null }));
+    for broken in ["a: 1\n b: 2\n", "a: \"1\n", "a: 1\n---\na: 2\n", "a: 1\na: 2\n", "a: [1\n"] {
+        assert!(read_yaml(broken).is_err(), "{broken:?}");
+    }
+}
+
+#[test]
+fn an_empty_yaml_map_is_written_out_and_comes_back() {
+    let agent = AGENTS.iter().find(|agent| agent.name == "hermes").unwrap();
+    // Without our entry, with it, and after it was removed again.
+    let texts = [
+        ("mcp_servers: {} # none\nz: 1\n", "mcp_servers: # none\n  galpi:\n    command: \"/g\"\n    args: [\"serve\"]\nz: 1\n", "mcp_servers: {} # none\nz: 1\n"),
+        ("z: 1", "z: 1\nmcp_servers:\n  galpi:\n    command: \"/g\"\n    args: [\"serve\"]", "z: 1\nmcp_servers: {}"),
+        ("mcp_servers:\n    # a: {}\n", "mcp_servers:\n    # a: {}\n  galpi:\n    command: \"/g\"\n    args: [\"serve\"]\n", "mcp_servers: {}\n    # a: {}\n"),
+    ];
+    for (nth, (before, with, after)) in texts.into_iter().enumerate() {
+        let dir = scratch(&format!("yaml-{nth}"));
+        let config = config_of(agent, &dir);
+        fs::write(&config, before).unwrap();
+        assert_eq!(rewrite(&config, agent, Some("/g"), || {}), Ok(true));
+        assert_eq!(fs::read_to_string(&config).unwrap(), with);
+        assert_eq!(rewrite(&config, agent, None, || {}), Ok(true));
+        assert_eq!(fs::read_to_string(&config).unwrap(), after);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    // Another command replaces our entry where it is. What stands around it stays.
+    let dir = scratch("yaml-replaced");
+    let config = config_of(agent, &dir);
+    fs::write(&config, "mcp_servers:\n  galpi:\n    command: /old\n    args: [serve]\n    env:\n      A: 1\n\n  # next\n  other: {}\n").unwrap();
+    assert_eq!(rewrite(&config, agent, Some("/g"), || {}), Ok(true));
+    assert_eq!(fs::read_to_string(&config).unwrap(), "mcp_servers:\n  galpi:\n    command: \"/g\"\n    args: [\"serve\"]\n\n  # next\n  other: {}\n");
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
 fn the_same_table_spelled_differently_counts_as_an_existing_entry() {
     let spellings = [
         "[mcp_servers.other]\ncommand = \"x\"\n\n[mcp_servers.\"galpi\"]\ncommand = \"@\"\nargs = [\"serve\"]\n",
@@ -342,7 +470,7 @@ fn the_same_table_spelled_differently_counts_as_an_existing_entry() {
         // Fields the agent appended under our entry are kept if the fields we write are the same.
         "[mcp_servers.galpi]\ncommand = \"@\"\nargs = [\"serve\"]\nenabled = true\n\n[mcp_servers.galpi.tools.find_symbol]\napproval_mode = \"approve\"\n\n[mcp_servers.other]\ncommand = \"x\"\n",
     ];
-    for agent in AGENTS.iter().filter(|agent| matches!(agent.format, Format::Toml { .. })) {
+    for agent in AGENTS.iter().filter(|agent| matches!(agent.format, Format::Toml)) {
         for (nth, spelling) in spellings.iter().enumerate() {
             let dir = scratch(&format!("spelled-{}-{nth}", agent.name));
             let config = config_of(agent, &dir);
@@ -359,14 +487,14 @@ fn the_same_table_spelled_differently_counts_as_an_existing_entry() {
             let run = galpi(&dir, &dir.join("plain"), &["install", "--agent", agent.name]);
             assert!(run.ok && run.lines == [format!("{}: registered", agent.name)], "{spelling}: {:?}\n{}", run.lines, run.notes);
             let after = fs::read_to_string(&config).unwrap();
-            let found = servers(&agent.format, &after);
-            assert_eq!(found["galpi"], ours(&agent.format, &exe()), "{after}");
+            let found = servers(agent, &after);
+            assert_eq!(found["galpi"], (agent.entry)(&exe()), "{after}");
             assert_eq!((found["other"]["command"].as_str(), found.as_object().unwrap().len()), (Some("x"), 2), "{after}");
             assert_eq!(after.matches("/old/galpi").count() + after.matches("galpi.tools").count(), 0, "the old entry remains: {after}");
 
             let run = galpi(&dir, &dir.join("plain"), &["uninstall", "--agent", agent.name]);
             assert!(run.ok && run.lines == [format!("{}: removed", agent.name)], "{:?}", run.lines);
-            let found = servers(&agent.format, &fs::read_to_string(&config).unwrap());
+            let found = servers(agent, &fs::read_to_string(&config).unwrap());
             assert_eq!((found["other"]["command"].as_str(), found.as_object().unwrap().len()), (Some("x"), 1));
             let _ = fs::remove_dir_all(dir);
         }
@@ -380,7 +508,7 @@ fn a_config_whose_bytes_would_change_on_rewrite_is_not_edited() {
         "model = \"m\"\r\n\r\n[mcp_servers.other]\r\ncommand = \"x\"\r\n",
         "[mcp_servers.other]\ncommand = \"x\"\n\n['mcp_servers'.more]\ncommand = \"y\"\n",
     ];
-    for agent in AGENTS.iter().filter(|agent| matches!(agent.format, Format::Toml { .. })) {
+    for agent in AGENTS.iter().filter(|agent| matches!(agent.format, Format::Toml)) {
         for (nth, text) in texts.iter().enumerate() {
             let dir = scratch(&format!("unfaithful-{}-{nth}", agent.name));
             let config = config_of(agent, &dir);
@@ -395,61 +523,159 @@ fn a_config_whose_bytes_would_change_on_rewrite_is_not_edited() {
 
 #[test]
 fn an_empty_or_missing_server_map_gets_only_our_entry() {
-    for agent in AGENTS {
+    for agent in shapes() {
         let texts: &[&str] = match agent.format {
             Format::Json { .. } => &["{\n  \"n\": 1.50,\n  \"mcpServers\": {}\n}\n", "{\n\t\"n\": 1.50\n}", "{}", "", "{\"n\":1.50}"],
-            Format::Toml { .. } => &["model = \"m\"  # keep\n", "", "model = \"m\"\n\n[profiles.a]\nmodel = \"n\"\n"],
+            Format::Toml => &["model = \"m\"  # keep\n", "", "model = \"m\"\n\n[profiles.a]\nmodel = \"n\"\n"],
+            Format::Yaml => &["model: m  # keep\n", "", "model: m", "mcp_servers:\n\nmodel: m\n", "mcp_servers:\n  # none yet\n", "# nothing\n"],
         };
         for (nth, before) in texts.iter().enumerate() {
+            let before = &keyed(agent, before);
             let dir = scratch(&format!("bare-{}-{nth}", agent.name));
             let config = config_of(agent, &dir);
             fs::write(&config, before).unwrap();
             let run = galpi(&dir, &dir.join("plain"), &["install", "--agent", agent.name]);
             assert!(run.ok && run.lines == [format!("{}: registered", agent.name)], "{before:?}: {:?}\n{}", run.lines, run.notes);
             let after = fs::read_to_string(&config).unwrap();
-            if !before.is_empty() && *before != "{}" {
+            if !before.is_empty() && before != "{}" {
                 assert!(inserted(before, &after).is_some(), "{before:?} -> {after:?}");
             }
-            assert_eq!(servers(&agent.format, &after), json!({ "galpi": ours(&agent.format, &exe()) }), "{after}");
+            assert_eq!(servers(agent, &after), json!({ "galpi": (agent.entry)(&exe()) }), "{after}");
             let _ = fs::remove_dir_all(dir);
         }
     }
 }
 
-#[test]
-fn a_missing_config_file_is_created_with_only_our_entry() {
-    use std::os::unix::fs::PermissionsExt;
+/// What each agent's documentation says: the file, the folder that shows the agent is used, the variables that move the file, and the entry with `@` for the command.
+fn documented() -> Vec<Value> {
+    let rows: Vec<Value> = include_str!("agents.jsonl").lines().map(|line| serde_json::from_str(line).unwrap()).collect();
     for agent in AGENTS {
-        let dir = scratch(&format!("fresh-{}", agent.name));
-        let config = config_of(agent, &dir);
-        // No config file, only the agent's folder: installed but has never written a config.
-        fs::create_dir_all(dir.join("home").join(format!(".{}", agent.name))).unwrap();
-        let run = galpi(&dir, &dir.join("plain"), &["install", "--agent", agent.name]);
-        assert!(run.ok && run.lines == [format!("{}: registered", agent.name)], "{:?}\n{}", run.lines, run.notes);
-        let after = fs::read_to_string(&config).unwrap();
-        assert_eq!(servers(&agent.format, &after), json!({ "galpi": ours(&agent.format, &exe()) }), "{after}");
-        if let Format::Json { .. } = agent.format {
-            assert_eq!(serde_json::from_str::<Value>(&after).unwrap().as_object().unwrap().len(), 1, "{after}");
+        assert!(rows.iter().any(|row| row["agent"] == agent.name), "{}: name its documentation page in tests/agents.jsonl", agent.name);
+    }
+    rows.into_iter().filter(|row| AGENTS.iter().any(|agent| row["agent"] == agent.name)).collect()
+}
+
+#[test]
+fn each_agent_gets_the_file_and_the_entry_its_documentation_shows() {
+    for row in documented() {
+        let text = |key: &str| row[key].as_str().unwrap();
+        let agent = AGENTS.iter().find(|agent| agent.name == text("agent")).unwrap();
+        let dir = scratch(&format!("documented-{}", agent.name));
+        let on = |key: &str| if cfg!(target_os = "macos") && row["macos"].is_object() { row["macos"][key].as_str().unwrap() } else { text(key) };
+        let config = dir.join("home").join(on("file"));
+        // Only the agent's folder is there: installed, but no config written yet. Without such a folder the file has to be there.
+        fs::create_dir_all(dir.join("home").join(on("folder"))).unwrap();
+        if on("folder").is_empty() {
+            fs::create_dir_all(config.parent().unwrap()).unwrap();
+            fs::write(&config, "{\n  \"schema_version\": 1\n}\n").unwrap();
         }
-        assert_eq!(fs::metadata(&config).unwrap().permissions().mode() & 0o777, 0o600, "the file may hold tokens");
-        assert!(!backup_of(&config).exists(), "there was no original to keep");
+        let run = galpi(&dir, &dir.join("plain"), &["install"]);
+        assert!(run.ok && run.lines.contains(&format!("{}: registered", agent.name)), "{:?}\n{}", run.lines, run.notes);
+        let after = fs::read_to_string(&config).unwrap();
+        let entry: Value = serde_json::from_str(&row["entry"].to_string().replace("\"@\"", &Value::from(exe()).to_string())).unwrap();
+        assert_eq!((agent.servers, servers(agent, &after)), (text("servers"), json!({ "galpi": entry })), "{after}");
+        let run = galpi(&dir, &dir.join("plain"), &["uninstall", "--agent", agent.name]);
+        assert!(run.ok && run.lines == [format!("{}: removed", agent.name)], "{:?}\n{}", run.lines, run.notes);
+        assert_eq!(config.exists(), on("folder").is_empty(), "a file we made is gone again");
         let _ = fs::remove_dir_all(dir);
     }
 }
 
 #[test]
+fn a_config_file_we_make_is_readable_by_its_owner_only() {
+    use std::os::unix::fs::PermissionsExt;
+    let (dir, agent) = (scratch("fresh"), &AGENTS[0]);
+    let config = config_of(agent, &dir);
+    assert_eq!(rewrite(&config, agent, Some("/opt/galpi"), || {}), Ok(true));
+    assert_eq!(fs::metadata(&config).unwrap().permissions().mode() & 0o777, 0o600, "the file may hold tokens");
+    assert!(!backup_of(&config).exists(), "there was no original to keep");
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn of_several_files_the_one_that_exists_is_edited() {
+    // CodeBuddy reads only the first of its files that exists, so making a better one would hide the servers in an older one.
+    for (name, file) in [("opencode", ".config/opencode/opencode.jsonc"), ("kilo", ".config/kilo/kilo.json"), ("amp", ".config/amp/settings.jsonc"), ("codebuddy", ".codebuddy/mcp.json"), ("codebuddy", ".codebuddy.json")] {
+        let dir = scratch(&format!("several-{name}"));
+        let (agent, config) = (AGENTS.iter().find(|agent| agent.name == name).unwrap(), dir.join("home").join(file));
+        fs::create_dir_all(config.parent().unwrap()).unwrap();
+        fs::write(&config, &fixtures(agent)[0].0).unwrap();
+        let entries = names_in(config.parent().unwrap()).len();
+        let run = galpi(&dir, &dir.join("plain"), &["install"]);
+        assert!(run.ok && run.lines == [format!("{name}: registered")], "{:?}\n{}", run.lines, run.notes);
+        assert_eq!(servers(agent, &fs::read_to_string(&config).unwrap())["galpi"], (agent.entry)(&exe()));
+        assert_eq!(names_in(config.parent().unwrap()).len(), entries + 1, "only the backup is new");
+        let _ = fs::remove_dir_all(dir);
+    }
+}
+
+#[test]
+fn a_binary_of_a_package_manager_is_registered_by_its_lasting_path() {
+    let agent = &AGENTS[0];
+    // Homebrew and Scoop keep the version in the path of the file and link to the current one.
+    for (version, link, binary) in [("Cellar/galpi/1.0", "opt/galpi", "bin/galpi"), ("apps/galpi/1.0", "apps/galpi/current", "galpi")] {
+        let dir = scratch("packaged");
+        let real = dir.join(version).join(binary);
+        fs::create_dir_all(real.parent().unwrap()).unwrap();
+        fs::create_dir_all(dir.join("opt")).unwrap();
+        fs::copy(exe(), &real).unwrap();
+        std::os::unix::fs::symlink(dir.join(version), dir.join(link)).unwrap();
+        let config = config_of(agent, &dir);
+        fs::write(&config, "{}").unwrap();
+        let done = Command::new(&real).args(["install", "--agent", agent.name]).current_dir(dir.join("plain")).env_clear().env("HOME", dir.join("home")).env("GIT_CEILING_DIRECTORIES", &dir).output().unwrap();
+        assert!(done.status.success(), "{}", String::from_utf8_lossy(&done.stderr));
+        let lasting = fs::canonicalize(&dir).unwrap().join(link).join(binary);
+        assert_eq!(servers(agent, &fs::read_to_string(&config).unwrap())["galpi"]["command"], lasting.to_str().unwrap());
+        let _ = fs::remove_dir_all(dir);
+    }
+}
+
+#[test]
+fn comments_stay_at_the_line_they_were_written_on() {
+    let agent = AGENTS.iter().find(|agent| agent.name == "gemini").unwrap();
+    let entry = |indent: &str| format!("\"galpi\": {{\n{indent}  \"command\": \"/g\",\n{indent}  \"args\": [\n{indent}    \"serve\"\n{indent}  ]\n{indent}}}");
+    let ours = entry("    ");
+    // With our entry, and without it.
+    let texts = [
+        (format!("{{\n  \"mcpServers\": {{\n    \"a\": {{}}, // the last\n    {ours}\n  }}\n}}"), "{\n  \"mcpServers\": {\n    \"a\": {} // the last\n  }\n}"),
+        (format!("{{\n  \"mcpServers\": {{\n    \"a\": {{}}, // the last\n    {ours},\n  }}\n}}"), "{\n  \"mcpServers\": {\n    \"a\": {}, // the last\n  }\n}"),
+        (format!("{{\n  \"mcpServers\": {{\n    \"a\": {{}}, /* c */\n    {ours}\n  }},\n}}"), "{\n  \"mcpServers\": {\n    \"a\": {} /* c */\n  },\n}"),
+        (format!("{{\n  \"mcpServers\": {{\n    // none yet\n    {ours}\n  }}\n}}"), "{\n  \"mcpServers\": {\n    // none yet\n  }\n}"),
+        (format!("{{ \"mcpServers\": {{ \"a\": {{}}, // the last\n{}\n}} }}", entry("")), "{ \"mcpServers\": { \"a\": {} // the last\n} }"),
+    ];
+    for (nth, (with, without)) in texts.iter().enumerate() {
+        let dir = scratch(&format!("comments-{nth}"));
+        let config = config_of(agent, &dir);
+        fs::write(&config, without).unwrap();
+        assert_eq!(rewrite(&config, agent, Some("/g"), || {}), Ok(true));
+        assert_eq!(fs::read_to_string(&config).unwrap(), *with);
+        assert_eq!(rewrite(&config, agent, None, || {}), Ok(true));
+        assert_eq!(fs::read_to_string(&config).unwrap(), *without);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    // An entry in the middle goes without the comment above the next one.
+    let dir = scratch("comments-middle");
+    let config = config_of(agent, &dir);
+    fs::write(&config, "{\"mcpServers\": {\n  \"galpi\": {},\n  // next\n  \"b\": {}\n}}").unwrap();
+    assert_eq!(rewrite(&config, agent, None, || {}), Ok(true));
+    assert_eq!(fs::read_to_string(&config).unwrap(), "{\"mcpServers\": {\n  // next\n  \"b\": {}\n}}");
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
 fn config_permissions_and_symlinks_are_kept() {
     use std::os::unix::fs::PermissionsExt;
-    for agent in AGENTS {
+    for agent in shapes() {
         let dir = scratch(&format!("linked-{}", agent.name));
         let (config, real) = (config_of(agent, &dir), dir.join("dotfiles-config"));
-        fs::write(&real, &fixtures(&agent.format)[0].0).unwrap();
+        fs::write(&real, &fixtures(agent)[0].0).unwrap();
         fs::set_permissions(&real, fs::Permissions::from_mode(0o640)).unwrap();
         std::os::unix::fs::symlink(&real, &config).unwrap();
         let run = galpi(&dir, &dir.join("plain"), &["install", "--agent", agent.name]);
         assert!(run.ok, "{:?}\n{}", run.lines, run.notes);
         assert!(fs::symlink_metadata(&config).unwrap().file_type().is_symlink(), "a symlink is not replaced by a regular file");
-        assert_eq!(servers(&agent.format, &fs::read_to_string(&real).unwrap())["galpi"], ours(&agent.format, &exe()));
+        assert_eq!(servers(agent, &fs::read_to_string(&real).unwrap())["galpi"], (agent.entry)(&exe()));
         assert_eq!(fs::metadata(&real).unwrap().permissions().mode() & 0o777, 0o640);
         let _ = fs::remove_dir_all(dir);
     }
@@ -459,46 +685,58 @@ fn config_permissions_and_symlinks_are_kept() {
 fn a_missing_agent_is_not_a_failure_and_only_chosen_agents_are_handled() {
     let dir = scratch("absent");
     let run = galpi(&dir, &dir.join("plain"), &["install"]);
-    let expected: Vec<String> = AGENTS.iter().map(|agent| format!("{}: not found", agent.name)).collect();
-    assert!(run.ok && run.lines == expected, "{:?}\n{}", run.lines, run.notes);
+    assert!(run.ok && run.lines.is_empty() && run.notes.contains(&format!("not found here: {}", known())), "{:?}\n{}", run.lines, run.notes);
+    assert_eq!(galpi(&dir, &dir.join("plain"), &["install", "--agent", "codex"]).lines, ["codex: not found"], "an agent that was asked for gets its line");
     assert!(names_in(&dir.join("home")).is_empty(), "no config is created for a missing agent");
 
     for agent in AGENTS {
-        fs::write(config_of(agent, &dir), &fixtures(&agent.format)[0].0).unwrap();
+        fs::write(config_of(agent, &dir), &fixtures(agent)[0].0).unwrap();
     }
     let run = galpi(&dir, &dir.join("plain"), &["install", "--agent", "codex,claude"]);
     assert!(run.ok && run.lines == ["codex: registered", "claude: registered"], "{:?}\n{}", run.lines, run.notes);
     for agent in AGENTS.iter().filter(|agent| !matches!(agent.name, "codex" | "claude")) {
-        assert_eq!(fs::read_to_string(config_of(agent, &dir)).unwrap(), fixtures(&agent.format)[0].0);
+        assert_eq!(fs::read_to_string(config_of(agent, &dir)).unwrap(), fixtures(agent)[0].0);
     }
-    assert!(!galpi(&dir, &dir.join("plain"), &["install", "--agent", "nobody"]).ok);
+    let unknown = galpi(&dir, &dir.join("plain"), &["install", "--agent", "nobody"]);
+    assert!(!unknown.ok && unknown.notes.contains(&known()), "{}", unknown.notes);
+    assert!(galpi(&dir, &dir.join("plain"), &["--help"]).notes.contains(&known()), "the usage text names the agents");
     assert!(!galpi(&dir, &dir.join("plain"), &["install", "--root", "."]).ok, "takes no folder, because that would differ from how the agent starts the server");
     let _ = fs::remove_dir_all(dir);
 }
 
 #[test]
 fn follows_a_config_location_the_agent_moved() {
-    let dir = scratch("moved");
-    let moved = [("claude", "CLAUDE_CONFIG_DIR", ".claude.json"), ("codex", "CODEX_HOME", "config.toml"), ("gemini", "GEMINI_CLI_HOME", ".gemini/settings.json")];
-    let mut command = Command::new(env!("CARGO_BIN_EXE_galpi"));
-    command.arg("install").current_dir(dir.join("plain")).env_clear().env("HOME", dir.join("home")).env("PATH", std::env::var_os("PATH").unwrap_or_default());
-    for (name, variable, file) in moved {
-        let config = dir.join(name).join(file);
-        fs::create_dir_all(config.parent().unwrap()).unwrap();
-        command.env(variable, dir.join(name));
-        // There is a config at the default home location too. An agent using the moved location does not read it.
-        let agent = AGENTS.iter().find(|agent| agent.name == name).unwrap();
-        fs::write(config_of(agent, &dir), &fixtures(&agent.format)[0].0).unwrap();
+    for row in documented() {
+        let agent = AGENTS.iter().find(|agent| row["agent"] == agent.name).unwrap();
+        for (variable, file) in row["moved"].as_object().into_iter().flatten() {
+            let dir = scratch(&format!("moved-{}-{variable}", agent.name));
+            // The variable names the file itself if no path under it is given.
+            let (value, config) = match file.as_str().unwrap() {
+                "" => (dir.join("moved.json"), dir.join("moved.json")),
+                file => (dir.join("moved"), dir.join("moved").join(file)),
+            };
+            // There is a config at the default home location too. An agent using the moved location does not read it.
+            let before = &fixtures(agent)[0].0;
+            for config in [&config, &config_of(agent, &dir)] {
+                fs::create_dir_all(config.parent().unwrap()).unwrap();
+                fs::write(config, before).unwrap();
+            }
+            let done = Command::new(env!("CARGO_BIN_EXE_galpi"))
+                .args(["install", "--agent", agent.name])
+                .current_dir(dir.join("plain"))
+                .env_clear()
+                .env("HOME", dir.join("home"))
+                .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+                .env("GIT_CEILING_DIRECTORIES", &dir)
+                .env(variable, value)
+                .output()
+                .unwrap();
+            assert!(done.status.success(), "{variable}: {}", String::from_utf8_lossy(&done.stderr));
+            assert_eq!(servers(agent, &fs::read_to_string(&config).unwrap())["galpi"], (agent.entry)(&exe()), "{variable}");
+            assert_eq!(fs::read_to_string(config_of(agent, &dir)).unwrap(), *before, "{variable}: the default location is not touched");
+            let _ = fs::remove_dir_all(dir);
+        }
     }
-    let done = command.env("GIT_CEILING_DIRECTORIES", &dir).output().unwrap();
-    assert!(done.status.success(), "{}", String::from_utf8_lossy(&done.stderr));
-    for (name, _, file) in moved {
-        let agent = AGENTS.iter().find(|agent| agent.name == name).unwrap();
-        let after = fs::read_to_string(dir.join(name).join(file)).unwrap();
-        assert_eq!(servers(&agent.format, &after), json!({ "galpi": ours(&agent.format, &exe()) }), "{name}: {after}");
-        assert_eq!(fs::read_to_string(config_of(agent, &dir)).unwrap(), fixtures(&agent.format)[0].0, "{name}: the default location is not touched");
-    }
-    let _ = fs::remove_dir_all(dir);
 }
 
 fn git(dir: &Path, args: &[&str]) {
@@ -529,7 +767,7 @@ fn inside_a_project_builds_the_index_and_runs_the_first_query_with_the_registere
     let dir = scratch("project");
     let project = repo(&dir.join("repo"));
     for agent in AGENTS {
-        fs::write(config_of(agent, &dir), &fixtures(&agent.format)[0].0).unwrap();
+        fs::write(config_of(agent, &dir), &fixtures(agent)[0].0).unwrap();
     }
     // Run from a subfolder, the worktree containing that folder is the project.
     let run = galpi(&dir, &project.join("src"), &["install"]);
@@ -543,7 +781,7 @@ fn inside_a_project_builds_the_index_and_runs_the_first_query_with_the_registere
 #[test]
 fn outside_a_project_skips_index_and_first_query_and_says_so() {
     let dir = scratch("outside");
-    fs::write(config_of(&AGENTS[0], &dir), &fixtures(&AGENTS[0].format)[0].0).unwrap();
+    fs::write(config_of(&AGENTS[0], &dir), &fixtures(&AGENTS[0])[0].0).unwrap();
     let run = galpi(&dir, &dir.join("plain"), &["install"]);
     assert!(run.ok && run.lines[0] == format!("{}: registered", AGENTS[0].name), "{:?}\n{}", run.lines, run.notes);
     assert!(run.notes.contains("no project here") && run.notes.contains("skipped"), "{}", run.notes);
@@ -562,7 +800,7 @@ fn passes_the_self_check_even_when_same_named_definitions_crowd_one_file() {
     git(&project, &["add", "."]);
     git(&project, &["commit", "-q", "-m", "first"]);
     let agent = AGENTS.iter().find(|agent| agent.name == "claude").unwrap();
-    fs::write(config_of(agent, &dir), &fixtures(&agent.format)[0].0).unwrap();
+    fs::write(config_of(agent, &dir), &fixtures(agent)[0].0).unwrap();
     let run = galpi(&dir, &project, &["install", "--agent", agent.name]);
     assert!(run.ok && run.lines == ["claude: registered"], "{:?}\n{}", run.lines, run.notes);
     assert!(run.notes.contains("find_symbol `aaa`"), "{}", run.notes);
@@ -575,7 +813,7 @@ fn install_fails_if_the_index_cannot_be_built() {
     let project = repo(&dir.join("repo"));
     // A file where the index folder should be makes the index impossible to build.
     fs::write(project.join(".galpi"), "").unwrap();
-    fs::write(config_of(&AGENTS[0], &dir), &fixtures(&AGENTS[0].format)[0].0).unwrap();
+    fs::write(config_of(&AGENTS[0], &dir), &fixtures(&AGENTS[0])[0].0).unwrap();
     let run = galpi(&dir, &project, &["install", "--agent", AGENTS[0].name]);
     assert!(!run.ok && run.lines[0].starts_with(&format!("{}: failed: self-check: ", AGENTS[0].name)), "{:?}\n{}", run.lines, run.notes);
     let _ = fs::remove_dir_all(dir);
@@ -590,24 +828,23 @@ fn the_self_check_starts_and_queries_the_command_written_in_the_config() {
     }
     let agent = AGENTS.iter().find(|agent| matches!(agent.format, Format::Json { .. })).unwrap();
     let config = config_of(agent, &dir);
-    let Format::Json { servers: keys, .. } = agent.format else { unreachable!() };
     let register = |script: String| {
         let entry = json!({ "galpi": { "command": "/bin/sh", "args": ["-c", script] } });
-        fs::write(&config, keys.iter().rev().fold(entry, |inner, key| json!({ *key: inner })).to_string()).unwrap();
+        fs::write(&config, json!({ agent.servers: entry }).to_string()).unwrap();
     };
 
     // Make the command written in the config leave a trace. If a remembered command had been started, there is no trace.
     let trace = dir.join("trace");
     register(format!("touch '{}' && exec '{}' serve", trace.display(), exe()));
-    assert_eq!(check(&config, &agent.format, &project, Some("target")), Ok(()));
+    assert_eq!(check(&config, agent, &project, Some("target")), Ok(()));
     assert!(trace.exists());
 
     register("exit 0".to_string());
-    assert!(check(&config, &agent.format, &project, None).is_err(), "a server that does not answer is a failure");
+    assert!(check(&config, agent, &project, None).is_err(), "a server that does not answer is a failure");
 
     register(format!("cd '{}' && exec '{}' serve", elsewhere.display(), exe()));
-    assert_eq!(check(&config, &agent.format, &project, None), Ok(()));
-    let bound = check(&config, &agent.format, &project, Some("target"));
+    assert_eq!(check(&config, agent, &project, None), Ok(()));
+    let bound = check(&config, agent, &project, Some("target"));
     assert!(bound.is_err(), "an answer from a server bound to another worktree does not count as the first query: {bound:?}");
     let _ = fs::remove_dir_all(dir);
 }

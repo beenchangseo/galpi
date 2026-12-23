@@ -4,12 +4,13 @@
 import json
 import sys
 
-TOOLS = [("galpi", "galpi"), ("codegraph", "CodeGraph"), ("gortex", "Gortex"), ("madar", "Madar")]
+NAMES = [("galpi", "galpi"), ("codegraph", "CodeGraph"), ("gortex", "Gortex"), ("spannercg", "SpannerCG"), ("madar", "Madar")]
 repos = {}
 for path in sys.argv[1:]:
     for name, repo in json.load(open(path))["repos"].items():
         kept = repos.setdefault(name, {"symbols": repo["symbols"], "tools": {}})
         kept["tools"].update(repo["tools"])
+TOOLS = [(key, label) for key, label in NAMES if any(key in repo["tools"] for repo in repos.values())]
 
 
 def num(value):

@@ -1,0 +1,36 @@
+# Which files hold tests: the names the test runners of each language pick up when nothing is configured.
+# A pattern is matched against the end of a path, folder by folder; `*` stands for any characters but `/`.
+# What follows `::` is a module inside the file: only what is defined in it is a test.
+
+# JavaScript and TypeScript: jest, vitest, mocha, node --test, cypress, and Nest's e2e-spec
+*.test.*
+*.spec.*
+*-test.*
+*-spec.*
+*_test.js
+*_test.ts
+*.cy.*
+__tests__/*
+test/*.js
+test/*.cjs
+test/*.mjs
+
+# Python: pytest, and Django's tests.py
+test_*.py
+*_test.py
+tests.py
+
+# Go
+*_test.go
+
+# Java: surefire, failsafe. Their `Test*` and `IT*` are left out: code that is not a test is often named so (TestUtils, TestDescriptor).
+*Test.java
+*Tests.java
+*TestCase.java
+*IT.java
+*ITCase.java
+
+# Rust: cargo's integration tests, and the module that holds a file's own
+tests/*.rs
+*.rs::tests
+*.rs::test

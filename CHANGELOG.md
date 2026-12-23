@@ -2,6 +2,31 @@
 
 Notable changes per release. An index written by an older storage format is rebuilt on first open, so no release needs a manual migration.
 
+## 0.3.0
+
+Galpi now follows the types and values the code writes to find what a call refers to, in all five languages, and answers more than who calls a symbol. Storage format goes to 35, so an index written by an older version is rebuilt on first open.
+
+- Calls through an object are linked by type arguments, inferred results, overloads, callbacks, narrowing, containers and call chains. Of the 307,645 call links the compilers of the languages give for 28 public repositories, Galpi now misses `0.96%` instead of `11.30%`, and 391 of its own links are wrong instead of 395 ([every repository](measure/README.md#call-links-across-tools)). In five repositories the rules were not written against it misses `0.00–6.99%`, with `0.00–0.26%` wrong.
+- `find_symbol` and `galpi find` take new [questions](docs/reference.md#questions): what a definition calls, everything that reaches it, the tests that reach it, where it is named without a call, how one symbol reaches another, several symbols at once, a symbol known only by words, what a folder holds, import cycles, what a change since a commit touches, and all of this in another worktree.
+- TypeScript and JavaScript calls on types from outside the repository are counted apart (`120 more on library types`) and no longer listed as unconfirmed.
+- Imports of the repository's own npm packages lead to their source, whether or not they are installed or built.
+- `galpi install` knows 33 agents instead of 4, and keeps the comments in the configs of agents that read them.
+- `galpi upgrade` replaces the binary with the newest release. To get from 0.2.1 or older to 0.3.0, run the one-line install once more.
+- The checksum list of a release is signed with cosign, and `install.sh` checks the build attestation if `gh` is logged in. See [checking a release](SECURITY.md#checking-a-release).
+- A running server refuses an index that another version has rebuilt. Servers of 0.2.1 and older write into it instead, so restart your agents after upgrading.
+- Following types costs time and space: the first index takes `5` to `37%` longer than with 0.2.1, the index is `14` to `45%` larger, and indexing takes up to `82 MB` more memory. The exception for time is `rust-analyzer`, which is indexed in `6.6 s` instead of `9.8 s`, and a new function shows after `0.14 s` instead of `3.1 s`. After a TypeScript class gets a new member, the files that lean on it are judged again in the background, for `0.6 s` in `outline` and `18 s` in `vscode` ([all numbers](measure/README.md#speed-and-size)).
+- The tool description no longer calls confirmed callers "compiler-resolved". Galpi runs no compiler.
+
+## 0.2.1
+
+Correctness fixes for repositories that mix Rust with other languages, and for Rust names that two blocks bind to different items. Storage format goes to 24, so an index written by 0.2.0 or older is rebuilt on first open and drops the links 0.2.0 settled wrongly.
+
+- Fixed a Rust-only rule (a same-named `static` member stops the climb to ancestors) applying to TypeScript classes whenever a settle chunk held a Rust file. A fresh `vscode` index again gives 15 confirmed callers for the copilot `BaseEdit.compose` (0.2.0 gave 13), and its non-Rust confirmed links equal those of the same tree without `.rs` files.
+- Unconfirmed callers and their candidate lists now stay within the definition's language family (TypeScript and JavaScript are one).
+- A Rust name that `use` declarations bind to different items inside blocks (`use crate::f::one as pick;` in one function, `use crate::f::two as pick;` in another) is no longer confirmed to either. Wrong receiver links against `rust-analyzer` drop on `ripgrep` (`0.10% → 0.04%`), `helix` (`0.29% → 0.25%`) and `tokio` (`3.06% → 3.05%`), and 11 links that were right become unconfirmed.
+- `galpi status` states that it reads each agent's user-level config only. A plugin or a project `.mcp.json` that serves galpi is not shown there.
+- The perf gate's default repositories now include `rust-ripgrep`.
+
 ## 0.2.0
 
 Adds Rust as Galpi's 5th indexed language. Storage format stays at 23, so existing indexes open without a rebuild and TypeScript, Python, Go, and Java graphs stay row-for-row identical.
