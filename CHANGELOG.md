@@ -14,7 +14,7 @@ Galpi now follows the types and values the code writes to find what a call refer
 - `galpi upgrade` replaces the binary with the newest release. To get from 0.2.1 or older to 0.3.0, run the one-line install once more.
 - The checksum list of a release is signed with cosign, and `install.sh` checks the build attestation if `gh` is logged in. See [checking a release](SECURITY.md#checking-a-release).
 - A running server refuses an index that another version has rebuilt. Servers of 0.2.1 and older write into it instead, so restart your agents after upgrading.
-- Following types costs time and space: the first index takes `5` to `37%` longer than with 0.2.1, the index is `14` to `45%` larger, and indexing takes up to `82 MB` more memory. The exception for time is `rust-analyzer`, which is indexed in `6.6 s` instead of `9.8 s`, and a new function shows after `0.14 s` instead of `3.1 s`. After a TypeScript class gets a new member, the files that lean on it are judged again in the background, for `0.6 s` in `outline` and `19 s` in `vscode` ([all numbers](measure/README.md#speed-and-size)).
+- Following types costs time and space: the first index takes `5` to `37%` longer than with 0.2.1, the index is `14` to `45%` larger, and indexing takes up to `82 MB` more memory. The exception for time is `rust-analyzer`, which is indexed in `6.6 s` instead of `9.8 s`, and a new function shows after `0.14 s` instead of `3.1 s`. After a TypeScript class gets a new member, the files that lean on it are judged again in the background, for `0.6 s` in `outline` and `18 s` in `vscode` ([all numbers](measure/README.md#speed-and-size)).
 - The tool description no longer calls confirmed callers "compiler-resolved". Galpi runs no compiler.
 
 ## 0.2.1

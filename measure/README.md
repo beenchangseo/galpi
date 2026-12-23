@@ -240,18 +240,26 @@ Measured on 2026-12-23 with [perf.sh](perf.sh) on an Apple M4 with 24 GB of memo
 - The index grows by 14 to 45%. Memory rises by up to 82 MB, and falls in prometheus.
 - A running server shows an edit after 71 to 143 ms. 0.2.1 needed 3.1 s in rust-analyzer when a new function was added.
 - Most queries take under 1 ms longer. The slowest measured, 5,558 callers of `toDisposable` in vscode, takes 25 ms, before 20.
-- vscode was not measured with the other tools.
+- After a class gets a new member, 0.3.0 does more work than 0.2.1 in TypeScript and Python (next section).
 
-**After a class gets a new member**, 0.3.0 does more work than 0.2.1 in TypeScript and Python. In TypeScript it judges the calls of every file that leans on the class again. In Python it looks for the files the member matters to, which takes long in a very large repository. It does so in the background on one core. Calls that still wait are judged when somebody asks, so answers are right meanwhile but slower.
+### After a class gets a new member
 
-| New member in | Files that wait | Until done, if nobody asks | A default answer meanwhile / at rest |
-| --- | ---: | ---: | ---: |
-| `Model` of outline (TypeScript) | 1,453 | 0.6 s | 55 / 10 ms (`save`) |
-| `DisposableStore` of vscode (TypeScript) | 9,743 | 18.8 s | 447 / 34 ms (`toDisposable`) |
-| `StateMachine` of home-assistant (Python, 21,183 files) | 1 | 1.8 s | 276 / 13 ms (`async_set`) |
-| `Matcher` of prometheus (Go), `ByteBuf` of netty (Java), `Module` of rust-analyzer (Rust) | 0 | | |
+[class-edit.py](class-edit.py) adds a member to a type that many files use and watches the processes of each tool until they rest. Each edit was made once, so take small differences as level.
 
-With 0.2.1 no file waits after these edits. With 0.3.0 none waits after an edit inside a function body (tried in vscode and home-assistant).
+| New member in | Files that wait in galpi | galpi 0.3.0 | CodeGraph<br>1.6.7 | SpannerCG<br>0.1.19 | An answer of galpi meanwhile / at rest |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `Model` of outline (TypeScript) | 1,453 | **0.6 s** | 2.7 s | 0.8 s | 16 / 0.5 ms |
+| `DisposableStore` of vscode (TypeScript, 17,044 files) | 9,743 | 18.4 s | 45.9 s | **10.9 s** | 376 / 21 ms |
+| `StateMachine` of home-assistant (Python, 21,183 files) | 1 | **1.9 s** | 34.3 s | 7.4 s | 260 / 3 ms |
+| `Matcher` of prometheus (Go) | 0 | **0.1 s** | 2.0 s | 0.7 s | 1 / 1 ms |
+| `ByteBuf` of netty (Java) | 0 | **0.1 s** | 3.8 s | 1.8 s | 2 / 1 ms |
+| `Module` of rust-analyzer (Rust) | 0 | **0.3 s** | 2.7 s | 1.7 s | 1 / 1 ms |
+
+- SpannerCG rests first in vscode, galpi in the other five. The new member itself is in galpi's index after 0.1 to 0.3 s, in SpannerCG's after 0.4 to 2.3 s and in CodeGraph's after 0.4 to 3.7 s. What the other two do after that was not looked into.
+- In TypeScript galpi judges the calls of every file that leans on the class again, on one core. In Python it looks for the files the member matters to, which takes long in a very large repository.
+- galpi judges a call that still waits when somebody asks, so its answers are right meanwhile but slower. The slowest took 0.4 s. The slowest of SpannerCG took 7.5 s and of CodeGraph 12.0 s.
+- With 0.2.1 no file waits after these edits: for a new member it looks only for files that name it, as 0.3.0 still does in Go, Java and Rust. With 0.3.0 none waits after an edit inside a function body either (tried in vscode and home-assistant).
+- The first index of the two large repositories, once each: vscode 77 s with galpi, 117 s with SpannerCG and 195 s with CodeGraph. home-assistant 42, 64 and 98 s.
 
 ## Token efficiency and agent evaluation
 
@@ -306,6 +314,7 @@ Run from the Galpi repository root. [fetch-corpus.sh](fetch-corpus.sh) downloads
 - [calls.sh](calls.sh) builds the tool and compares call links with the compiler or language server. Its header covers `PYTHON=1`, `GO=1`, `JAVA=1`, `RUST=1` and `TRUTH=keep`.
 - [others.sh](others.sh) compares links from the other tools against the same oracle. Run `calls.sh` for the same language first.
 - [perf.sh](perf.sh) measures indexing, query latency, size, and edit reflection on macOS and Linux. It writes Markdown and JSON results.
+- [class-edit.py](class-edit.py) adds a member to a much-used class and measures how long each tool works afterwards and how fast it answers meanwhile. Its header has the usage.
 - [gate.sh](gate.sh) runs an interleaved A/B performance and row-level index-parity (`same-index.py`) regression gate comparing a candidate binary (`GALPI`) against a baseline (`GALPI_BASE`). It powers `.github/workflows/perf-gate.yml`.
 - [worktree.sh](worktree.sh) measures git worktree index seeding, copy-on-write private blocks (macOS APFS) vs full allocated blocks (Linux non-CoW), live server startup, and graph parity (`galpi calls` and `galpi edges`) across TypeScript, Python, Go, and Java repositories.
 - [bulk-git.sh](bulk-git.sh) measures CLI and live MCP recovery under 50/200/500-file mixed `git checkout` branch switches (modify, delete, add, rename) and 2,000-file ignored-folder event floods (`.git`, `node_modules`, `target`), checking graph parity after each switch.
