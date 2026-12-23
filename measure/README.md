@@ -1,113 +1,283 @@
 # galpi benchmarks
 
-These are project measurements from December 2026. Corpus names and pinned commits are in [measure/corpus](corpus/).
-
-## Imports and bare calls
-
-Measured on 2026-12-11 through 2026-12-19. Bare calls have the form `f()`.
-
-| Measured | TypeScript<br>JavaScript | Python | Go | Java | Rust |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| Ground truth | TypeScript compiler | pyright | `go/types` | `javac` | `rust-analyzer` |
-| Public repositories | 6 | 7 | 6 | 4 | 6 |
-| Imports, wrong links | at most 0.64% | 0.00 to 0.25% | 0.00% | 0.00% | 0.00 to 2.46% |
-| Imports, missed links | at most 0.11% | 0.00 to 0.50% | 0.00% | 0.00% | 0.00 to 2.08% |
-| Bare calls `f()`, wrong links | at most 0.80% | at most 0.29% | 0.00% | at most 0.29% | 0.00 to 0.28% |
-| Bare calls `f()`, missed links | at most 1.55% | at most 0.59% | 0.00% | at most 22.84% | 0.21 to 13.59% |
-
-The recorded import targets were at most 1% wrong links and 2% missed links.
-
-- Go compares files that both sides read. Counting the 11 etcd symbolic links as missed would make its import miss rate 0.76%.
-- The Java table covers gson, junit, rxjava, and netty. The oracle lacks library types for spring-petclinic and commons-lang. Counting the 99 unresolved netty imports as wrong would make its import error rate 0.54%.
-- The Java bare-call error metric counts 117 confirmed links at sites the oracle could not resolve. Excluding them leaves two links the oracle resolves outside the repository. That rounds to 0.00% across the measured set.
-- The Rust table covers fd, ripgrep, serde, helix, tokio, and rust-analyzer (0.00–0.44% wrong and 0.00–1.74% missed on five of six repos; tokio's `#[cfg]`-gated modules account for its 2.46% wrong / 2.08% missed imports and 13.59% missed bare calls). Rust bare-call wrong links exclude sites the oracle left unresolved (0.00–2.27% including unresolved).
+Measured on 2026-12-23 with galpi 0.3.0 unless a section says otherwise. Corpus names and pinned commits are in [measure/corpus](corpus/). The numbers of 0.2.1, with Madar 0.33.1 among the tools, are in [that release's file](https://github.com/beenchangseo/galpi/blob/v0.2.1/measure/README.md).
 
 ## Call links across tools
 
-Each cell shows the range across repositories as **missed links / wrong links**. A link counts once per calling file and target definition. A missed link is an oracle link the tool did not find. The wrong-link denominator covers the tool links that the oracle can judge right or wrong. Galpi contributes confirmed links, so unresolved calls count as missed when the oracle supplies a target. All tools ran with default settings. Gortex ran without a language server and dependencies were absent.
+The compiler or type checker of each language says which definition every call goes to. A link says that a file calls a definition, and counts once per calling file and definition.
 
-| Language (repositories) | galpi | CodeGraph<br>1.6.7 | Gortex<br>v0.64.13 | Madar<br>0.33.1 |
+- **Missed** is the share of the compiler's links that the tool does not have.
+- **Wrong** is the share of the tool's links that go to another definition or to something defined outside the repository. Links at calls the compiler could not resolve are left out, since nothing says whether they are right.
+
+Each cell is **missed / wrong** in percent, from the best repository to the worst.
+
+| Language (repositories) | galpi 0.3.0 | CodeGraph<br>1.6.7 | SpannerCG<br>0.1.19 | Gortex<br>v0.64.14 |
 | --- | --- | --- | --- | --- |
-| TypeScript (6) | 0.00–10.56% / 0.00–0.07% | 0.00–16.11% / 0.00–6.63% | 6.29–29.40% / 0.60–20.27% | 14.72–84.59% / 0.34–2.68% |
-| Python (6) | 0.97–16.35% / 0.00–0.35% | 5.59–29.48% / 0.53–3.41% | 15.86–57.60% / 10.67–21.78% | 67.17–83.94% / 3.81–8.87% |
-| Go (6) | 0.19–2.42% / 0.00% | 2.99–10.72% / 0.38–3.10% | 3.55–33.91% / 7.86–28.16% | 24.67–57.74% / 1.71–7.50% |
-| Java (4) | 6.03–20.69% / 0.00–0.07% | 9.41–18.43% / 3.00–6.71% | 23.17–47.30% / 23.58–26.75% | 85.48–95.11% / 11.21–53.26% |
-| Rust (6) | 12.10–45.06% / 0.00–1.08% | 2.42–38.09% / 1.63–16.07% | 15.32–53.75% / 12.13–35.37% | 54.84–85.93% / 0.00–1.19% |
+| TypeScript, JavaScript (5) | 0.00–0.56 / 0.00–0.45 | 0.00–13.07 / 0.00–2.00 | 9.55–35.00 / 0.86–28.01 | 6.29–30.12 / 0.60–17.00 |
+| Python (5) | 0.00–0.11 / 0.05–0.40 | 5.59–29.48 / 0.53–3.41 | 13.01–52.55 / 12.27–30.81 | 15.86–57.60 / 12.66–21.78 |
+| Go (6) | 0.00–1.06 / 0.00 | 2.99–10.72 / 0.38–3.10 | 2.06–57.04 / 7.09–31.13 | 3.55–33.91 / 7.86–28.27 |
+| Java (6) | 0.00–0.04 / 0.00–0.30 | 1.37–18.43 / 0.00–6.71 | 5.48–43.39 / 2.13–31.03 | 5.48–47.30 / 8.39–32.01 |
+| Rust (6) | 0.00–8.42 / 0.00–0.53 | 2.42–38.09 / 1.63–16.07 | 15.32–56.18 / 19.23–51.19 | 15.32–53.68 / 12.13–35.34 |
+| Median of the 28 | 0.03 / 0.04 | 10.37 / 2.09 | 31.30 / 22.18 | 28.18 / 20.34 |
 
-- **TypeScript** used TypeScript 6.0.3 on 2026-12-12 with nest, immich, outline, vue-core, vscode, and shadcn-admin. Gortex and Madar have no vscode result.
-- **Python** used pyright 1.1.414 on 2026-12-13 with flask, pytest, fastapi, sqlalchemy, django, and langchain.
-- **Go** used `go/types` with cobra, gin, caddy, hugo, etcd, and prometheus. Other tools ran on 2026-12-16 and Galpi ran on 2026-12-17.
-- **Java** used JDK 21's `javac` on 2026-12-18 and 2026-12-19 with gson, junit, rxjava, and netty.
-- **Rust** used `rust-analyzer` on 2026-12-21 with fd, ripgrep, serde, helix, tokio, and rust-analyzer.
+<details>
+<summary>Every repository</summary>
 
-### Go and Java compiler checks
+| Repository | Links | galpi | CodeGraph | SpannerCG | Gortex |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| outline | 15,420 | 0.56 / 0.00 | 8.22 / 1.90 | 23.96 / 16.50 | 29.40 / 8.35 |
+| vue-core | 4,363 | 0.16 / 0.00 | 5.43 / 2.00 | 17.01 / 14.72 | 6.69 / 8.18 |
+| nest | 12,524 | 0.06 / 0.06 | 11.69 / 1.12 | 35.00 / 28.01 | 14.84 / 8.98 |
+| shadcn-admin | 890 | 0.00 / 0.00 | 0.00 / 0.00 | 9.55 / 0.86 | 6.29 / 0.60 |
+| immich | 9,031 | 0.00 / 0.45 | 13.07 / 0.58 | 31.26 / 23.33 | 30.12 / 17.00 |
+| flask | 501 | 0.00 / 0.39 | 5.59 / 1.05 | 23.95 / 18.42 | 27.54 / 14.79 |
+| pytest | 3,613 | 0.03 / 0.05 | 7.92 / 2.18 | 13.01 / 18.75 | 15.86 / 13.60 |
+| fastapi | 3,182 | 0.03 / 0.06 | 29.48 / 0.53 | 52.55 / 12.27 | 21.75 / 21.78 |
+| django | 20,350 | 0.04 / 0.18 | 7.78 / 2.65 | 33.72 / 26.03 | 23.68 / 12.66 |
+| sqlalchemy | 22,916 | 0.11 / 0.40 | 23.22 / 3.41 | 40.22 / 30.81 | 57.60 / 21.45 |
+| cobra | 535 | 0.00 / 0.00 | 2.99 / 0.38 | 2.06 / 7.09 | 3.55 / 7.86 |
+| gin | 974 | 0.00 / 0.00 | 3.70 / 3.10 | 14.37 / 16.52 | 19.40 / 20.06 |
+| caddy | 4,140 | 0.02 / 0.00 | 8.50 / 1.64 | 23.89 / 19.21 | 23.31 / 23.64 |
+| hugo | 10,174 | 0.07 / 0.00 | 10.02 / 0.76 | 29.75 / 15.84 | 27.66 / 20.62 |
+| etcd | 11,789 | 1.06 / 0.00 | 6.34 / 0.85 | 57.04 / 31.13 | 33.91 / 28.27 |
+| prometheus | 14,023 | 0.00 / 0.00 | 10.72 / 1.60 | 34.26 / 21.04 | 33.52 / 23.69 |
+| petclinic | 146 | 0.00 / 0.00 | 1.37 / 0.00 | 5.48 / 2.13 | 5.48 / 8.39 |
+| gson | 3,284 | 0.00 / 0.03 | 9.41 / 3.00 | 25.21 / 19.26 | 23.17 / 26.28 |
+| commons-lang | 8,170 | 0.01 / 0.04 | 12.40 / 4.43 | 38.97 / 31.03 | 42.37 / 32.01 |
+| junit | 14,411 | 0.00 / 0.30 | 18.43 / 6.71 | 35.21 / 26.08 | 47.30 / 23.58 |
+| rxjava | 35,118 | 0.00 / 0.00 | 15.70 / 5.07 | 43.39 / 24.60 | 37.26 / 25.61 |
+| netty | 60,324 | 0.04 / 0.07 | 16.98 / 4.34 | 37.34 / 26.80 | 40.98 / 26.75 |
+| fd | 248 | 0.00 / 0.00 | 2.42 / 1.63 | 15.32 / 19.23 | 15.32 / 12.13 |
+| ripgrep | 2,335 | 0.26 / 0.09 | 15.29 / 4.59 | 31.35 / 30.36 | 28.69 / 16.47 |
+| serde | 1,066 | 6.29 / 0.30 | 38.09 / 16.07 | 46.90 / 31.22 | 49.81 / 32.96 |
+| helix | 4,906 | 8.42 / 0.22 | 10.95 / 9.49 | 27.54 / 36.20 | 28.76 / 19.96 |
+| tokio | 8,874 | 4.62 / 0.53 | 32.80 / 11.23 | 56.18 / 51.19 | 53.68 / 35.34 |
+| rust-analyzer | 34,338 | 5.12 / 0.11 | 16.75 / 12.71 | 40.14 / 39.54 | 45.59 / 26.93 |
 
-In six Go repositories, Galpi found all 37,822 bare-call links and all 20,870 calls through package names. It found 65,339 of 66,937 method links (97.61%). The check found zero wrong links in those groups.
+</details>
 
-In six Java repositories, Galpi found all but three of 590,508 call sites. The three were in a file with NUL bytes. All 40,132 definitions referenced by the oracle matched in name and line range, and all 42,705 in-repository imports matched. The four repositories in the comparison table account for 95,372 of 105,424 bare-call links (90.47%) and 176,077 of 217,280 links through a receiver (81.04%). The oracle's target was among the candidates for 41,203 unresolved receiver links. Galpi's confirmed results included 750 sites the oracle could not resolve and 57 netty links that the oracle resolved outside the repository. The check found zero confirmed links to a different in-repository definition.
+By the form of the call, over the same repositories:
 
-### Accuracy updates after `v0.1.1`
+| Call | galpi | CodeGraph | SpannerCG | Gortex |
+| --- | --- | --- | --- | --- |
+| `f()` | 0.00–7.66 / 0.00–1.19 | 0.00–23.78 / 0.00–19.88 | 2.58–54.49 / 0.00–58.61 | 0.00–55.57 / 0.00–33.38 |
+| `x.f()` | 0.00–10.99 / 0.00–0.62 | 0.30–48.68 / 0.00–23.17 | 0.30–67.38 / 2.15–79.73 | 0.91–59.61 / 7.04–50.55 |
+| `pkg.f()`, `module::f()` (Go, Rust) | 0.00–1.53 / 0.00–1.08 | 0.00–59.62 / 0.00–2.34 | 0.00–99.84 / 0.00–98.54 | 0.00–71.33 / 0.00–37.74 |
+| `new T()` (Java) | 0.00 / 0.00 | 0.00–16.70 / 0.00–1.91 | 3.33–30.43 / 0.00–2.49 | 0.00–19.69 / 0.00–13.14 |
+| `<Tag />` (TypeScript) | 0.00 / 0.00 | 0.00 / 0.00 | 0.00–100.00 / 0.00–20.37 | 0.00–100.00 / 0.00–10.96 |
+| A variable that holds a function | 0.00 / 0.00 | 0.00–33.99 / 0.00 | 0.00–97.18 / 0.00 | 1.74–100.00 / 0.00 |
 
-Follow-up precision improvements (all keeping storage format 23 unchanged) further reduced missed call links across TypeScript, Java, Python, and Go against the same pinned compilers and language servers:
+**Conditions**
 
-- **TypeScript (`typescript 6.0.3`, 2026-12-21)**: Destructured exported variables, additional anonymous `export default` expression forms, 2-level nested destructuring, and CJS/namespace exports cut bare-call misses in `outline` from `1.55%` (448) to `0.01%` (3, -99.3%), `vue-core` from `0.58%` (132) to `0.32%` (74, -43.9%), and `vscode` from `0.28%` (1,774) to `0.12%` (725, -59.1%; cross-file misses 1,033 → 13) with `0.00%` wrong links, plus +981 confirmed receiver calls in `vscode`.
-- **Java (`javac` JDK 21, 2026-12-21)**: Complete JDK 21 `java.lang` tables, stub-resilient resolution, JLS-sound argument typing and overload disambiguation, static-import superclass chains, and CRTP return chaining recovered **+18,994 confirmed calls** with zero new wrong links. Four-repository combined call misses dropped from `13.66%` to **`8.87%`** (vs CodeGraph `16.55%`), flipping `java-junit` (`19.80% → 6.66%` vs CodeGraph `18.43%`) and `java-commons-lang` (`15.09% → 11.82%` vs CodeGraph `12.40%`) from losses to wins.
-- **Python (`pyright 1.1.414`, 2026-12-21)**: Qualified constructor assignments (`x = m.T()`), factory-function return lookup, body return forwarding, concrete-subclass `@this` (`Self` / PEP 484 `self: _T -> _T` / `__enter__`), sound multi-return `@overload` sets, inherited classmethods via imported classes, C3 `super()` MRO, and local duplicate class chains recovered **+17,046 confirmed receiver calls**: `py-sqlalchemy` `38.60% → 13.69%` (+16,226, -64.5%), `py-django` `3.64% → 2.13%` (+677, -41.6%), `py-pytest` `5.89% → 4.78%` (+130, -18.9%), and `py-flask` `3.34% → 2.08%` (+11, -37.9%), with `0.00–0.12%` wrong links excluding unresolved oracle sites.
-- **Go (`go/types`, 2026-12-21)**: Ambiguous calls across overlapping embedded interfaces (`type C interface { A; B }`) are left unconfirmed rather than linking to both owners.
-- **Rust (`rust-analyzer`, `v0.2.0`, 2026-12-21)**: Added full Rust support (`tree-sitter-rust`, `Cargo.toml` workspace/crate/module-tree resolution, `#[path]`, `use`/`pub use`/`extern crate`, inherent-vs-trait method shadowing, cross-file `impl Type` and `impl Trait for Type`, `Option`/`Result`/smart-pointer/iterator chaining, zero-argument item macros, and macro-argument call scanning) while keeping storage format 23 and 100% row-level parity (`same-index.py`) on TypeScript, Python, Go, and Java. On the hand-written fixture (`measure/truth-rust/fixture`), imports match `23/23` (`0.00%` wrong, `0.00%` missed) and bare calls hit `0.00%` wrong. Across the six public Rust repositories (`fd`, `ripgrep`, `serde`, `helix`, `tokio`, `rust-analyzer`), Galpi keeps wrong links to `0.00–1.08%` (vs CodeGraph `1.63–16.07%` and Gortex `12.13–35.37%`), beats Gortex on both missed and wrong links on all six repositories, beats CodeGraph on both missed and wrong links on `serde`, and indexes in `0.14 s` (`fd`), `0.38 s` (`serde`), `0.61 s` (`ripgrep`), `1.30 s` (`helix`), `1.96 s` (`tokio`), and `7.95 s` (`rust-analyzer`, 1,554 files / 143,365 calls).
+- The rules of galpi were written while looking at what it missed in these 28 repositories. How it does on code nobody looked at is in the next section.
+- The compilers are TypeScript 6.0.3, pyright 1.1.414, Go's `go/types`, the `javac` of JDK 21, and rust-analyzer. For Go, Java and Rust they had the modules, jars and crates the build files name. For TypeScript and Python no package was installed, so calls on types from outside are unresolved there.
+- The tools had no dependency installed in any language.
+- Every tool ran with its default settings on its own copy of the repository. Gortex ran without a language server. SpannerCG kept its graph on the machine, without a Spanner instance.
+- galpi contributes the calls it confirms. A call it leaves unconfirmed counts as missed. Gortex marks part of its links as certain. Those alone are wrong less often and missed more often: 0.00–21.22% wrong with a median of 4.39%, 12.35–73.37% missed.
+- nest counts once, with its own packages linked so that the compiler can resolve them (`nest-linked`).
+- vscode (17,044 files) was measured with galpi alone. 744,494 of its 745,413 calls `x.f()` and 628,346 of its 628,495 calls `f()` lead to the definition the compiler names.
 
-## Indexing and refresh
+**Where another tool has the better number**
 
-These are medians from an Apple M4 with 24 GB of memory on macOS 15.6. Peer-tool baselines (`CodeGraph`, `Gortex`, `Madar`) ran on 2026-12-12 to 2026-12-18; Galpi's `outline`, `netty`, `junit`, `commons-lang`, and `prometheus` measurements were refreshed on 2026-12-21 for `v0.1.1` (after Go/Java `settle_all` optimization and `LARGE=60,000` chunk parallelization). Edit-to-answer time was measured with the server running.
+These are all the cases in which one of the three has a lower number in one repository and one form of call.
 
-| Repository (files) | Measured | galpi | CodeGraph<br>1.6.7 | Gortex<br>v0.64.13 | Madar<br>0.33.1 |
+- helix, `x.f()`: galpi misses 10.99% and CodeGraph 10.66%. Many of those receivers are values that a `macro_rules!` of another file returns, which galpi does not follow. CodeGraph takes a method of that name, and 12.26% of its links there are wrong against 0.19%.
+- immich, `f()`: 1.19% of galpi's links count as wrong and 0.41% of CodeGraph's. Most of these 39 links go to functions in an array of objects, called through the loop variable. The compiler names one of them, since their types are identical, and galpi names them all.
+
+In etcd, all 125 missed links are in files that are symbolic links, which galpi does not index.
+
+### Against 0.2.1
+
+The same 307,645 links of the 28 repositories, missed / wrong in percent:
+
+| Language (repositories) | galpi 0.2.1 | galpi 0.3.0 |
+| --- | --- | --- |
+| TypeScript, JavaScript (5) | 0.00–10.29 / 0.00–0.05 | 0.00–0.56 / 0.00–0.45 |
+| Python (5) | 0.97–7.86 / 0.00–0.23 | 0.00–0.11 / 0.05–0.40 |
+| Go (6) | 0.19–2.42 / 0.00 | 0.00–1.06 / 0.00 |
+| Java (6) | 1.37–15.18 / 0.00–0.07 | 0.00–0.04 / 0.00–0.30 |
+| Rust (6) | 12.10–45.08 / 0.00–1.06 | 0.00–8.42 / 0.00–0.53 |
+| Median of the 28 | 3.20 / 0.02 | 0.03 / 0.04 |
+| All links together | 11.30 / 0.14 | 0.96 / 0.13 |
+
+0.3.0 finds 304,693 of the links where 0.2.1 found 272,885. The number of wrong links stayed the same (391, before 395), but they are spread differently: the share rose in seven repositories, most in immich (0.00 to 0.45%), flask (0.00 to 0.39%, two links) and junit (0.03 to 0.30%).
+
+## Repositories the rules were not written against
+
+Rules written while looking at a repository fit that repository. These five, one for each language, are those nobody looked at while writing the rules of 0.3.0. The list was fixed before the measurement, all five are shown, and no rule was changed after seeing the result. The cells are missed / wrong in percent as above.
+
+| Repository | Language | Links | galpi | CodeGraph | SpannerCG | Gortex |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| typeorm | TypeScript | 19,316 | 0.05 / 0.01 | 18.32 / 1.92 | 19.03 / 17.05 | 30.45 / 10.15 |
+| langchain | Python | 11,950 | 0.36 / 0.26 | 6.74 / 2.26 | 25.62 / 15.68 | 33.06 / 10.67 |
+| traefik | Go | 5,497 | 0.00 / 0.00 | 5.26 / 1.44 | 16.88 / 26.80 | 17.39 / 26.72 |
+| mybatis-3 | Java | 8,383 | 0.06 / 0.00 | 16.35 / 3.48 | 28.64 / 21.36 | 29.36 / 14.17 |
+| clap | Rust | 2,517 | 6.99 / 0.04 | 11.08 / 4.98 | 26.62 / 25.75 | 24.20 / 14.11 |
+
+- typeorm, traefik, mybatis-3 and clap were never measured before. langchain was in the tables of 0.2.1, and was measured again only after the rules of 0.3.0 for Python were finished.
+- `x.f()` alone: galpi misses 0.00–7.92% with 0.00–0.76% wrong, CodeGraph 6.11–42.66% with 2.79–7.48%, SpannerCG 26.18–42.53% with 24.53–44.65%, Gortex 24.90–60.84% with 14.91–45.47%.
+- In one case another tool has the lower number: of the links Gortex marks as certain, 0.73% are wrong for `x.f()` in langchain, against 0.76% of galpi's. Those links miss 41.84% there and galpi's miss 1.06%.
+- 153 of the 176 links galpi misses in clap are in files that build a command with clap's own macros (`command!`, `arg!`). galpi does not know what a macro of another file returns.
+- Versions, compilers and conditions are those of the tables above. The commits are in [unseen.txt](corpus/unseen.txt).
+
+## Imports
+
+| Measured | TypeScript | Python | Go | Java | Rust |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Repositories | 5 | 7 | 6 | 6 | 6 |
+| Wrong | 0.00–0.68% | 0.00–0.25% | 0.00% | 0.00% | 0.00–1.89% |
+| Missed | 0.00–0.04% | 0.00–0.25% | 0.00% | 0.00% | 0.00–1.50% |
+
+- immich is measured with its workspace packages linked. Without the links the compiler cannot resolve the imports between them, and 4.07% of galpi's would count as wrong.
+- The compiler could not resolve 99 imports of netty. Counting them as wrong gives 0.54%.
+- etcd has 16 imports in files that are symbolic links. Counting them as missed gives 0.76%.
+
+## Questions beyond callers
+
+New in 0.3.0. The answers were compared with the same compiler links, for definitions and pairs picked at random. The scripts for this section and the next are not in this repository yet.
+
+| Question | Sample | Result |
+| --- | --- | --- |
+| `show: "calls"`: what a definition calls | 300 definitions in each of 14 repositories | 99.8–100% of the targets listed are the compiler's, and 98.3–100% of the compiler's are listed |
+| `show: "impact"`: who reaches it, at any distance | 195 to 300 definitions in each of 14 repositories | 97.2–100% of the callers listed are reached by the compiler's links too. 99.6–100% of the compiler's are listed, but 68.4% in outline |
+| `A -> B`: a way from one to the other | about 100 connected pairs in each of 14 repositories | a way is found for 1,307 of 1,308 pairs in 13 repositories and for 80 of 100 in outline. In 4 of the ways one call is not among the compiler's |
+| The words of a name in another order | 349 definitions in six repositories | the definition comes first for 80% and is among the first ten for 97% |
+| `diff`: what an edit touched | 215 edits in outline | every edited definition is named, and no other |
+| `diff`: what still calls a removed definition | 180 functions and 180 methods removed in each of five repositories | every removed definition is named, and no other. Of the calls left behind 1,844 of 1,854 are listed for functions and 1,330 of 1,352 for methods |
+| `show: "cycles"`: files that import each other | seven repositories | the same groups as the compiler or parser finds, but for one extra file in sqlalchemy |
+
+- Of the callers `impact` lists beyond the compiler's, two contradict it (both in django). For the others the compiler resolved nothing at the call.
+- After a removal, a call counts as listed when its line is named or its file is named as still importing the function. Of the calls listed as finding no definition, 3,084 of 3,112 were calls of the removed function. Calls of a removed method are listed as unconfirmed, together with other calls of the same name: 2,194 of 3,003 were calls of that method. 202 more calls of removed methods reach another definition afterwards, such as the method of a base class, and are not listed. The 10 missing calls of functions are in ripgrep, where a re-export gives the function another name. 21 of the 22 missing calls of methods are in ripgrep too.
+- nest is counted with its packages linked. Without them the compiler has no targets for calls between its packages, and 41% of the callers listed could not be judged.
+- outline wraps most of its components (`export default observer(Avatar)`). galpi lists those as other uses, not as calls, so the callers of a wrapped component are missing from `impact` and `A -> B`.
+
+## Uses that are not calls
+
+Imports, types, values passed on, reads and ancestors, by file and line. The truth is again the compiler of the language.
+
+| Language (repositories) | Found | Right |
+| --- | ---: | ---: |
+| TypeScript (4) | 98.04–99.97% | 93.17–100% |
+| Python (4) | 99.27–99.82% | 99.74–100% |
+| Go (3) | 99.60–100% | 100% |
+| Java (5) | 97.74–100% | 99.53–100% |
+| Rust (4) | 90.14–99.00% | 91.29–99.63% |
+
+- The 93.17% are immich, where the compiler cannot resolve the workspace packages. The three other TypeScript repositories have at least 99.55%.
+
+## Speed and size
+
+Measured on 2026-12-23 with [perf.sh](perf.sh) on an Apple M4 with 24 GB of memory and macOS 15.6. Nothing else ran but the desktop of that machine and its screen sharing, together less than one core. The tools took turns and the order moved by one each round. Cells are medians: of five rounds for the first index, of three for netty in the first table and for tokio, rust-analyzer and vscode in the second.
+
+- **First index** runs from the start of the command on a fresh copy to its end. **Peak memory** is that of all processes of the command. **Index size** is what lies on disk right after.
+- **Callers of a symbol** asks a running server over MCP for the callers of three symbols, ten times each. The cell has the middle one and the slowest of the three.
+- **Edit to answer** runs from writing a new function into a file until a running server finds it. **Refresh by command** is the same without a server, with the command that brings the index up to date. Gortex has no such command.
+
+### Speed against the other tools
+
+| Repository (files) | Measured | galpi 0.3.0 | CodeGraph<br>1.6.7 | SpannerCG<br>0.1.19 | Gortex<br>v0.64.14 |
 | --- | --- | ---: | ---: | ---: | ---: |
-| outline (2,560) | First index (ms) | 2,410 | 5,939 | 25,382 | 14,393 |
-| | Peak memory (MB) | 74.2 | 1,629 | 3,494 | 2,387 |
-| | Index size (MB) | 18.1 | 119 | 726 | 69.5 |
-| | Edit to answer (ms) | 69.1 | 1,124 | 221 | 18,456 |
-| vscode (16,907) | First index (ms) | 49,454 | 187,876 | over 900 s cap | failed (SIGABRT) |
-| | Peak memory (MB) | 290 | 7,760 | - | - |
-| | Index size (MB) | 406 | 2,577 | - | - |
-| | Edit to answer (ms) | 68.4 | 32,352 | - | - |
-| netty (3,686) | First index (ms) | 6,185 | 11,590 | 117,169 | 9,177 |
-| | Peak memory (MB) | 262 | 2,415 | 4,373 | 2,084 |
-| | Index size (MB) | 53.3 | 345 | 1,880 | 104 |
-| | Edit to answer (ms) | 80.8 | 1,888 | 221 | not measured |
+| flask (83) | First index (ms) | **201** | 812 | 567 | 798 |
+|  | Peak memory (MB) | **22.8** | 348 | 420 | 506 |
+|  | Index size (MB) | **1.3** | 5.8 | 5.1 | 34.1 |
+|  | Callers of a symbol (ms) | 0.4 / 0.6 | **0.3 / 0.7** | 0.5 / 0.5 | 1.1 / 1.2 |
+|  | Edit to answer (ms) | **74.1** | 471 | 377 | 204 |
+|  | Refresh by command (ms) | **67.0** | 380 | 250 | - |
+| ripgrep (105) | First index (ms) | **829** | 1,270 | 1,083 | 2,333 |
+|  | Peak memory (MB) | **36.7** | 509 | 561 | 933 |
+|  | Index size (MB) | **4.5** | 16.7 | 14.2 | 107 |
+|  | Callers of a symbol (ms) | **0.5 / 0.6** | 0.9 / 129.6 | 1.0 / 1.6 | 3.2 / 17.4 |
+|  | Edit to answer (ms) | **69.9** | 483 | 418 | 91.5 |
+|  | Refresh by command (ms) | **94.5** | 386 | 274 | - |
+| outline (2,560) | First index (ms) | **3,457** | 6,804 | 5,078 | 28,553 |
+|  | Peak memory (MB) | **115** | 1,609 | 1,836 | 3,658 |
+|  | Index size (MB) | **22.7** | 119 | 111 | 696 |
+|  | Callers of a symbol (ms) | 0.9 / 1.2 | **0.8 / 1.4** | 2.6 / 3.6 | 10.2 / 16.9 |
+|  | Edit to answer (ms) | **79.9** | 1,147 | 343 | 196 |
+|  | Refresh by command (ms) | **168** | 2,056 | 500 | - |
+| netty (3,686) | First index (ms) | **7,194** | 11,983 | 11,931 | 123,564 |
+|  | Peak memory (MB) | **290** | 2,565 | 3,046 | 5,046 |
+|  | Index size (MB) | **66.2** | 345 | 325 | 1,884 |
+|  | Callers of a symbol (ms) | 1.2 / 1.3 | **0.4 / 1.5** | 7.9 / 10.2 | 7.3 / 16.3 |
+|  | Edit to answer (ms) | **113** | 1,839 | 823 | 224 |
+|  | Refresh by command (ms) | **200** | 3,013 | 1,136 | - |
+| tokio (816) | First index (ms) | **2,631** | 2,661 | 2,646 | not run |
+|  | Peak memory (MB) | **63.1** | 804 | 958 | not run |
+|  | Index size (MB) | **13.9** | 48.5 | 45.1 | not run |
+|  | Callers of a symbol (ms) | **0.7 / 0.7** | 1.8 / 3.3 | 1.0 / 2.3 | not run |
+|  | Edit to answer (ms) | **92.8** | 569 | 449 | not run |
+|  | Refresh by command (ms) | **121** | 520 | 339 | not run |
+| rust-analyzer (1,554) | First index (ms) | **6,753** | 8,506 | 6,923 | not run |
+|  | Peak memory (MB) | **156** | 1,894 | 2,026 | not run |
+|  | Index size (MB) | **47.8** | 154 | 137 | not run |
+|  | Callers of a symbol (ms) | **0.9 / 1.4** | 1.8 / 64.7 | 2.5 / 2.6 | not run |
+|  | Edit to answer (ms) | **132** | 381 | 353 | not run |
+|  | Refresh by command (ms) | **181** | 1,160 | 607 | not run |
 
-Madar's Netty queries timed out during edit measurement. With `v0.1.1`, Galpi also cut `java-junit` first index from 5.2 s to 2.8 s (faster than Madar's 3.6 s and CodeGraph's 4.9 s), `java-commons-lang` from 3.9 s to 2.3 s (vs Madar's 2.1 s, where Madar misses 85.4% of calls), `go-prometheus` from 5.3 s to 3.4 s (vs CodeGraph's 5.0 s), and `java-junit` `event` static-import queries from 9.2 ms to 1.0 ms. With generalized name-narrowed widening (`v0.1.1`), editing a high-fanout hub file (`src/vs/base/common/lifecycle.ts` in `vscode`, adding a method or exported function) drains all stale calls in the live server in 391–673 ms (down from ~27 s, 41–70x faster), and editing `lib/sqlalchemy/__init__.py` in `py-sqlalchemy` drops CLI refresh from 1,595 ms to 230 ms (6.9x faster) with row-for-row SQLite graph parity (`same-index.py`). The published performance measurements cover the Apple M4 setup; Linux `aarch64-unknown-linux-musl` container runs covered tests, non-CoW worktree seeding, and installation.
+- galpi has the lowest number in every row but one. Its first index of tokio and rust-analyzer is level with SpannerCG's: the ranges of the five rounds overlap.
+- The exception is the callers of a symbol. CodeGraph's middle query is faster in flask, outline and netty, by up to 0.9 ms, and SpannerCG's slowest is faster in flask (0.5 against 0.6 ms). galpi's slowest query takes at most 1.4 ms, SpannerCG's 10.2 and CodeGraph's 129.6.
+- Gortex found no callers of one symbol in flask, and SpannerCG none of one in ripgrep. Those cells cover the other two symbols. Gortex was not run on tokio and rust-analyzer, to keep the measurement short.
+- One more first index of each repository of the accuracy tables, in turns and without Gortex: galpi is the fastest in 27 of 29 (nest counts with and without its packages linked). It takes 1.07 times as long as the fastest in tokio and 1.06 times in rust-analyzer. Over all of them CodeGraph takes 1.78 and SpannerCG 1.61 times as long as galpi (medians).
+- A new session gets its first right answer after 8 to 10 ms from galpi, 425 to 703 ms from CodeGraph and 263 to 427 ms from SpannerCG (outline, netty and rust-analyzer, index present).
+
+### Speed against 0.2.1
+
+| Repository (files) | First index (ms) | Peak memory (MB) | Index size (MB) | Callers of a symbol (ms) | Edit to answer (ms) | Refresh by command (ms) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| outline (2,560) | 2,738 → 3,470 (+27%) | 63.3 → 114 | 18.1 → 22.7 | 0.2 / 0.5 → 0.8 / 1.1 | 71.8 → 78.0 | 278 → 177 |
+| django (3,054) | 5,292 → 5,922 (+12%) | 94.5 → 125 | 40.5 → 51.0 | 0.2 / 1.3 → 0.4 / 2.2 | 90.8 → 88.4 | 246 → 425 |
+| prometheus (1,056) | 3,607 → 3,792 (+5%) | 117 → 88.1 | 24.2 → 27.6 | 0.5 / 1.6 → 0.2 / 0.6 | 96.6 → 103 | 139 → 97.4 |
+| junit (1,822) | 2,506 → 2,706 (+8%) | 111 → 166 | 20.8 → 25.7 | 0.2 / 1.1 → 0.4 / 2.0 | 76.1 → 95.2 | 110 → 176 |
+| netty (3,686) | 6,721 → 7,336 (+9%) | 237 → 286 | 53.7 → 66.2 | 0.6 / 1.7 → 1.2 / 1.3 | 84.0 → 143 | 166 → 206 |
+| ripgrep (105) | 638 → 834 (+31%) | 29.5 → 36.1 | 3.3 → 4.5 | 0.1 / 0.5 → 0.5 / 0.6 | 91.6 → 70.5 | 86.3 → 99.0 |
+| tokio (816) | 2,142 → 2,631 (+23%) | 36.7 → 63.2 | 10.4 → 13.9 | 0.1 / 0.3 → 0.7 / 0.7 | 186 → 73.6 | 184 → 118 |
+| rust-analyzer (1,554) | 9,794 → 6,635 (-32%) | 103 → 155 | 33.0 → 47.8 | 0.5 / 0.7 → 0.9 / 1.4 | 3,064 → 142 | 3,050 → 179 |
+| vscode (17,044) | 62,433 → 85,343 (+37%) | 364 → 446 | 422 → 496 | 0.4 / 20.1 → 1.5 / 25.2 | 111 → 136 | 1,320 → 1,253 |
+
+0.3.0 reads the types and values of every file and follows them, which costs time and space:
+
+- The first index takes 5 to 37% longer, except in rust-analyzer, where it takes 32% less.
+- The index grows by 14 to 45%. Memory rises by up to 82 MB, and falls in prometheus.
+- A running server shows an edit after 71 to 143 ms. 0.2.1 needed 3.1 s in rust-analyzer when a new function was added.
+- Most queries take under 1 ms longer. The slowest measured, 5,558 callers of `toDisposable` in vscode, takes 25 ms, before 20.
+- vscode was not measured with the other tools.
 
 ## Token efficiency and agent evaluation
 
-Measured on 2026-12-21 with [tokens.sh](tokens.sh) across 100 stratified symbols (25 each from `outline`, `py-sqlalchemy`, `go-prometheus`, and `java-junit`, split evenly across focused symbols, long definitions `>=60` lines, homonyms in `>=5` files, hubs `>=40` confirmed callers, and unconfirmed dynamic receivers). Token counts in the first two tables use a deterministic code-aware BPE estimator; exact UTF-8 byte counts are recorded alongside them in the script's JSON output.
+Measured on 2026-12-23 with [tokens.sh](tokens.sh) across 100 stratified symbols (25 each from `outline`, `py-sqlalchemy`, `go-prometheus`, and `java-junit`, split evenly across focused symbols, long definitions of 60 or more lines, homonyms in five or more files, hubs with 40 or more confirmed callers, and symbols with unconfirmed calls). Token counts come from a deterministic code-aware estimator, not from a model's tokenizer. The script records exact UTF-8 byte counts alongside them.
 
 ### Fixed per-turn MCP schema tax
 
 Every turn in an MCP session pays the server's `initialize.instructions` and `tools/list` schema in the prompt context before any tool is called.
 
-| Tool | MCP tools | `instructions` (B / tok) | `tools/list` (B / tok) | Per-turn total (B / tok) | 20-turn session tax (tok) | Ratio vs galpi |
+| Tool | MCP tools | `instructions` (B / tok) | `tools/list` (B / tok) | Per turn (B / tok) | 20 turns (tok) | Against galpi |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| galpi | 1 | 527 / 200 | 1,573 / 597 | 2,100 / 797 | 15,940 | 1.00x |
-| Madar 0.33.1 | 7 | 85 / 32 | 3,018 / 1,024 | 3,103 / 1,056 | 21,120 | 1.32x |
-| CodeGraph 1.6.7 | 1 | 1,157 / 478 | 1,962 / 746 | 3,119 / 1,224 | 24,480 | 1.54x |
-| Gortex v0.64.13 | 21 | 398 / 149 | 14,783 / 4,714 | 15,181 / 4,863 | 97,260 | 6.10x |
+| galpi 0.3.0 | 1 | 625 / 242 | 2,442 / 955 | 3,067 / 1,197 | 23,940 | 1.00x |
+| CodeGraph 1.6.7 | 1 | 1,157 / 478 | 1,962 / 746 | 3,119 / 1,224 | 24,480 | 1.02x |
+| Gortex v0.64.14 | 21 | 398 / 149 | 14,783 / 4,714 | 15,181 / 4,863 | 97,260 | 4.06x |
+
+- 0.3.0 answers more questions with the same single tool. It costs 3,067 bytes (1,197 tokens) per turn, up from 2,100 bytes (797 tokens) in 0.2.1, and is now about as large as CodeGraph's. With the 21 tools Gortex shows by default it is four times that.
 
 ### Stratified 100-symbol response efficiency
 
-Compares `find_symbol` default and compact (`source: false, snippets: false`) modes against a deterministic `rg` (capped at 200 matching lines) + 80-line definition `Read` baseline and `CodeGraph` (`codegraph_explore` / `codegraph_callers`). Homonyms (`>4` defining files) include both the disambiguation turn and the narrowed lookup.
+Compares `find_symbol` default and compact (`source: false, snippets: false`) modes against a deterministic `rg` (capped at 200 matching lines) + 80-line definition `Read` baseline and `CodeGraph` (`codegraph_explore` / `codegraph_callers`). A name with more than four defining files includes both the disambiguation turn and the narrowed lookup.
 
-| Category (N) | galpi default med (tok) | galpi compact med (tok) | `rg+Read` cap200 med (tok) | `rg+Read` / galpi | CodeGraph explore med (tok) | CodeGraph callers med (tok) | `rg` noise % med |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| focused (20) | 686 | 309 | 1,714 | 2.50x | 970 | 368 | 7.1% |
-| long_def (20) | 1,107 | 493 | 10,060 | 9.09x | 4,957 | 1,862 | 65.7% |
-| homonym (20) | 1,607 | 1,224 | 7,603 | 4.73x | 9,674 | 454 | 60.7% |
-| hub (20) | 1,485 | 871 | 7,382 | 4.97x | 2,453 | 2,060 | 10.9% |
-| unconfirmed (20) | 1,059 | 688 | 8,157 | 7.70x | 3,520 | 291 | 24.6% |
-| **All (100)** | **1,107** | **672** | **7,049** | **6.37x** | **3,433** | **630** | **27.9%** |
+| Kind of symbol (number) | galpi, default | galpi, compact | `rg` + Read | `rg` + Read / galpi | CodeGraph explore | CodeGraph callers |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| focused (20) | 741 | 350 | 1,797 | 2.42x | 1,078 | 310 |
+| long definition (20) | 1,150 | 582 | 9,230 | 8.03x | 4,957 | 1,857 |
+| homonym (20) | 1,604 | 1,110 | 7,329 | 4.57x | 9,669 | 454 |
+| hub (20) | 1,403 | 870 | 7,136 | 5.09x | 2,453 | 2,125 |
+| with unconfirmed calls (20) | 1,186 | 799 | 8,288 | 6.99x | 2,520 | 190 |
+| **All** (100) | 1,153 | 715 | 6,979 | 6.06x | 3,040 | 543 |
 
-Across all 100 symbols, total response tokens are 121,980 for `galpi` default (73,693 compact) versus 451,001 for `codegraph_explore`, 875,921 for `rg+Read` capped at 200 lines, and 2,755,207 for uncapped `rg+Read`. Packing confirmed callers by actual file-header changes (instead of charging 2 lines per call site) raised median page-1 confirmed callers on hubs from 23 to 36 (+56.5%) and cut full-drain cursor pages by 33–50% across all four languages.
+The cells are medians in tokens. Over all 100 symbols galpi's answers add up to 124,198 tokens by default and 75,201 compact, against 438,984 for `codegraph_explore`, 113,260 for `codegraph_callers` (callers only, without source), 893,684 for `rg` + Read capped at 200 lines and 2,508,257 for it uncapped. The symbols are picked from galpi's own index, so they are not the same 100 as in 0.1.2. SpannerCG is not in this measurement.
+
+For the symbols with the most callers the default answer is often larger than `codegraph_explore`'s: for 25 of 40 in six repositories, though smaller in total (128,524 against 162,874 bytes). With `snippets: false` it is larger for 3 of them. Of 120 symbols picked at random it is smaller for 100.
 
 ### External LLM unprompted MCP evaluation and subagent A/B
+
+These three evaluations call paid models. They were made with galpi 0.1.1 and 0.1.2 and **not repeated with 0.3.0**. The samples are small, so they show what happened in these sessions and are no general claim on cost or success.
 
 - **Unprompted external MCP evaluation (`codex-cli 0.179.0`, 2026-12-21)**: 12 developer prompts on `outline` (8 symbol/caller/impact/outline prompts and 4 negative env-var/string/JSON/YAML prompts) plus 1 unsupported-language Rust lookup, with **zero mention** of Galpi or `find_symbol` in any prompt (`--ignore-user-config --ephemeral --sandbox read-only`):
   - **Control (no MCP)** vs **`v0.1.1` baseline MCP** vs **tuned MCP** (routing-aware `instructions`/description, `source: false` hint, unsupported-language notice, and per-file caller packing):
@@ -130,6 +300,7 @@ Run from the Galpi repository root. [fetch-corpus.sh](fetch-corpus.sh) downloads
 - [bulk-git.sh](bulk-git.sh) measures CLI and live MCP recovery under 50/200/500-file mixed `git checkout` branch switches (modify, delete, add, rename) and 2,000-file ignored-folder event floods (`.git`, `node_modules`, `target`), checking graph parity after each switch.
 - [stress.sh](stress.sh) runs an 8-server concurrent cold-init race and an 8-client read/write storm with cursor pagination, continuous file edits, and periodic CLI `galpi index` runs, tracking SQLite lock errors, latency percentiles, WAL size, RSS drift, open FDs, and final graph parity.
 - [tokens.sh](tokens.sh) measures fixed per-turn MCP schema tax (`initialize.instructions` + `tools/list`), stratified 5-category symbol response tokens and internal token breakdown across repositories, hub cursor pagination overhead, and comparisons against `rg + Read` and optional peer MCP servers.
+- [install.sh](install.sh) runs the one-line install in an empty home folder, with the configs of all 33 agents in it.
 
 For a TypeScript call-link run on Outline, prepare the corpus and pinned compiler first.
 
@@ -139,7 +310,7 @@ npm ci --prefix measure/truth-ts --ignore-scripts
 ONLY=outline sh measure/calls.sh
 ```
 
-For a side-by-side run, set `CODEGRAPH`, `GORTEX`, and `MADAR` to the paths of the versions in the table. The performance script also takes `GALPI`.
+For a side-by-side run, set `CODEGRAPH` and `GORTEX` to the paths of the versions in the table, and `SPANNERCG` and `MADAR` to include those. The performance script also takes `GALPI`.
 
 ```sh
 sh measure/others.sh target/measure-others outline
