@@ -72,6 +72,21 @@ src/main.ts
 
 </details>
 
+## 물어볼 수 있는 것
+
+에이전트는 도구 하나(`find_symbol`)로 묻습니다. 터미널에서도 똑같이 물을 수 있습니다.
+
+| 알고 싶은 것 | 터미널 명령 |
+| --- | --- |
+| 누가 이 심볼을 호출하는지 | `galpi find Greeter.greet` |
+| 고치면 어디까지 닿는지(호출자의 호출자 포함) | `galpi find Greeter.greet --show impact` |
+| 어느 테스트 파일이 여기에 닿는지 | `galpi find Greeter.greet --show tests` |
+| 무엇을 호출하고, 그 정의가 어디 있는지 | `galpi find greetUser --show calls` |
+| 한 심볼에서 다른 심볼로 어떻게 이어지는지 | `galpi find "greetUser -> Greeter.greet"` |
+| `main` 이후 바꾼 코드가 어디에 닿는지 | `galpi find --diff main` |
+
+모든 질문과 찾지 못하는 것은 [참고 문서(영문)](docs/reference.md#questions)에 있습니다.
+
 ## 지원 언어와 색인
 
 TypeScript, JavaScript, Python, Go, Java, Rust를 지원합니다. 각 Git 워크트리의 `.galpi/index.sqlite`에 별도 색인을 저장합니다. MCP 서버를 실행하면 파일 변경을 감지해 색인을 갱신합니다.
