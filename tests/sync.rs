@@ -1042,6 +1042,53 @@ fn java_chains_through_files_the_caller_never_names_are_judged_again_when_one_of
     }
 }
 
+/// What a lambda's parameter is may come from what the call around it is made for (`java_types.rs`): a method's parameter or a superclass constructor's. A method reference to a constructor chooses an overload by the constructor's parameters.
+/// Use.java names neither Base's nor Made's constructor in a call: it reaches them through `super(...)` and `Made::new`. An anonymous class's body sees the member types its type inherits.
+#[test]
+fn java_calls_in_lambdas_are_judged_again_when_what_the_call_around_them_is_made_for_changes() {
+    const BASE: &str = "package p;\n\nimport java.util.function.*;\n\npublic class Base {\n    public Base(Function<R, String> by) {}\n}\n";
+    const PICK: &str = "package p;\n\nimport java.util.*;\nimport java.util.function.*;\n\npublic class Pick {\n    public static void take(List<R> all) {}\n    public static void make(Supplier<R> by) {}\n    public static void make(Function<String, R> by) {}\n}\n";
+    const MADE: &str = "package p;\n\npublic class Made extends R {\n    public Made(String name) {}\n}\n";
+    const HOLDER: &str = "package p;\n\npublic class Holder extends Above {\n}\n";
+    const ABOVE: &str = "package p;\n\npublic class Above {\n    public static class In {\n        public String go() { return null; }\n    }\n}\n";
+    let mut bench = Bench::new("java-made-for");
+    let base = bench.write("lib/src/p/Base.java", BASE);
+    let pick = bench.write("lib/src/p/Pick.java", PICK);
+    let made = bench.write("lib/src/p/Made.java", MADE);
+    let above = bench.write("lib/src/p/Above.java", ABOVE);
+    bench.write("lib/src/p/Holder.java", HOLDER);
+    bench.write("lib/src/p/R.java", "package p;\n\npublic class R {\n    public String go() { return null; }\n}\n");
+    bench.write("lib/src/p/Q.java", "package p;\n\npublic class Q {\n    public String go() { return null; }\n}\n");
+    bench.write(
+        "app/src/x/Use.java",
+        "package x;\n\nimport java.util.*;\nimport java.util.function.*;\nimport p.*;\n\nclass Use extends Base {\n    static <T> List<T> made(Function<T, String> by) { return null; }\n    Use() {\n        super(r -> r.go());\n    }\n    void use() {\n        Pick.take(made(r -> r.go()));\n        Pick.make(Made::new);\n        new Holder() { void in(In in) { in.go(); } };\n    }\n}\n",
+    );
+    let mut index = bench.open();
+    // "line file" of every go, and the line of the make the reference picks.
+    let linked = |index: &Index| -> Vec<String> {
+        let calls = confirmed(index.db()).unwrap().into_iter().filter(|link| link.0 == "app/src/x/Use.java" && matches!(link.2.as_str(), "go" | "make"));
+        let mut found: Vec<String> = calls.map(|link| format!("{} {}{}", link.1, link.4.rsplit('/').next().unwrap(), if link.2 == "make" { format!(":{}", link.6.unwrap().0) } else { String::new() })).collect();
+        found.sort();
+        found
+    };
+    let first = ["10 R.java", "13 R.java", "14 Pick.java:9", "15 Above.java"];
+    assert_eq!(linked(&index), first);
+    for (path, text, from, to, at, want, what) in [
+        (&base, BASE, "Function<R, String>", "Function<Q, String>", 0, Some("10 Q.java"), "the superclass's constructor takes another function"),
+        (&pick, PICK, "List<R> all", "List<Q> all", 1, Some("13 Q.java"), "the method around the call takes another list"),
+        (&made, MADE, "Made(String name)", "Made()", 2, Some("14 Pick.java:8"), "the constructor referred to takes nothing"),
+        (&above, ABOVE, "class In", "class Out", 3, None, "the inherited member type is gone"),
+    ] {
+        fs::write(path, text.replace(from, to)).unwrap();
+        bench.check(&mut index, &[path.clone()], what);
+        let now: Vec<&str> = first.iter().enumerate().filter_map(|(index, link)| if index == at { want } else { Some(*link) }).collect();
+        assert_eq!(linked(&index), now, "{what}");
+        fs::write(path, text).unwrap();
+        bench.check(&mut index, &[path.clone()], what);
+        assert_eq!(linked(&index), first, "{what}, undone");
+    }
+}
+
 /// A Java call on a returned value (`b.one().go()`, `var r = b.one(); r.go()`, `new B().one().go()`) links to a member of the type the method Java chooses returns.
 /// Editing only the file declaring that method (B.java) relinks the untouched caller: another return type moves the links, an overload of another count returning another type
 /// leaves them (the count picks one()), a type parameter as return type drops them.
@@ -4093,6 +4140,7 @@ fn content_java(dice: &mut Dice) -> String {
 
 /// Adds what only `java_types.rs` reads: Many0 and Many1, whose methods return a list of a type, a type written with its package and their own type argument; the functional interfaces Fun0 and Fun1, which may
 /// inherit their method or give the inherited one a body; and calls through both, on list elements, lambda parameters and what a method reference returns. A star import decides what List means.
+/// What a lambda takes also comes from what the call around it is made for: Many's constructor through `super(...)` and `new Many<>(...)`, and Many's `same` through a generic call.
 fn typed_java(dice: &mut Dice, packaged: bool, lines: &mut Vec<String>) {
     let class = |dice: &mut Dice| {
         let name = *dice.pick(&NAMES);
@@ -4103,7 +4151,7 @@ fn typed_java(dice: &mut Dice, packaged: bool, lines: &mut Vec<String>) {
     if dice.roll(2) == 0 {
         let (each, far, up) = (class(dice), class(dice), class(dice));
         let above = [String::new(), format!(" extends Many{}<{up}>", 1 - many)][dice.roll(2)].clone();
-        lines.push(format!("class Many{many}<T>{above} {{\n    List<{each}> all() {{ return null; }}\n    {}.{far} far() {{ return null; }}\n    T own() {{ return null; }}\n    void take({of} v8) {{}}\n    void take(Object v8) {{}}\n}}", dice.pick(&["p", "q"])));
+        lines.push(format!("class Many{many}<T>{above} {{\n    List<{each}> all() {{ return null; }}\n    {}.{far} far() {{ return null; }}\n    T own() {{ return null; }}\n    void take({of} v8) {{}}\n    void take(Object v8) {{}}\n    void same(List<{of}> v8) {{}}\n    Many{many}(List<T> of, Fun{fun} by) {{}}\n}}", dice.pick(&["p", "q"])));
     }
     if dice.roll(2) == 0 {
         lines.push(match dice.roll(3) {
@@ -4113,25 +4161,39 @@ fn typed_java(dice: &mut Dice, packaged: bool, lines: &mut Vec<String>) {
         });
     }
     let mut body = String::new();
-    for _ in 0..3 {
+    for _ in 0..4 {
         let (many, name, other) = (dice.roll(2), *dice.pick(&NAMES), *dice.pick(&NAMES));
-        body += &match dice.roll(7) {
+        body += &match dice.roll(10) {
             0 => format!(" m{many}.all().get(0).{name}(v8);"),
             1 => format!(" m{many}.far().{name}(v8);"),
             2 => format!(" m{many}.own().{name}(v8);"),
             3 => format!(" m{many}.take(m{}.far());", 1 - many),
             4 => format!(" Fun{many} f{} = v7 -> v7.{name}(v8);", body.len()),
             5 => format!(" m{many}.all().stream().map({}::{name}).findFirst().get().{other}(v8);", class(dice)),
+            6 => format!(" m{many}.same(made(v7 -> v7.{name}(v8)));"),
+            7 => format!(" List<{}> l{} = made(v7 -> v7.{name}(v8));", class(dice), body.len()),
+            8 => format!(" new Many{many}<>(m{}.all(), v7 -> v7.{other}(v8)).own().{name}(v8);", 1 - many),
             _ => format!(" new {}.{}().{name}(v8);", dice.pick(&["p", "q"]), class(dice)),
         };
     }
-    lines.push(format!("class Typed{at} {{\n    void typed(Many0<{}> m0, Many1<{}> m1, T0 v8) {{{body} }}\n}}", class(dice), class(dice)));
+    let (up, name) = (class(dice), *dice.pick(&NAMES));
+    lines.push(format!(
+        "class Typed{at} extends Many{many}<{up}> {{\n    Typed{at}(T0 v8) {{ super(null, v7 -> v7.{name}(v8)); }}\n    static <A> List<A> made(java.util.function.Consumer<A> by) {{ return null; }}\n    void typed(Many0<{}> m0, Many1<{}> m1, T0 v8) {{{body} }}\n}}",
+        class(dice),
+        class(dice)
+    ));
 }
 
 /// Shifts lines; one time in four, renames one method and adds a class.
 /// Otherwise edits, in place, lines other files' imports read or this file's imports. The set of files stays the same.
 /// The package statement (p to q, q removed, p written when absent), a top-level type's name, moving a top-level class into another class, and an import line's static, `.*` or inner type.
 fn tinker_java(dice: &mut Dice, text: &str) -> String {
+    // One time in three, Many's constructor (`typed_java`) takes the other functional interface: a member other files reach through `super(...)`.
+    let text = &match Dice(dice.0 ^ 0x2545_f491).roll(3) {
+        0 if text.contains("Fun0 by)") => text.replace("Fun0 by)", "Fun1 by)"),
+        0 => text.replace("Fun1 by)", "Fun0 by)"),
+        _ => text.to_string(),
+    };
     let head = if dice.roll(2) == 0 { "// moved\n" } else { "" };
     // A third of the time only a method body changes, with no other edit below, so the file's shape stays and only it is re-judged.
     let pick = dice.roll(12);

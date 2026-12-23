@@ -17,7 +17,7 @@ use ignore::{IncrementalIgnore, WalkBuilder};
 use rusqlite::{Connection, ErrorCode, OpenFlags, OptionalExtension, Transaction, TransactionBehavior, config::DbConfig, params};
 
 use crate::{
-    extract::{Binding, Extractor, Facts, Import, MADE, NAMED, Symbol},
+    extract::{Binding, Extractor, Facts, Import, MADE, NAMED, SUPERCLASS, Symbol},
     lang::{self, Lang},
     query::judge,
     rust_read::IMPL,
@@ -1049,7 +1049,17 @@ impl Index {
             for (id, is_java, moved_names) in narrowed {
                 if !moved_names.members.is_empty() {
                     // A method reference (`T::m`) or a Go method value (`x.m`) uses the member too. Only `expr` keeps one.
-                    let mut calling = tx.prepare_cached("SELECT DISTINCT file FROM call WHERE name = ?1 UNION SELECT DISTINCT file FROM call WHERE instr(expr, 'm(') > 0 AND instr(expr, ';' || ?1 || ')') > 0")?;
+                    // A Java constructor, whose name is its class's, is also called as `super(...)` by a class naming that superclass and referred to as `T::new`.
+                    let (made, built) = match is_java {
+                        true => (
+                            " OR instr(expr, ';new)') > 0 AND instr(expr, ?1) > 0",
+                            format!(" UNION SELECT file FROM typed WHERE name = '' AND rank = {SUPERCLASS} AND (type = ?1 OR substr(type, -length(?1) - 1) = '.' || ?1)"),
+                        ),
+                        false => ("", String::new()),
+                    };
+                    let mut calling = tx.prepare_cached(&format!(
+                        "SELECT DISTINCT file FROM call WHERE name = ?1 UNION SELECT DISTINCT file FROM call WHERE instr(expr, 'm(') > 0 AND (instr(expr, ';' || ?1 || ')') > 0{made}){built}"
+                    ))?;
                     let mut valued = tx.prepare_cached("SELECT DISTINCT file FROM symbol WHERE substr(written, 1, 1) = '=' AND instr(written, ';' || ?1 || ')') > 0")?;
                     let mut callers: Vec<(i64, bool)> = Vec::new();
                     for name in &moved_names.members {

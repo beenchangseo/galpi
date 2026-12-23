@@ -6,7 +6,7 @@ import java.util.stream.*;
 
 /**
  * Prints the public and protected API of packages of the standard library and of published libraries for rules/java-library.txt, which src/java_types.rs reads.
- * A type is `#kind name<T:Bound> supertypes` (the superclass first), a field `.name type`, a method `name flags <T>return(parameters)`.
+ * A type is `#kind name<T:Bound> supertypes` (the superclass first), a field `.name type`, a method `name flags <T>return(parameters)`, a constructor of a class with type parameters `new flags (parameters)`.
  * Flags are s (static), p (protected) and a (abstract). `%T` is a type variable of the class, `^T` one of the method, `?+B` is `? extends B` and `?-B` is `? super B`.
  * An argument is `module/package`, or `file.jar/package` for a jar in /jars. Classes are loaded without running their code.
  * Usage: measure/java-library/library.sh (Docker, JDK 21).
@@ -30,6 +30,10 @@ public class Library {
     }
     static boolean seen(int m) { return Modifier.isPublic(m) || Modifier.isProtected(m); }
     static String flags(int m) { return (Modifier.isStatic(m) ? "s" : "") + (Modifier.isProtected(m) ? "p" : "") + (Modifier.isAbstract(m) ? "a" : ""); }
+    static String parameters(Executable m) {
+        String ps = Arrays.stream(m.getGenericParameterTypes()).map(Library::type).collect(Collectors.joining(";"));
+        return m.isVarArgs() ? ps.substring(0, ps.length() - 2) + "..." : ps;
+    }
     /** Types printed, and ancestors of printed types still to print. */
     static final Set<Class<?>> printed = new HashSet<>();
     static final Deque<Class<?>> above = new ArrayDeque<>();
@@ -49,10 +53,10 @@ public class Library {
         List<String> lines = new ArrayList<>();
         for (Field f : c.getDeclaredFields()) if (seen(f.getModifiers()) && !f.isSynthetic()) lines.add("." + f.getName() + " " + type(f.getGenericType()));
         for (Method m : c.getDeclaredMethods()) if (seen(m.getModifiers()) && !m.isBridge() && !m.isSynthetic()) {
-            String ps = Arrays.stream(m.getGenericParameterTypes()).map(Library::type).collect(Collectors.joining(";"));
-            if (m.isVarArgs()) ps = ps.substring(0, ps.length() - 2) + "...";
-            lines.add(m.getName() + " " + flags(m.getModifiers()) + " " + vars(m.getTypeParameters()) + type(m.getGenericReturnType()) + "(" + ps + ")");
+            lines.add(m.getName() + " " + flags(m.getModifiers()) + " " + vars(m.getTypeParameters()) + type(m.getGenericReturnType()) + "(" + parameters(m) + ")");
         }
+        // What `new T<>(...)` is given says what its type arguments are.
+        if (c.getTypeParameters().length > 0 && !c.isInterface() && !Modifier.isAbstract(c.getModifiers())) for (Constructor<?> m : c.getDeclaredConstructors()) if (seen(m.getModifiers()) && !m.isSynthetic()) lines.add("new " + flags(m.getModifiers()) + " " + vars(m.getTypeParameters()) + "(" + parameters(m) + ")");
         Collections.sort(lines);
         for (String l : lines) out.append(l).append('\n');
         Class<?>[] inner = c.getDeclaredClasses();
