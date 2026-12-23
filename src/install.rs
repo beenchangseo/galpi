@@ -13,6 +13,7 @@ use std::{
 };
 
 use rusqlite::OptionalExtension;
+use saphyr_parser::{Event, Parser, ScalarStyle};
 use serde_json::{Value, json};
 use toml_edit::{Array, DocumentMut, Item, Table, TableLike};
 
@@ -33,6 +34,7 @@ pub enum Format {
     /// With `comments` the agent also reads `//` and `/* */` comments and trailing commas.
     Json { comments: bool },
     Toml,
+    Yaml,
 }
 
 /// The folder a config path starts from.
@@ -66,6 +68,7 @@ pub struct Agent {
 const JSON: Agent = Agent { name: "", places: &[], format: Format::Json { comments: false }, servers: "mcpServers", entry: plain };
 const JSONC: Agent = Agent { format: Format::Json { comments: true }, ..JSON };
 const TOML: Agent = Agent { format: Format::Toml, servers: "mcp_servers", ..JSON };
+const YAML: Agent = Agent { format: Format::Yaml, ..TOML };
 
 fn plain(command: &str) -> Value {
     json!({ "command": command, "args": ARGS })
@@ -82,6 +85,10 @@ fn copilot(command: &str) -> Value {
 /// The program and its arguments in one list.
 fn listed(command: &str) -> Value {
     json!({ "type": "local", "command": [command, ARGS[0]], "enabled": true })
+}
+
+fn goose(command: &str) -> Value {
+    json!({ "type": "stdio", "name": NAME, "enabled": true, "cmd": command, "args": ARGS, "env_keys": [], "envs": {}, "timeout": 300 })
 }
 
 /// `tests/agents.jsonl` names the documentation page behind each row.
@@ -147,7 +154,23 @@ pub const AGENTS: &[Agent] = &[
     // Devin Desktop, once Windsurf, and Devin CLI.
     Agent { name: "devin", places: &[(Var("APPDATA"), "devin/mcp_config.json", "devin"), (Config, "devin/mcp_config.json", "devin")], ..JSON },
     Agent { name: "droid", places: &[(Home, ".factory/mcp.json", ".factory")], entry: typed, ..JSON },
+    Agent {
+        name: "goose",
+        places: &[
+            (Var("GOOSE_PATH_ROOT"), "config/config.yaml", ""),
+            (Var("APPDATA"), "Block/goose/config/config.yaml", "Block/goose"),
+            (Config, "goose/config.yaml", "goose"),
+        ],
+        servers: "extensions",
+        entry: goose,
+        ..YAML
+    },
     Agent { name: "grok", places: &[(Var("GROK_HOME"), "config.toml", ""), (Home, ".grok/config.toml", ".grok")], ..TOML },
+    Agent {
+        name: "hermes",
+        places: &[(Var("HERMES_HOME"), "config.yaml", ""), (Var("LOCALAPPDATA"), "hermes/config.yaml", "hermes"), (Home, ".hermes/config.yaml", ".hermes")],
+        ..YAML
+    },
     Agent { name: "junie", places: &[(Home, ".junie/mcp/mcp.json", ".junie")], ..JSON },
     Agent { name: "kilo", places: &[(Config, "kilo/kilo.jsonc", "kilo"), (Config, "kilo/kilo.json", "kilo")], servers: "mcp", entry: listed, ..JSONC },
     Agent { name: "kimi", places: &[(Var("KIMI_CODE_HOME"), "mcp.json", ""), (Home, ".kimi-code/mcp.json", ".kimi-code")], ..JSON },
@@ -184,7 +207,7 @@ pub fn known() -> String {
     AGENTS.iter().map(|agent| agent.name).collect::<Vec<_>>().join(", ")
 }
 
-/// The command and arguments of one entry in JSON.
+/// The command and arguments of one entry.
 fn command_of(entry: &Value) -> Option<(String, Vec<String>)> {
     let strings = |list: &Value| list.as_array()?.iter().map(|item| item.as_str().map(str::to_string)).collect::<Option<Vec<_>>>();
     match &entry["command"] {
@@ -192,7 +215,7 @@ fn command_of(entry: &Value) -> Option<(String, Vec<String>)> {
             let mut all = strings(&entry["command"])?.into_iter();
             Some((all.next()?, all.collect()))
         }
-        command => Some((command.as_str()?.to_string(), strings(&entry["args"])?)),
+        command => Some((command.as_str().or(entry["cmd"].as_str())?.to_string(), strings(&entry["args"])?)),
     }
 }
 
@@ -228,13 +251,14 @@ impl Agent {
         match self.format {
             Format::Json { comments } => edit_json(text, comments, self.servers, command.map(self.entry).as_ref()),
             Format::Toml => edit_toml(text, self.servers, command),
+            Format::Yaml => edit_yaml(text, self.servers, command.map(self.entry).as_ref()),
         }
     }
 
     /// Whether this content is at most the empty map of servers that removing our entry leaves.
     fn is_bare(&self, text: &str) -> bool {
         let text: String = text.split_whitespace().collect();
-        text.is_empty() || text == "{}" || text == format!("{{\"{}\":{{}}}}", self.servers)
+        ["", "{}", &format!("{{\"{}\":{{}}}}", self.servers), &format!("{}:{{}}", self.servers)].contains(&text.as_str())
     }
 
     /// The command and arguments of our entry as written in the config. `Err` if the file itself cannot be parsed.
@@ -244,6 +268,7 @@ impl Agent {
                 let root: Value = serde_json::from_str(&without_comments(text, comments).0).map_err(|error| error.to_string())?;
                 Ok(command_of(&root[self.servers][NAME]))
             }
+            Format::Yaml => Ok(command_of(&read_yaml(text)?[self.servers][NAME])),
             Format::Toml => {
                 let doc: DocumentMut = text.parse().map_err(|error: toml_edit::TomlError| error.to_string())?;
                 let entry = [self.servers, NAME].iter().try_fold(doc.as_table() as &dyn TableLike, |table, key| table.get(key)?.as_table_like());
@@ -578,6 +603,112 @@ fn edit_toml(text: &str, servers: &str, command: Option<&str>) -> Result<Option<
         after.pop();
     }
     Ok(Some(after))
+}
+
+/// YAML as a JSON value. Fails if the text cannot be parsed or holds more than one document.
+pub fn read_yaml(text: &str) -> Result<Value, String> {
+    // The lists and maps that are still open. A map keeps the key whose value comes next.
+    let mut open: Vec<(Value, Option<String>)> = Vec::new();
+    let (mut root, mut documents) = (Value::Null, 0);
+    for event in Parser::new_from_str(text) {
+        let (event, span) = event.map_err(|error| format!("not valid YAML: {}", error.info()))?;
+        let done = match event {
+            Event::Scalar(text, ScalarStyle::Plain, ..) if matches!(&*text, "" | "~") => Value::Null,
+            // An unquoted `true`, `300` or `null` means the same in JSON.
+            Event::Scalar(text, ScalarStyle::Plain, ..) => serde_json::from_str(&text).unwrap_or_else(|_| Value::from(text)),
+            Event::Scalar(text, ..) => Value::from(text),
+            Event::Alias(anchor) => Value::from(format!("*{anchor}")),
+            Event::SequenceStart(..) => {
+                open.push((json!([]), None));
+                continue;
+            }
+            Event::MappingStart(..) => {
+                open.push((json!({}), None));
+                continue;
+            }
+            Event::SequenceEnd | Event::MappingEnd => open.pop().expect("an end follows a start").0,
+            Event::DocumentStart(_) => {
+                documents += 1;
+                continue;
+            }
+            _ => continue,
+        };
+        match open.last_mut() {
+            Some((Value::Object(map), key)) => match key.take() {
+                Some(key) if map.contains_key(&key) => return Err(format!("not valid YAML: a key appears twice in the map at line {}", span.start.line())),
+                Some(key) => drop(map.insert(key, done)),
+                None => *key = Some(done.as_str().map_or_else(|| done.to_string(), str::to_string)),
+            },
+            Some((list, _)) => list.as_array_mut().expect("what is not a map is a list").push(done),
+            None => root = done,
+        }
+    }
+    if documents > 1 {
+        return Err("more than one YAML document".into());
+    }
+    Ok(root)
+}
+
+/// Edits a YAML config by whole lines, so comments and order stay. The map of servers has to be a block of lines under its key, as these agents write it.
+fn edit_yaml(text: &str, servers: &str, entry: Option<&Value>) -> Result<Option<String>, String> {
+    let mut before = match read_yaml(text)? {
+        Value::Null => json!({}),
+        root => root,
+    };
+    let root = before.as_object_mut().ok_or("the top level is not a map")?;
+    // A key without a value holds no servers yet.
+    if root.get(servers).is_some_and(Value::is_null) {
+        root.remove(servers);
+    }
+    if root.get(servers).is_some_and(|all| !all.is_object()) {
+        return Err(format!("`{servers}` is not a map"));
+    }
+    match (before[servers].get(NAME), entry) {
+        (None, None) => return Ok(None),
+        (Some(now), Some(entry)) if command_of(now) == command_of(entry) => return Ok(None),
+        _ => {}
+    }
+
+    let open_ended = !text.is_empty() && !text.ends_with('\n');
+    let source = if open_ended { format!("{text}\n") } else { text.to_string() };
+    let mut lines: Vec<String> = source.split_inclusive('\n').map(str::to_string).collect();
+    // How deep a line is indented, if it holds more than a comment.
+    let depth = |line: &String| Some(line.trim_start_matches(' ')).filter(|body| !body.trim().is_empty() && !body.starts_with('#')).map(|body| line.len() - body.len());
+    let is_key = |line: &String, name: &str| line.split_once(':').is_some_and(|(key, _)| key.trim().trim_matches(['"', '\'']) == name);
+    let head = lines.iter().position(|line| depth(line) == Some(0) && is_key(line, servers)).unwrap_or_else(|| {
+        lines.push(format!("{servers}:\n"));
+        lines.len() - 1
+    });
+    let end = (head + 1..lines.len()).find(|&at| depth(&lines[at]) == Some(0)).unwrap_or(lines.len());
+    let step = lines[head + 1..end].iter().find_map(depth).unwrap_or(2);
+    let ours = match (head + 1..end).find(|&at| depth(&lines[at]) == Some(step) && is_key(&lines[at], NAME)) {
+        Some(from) => {
+            let next = (from + 1..end).find(|&at| depth(&lines[at]).is_some_and(|depth| depth <= step)).unwrap_or(end);
+            from..(from..next).rfind(|&at| depth(&lines[at]).is_some()).unwrap_or(from) + 1
+        }
+        // After the last entry, and after comments that are indented like one.
+        None => {
+            let last = (head + 1..end).rfind(|&at| lines[at].starts_with(&" ".repeat(step)) && !lines[at].trim().is_empty()).unwrap_or(head);
+            last + 1..last + 1
+        }
+    };
+    let indent = " ".repeat(step);
+    let fields = entry.and_then(Value::as_object).map(|entry| entry.iter().map(|(key, value)| format!("{indent}{indent}{key}: {value}\n")).collect::<String>());
+    let end = end - ours.len();
+    lines.splice(ours, fields.map(|fields| format!("{indent}{NAME}:\n{fields}")));
+    // The empty map is written out, because a key without a value is not a map.
+    let (bare, empty) = (format!("{servers}:"), format!("{servers}: {{}}"));
+    if entry.is_some() {
+        lines[head] = lines[head].replacen(&empty, &bare, 1);
+    } else if lines[head + 1..end].iter().all(|line| depth(line).is_none()) {
+        lines[head] = lines[head].replacen(&bare, &empty, 1);
+    }
+    let mut after = lines.concat();
+    if open_ended {
+        after.pop();
+    }
+    let now = read_yaml(&after).ok();
+    only_ours(servers, entry, before, now, after)
 }
 
 /// Writes a temporary file next to `target`. Permissions follow `like`.

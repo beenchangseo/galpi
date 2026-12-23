@@ -8,7 +8,7 @@ use std::{
     process::Command,
 };
 
-use galpi::install::{AGENTS, Agent, Format, check, known, rewrite};
+use galpi::install::{AGENTS, Agent, Format, check, known, read_yaml, rewrite};
 use serde_json::{Value, json};
 
 /// A JSON config holding other people's content, with things that change if the file is rewritten whole: a big integer, `1.50`, `é`,
@@ -82,6 +82,30 @@ line"""
 kind = "sound"
 "#;
 
+/// A YAML config holding other people's content: comments, quotes, a text block that looks like our entry, a list that is not indented.
+const BLOCKS: &str = r#"# top comment
+model: some-model   # trailing comment
+"a: b": 'it''s'
+mcp_servers:
+  # the first one
+  other:
+    command: "/bin/echo"
+    args: ["hi"]
+    note: |
+      # not a comment
+      mcp_servers:
+        galpi: {}
+
+    on: true
+  # late: {}
+
+# about the next key
+list:
+- mcp_servers: 1.50
+-   deep:
+      galpi: ~
+"#;
+
 /// Configs where another server is already registered. The second value is the text our entry is expected to start with, to check that the file's indentation was followed.
 fn fixtures(agent: &Agent) -> Vec<(String, &'static str)> {
     let mut all = match agent.format {
@@ -98,11 +122,26 @@ fn fixtures(agent: &Agent) -> Vec<(String, &'static str)> {
             ("[mcp_servers.other]\ncommand = \"x\"\n".to_string(), "[mcp_servers.galpi]\n"),
             ("[mcp_servers.other]\ncommand = \"x\"".to_string(), "[mcp_servers.galpi]\n"),
         ],
+        Format::Yaml => vec![
+            (BLOCKS.to_string(), "  # late: {}\n  galpi:\n    "),
+            (BLOCKS.replace("  ", "    ").trim_end().to_string(), "    # late: {}\n    galpi:\n        "),
+            ("---\nmcp_servers:\n  other:\n    command: x\n".to_string(), "x\n  galpi:\n    "),
+            ("mcp_servers:\n  other:\n    command: x".to_string(), "x\n  galpi:\n    "),
+            ("mcp_servers: # mine\n other: {command: x}\n\n\nz: 1\n".to_string(), "{command: x}\n galpi:\n  "),
+        ],
     };
     if let Format::Json { comments: true } = agent.format {
         all.push((NOTED.to_string(), "\n    \"galpi\": {\n      \""));
     }
-    all.into_iter().map(|(text, lead)| (text.replace("mcpServers", agent.servers), lead)).collect()
+    all.into_iter().map(|(text, lead)| (keyed(agent, &text), lead)).collect()
+}
+
+/// The text with this agent's key for the map of servers.
+fn keyed(agent: &Agent, text: &str) -> String {
+    match agent.format {
+        Format::Toml => text.to_string(),
+        _ => text.replace("mcpServers", agent.servers).replace("mcp_servers", agent.servers),
+    }
 }
 
 /// One agent for each way of writing a config: the format, the key of the map and the form of an entry.
@@ -191,6 +230,7 @@ fn servers(agent: &Agent, text: &str) -> Value {
             }
             Value::Object(found)
         }
+        Format::Yaml => read_yaml(text).unwrap_or_else(|error| panic!("{error}\n{text}"))[agent.servers].clone(),
     }
 }
 
@@ -289,6 +329,11 @@ fn one_agent_failing_to_write_does_not_stop_the_others() {
 fn with_late(agent: &Agent, text: &str) -> String {
     match agent.format {
         Format::Json { .. } => text.replacen("\"other\":", "\"late\":{\"command\":\"/bin/true\"},\"other\":", 1),
+        Format::Yaml => {
+            let at = text.find("other:").unwrap();
+            let line = text[..at].rfind('\n').unwrap() + 1;
+            format!("{}{}late: {{ command: /bin/true }}\n{}", &text[..line], &text[line..at], &text[line..])
+        }
         Format::Toml => format!("{text}\n[mcp_servers.late]\ncommand = \"/bin/true\"\n"),
     }
 }
@@ -335,9 +380,21 @@ fn an_unreadable_config_is_not_touched() {
             Format::Json { comments: false } => &["{\"mcpServers\": {", "{\"mcpServers\": []}", "[]", "// note\n{}", "{\"n\": 1,}"],
             Format::Json { comments: true } => &["{\"mcpServers\": {", "{\"mcpServers\": []}", "[]", "{} /* note", "{\"n\": \"1", "{\"n\": 1,,}", "{,}", "// {}"],
             Format::Toml => &["token = \"s3cret-value\"\n[mcp_servers", "mcp_servers = 1\n"],
+            // Not parseable, or a map of servers that is not a block of lines.
+            Format::Yaml => &[
+                "token: s3cret-value\nmcp_servers:\n  other:\n   a: 1\n  b\n",
+                "token: \"s3cret-value\nmcp_servers:\n",
+                "mcp_servers: 1\n",
+                "mcp_servers:\n- a\n",
+                "- mcp_servers\n",
+                "mcp_servers: {}\n---\nmcp_servers: {}\n",
+                "mcp_servers: {other: {command: s3cret-value}, galpi: {command: x, args: []}}\n",
+                "{mcp_servers: {galpi: {command: x, args: []}}}\n",
+                "mcp_servers: &all\n  galpi: {command: x, args: []}\nmcp_servers:\n  other: {}\n",
+            ],
         };
         for (nth, text) in broken.iter().enumerate() {
-            let text = &text.replace("mcpServers", agent.servers);
+            let text = &keyed(agent, text);
             let dir = scratch(&format!("broken-{}-{nth}", agent.name));
             let config = config_of(agent, &dir);
             fs::write(&config, text).unwrap();
@@ -352,6 +409,53 @@ fn an_unreadable_config_is_not_touched() {
             let _ = fs::remove_dir_all(dir);
         }
     }
+}
+
+#[test]
+fn yaml_holds_the_same_values_as_json() {
+    assert_eq!(
+        read_yaml(BLOCKS).unwrap(),
+        json!({
+            "model": "some-model",
+            "a: b": "it's",
+            "mcp_servers": { "other": { "command": "/bin/echo", "args": ["hi"], "note": "# not a comment\nmcp_servers:\n  galpi: {}\n", "on": true } },
+            "list": [{ "mcp_servers": 1.50 }, { "deep": { "galpi": null } }]
+        })
+    );
+    assert_eq!(read_yaml("").unwrap(), Value::Null);
+    assert_eq!(read_yaml("a: &x [1, \"1\"]\nb: *x\n? [c]\n: null\n").unwrap(), json!({ "a": [1, "1"], "b": "*1", "[\"c\"]": null }));
+    for broken in ["a: 1\n b: 2\n", "a: \"1\n", "a: 1\n---\na: 2\n", "a: 1\na: 2\n", "a: [1\n"] {
+        assert!(read_yaml(broken).is_err(), "{broken:?}");
+    }
+}
+
+#[test]
+fn an_empty_yaml_map_is_written_out_and_comes_back() {
+    let agent = AGENTS.iter().find(|agent| agent.name == "hermes").unwrap();
+    // Without our entry, with it, and after it was removed again.
+    let texts = [
+        ("mcp_servers: {} # none\nz: 1\n", "mcp_servers: # none\n  galpi:\n    command: \"/g\"\n    args: [\"serve\"]\nz: 1\n", "mcp_servers: {} # none\nz: 1\n"),
+        ("z: 1", "z: 1\nmcp_servers:\n  galpi:\n    command: \"/g\"\n    args: [\"serve\"]", "z: 1\nmcp_servers: {}"),
+        ("mcp_servers:\n    # a: {}\n", "mcp_servers:\n    # a: {}\n  galpi:\n    command: \"/g\"\n    args: [\"serve\"]\n", "mcp_servers: {}\n    # a: {}\n"),
+    ];
+    for (nth, (before, with, after)) in texts.into_iter().enumerate() {
+        let dir = scratch(&format!("yaml-{nth}"));
+        let config = config_of(agent, &dir);
+        fs::write(&config, before).unwrap();
+        assert_eq!(rewrite(&config, agent, Some("/g"), || {}), Ok(true));
+        assert_eq!(fs::read_to_string(&config).unwrap(), with);
+        assert_eq!(rewrite(&config, agent, None, || {}), Ok(true));
+        assert_eq!(fs::read_to_string(&config).unwrap(), after);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    // Another command replaces our entry where it is. What stands around it stays.
+    let dir = scratch("yaml-replaced");
+    let config = config_of(agent, &dir);
+    fs::write(&config, "mcp_servers:\n  galpi:\n    command: /old\n    args: [serve]\n    env:\n      A: 1\n\n  # next\n  other: {}\n").unwrap();
+    assert_eq!(rewrite(&config, agent, Some("/g"), || {}), Ok(true));
+    assert_eq!(fs::read_to_string(&config).unwrap(), "mcp_servers:\n  galpi:\n    command: \"/g\"\n    args: [\"serve\"]\n\n  # next\n  other: {}\n");
+    let _ = fs::remove_dir_all(dir);
 }
 
 #[test]
@@ -423,9 +527,10 @@ fn an_empty_or_missing_server_map_gets_only_our_entry() {
         let texts: &[&str] = match agent.format {
             Format::Json { .. } => &["{\n  \"n\": 1.50,\n  \"mcpServers\": {}\n}\n", "{\n\t\"n\": 1.50\n}", "{}", "", "{\"n\":1.50}"],
             Format::Toml => &["model = \"m\"  # keep\n", "", "model = \"m\"\n\n[profiles.a]\nmodel = \"n\"\n"],
+            Format::Yaml => &["model: m  # keep\n", "", "model: m", "mcp_servers:\n\nmodel: m\n", "mcp_servers:\n  # none yet\n", "# nothing\n"],
         };
         for (nth, before) in texts.iter().enumerate() {
-            let before = &before.replace("mcpServers", agent.servers);
+            let before = &keyed(agent, before);
             let dir = scratch(&format!("bare-{}-{nth}", agent.name));
             let config = config_of(agent, &dir);
             fs::write(&config, before).unwrap();

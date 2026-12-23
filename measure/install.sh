@@ -9,7 +9,8 @@
 #   RUNS=5 is the number of runs, CORPUS=<folder> the repository to index (default .corpus/outline), IMAGE=<image> the container image (default rust:1).
 # Needs: cargo, git, curl, tar, python3 (the file server and the MCP client), perl (timestamps). docker only for the second form.
 # Real agent configs are never read or written. The installer and agent CLIs run with an emptied environment (env -i) and only in a home inside the output folder.
-# If claude or codex is installed, its CLI first registers another server in that home, and after install checks that the CLI reads our entry. No model is called.
+# Every agent in tests/agents.jsonl gets a config with another server in it. After install, our entry is read from each one and the server is started with it.
+# If claude or codex is installed, its CLI writes that config itself, and after install checks that the CLI reads our entry. No model is called.
 # Nothing is written to the downloaded repository. A copy is made into a git repository and used.
 set -eu
 here=$(cd "$(dirname "$0")/.." && pwd -P)
@@ -108,7 +109,7 @@ git -C "$out/template" config gc.auto 0
 git -C "$out/template" add -A
 git -C "$out/template" -c user.name=measure -c user.email=measure@example.invalid commit -q -m snapshot
 
-# A home where both agents already have another server registered. If the CLI exists, the file is written by the CLI; otherwise by hand in the same format.
+# A home where every agent already has another server registered. If the CLI of claude or codex exists, it writes the file; the others are written in the documented form.
 mkdir -p "$out/home-template/.codex" "$out/home-template/.claude"
 if command -v claude > /dev/null 2>&1; then
   (cd "$out" && at_home "$out/home-template" claude mcp add --scope user other -- /bin/echo hi > /dev/null)
@@ -120,14 +121,12 @@ data = json.load(open(path))
 data.setdefault("projects", {}).setdefault(project, {})["hasTrustDialogAccepted"] = True
 json.dump(data, open(path, "w"), indent=2)
 EOF
-else
-  printf '{\n  "mcpServers": {\n    "other": {\n      "type": "stdio",\n      "command": "/bin/echo",\n      "args": [\n        "hi"\n      ],\n      "env": {}\n    }\n  }\n}' > "$out/home-template/.claude.json"
 fi
 if command -v codex > /dev/null 2>&1; then
   (cd "$out" && at_home "$out/home-template" codex mcp add other -- /bin/echo hi > /dev/null)
-else
-  printf '[mcp_servers.other]\ncommand = "/bin/echo"\nargs = ["hi"]\n' > "$out/home-template/.codex/config.toml"
 fi
+python3 "$here/measure/agents.py" write "$out/home-template"
+agents=$(sed 's/.*"agent":"\([^"]*\)".*/\1/' "$here/tests/agents.jsonl" | sort -u)
 
 # Reset the repository and home to their initial state. Done outside the measured span.
 fresh() {
@@ -157,8 +156,9 @@ while [ "$run" -le "$runs" ]; do
   one_liner "http://127.0.0.1:$port" "run-$run" || fail "the one-line install failed: $(cat "$out/run-$run.out" "$out/run-$run.err")"
   ended=$(now)
   [ -x "$out/home/.local/bin/galpi" ] || fail "the binary was not installed"
-  grep -qx "claude: registered" "$out/run-$run.out" || fail "not registered with claude: $(cat "$out/run-$run.out")"
-  grep -qx "codex: registered" "$out/run-$run.out" || fail "not registered with codex: $(cat "$out/run-$run.out")"
+  for agent in $agents; do
+    grep -qx "$agent: registered" "$out/run-$run.out" || fail "not registered with $agent: $(cat "$out/run-$run.out")"
+  done
   [ -f "$out/repo/.galpi/index.sqlite" ] || fail "the index was not built"
   grep -q "first query through each registered command" "$out/run-$run.err" || fail "the first query was not made: $(cat "$out/run-$run.err")"
   took=$(perl -e 'printf "%.2f", $ARGV[1] - $ARGV[0]' "$began" "$ended")
@@ -175,27 +175,7 @@ echo "- load (end): $(uptime)"
 
 # Separately from the installer's report, read the command written in the config file, start it, and make a first MCP query.
 symbol=$(sed -n 's/.*find_symbol `\(.*\)`.*/\1/p' "$out/run-$runs.err")
-(cd "$out/repo" && at_home "$out/home" python3 - "$out/home/.claude.json" "$symbol") << 'EOF'
-import json, re, subprocess, sys
-config, symbol = sys.argv[1:]
-entry = json.load(open(config))["mcpServers"]["galpi"]
-server = subprocess.Popen([entry["command"], *entry["args"]], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
-def ask(id, method, params):
-    server.stdin.write(json.dumps({"jsonrpc": "2.0", "id": id, "method": method, "params": params}) + "\n")
-    server.stdin.flush()
-    while True:
-        message = json.loads(server.stdout.readline())
-        if message.get("id") == id:
-            return message["result"]
-ask(1, "initialize", {"protocolVersion": "2025-11-25", "capabilities": {}, "clientInfo": {"name": "measure", "version": "0"}})
-server.stdin.write(json.dumps({"jsonrpc": "2.0", "method": "notifications/initialized"}) + "\n")
-answer = ask(2, "tools/call", {"name": "find_symbol", "arguments": {"name": symbol}})["content"][0]["text"]
-server.kill()
-# The answer is text. Source lines are "<line number>| <content>"; call sites are "<line> <enclosing definition>" lines indented under the file name.
-lines = len(re.findall(r"^\d+\| ", answer, re.M))
-assert lines > 0 and re.search(r"^callers: ", answer, re.M), answer
-print(f"- separately started MCP query: got {lines} source lines of `{symbol}` and {len(re.findall(r'^  [0-9]+ ', answer, re.M))} call sites ({entry['command']} {' '.join(entry['args'])})")
-EOF
+(cd "$out/repo" && at_home "$out/home" python3 "$here/measure/agents.py" check "$out/home" "$out/home/.local/bin/galpi" "$symbol")
 
 # Check that the agents' CLIs read our entry. For claude, it also starts the server and connects.
 if command -v claude > /dev/null 2>&1; then
@@ -215,6 +195,21 @@ else
   echo "- no codex CLI, so it was not read through that CLI"
 fi
 
+# A second install changes no config, and uninstall gives back every one as it was. Only the kept originals and the binary are new.
+fresh
+one_liner "http://127.0.0.1:$port" first || fail "the one-line install failed: $(cat "$out/first.err")"
+rm -rf "$out/home-once"
+cp -R "$out/home" "$out/home-once"
+for step in install:unchanged uninstall:removed; do
+  (cd "$out/repo" && at_home "$out/home" "$out/home/.local/bin/galpi" "${step%:*}") > "$out/${step%:*}.out" 2>&1 || fail "${step%:*}: $(cat "$out/${step%:*}.out")"
+  for agent in $agents; do
+    grep -qx "$agent: ${step#*:}" "$out/${step%:*}.out" || fail "$agent is not ${step#*:}: $(cat "$out/${step%:*}.out")"
+  done
+  if [ "$step" = install:unchanged ]; then before=$out/home-once; else before=$out/home-template; fi
+  diff -r -x .local -x '*.galpi-backup' "$before" "$out/home" || fail "${step%:*} changed something"
+done
+echo "- second install: nothing changed. uninstall: the config of each of $(echo "$agents" | wc -l | tr -d ' ') agents is back as it was"
+
 # With a wrong checksum nothing is installed.
 fresh
 if one_liner "http://127.0.0.1:$port/tampered" tampered; then
@@ -222,7 +217,7 @@ if one_liner "http://127.0.0.1:$port/tampered" tampered; then
 fi
 grep -q "checksum mismatch" "$out/tampered.err" || fail "the wrong checksum was not reported: $(cat "$out/tampered.err")"
 [ ! -e "$out/home/.local" ] && [ ! -e "$out/repo/.galpi" ] || fail "something was written despite a wrong checksum"
-cmp -s "$out/home/.claude.json" "$out/home-template/.claude.json" && cmp -s "$out/home/.codex/config.toml" "$out/home-template/.codex/config.toml" || fail "agent configs changed despite a wrong checksum"
+diff -r "$out/home" "$out/home-template" || fail "agent configs changed despite a wrong checksum"
 echo "- archive with a wrong checksum: exit status $status, nothing installed. $(cat "$out/tampered.err")"
 
 # Other branches of the install script. Run the script directly with a PATH holding only the chosen tools. The temporary folder must not remain, on success or failure.
