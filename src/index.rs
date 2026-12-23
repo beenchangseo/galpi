@@ -861,6 +861,7 @@ impl Index {
         let typescript_file = |path: &str| lang::of(path).is_some_and(|lang| matches!(lang.resolver, lang::Resolver::Oxc));
         let python_file = |path: &str| lang::of(path).is_some_and(|lang| matches!(lang.resolver, lang::Resolver::Python));
         let mut java_names_moved = stored.iter().any(|(path, &(id, _))| removed.contains(&id) && java_file(path));
+        let scripts_gone = stored.iter().any(|(path, (id, _))| removed.contains(id) && typescript_file(path));
         // Type names of Java files declared or no longer declared, and packages with the files that joined them.
         let mut java_types: HashSet<String> = HashSet::new();
         let mut java_packages: HashMap<String, HashSet<i64>> = HashMap::new();
@@ -1042,17 +1043,20 @@ impl Index {
             report.relinked += work.relink_rust(&rewritten, rust_names)?;
         }
 
-        // A name every file has from outside is of the repository when a file here defines it (`ts_types.rs`): any file may call it.
-        let own: String = tx
-            .prepare_cached(&format!(
-                "SELECT COALESCE(group_concat(name, ' '), '') FROM (SELECT n.value AS name FROM json_each(?1) n WHERE EXISTS
-                   (SELECT 1 FROM symbol s CROSS JOIN file f ON f.id = s.file WHERE s.name = n.value AND s.container IS NULL AND s.binding IS NOT 'local' AND {}) ORDER BY 1)",
-                lang::sql_like("f.path", lang::Resolver::Oxc)
-            ))?
-            .query_row([json!(names_from_outside().collect::<Vec<_>>()).to_string()], |row| row.get(0))?;
-        if own != own_globals(&tx)? {
-            tx.execute("INSERT OR REPLACE INTO meta (key, value) VALUES ('globals', ?1)", [own])?;
-            tx.execute(&format!("INSERT OR IGNORE INTO stale (file, seed) SELECT id, 0 FROM file WHERE {}", lang::sql_like("path", lang::Resolver::Oxc)), [])?;
+        // A name every file has from outside is of the repository when a script here defines it (`ts_types.rs`): any file may call it then.
+        if scripts_gone || rewritten.iter().any(|file| file.path.to_str().is_some_and(typescript_file)) {
+            let own: String = tx
+                .prepare_cached(&format!(
+                    "SELECT COALESCE(group_concat(name, ' '), '') FROM (SELECT n.value AS name FROM json_each(?1) n WHERE EXISTS
+                       (SELECT 1 FROM symbol s CROSS JOIN file f ON f.id = s.file WHERE s.name = n.value AND s.container IS NULL AND s.binding IS NOT 'local' AND {}
+                           AND (s.binding IS NULL OR NOT EXISTS (SELECT 1 FROM import i WHERE i.file = f.id AND i.spec <> '') AND NOT EXISTS (SELECT 1 FROM export e WHERE e.file = f.id))) ORDER BY 1)",
+                    lang::sql_like("f.path", lang::Resolver::Oxc)
+                ))?
+                .query_row([json!(names_from_outside().collect::<Vec<_>>()).to_string()], |row| row.get(0))?;
+            if own != own_globals(&tx)? {
+                tx.execute("INSERT OR REPLACE INTO meta (key, value) VALUES ('globals', ?1)", [own])?;
+                tx.execute(&format!("INSERT OR IGNORE INTO stale (file, seed) SELECT id, 0 FROM file WHERE {}", lang::sql_like("path", lang::Resolver::Oxc)), [])?;
+            }
         }
 
         // 6. Files whose content changed and files whose imports were matched again must have their calls sorted out again. The sorting is done by 7 below or by `settle`.
@@ -1334,7 +1338,7 @@ impl Index {
                LEFT JOIN symbol k ON k.id = c.caller"
                 .to_string(),
             "SELECT 'loose_file', l.name, l.path, l.n, l.outside, CASE WHEN f.path IS NOT l.path THEN '!broken' END FROM loose_file l LEFT JOIN file f ON f.id = l.file".to_string(),
-            "SELECT 'globals', value FROM meta WHERE key = 'globals'".to_string(),
+            "SELECT 'globals', value FROM meta WHERE key = 'globals' AND value <> ''".to_string(),
         ];
         let mut lines = Vec::new();
         for sql in queries {

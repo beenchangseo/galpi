@@ -635,7 +635,7 @@ pub(crate) fn names_from_outside() -> impl Iterator<Item = &'static str> {
     OUTSIDE.lines().filter(|line| !line.starts_with('#')).flat_map(str::split_whitespace)
 }
 
-/// Those of them the repository defines itself at the top level of a file, as the index has written them down (`sync`).
+/// Those of them the repository gives every file itself, as the index has written them down (`sync`): at the top level of a script, which is a file without import and export, or in a `declare global`.
 pub(crate) fn own_globals(db: &Connection) -> rusqlite::Result<String> {
     Ok(db.prepare_cached("SELECT value FROM meta WHERE key = 'globals'")?.query_row([], |row| row.get(0)).optional()?.unwrap_or_default())
 }
@@ -5861,8 +5861,14 @@ impl<'a> Rules<'a> {
             match self.seen_as(a, *decl)? {
                 Seen::Yes(given) => {
                     let mut whole = Some(true);
-                    for (given, wanted) in given.iter().zip(wanted.iter()) {
-                        match self.fits(*given, *wanted, depth + 1)? {
+                    for (at, (given, wanted)) in given.iter().zip(wanted.iter()).enumerate() {
+                        let mut fits = self.fits(*given, *wanted, depth + 1)?;
+                        if fits != Some(true)
+                            && let Some(again) = self.fits_again(a, b, *decl, at, depth)?
+                        {
+                            fits = again;
+                        }
+                        match fits {
                             Some(true) => {}
                             Some(false) => {
                                 // Type arguments of functions go the other way.
@@ -5891,6 +5897,32 @@ impl<'a> Rules<'a> {
             return Ok(Some(false));
         }
         self.fits_members(a, b, depth)
+    }
+
+    /// Whether a class fits what it extends in type parameter `at` of that by the members that use it. Nothing when it writes none of them again: then its type argument tells.
+    fn fits_again(&mut self, one: Ty, other: Ty, decl: DeclId, at: usize, depth: u8) -> Read<Option<Option<bool>>> {
+        let vars = self.own_vars(decl);
+        let own: Vec<Ty> = vars.iter().map(|var| self.ty(Type::Var(*var))).collect();
+        let own = self.ty(Type::Instance(decl, Rc::from(own)));
+        let Some(&var) = vars.get(at) else { return Ok(None) };
+        if !self.narrows(one, decl, own, var)? {
+            return Ok(None);
+        }
+        let Some(names) = self.names_of(own)? else { return Ok(None) };
+        let mut whole = Some(true);
+        for name in names.iter() {
+            let written = self.find(own, *name)?.ty;
+            if !self.mentions(written, var) {
+                continue;
+            }
+            let (given, wanted) = (self.find(one, *name)?.ty, self.find(other, *name)?.ty);
+            match self.fits(given, wanted, depth + 1)? {
+                Some(true) => {}
+                Some(false) => return Ok(Some(Some(false))),
+                None => whole = None,
+            }
+        }
+        Ok(Some(whole))
     }
 
     /// Whether a class, or one it extends, is declared to implement an interface. The compiler has checked that it does.
@@ -6846,7 +6878,7 @@ export function plain() { made.act(); } //= act b.ts:1
         (
             "d.ts",
             "export interface Plain { listen(): void }
-export interface Narrow extends Plain { listen(): void }
+export interface Narrow extends Plain { listen(): void; more(): void }
 export class Base<A = any, T = Plain> { kind: T; use(a: A) {} }
 export class Sub extends Base<string> { kind: Narrow; }
 export class Low extends Sub {}
@@ -6854,6 +6886,7 @@ type From<B extends Base> = B extends Base<any, infer T> ? T : Plain;
 export function make<B extends Base, T extends Plain = From<B>>(of: B): T { return null!; }
 make(new Sub()).listen(); //= make 7, Sub 4, listen 2
 make(new Low()).listen(); //= make 7, Low 5, listen 2
+make(new Low()).more(); //= make 7, Low 5, more 2
 make(new Base()).listen(); //= make 7, Base 3, listen 1
 ",
         ),

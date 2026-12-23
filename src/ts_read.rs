@@ -8,6 +8,12 @@
 //!
 //! One pass over a text reads it. Tabs separate a text's pieces: the first is the one meant, `Ln;` names piece n. Lines separate a class's members, carriage returns the declarations of one name.
 //!
+//! A row, by its first letter (`#n;` is the file's nth definition of the name):
+//! - `C<vars>#n;` a class, then `^Base` or `=V` for the value it extends and `|Face` for each interface. A line per member: `.` of an instance or `:` static, `-` when optional, its name and `;` (`[Hook.API];` when computed),
+//!   then `:T`, `=V`, a signature, `&` and a signature for a getter, or nothing for the body of an overloaded method, and `#n;`.
+//! - `I<vars>^Face..{members}` an interface, `A<vars>=T` an alias, `E` an enum with its names, each ending in `;`, `F` a function: its signature and `#n;`, `V` a variable: `:T`, `=V` or `=_`, and `#n;`, `N` a namespace.
+//! - the row '' begins with a piece for the type parameters in scope of its calls: `%n;=Row;k;,` the kth of that row, `%n;:Bound,` or `%n;,` one of a function. `NS.f~0` is one that namespace NS does not export.
+//!
 //! A type: `Name<T,..>` or `Name;` (dotted through a namespace), `%n;` a type parameter, `"text"` `#1;` `!t` `!f` literals, `=x` a built-in one (`PREDEFINED`) or this (`=t`), `|(T,..)` union, `&(T,..)` intersection, `[T,-T,*T]` a tuple
 //! (optional, rest), `{members}` an object type, `(..)..` or `<..>(..)..` a signature, `'` and a signature for what `new` makes, `@V` typeof, `^T` keyof, `:(T,T)` T[K], `?(T,T,T,T)` conditional, `+%n;` and maybe `:T` infer,
 //! `~(%n;T,T,flags,T)` mapped (key, keys, renamed key or `_`, `-` or `+`, value), a backquote for a template literal.

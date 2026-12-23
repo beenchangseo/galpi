@@ -6413,7 +6413,10 @@ fn calls_on_what_is_from_outside_are_counted_and_not_listed() {
     };
     at(&index, &["app/a.ts:4 unconfirmed", "app/b.ts:4 unconfirmed"], 6);
     let own = bench.write("lib/expect.ts", "import { Check } from './check';\nexport function expect(x: number) { return new Check(); }\n");
-    bench.check(&mut index, &[own.clone()], "the repository defines the name itself");
+    bench.check(&mut index, &[own.clone()], "a module defines the name: other files do not get it");
+    at(&index, &["app/a.ts:4 unconfirmed", "app/b.ts:4 unconfirmed"], 6);
+    bench.write("lib/expect.ts", "function expect(x: number) { return null; }\n");
+    bench.check(&mut index, &[own.clone()], "a script gives every file the name");
     at(&index, &["app/a.ts:2 unconfirmed", "app/a.ts:4 unconfirmed", "app/b.ts:4 unconfirmed"], 5);
     fs::remove_file(&own).unwrap();
     bench.check(&mut index, &[own], "that file is gone");
