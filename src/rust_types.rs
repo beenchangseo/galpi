@@ -1046,6 +1046,9 @@ impl<'a> Rules<'a> {
     }
 
     fn trait_of(&mut self, text: &str, scope: &Scope) -> Read<Option<Trait>> {
+        if text.is_empty() {
+            return Ok(None);
+        }
         Ok(match self.parse(text, scope)? {
             Ty::Bound(of) => of.first().cloned(),
             Ty::Named(id, args) => Some(Trait { id, args, parts: Vec::new() }),
@@ -2258,6 +2261,13 @@ impl<'a> Rules<'a> {
             if let Some(info) = self.info(&Id::Repo(*file, last(name).into()))?.filter(|info| info.kind == 'C') {
                 let of = self.parse(&info.parts[0], &Scope { file: *file, vars: Vec::new(), this: None })?;
                 return self.fill(&of, &Vec::new());
+            }
+        }
+        if let Some((of, name)) = path.rsplit_once("::") {
+            let of = self.parse(of, &scope)?;
+            let declared = self.part(&of, &format!("const {name}"), None)?;
+            if declared != Ty::Unknown {
+                return Ok(declared);
             }
         }
         Ok(match self.variant(path, &scope)? {

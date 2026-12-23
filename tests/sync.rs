@@ -11480,3 +11480,48 @@ fn rust_what_iterators_and_paths_give() {
     bench.check(&mut index, &[lib], "another type of that crate");
     assert_eq!(found(&index), [(11, 8), (12, 5), (13, 6), (15, 5)]);
 }
+
+#[test]
+fn rust_constants_of_an_impl_have_the_type_written_for_them() {
+    let mut bench = Bench::new("rust-impl-constants");
+    bench.write("Cargo.toml", "[package]\nname = \"p\"\nversion = \"0.1.0\"\nedition = \"2021\"\n");
+    let kind = bench.write(
+        "src/kind.rs",
+        "pub struct Leaf;\n\
+         impl Leaf { pub fn show(&self) {} }\n\
+         pub enum Kind { One, Two }\n\
+         impl Kind {\n\
+         \x20   pub const ALL: &'static [Kind] = &[Kind::One, Kind::Two];\n\
+         \x20   pub const LEAF: Leaf = Leaf;\n\
+         \x20   pub fn show(&self) {}\n\
+         }\n\
+         pub trait Held { const HELD: Leaf; }\n\
+         impl Held for Kind { const HELD: Leaf = Leaf; }\n",
+    );
+    bench.write(
+        "src/lib.rs",
+        "pub mod kind;\n\
+         use crate::kind::{Held, Kind};\n\
+         fn calls() {\n\
+         \x20   for kind in Kind::ALL { kind.show(); }\n\
+         \x20   Kind::LEAF.show();\n\
+         \x20   Kind::HELD.show();\n\
+         \x20   Kind::ALL.show();\n\
+         \x20   Kind::One.show();\n\
+         }\n",
+    );
+    let mut index = bench.open();
+    settle(&mut index);
+    // (line of the call, line of the definition)
+    let found = |index: &Index| -> Vec<(usize, usize)> {
+        let mut found: Vec<_> = confirmed(index.db()).unwrap().into_iter().filter(|(_, _, name, ..)| name == "show").filter_map(|(_, line, .., at)| Some((line, at?.0))).collect();
+        found.sort();
+        found
+    };
+    // A slice has no `show`: `ALL` is no value of `Kind` itself.
+    assert_eq!(found(&index), [(4, 7), (5, 2), (6, 2), (8, 7)]);
+    let text = fs::read_to_string(&kind).unwrap();
+    fs::write(&kind, text.replace("LEAF: Leaf = Leaf", "LEAF: Kind = Kind::One")).unwrap();
+    bench.check(&mut index, &[kind], "a constant of another type");
+    assert_eq!(found(&index), [(4, 7), (5, 7), (6, 2), (8, 7)]);
+}

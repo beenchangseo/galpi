@@ -7,7 +7,8 @@
 //! - A function: `KIND|<T:Bound>|Trait|Self type|where|<U:Bound>|self;Param type;...|Return type|where`, the first where and what is before it from the `impl` or `trait` around.
 //!   A `self` by value is written `self:own` and a `self: Pin<..>` `self:Pin`. KIND is `f` (no `impl` around), `i` (in an `impl`), `t` (in a trait), then `p` when an `impl` does not make it `pub` or `pub(crate)`, and `a` when it is async.
 //! - A `LET` row: the value, then what the code after it says about the type: `N` for a call N made on it or on what such a call gives, `=E` for an expression of the same type.
-//! - An `impl` row: `<T:Bound>|Trait|Self type|where|Item=Type;...`. Its holder is the type, or for a type parameter (`impl<N: Node> Ext for N`) the trait, with rank 1.
+//! - An `impl` row: `<T:Bound>|Trait|Self type|where|Item=Type;const NAME=Type;...`. Its holder is the type, or for a type parameter (`impl<N: Node> Ext for N`) the trait, with rank 1.
+//!   An `impl` of no trait has one when it declares constants.
 //!
 //! `Call::expr` is what the call is made on, a `<A,B>` piece when type arguments are written, and one piece per argument, joined with `|`. What it is made on is an expression, or `P(path)` for `path(..)`. An expression is one of:
 //! - `u(N)` a local that a `LET` row describes, `t(Type)` a value of a type, `s()` self, `g(path)` a constant, `c(N)` the value of the file's Nth call, `k(path;E...)` a value made by `Some(E)` and the like, `T(E;E)` a tuple, `A(E)` an array
@@ -411,10 +412,16 @@ impl<'t> Reader<'_, 't> {
                     let (bounds, of) = (self.part(item.child_by_field_id(FIELDS.bounds)), self.part(item.child_by_field_id(FIELDS.of_type)));
                     types.push_str(&format!("{}{bounds}={of};", self.text(name)));
                 }
+                for item in body.filter(|_| !is_trait).map(|node| self.children(node)).unwrap_or_default().into_iter().filter(|item| item.kind() == "const_item") {
+                    if let Some(name) = item.child_by_field_id(FIELDS.name) {
+                        let of = self.part(item.child_by_field_id(FIELDS.of_type));
+                        types.push_str(&format!("const {}={of};", self.text(name)));
+                    }
+                }
                 if is_trait {
                     let above = self.part(node.child_by_field_id(FIELDS.bounds));
                     self.note(node, format!("T|{generics}|{}|{types}", above.trim_start_matches(':')));
-                } else if !of.is_empty() && !PLAIN.contains(&last(&of)) {
+                } else if if of.is_empty() { !types.is_empty() } else { !PLAIN.contains(&last(&of)) } {
                     let name = this.split('<').next().unwrap_or("").to_string();
                     let own = node.child_by_field_id(FIELDS.type_parameters).map(|node| self.children(node)).unwrap_or_default().into_iter().any(|param| param.child_by_field_id(FIELDS.name).is_some_and(|of| self.text(of) == name));
                     let holder = if own { of.split('<').next().unwrap_or("").to_string() } else { name };
