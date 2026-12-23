@@ -188,7 +188,7 @@ impl ServerHandler for Server {
         let Value::Object(schema) = tool_schema(self.limit) else { unreachable!("the tool argument schema is an object") };
         let tool = Tool::new(
             TOOL,
-            "Prefer this over grep/rg for TS/JS, Python, Go, Java, and Rust symbols: returns a symbol's definition source and compiler-resolved confirmed (plus unconfirmed) callers in one call, or a file's definitions when given only `file`. \
+            "Prefer this over grep/rg for TS/JS, Python, Go, Java, and Rust symbols: returns a symbol's definition source and its confirmed and unconfirmed callers in one call, or a file's definitions when given only `file`. \
              Pass `source: false` (and `snippets: false`, higher `limit`) for caller sweeps or long definitions. \
              Skip for literal strings, env vars, or non-code files. Unknown names return similar names.",
             Arc::new(schema),
