@@ -10,7 +10,11 @@
 #   GALPI_BIN_DIR   where the binary goes (default: $HOME/.local/bin)
 #   GALPI_BASE_URL  where the release files are (default: this repository's GitHub releases)
 #
-# Needs curl or wget, tar, and shasum or sha256sum. Never uses sudo. macOS and Linux only.
+# Needs curl or wget, tar, and shasum or sha256sum. If gh is there and logged in, the build
+# attestation is checked too. Never uses sudo. macOS and Linux only.
+#
+# `galpi upgrade` runs this script with one argument: `newest` only prints the tag of the
+# newest release, `binary` replaces the binary and leaves the agents' configs alone.
 set -eu
 
 REPO="beenchangseo/galpi"
@@ -69,6 +73,12 @@ main() {
     # Not every shell runs the EXIT trap when a signal ends it.
     trap 'exit 130' HUP INT TERM
 
+    if [ "${1:-}" = newest ]; then
+        fetch "$base/version.txt" "$tmp/version.txt" || fail "cannot download $base/version.txt"
+        cat "$tmp/version.txt"
+        exit
+    fi
+
     echo "galpi: downloading $base/$archive"
     fetch "$base/$archive" "$tmp/$archive" || fail "cannot download $base/$archive"
     fetch "$base/$archive.sha256" "$tmp/$archive.sha256" || fail "cannot download $base/$archive.sha256"
@@ -80,15 +90,28 @@ main() {
         fail "checksum mismatch for $archive: expected ${expected:-nothing}, got $actual. Nothing was installed."
     fi
 
+    # The checksum comes from the same place as the archive. The attestation shows that this repository's release workflow built it.
+    if command -v gh >/dev/null 2>&1 && gh attestation verify --help 2>/dev/null | grep -q -e --hostname; then
+        status=0
+        gh attestation verify "$tmp/$archive" --hostname github.com --repo "$REPO" --signer-workflow "$REPO/.github/workflows/release.yml" >"$tmp/gh" 2>&1 || status=$?
+        case $status in
+            0) echo "galpi: gh verified the build attestation" ;;
+            4) echo "galpi: gh is not logged in, so the build attestation was not checked" ;;
+            *) fail "gh did not verify the build attestation of $archive: $(cat "$tmp/gh"). Nothing was installed." ;;
+        esac
+    fi
+
     tar -xzf "$tmp/$archive" -C "$tmp"
     [ -f "$tmp/galpi" ] || fail "$archive does not contain galpi"
     mkdir -p "$bin_dir"
     # Copy next to the destination, then rename: a running or half-written binary is never left in place.
     cp "$tmp/galpi" "$bin_dir/.galpi.$$"
     chmod 755 "$bin_dir/.galpi.$$"
+    "$bin_dir/.galpi.$$" --version >/dev/null || fail "the downloaded galpi does not run on this machine. Nothing was installed."
     mv -f "$bin_dir/.galpi.$$" "$bin_dir/galpi"
     rm -rf "$tmp"
     echo "galpi: installed $bin_dir/galpi"
+    [ "${1:-}" != binary ] || exit 0
 
     case ":$PATH:" in
         *":$bin_dir:"*) echo "galpi: $bin_dir is on your PATH" ;;

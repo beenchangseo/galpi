@@ -18,7 +18,7 @@ cargo test --release
 | You changed | Also run |
 | --- | --- |
 | Refresh rules (`src/index.rs`) | `SYNC_SEED=7 SYNC_STEPS=400 cargo test --release --test sync`, with several different seeds |
-| Rules that read definitions, calls and scopes (`rules/`, `src/extract.rs`) | `sh measure/calls.sh`. Add `PYTHON=1`, `GO=1` or `JAVA=1` for that language |
+| Rules that read definitions, calls and scopes (`rules/`, `src/extract.rs`) | `sh measure/calls.sh`. Add `PYTHON=1`, `GO=1`, `JAVA=1` or `RUST=1` for that language |
 | The installer (`src/install.rs`, `install.sh`) | `sh measure/install.sh` |
 
 - The measurement scripts download the public repositories listed in `measure/corpus/` into `.corpus/`.
@@ -28,7 +28,7 @@ cargo test --release
 
 ## Rules for code
 
-- Language-specific rules go in the rule files under `rules/`, not in Rust code.
+- Language-specific rules go in the rule files under `rules/`, not in Rust code. Type inference that a rule file cannot express is the exception: `src/*_read.rs`, `src/java.rs` and `src/rust.rs` keep what the code writes, and `src/*_types.rs` give it a type.
 - A rule that links calls must not link them wrongly. A call that cannot be pinned to one definition is answered as unconfirmed.
 - Do not copy code from other tools. Write implementations from scratch.
 - Use only public repositories and public names in code, docs and test data.

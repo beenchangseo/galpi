@@ -6,7 +6,7 @@ A local tool that gives AI coding agents the structure of a codebase: a Rust MCP
     - If you changed the refresh rules (`src/index.rs`), also run `tests/sync.rs` several times with different `SYNC_SEED` values (`SYNC_STEPS` sets the number of steps)
     - If you changed the rules that read definitions, calls and scopes (`rules/`, `src/extract.rs`), measure call links again with `measure/calls.sh`. Set `PYTHON=1` for Python, `GO=1` for Go, `JAVA=1` for Java
     - If you changed the installer (`src/install.rs`, `install.sh`), run `measure/install.sh`. During development, never read or write real agent configs
-- Language-specific rules go in the rule files under `rules/`, not in Rust code
+- Language-specific rules go in the rule files under `rules/`, not in Rust code. Type inference that a rule file cannot express is the exception (`src/java_types.rs`, `src/rust.rs`)
 - Do not copy code from other tools (Madar, CodeGraph, Gortex). Write implementations from scratch
 - This is a public repository. Use only public repositories and public names in docs, code and test data
 - `.corpus/` holds downloaded third-party code. Read it only as measurement input and never execute code in it (no install, build or scripts)

@@ -1,0 +1,450 @@
+// The types of Rust's standard library that carry another type through, and the methods that hand it on. Written by hand from the public documentation; references and lifetimes are left out.
+// `#Name<T> deref=X item=Y`: `*value` is X, a for loop over it takes Y. A trait of the library is listed the same way; `Self` is the type a method is called on.
+// A type of another crate, and a module with functions, is listed by its path.
+// `name name<U>(Param,Param)->Return`: methods with one signature. A function called by path is listed with its parameters as well, and so is a variant. `_` is a type nobody reads.
+// `#+prelude`: macros and variants that need no path. `#+Name`: methods another crate's trait adds to Name.
+// `=path path path`: paths other crates give one name; it is known by the first.
+// `^path<path name name`: a trait of another crate, the trait it builds on, and the methods it has itself. Its crate gives it to a `Box` or `Pin` of what has it, too.
+=futures_core::Stream futures_core::stream::Stream futures::Stream futures::stream::Stream futures_util::Stream futures_util::stream::Stream
+=futures_core::FusedStream futures_core::stream::FusedStream futures::stream::FusedStream futures_util::stream::FusedStream
+=futures::stream futures_util::stream
+=HashMap rustc_hash::FxHashMap hashbrown::HashMap nohash_hasher::IntMap indexmap::IndexMap indexmap::map::IndexMap ahash::AHashMap
+=HashSet rustc_hash::FxHashSet hashbrown::HashSet nohash_hasher::IntSet indexmap::IndexSet indexmap::set::IndexSet ahash::AHashSet
+=Vec thin_vec::ThinVec
+=Iter std::vec::IntoIter std::vec::Drain std::slice::IterMut std::option::IntoIter
+=RwLockReadGuard parking_lot::RwLockReadGuard parking_lot::MappedRwLockReadGuard
+=RwLockWriteGuard parking_lot::RwLockWriteGuard parking_lot::MappedRwLockWriteGuard
+=MutexGuard parking_lot::MutexGuard parking_lot::MappedMutexGuard
+=either::Either itertools::Either
+^futures_core::Stream< poll_next size_hint
+^futures_core::FusedStream<futures_core::Stream is_terminated
+#+prelude
+Some<T>(T)->Option<T>
+Ok<T>(T)->Result<T,_>
+Err<E>(E)->Result<_,E>
+vec<T>(T)->Vec<T>
+pin<T>(T)->Pin<T>
+ready<T>(Poll<T>)->T
+dbg<T>(T)->T
+async<T>(T)->Future<T>
+format(_)->String
+matches(_)->bool
+#Option<T> item=T
+unwrap expect unwrap_unchecked unwrap_or_default()->T
+unwrap_or(T)->T
+unwrap_or_else(Fn()->T)->T
+map<U>(Fn(T)->U)->Option<U>
+and_then<U>(Fn(T)->Option<U>)->Option<U>
+and<U>(Option<U>)->Option<U>
+map_or<U>(U,Fn(T)->U)->U
+map_or_else<U>(Fn()->U,Fn(T)->U)->U
+ok_or<E>(E)->Result<T,E>
+ok_or_else<E>(Fn()->E)->Result<T,E>
+filter(Fn(T)->bool)->Option<T>
+inspect(Fn(T))->Option<T>
+is_some_and is_none_or(Fn(T)->bool)->bool
+is_some is_none()->bool
+or xor(Option<T>)->Option<T>
+or_else(Fn()->Option<T>)->Option<T>
+insert get_or_insert(T)->T
+get_or_insert_with(Fn()->T)->T
+take as_ref as_mut cloned copied()->Option<T>
+as_pin_mut as_pin_ref()->Option<Pin<T>>
+take_if(Fn(T)->bool)->Option<T>
+replace(T)->Option<T>
+as_deref as_deref_mut()->Option<<T as Deref>::Target>
+flatten()->T
+zip<U>(Option<U>)->Option<(T,U)>
+unzip()->_
+transpose()->_
+iter iter_mut into_iter()->Iter<T>
+#Result<T,E> item=T
+unwrap expect unwrap_unchecked unwrap_or_default()->T
+unwrap_err expect_err()->E
+unwrap_or(T)->T
+unwrap_or_else(Fn(E)->T)->T
+map<U>(Fn(T)->U)->Result<U,E>
+map_err<F>(Fn(E)->F)->Result<T,F>
+map_or<U>(U,Fn(T)->U)->U
+map_or_else<U>(Fn(E)->U,Fn(T)->U)->U
+and_then<U>(Fn(T)->Result<U,E>)->Result<U,E>
+and<U>(Result<U,E>)->Result<U,E>
+or<F>(Result<T,F>)->Result<T,F>
+or_else<F>(Fn(E)->Result<T,F>)->Result<T,F>
+ok()->Option<T>
+err()->Option<E>
+is_ok is_err()->bool
+is_ok_and(Fn(T)->bool)->bool
+is_err_and(Fn(E)->bool)->bool
+inspect(Fn(T))->Result<T,E>
+inspect_err(Fn(E))->Result<T,E>
+as_ref as_mut cloned copied()->Result<T,E>
+as_deref as_deref_mut()->Result<<T as Deref>::Target,E>
+transpose flatten()->_
+iter iter_mut into_iter()->Iter<T>
+#Box<T> deref=T
+new(T)->Box<T>
+pin(T)->Pin<Box<T>>
+leak(Box<T>)->T
+as_ref as_mut()->T
+#Rc<T> deref=T
+new(T)->Rc<T>
+clone(Rc<T>)->Rc<T>
+as_ref()->T
+get_mut(Rc<T>)->Option<T>
+make_mut(Rc<T>)->T
+try_unwrap(Rc<T>)->Result<T,Rc<T>>
+unwrap_or_clone(Rc<T>)->T
+downgrade(Rc<T>)->Weak<T>
+ptr_eq strong_count weak_count(Rc<T>)->_
+#Arc<T> deref=T
+new(T)->Arc<T>
+clone(Arc<T>)->Arc<T>
+as_ref()->T
+get_mut(Arc<T>)->Option<T>
+make_mut(Arc<T>)->T
+try_unwrap(Arc<T>)->Result<T,Arc<T>>
+into_inner(Arc<T>)->Option<T>
+unwrap_or_clone(Arc<T>)->T
+downgrade(Arc<T>)->Weak<T>
+ptr_eq strong_count weak_count(Arc<T>)->_
+#Weak<T>
+upgrade()->Option<Rc<T>>
+clone()->Weak<T>
+#Pin<P> deref=P
+new new_unchecked(P)->Pin<P>
+get_mut into_inner get_ref get_unchecked_mut()->P
+as_deref_mut()->Pin<<<P as Deref>::Target as Deref>::Target>
+map_unchecked map_unchecked_mut<U>(Fn(P)->U)->Pin<U>
+#NonNull<T>
+new(T)->Option<NonNull<T>>
+new_unchecked from(T)->NonNull<T>
+as_ref as_mut as_ptr()->T
+cast<U>()->NonNull<U>
+#AtomicPtr<T>
+new(T)->AtomicPtr<T>
+load swap()->T
+// What `project()` of `pin_project!` gives: a T whose fields marked `#[pin]` are pinned.
+#PinProjection<T> deref=T
+// A reference behind another one, which `project()` gives for a field that is a reference.
+#&<T> deref=T
+#Cow<T> deref=T
+Borrowed Owned(T)->Cow<T>
+into_owned to_mut()->T
+#Cell<T>
+new(T)->Cell<T>
+get take into_inner get_mut()->T
+replace(T)->T
+set(T)->_
+#LocalKey<T>
+with<U>(Fn(T)->U)->U
+try_with<U>(Fn(T)->U)->Result<U,_>
+#RefCell<T>
+new(T)->RefCell<T>
+borrow()->Ref<T>
+borrow_mut()->RefMut<T>
+try_borrow()->Result<Ref<T>,_>
+try_borrow_mut()->Result<RefMut<T>,_>
+into_inner get_mut take()->T
+replace(T)->T
+#Ref<T> deref=T
+map<U>(Ref<T>,Fn(T)->U)->Ref<U>
+#RefMut<T> deref=T
+map<U>(RefMut<T>,Fn(T)->U)->RefMut<U>
+#Mutex<T>
+new(T)->Mutex<T>
+lock()->Result<MutexGuard<T>,_>
+try_lock()->Result<MutexGuard<T>,_>
+into_inner get_mut()->Result<T,_>
+#MutexGuard<T> deref=T
+#RwLock<T>
+new(T)->RwLock<T>
+read try_read()->Result<RwLockReadGuard<T>,_>
+write try_write()->Result<RwLockWriteGuard<T>,_>
+into_inner get_mut()->Result<T,_>
+#RwLockReadGuard<T> deref=T
+map<U>(RwLockReadGuard<T>,Fn(T)->U)->RwLockReadGuard<U>
+#RwLockWriteGuard<T> deref=T
+map<U>(RwLockWriteGuard<T>,Fn(T)->U)->RwLockWriteGuard<U>
+#parking_lot::Mutex<T>
+new(T)->parking_lot::Mutex<T>
+lock()->MutexGuard<T>
+try_lock()->Option<MutexGuard<T>>
+into_inner get_mut()->T
+#parking_lot::RwLock<T>
+new(T)->parking_lot::RwLock<T>
+read upgradable_read()->RwLockReadGuard<T>
+write()->RwLockWriteGuard<T>
+try_read()->Option<RwLockReadGuard<T>>
+try_write()->Option<RwLockWriteGuard<T>>
+into_inner get_mut()->T
+#OnceCell<T>
+new()->OnceCell<T>
+from(T)->OnceCell<T>
+get get_mut into_inner take()->Option<T>
+get_or_init(Fn()->T)->T
+set(T)->_
+#OnceLock<T>
+new()->OnceLock<T>
+from(T)->OnceLock<T>
+get get_mut into_inner take()->Option<T>
+get_or_init(Fn()->T)->T
+set(T)->_
+#LazyLock<T> deref=T
+new(Fn()->T)->LazyLock<T>
+#LazyCell<T> deref=T
+new(Fn()->T)->LazyCell<T>
+#ManuallyDrop<T> deref=T
+new(T)->ManuallyDrop<T>
+#Vec<T> deref=[T] item=T
+new with_capacity(_)->Vec<T>
+from_iter(_)->Vec<T>
+pop()->Option<T>
+remove swap_remove(_)->T
+drain(_)->Iter<T>
+split_off(_)->Vec<T>
+push(T)->_
+insert(_,T)->_
+extend(IntoIterator<T>)->_
+append(Vec<T>)->_
+extend_from_slice([T])->_
+clear truncate reserve resize shrink_to_fit dedup(_)->_
+retain retain_mut(Fn(T)->bool)->_
+dedup_by_key(Fn(T)->_)->_
+into_boxed_slice as_slice as_mut_slice leak()->[T]
+into_iter()->Iter<T>
+capacity()->_
+#smallvec::SmallVec<A> deref=A item=<A as IntoIterator>::Item
+new with_capacity from_iter(_)->smallvec::SmallVec<A>
+pop()->Option<<A as IntoIterator>::Item>
+remove swap_remove(_)-><A as IntoIterator>::Item
+into_iter drain(_)->Iter<<A as IntoIterator>::Item>
+retain(Fn(<A as IntoIterator>::Item)->bool)->_
+into_vec()->Vec<<A as IntoIterator>::Item>
+push(<A as IntoIterator>::Item)->_
+insert extend append clear truncate reserve resize dedup extend_from_slice capacity(_)->_
+#VecDeque<T> item=T
+new with_capacity(_)->VecDeque<T>
+pop_front pop_back front back front_mut back_mut()->Option<T>
+get get_mut remove(_)->Option<T>
+push_back push_front(T)->_
+iter iter_mut into_iter()->Iter<T>
+drain(_)->Iter<T>
+retain(Fn(T)->bool)->_
+extend(IntoIterator<T>)->_
+len is_empty clear contains append(_)->_
+make_contiguous()->[T]
+#[]<T> item=T
+iter iter_mut into_iter()->Iter<T>
+first last first_mut last_mut()->Option<T>
+get get_mut(_)->Option<T>
+get_unchecked get_unchecked_mut(_)->T
+split_first split_last split_first_mut split_last_mut()->Option<(T,[T])>
+split_at split_at_mut(_)->([T],[T])
+chunks windows chunks_exact chunks_mut rchunks(_)->Iter<[T]>
+split splitn(Fn(T)->bool)->Iter<[T]>
+to_vec into_vec repeat to_owned()->Vec<T>
+as_ref as_mut()->[T]
+binary_search_by partition_point(Fn(T)->_)->_
+binary_search_by_key(_,Fn(T)->_)->_
+sort_by sort_unstable_by(Fn(T,T)->_)->_
+sort_by_key sort_unstable_by_key sort_by_cached_key(Fn(T)->_)->_
+len is_empty contains starts_with ends_with sort sort_unstable reverse swap concat join copy_from_slice clone_from_slice fill binary_search rotate_left rotate_right as_ptr as_mut_ptr()->_
+map<U>(Fn(T)->U)->[U]
+#HashMap<K,V> item=(K,V)
+new with_capacity default(_)->HashMap<K,V>
+get get_mut remove(_)->Option<V>
+get_key_value remove_entry(_)->Option<(K,V)>
+insert(K,V)->Option<V>
+entry(K)->Entry<K,V>
+iter iter_mut into_iter drain()->Iter<(K,V)>
+keys into_keys()->Iter<K>
+values values_mut into_values()->Iter<V>
+retain(Fn(K,V)->bool)->_
+extend(IntoIterator<(K,V)>)->_
+contains_key len is_empty clear reserve capacity()->_
+first last pop get_index(_)->Option<(K,V)>
+shift_remove swap_remove(_)->Option<V>
+#BTreeMap<K,V> item=(K,V)
+new default()->BTreeMap<K,V>
+get get_mut remove(_)->Option<V>
+insert(K,V)->Option<V>
+entry(K)->Entry<K,V>
+first_key_value last_key_value pop_first pop_last()->Option<(K,V)>
+range range_mut(_)->Iter<(K,V)>
+iter iter_mut into_iter()->Iter<(K,V)>
+keys into_keys()->Iter<K>
+values values_mut into_values()->Iter<V>
+retain(Fn(K,V)->bool)->_
+extend(IntoIterator<(K,V)>)->_
+contains_key len is_empty clear append split_off()->_
+#Entry<K,V>
+Occupied(OccupiedEntry<K,V>)->Entry<K,V>
+Vacant(VacantEntry<K,V>)->Entry<K,V>
+or_insert(V)->V
+or_insert_with(Fn()->V)->V
+or_insert_with_key(Fn(K)->V)->V
+or_default()->V
+and_modify(Fn(V))->Entry<K,V>
+key()->K
+#OccupiedEntry<K,V>
+get get_mut into_mut remove()->V
+insert(V)->V
+#VacantEntry<K,V>
+insert(V)->V
+key into_key()->K
+#HashSet<T> item=T
+new with_capacity default(_)->HashSet<T>
+get take replace(_)->Option<T>
+iter into_iter drain()->Iter<T>
+union intersection difference symmetric_difference(_)->Iter<T>
+retain(Fn(T)->bool)->_
+insert(T)->_
+extend(IntoIterator<T>)->_
+remove contains len is_empty clear is_subset is_superset is_disjoint(_)->_
+first last pop get_index(_)->Option<T>
+#BTreeSet<T> item=T
+new default()->BTreeSet<T>
+get take first last pop_first pop_last(_)->Option<T>
+iter into_iter range()->Iter<T>
+union intersection difference symmetric_difference(_)->Iter<T>
+retain(Fn(T)->bool)->_
+insert(T)->_
+extend(IntoIterator<T>)->_
+remove contains len is_empty clear append(_)->_
+#BinaryHeap<T> item=T
+new with_capacity(_)->BinaryHeap<T>
+pop peek()->Option<T>
+push(T)->_
+iter into_iter drain()->Iter<T>
+into_vec into_sorted_vec()->Vec<T>
+#Iter<T> item=T
+#Range<T> item=T
+#RangeInclusive<T> item=T
+#Peekable<T> item=T
+peek peek_mut()->Option<T>
+next_if(Fn(T)->bool)->Option<T>
+#Iterator<T> item=T
+next next_back last min max()->Option<T>
+nth nth_back(_)->Option<T>
+min_by max_by reduce(Fn(T,T)->_)->Option<T>
+min_by_key max_by_key(Fn(T)->_)->Option<T>
+find rfind(Fn(T)->bool)->Option<T>
+find_map<B>(Fn(T)->Option<B>)->Option<B>
+map<B>(Fn(T)->B)->Iter<B>
+filter take_while skip_while(Fn(T)->bool)->Iter<T>
+filter_map<B>(Fn(T)->Option<B>)->Iter<B>
+map_while<B>(Fn(T)->Option<B>)->Iter<B>
+flat_map<U>(Fn(T)->U)->Iter<<U as IntoIterator>::Item>
+flatten()->Iter<<T as IntoIterator>::Item>
+inspect(Fn(T))->Iter<T>
+rev fuse cycle cloned copied by_ref into_iter()->Iter<T>
+skip take step_by chain(_)->Iter<T>
+peekable()->Peekable<T>
+enumerate()->Iter<(_,T)>
+zip<U>(U)->Iter<(T,<U as IntoIterator>::Item)>
+fold<B>(B,Fn(B,T)->B)->B
+try_fold<B>(B,Fn(B,T)->_)->_
+scan<S,B>(S,Fn(S,T)->Option<B>)->Iter<B>
+for_each try_for_each(Fn(T)->_)->_
+any all position rposition(Fn(T)->bool)->_
+partition(Fn(T)->bool)->_
+rfold<B>(B,Fn(B,T)->B)->B
+try_rfold<B>(B,Fn(B,T)->_)->_
+is_sorted_by(Fn(T,T)->_)->_
+is_sorted_by_key(Fn(T)->_)->_
+collect sum product count unzip size_hint cmp partial_cmp eq ne lt le gt ge is_sorted len as_str as_slice as_mut_slice remainder offset()->_
+#+Iterator<T>
+collect_vec()->Vec<T>
+collect_tuple next_tuple()->Option<(T,T,T,T,T,T)>
+tuple_windows tuples circular_tuple_windows()->Iter<(T,T,T,T,T,T)>
+sorted sorted_unstable dedup unique interleave intersperse()->Iter<T>
+sorted_by sorted_unstable_by dedup_by(Fn(T,T)->_)->Iter<T>
+sorted_by_key sorted_unstable_by_key sorted_by_cached_key dedup_by_key unique_by(Fn(T)->_)->Iter<T>
+peeking_take_while take_while_ref(Fn(T)->bool)->Iter<T>
+zip_eq<U>(U)->Iter<(T,<U as IntoIterator>::Item)>
+cartesian_product<U>(U)->Iter<(T,<U as IntoIterator>::Item)>
+with_position()->Iter<(_,T)>
+exactly_one()->Result<T,_>
+at_most_one()->Result<Option<T>,_>
+format_with(_,Fn(T,_)->_)->_
+#DoubleEndedIterator<T> item=T
+#ExactSizeIterator<T> item=T
+#IntoIterator<T> item=T
+into_iter()->Iter<T>
+#Deref<T> deref=T
+#Future<T>
+poll(_)->_
+#IntoFuture<T>
+into_future()->Future<T>
+#String deref=str
+new with_capacity from(_)->String
+as_str as_mut_str()->str
+push push_str clear insert insert_str truncate remove pop retain extend capacity into_bytes into_boxed_str drain reserve()->_
+#str
+to_string to_owned to_lowercase to_uppercase replace replacen repeat to_ascii_lowercase to_ascii_uppercase into_string(_)->String
+trim trim_start trim_end trim_matches trim_start_matches trim_end_matches(_)->str
+lines split split_whitespace splitn rsplitn rsplit split_terminator split_inclusive split_ascii_whitespace matches(_)->Iter<str>
+strip_prefix strip_suffix get(_)->Option<str>
+split_once rsplit_once(_)->Option<(str,str)>
+split_at(_)->(str,str)
+chars bytes char_indices as_bytes len is_empty contains starts_with ends_with find rfind parse is_char_boundary eq_ignore_ascii_case as_ptr match_indices encode_utf16 is_ascii()->_
+#OsString deref=OsStr
+#OsStr
+to_os_string()->OsString
+#PathBuf deref=Path
+from new(_)->PathBuf
+#Path
+new(_)->Path
+to_path_buf join with_extension with_file_name(_)->PathBuf
+parent()->Option<Path>
+#Poll<T>
+Ready(T)->Poll<T>
+is_ready is_pending()->bool
+map<U>(Fn(T)->U)->Poll<U>
+#Sender<T>
+#Receiver<T> item=T
+recv try_recv()->Result<T,_>
+iter try_iter()->Iter<T>
+#PhantomData<T>
+#bool
+then<T>(Fn()->T)->Option<T>
+then_some<T>(T)->Option<T>
+#ControlFlow<B,C>
+Break(B)->ControlFlow<B,C>
+Continue(C)->ControlFlow<B,C>
+break_value()->Option<B>
+#either::Either<L,R>
+Left(L)->either::Either<L,R>
+Right(R)->either::Either<L,R>
+left()->Option<L>
+right()->Option<R>
+unwrap_left into_inner()->L
+unwrap_right()->R
+as_ref as_mut cloned copied()->either::Either<L,R>
+either<T>(Fn(L)->T,Fn(R)->T)->T
+map_left<M>(Fn(L)->M)->either::Either<M,R>
+map_right<S>(Fn(R)->S)->either::Either<L,S>
+flip()->either::Either<R,L>
+is_left is_right()->bool
+#std::iter
+once<T>(T)->Iter<T>
+once_with repeat_with<T>(Fn()->T)->Iter<T>
+repeat<T>(T)->Iter<T>
+from_fn<T>(Fn()->Option<T>)->Iter<T>
+successors<T>(Option<T>,Fn(T)->Option<T>)->Iter<T>
+zip<A,B>(A,B)->Iter<(<A as IntoIterator>::Item,<B as IntoIterator>::Item)>
+#std::mem
+take<T>(T)->T
+replace<T>(T,T)->T
+#std::cmp
+min max<T>(T,T)->T
+#std::panic
+catch_unwind<T>(Fn()->T)->Result<T,_>
+AssertUnwindSafe<T>(T)->T
+#std::thread
+spawn<T>(Fn()->T)->std::thread::JoinHandle<T>
+#std::thread::JoinHandle<T>
+join()->Result<T,_>
+#futures::stream
+iter<I>(I)->futures_core::Stream<Item=<I as IntoIterator>::Item>

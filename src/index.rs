@@ -2,8 +2,8 @@
 //!
 //! Matching is done by `Index::sync` alone. However many times it runs, the result equals "a graph indexed from scratch from the current disk".
 use std::{
-    cell::RefCell,
-    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
+    cell::{OnceCell, RefCell},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet, hash_map::Entry},
     ffi::OsString,
     fs, io,
     hash::{DefaultHasher, Hash, Hasher},
@@ -14,18 +14,24 @@ use std::{
 };
 
 use ignore::{IncrementalIgnore, WalkBuilder};
-use rusqlite::{Connection, ErrorCode, OpenFlags, OptionalExtension, Transaction, TransactionBehavior, config::DbConfig, params};
+use rusqlite::{Connection, ErrorCode, OpenFlags, OptionalExtension, Transaction, TransactionBehavior, config::DbConfig, ffi, params};
+
+use serde_json::json;
 
 use crate::{
-    extract::{Binding, Extractor, Facts, Import},
+    extract::{self, Binding, Extractor, Facts, Import, Late, MADE, NAMED, SUPERCLASS, Symbol},
     lang::{self, Lang},
-    query::judge,
+    node_packages::NodePackages,
+    python_refresh,
+    query::{Confirmed, Judged, Of, confirmed_with, judge, typed_links},
+    rust_read::{IMPL, LET},
     rust::RustWorkspace,
+    ts_types::{names_from_outside, own_globals},
     typescript::TypeScriptImports,
 };
 
 /// Raise this when the storage format changes. If it differs, the index is discarded and rebuilt.
-pub const FORMAT: &str = "24";
+pub const FORMAT: &str = "35";
 /// Number of calls the server tries to sort out in one `settle`. It cuts at file boundaries, so one file with many calls can exceed it. A long run delays applying edits that arrive meanwhile.
 pub const SETTLE: usize = 4000;
 /// Number of calls one worker takes when sorting in parallel. Workers open new connections and drop what they read after each write, so with little work not splitting is faster.
@@ -42,6 +48,8 @@ const LARGE: usize = 60_000;
 pub const DONOR_WAIT: Duration = Duration::from_secs(2);
 /// Copy temp files older than this are taken as left by a dead process and removed. A live copy takes seconds.
 const LEFTOVER: Duration = Duration::from_secs(600);
+/// So many files depending on edited Python files are searched for calls to sort again while the edit is applied.
+const FEW: usize = 32;
 /// Name of the copy temp file. The process id is appended.
 const STAGED: &str = "index.sqlite.seed-";
 /// Maximum wait for the refresh lock and initialization races.
@@ -52,57 +60,74 @@ CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL) WITHOUT ROWID;
 -- shape is the fingerprint of the rows read from this file when sorting other files' calls (`shape`). If an edit leaves it unchanged, only that file's calls are sorted again.
 CREATE TABLE file (id INTEGER PRIMARY KEY AUTOINCREMENT, path TEXT NOT NULL UNIQUE, hash INTEGER NOT NULL, unreadable INTEGER NOT NULL, shape INTEGER NOT NULL);
 -- Definitions. binding is where the name is bound: module (file top level), local (inside a function or block),
--- member (a member called on instances of container), static (a member called directly on the container name), shared (both; Python methods). NULL for definitions not reachable by name.
--- returns is the name of the type a function or method returns. As written; at query time it is followed through this file's imports to the defining file.
--- passes is 1 for a function that returns the same type as its first argument (add<T>(o: T): T). The type of the argument value is that call's arg.
+-- member (a member called on instances of container), static (a member called directly on the container name), shared (both; Python methods), type (a TypeScript interface at the file's top level, which is not a value). NULL for definitions not reachable by name.
+-- returns is the name of the type a Java method or a Rust function returns. As written; at query time it is followed through this file's imports to the defining file.
+--   '<k>' is a member returning its class's type parameter at position k, which the walk fills from the classes it climbed (FILLED in query.rs).
+-- passes is 1 for a Rust function that returns the same type as its first argument (fn add<T>(o: T) -> T). The type of the argument value is that call's arg.
 -- arity is the argument count a method takes, in languages that tell overloads apart by count (Java). With varargs it is the parameter count negated (accepts one fewer and up).
 --   NULL when the parameter list could not be read (accepts any count), and for other languages and definitions.
 -- params holds the parameter types written on a method, for languages that tell overloads apart by parameter types (Java). Joined with commas as written, without whitespace; varargs get a trailing ....
 --   Same-named methods in an ancestor and a descendant override each other only if this text is equal. NULL when the list could not be read, and for other languages and definitions.
--- accepts holds the parameter types that choosing among overloads by argument type compares (Java, `overload.rs`), joined with ';': type variables erased to their first bound,
---   type arguments of wildcards and type variables dropped, varargs as T[]..., '-' first for a private method. NULL where params is NULL.
+-- access is the access of a Java method that is not public: '-' private, '#' protected, '~' package; otherwise NULL.
+-- written is what a Java, Rust or Go type, method, function or (Go) variable writes, with type parameters and type arguments (`java.rs`, `rust_read.rs`, `go_read.rs`), and what a Python class, function or top-level variable writes, with the values it gives where it writes no type (`python_read.rs`). NULL for TypeScript and JavaScript, which have table typing.
 CREATE TABLE symbol (id INTEGER PRIMARY KEY, file INTEGER NOT NULL, name TEXT NOT NULL, kind TEXT NOT NULL,
-    container TEXT, binding TEXT, line INTEGER NOT NULL, end_line INTEGER NOT NULL, returns TEXT, passes INTEGER NOT NULL, arity INTEGER, params TEXT, accepts TEXT);
+    container TEXT, binding TEXT, line INTEGER NOT NULL, end_line INTEGER NOT NULL, returns TEXT, passes INTEGER NOT NULL, arity INTEGER, params TEXT, access TEXT, written TEXT);
 CREATE INDEX symbol_by_file ON symbol (file, name);
 CREATE INDEX symbol_by_name ON symbol (name);
+-- Go variables whose type is that of an expression, which may name a method (`sync` 6).
+CREATE INDEX symbol_by_value ON symbol (file) WHERE substr(written, 1, 1) = '=';
 -- Calls. caller is the enclosing definition, target the definition settled within the same file.
 -- A lexical call with a NULL target is an imported or global name. Imported names are linked through imports at query time.
 -- receiver is, for a call through an object, the name when the object is a single name not bound in this file. If imported, it is linked through imports at query time.
--- via is the name when the object is an instance of the type written with that name, and field is the property name when the object is a property of that instance (x in this.x.f()).
--- Members are looked up in that type and its ancestors at query time (typed).
+--   On a bare Python call of a name a function or class binds, what that name is defined or imported as, or '' if expr says it. Such a call is not of what the file imports.
+--   It is also a top-level class of this file when the call reaches a static member through the class's ancestors (C.f() lacking C's own static f).
+-- via is the name when the object is an instance of the type written with that name, and field is the property name when the object is a property of that instance (x in this.x.f(); Java, Rust).
+--   Members are looked up in that type and its ancestors at query time (typed).
+--   For a bare TypeScript call of a name that holds a value it is '=', and after it the name written there if what it calls has another: const { f: g } = x; g() calls f (`HELD` in extract.rs).
 -- value is the call when the object is the value that call in the same file returned (f() in f().g()). The member is looked up in the returns of the definition that call links to.
--- arg is the type name of the first argument (T in new T(), a name with a written type). As written; at query time it is followed through this file's imports.
+-- arg is the type name of the first argument in a Rust call (a name with a written type). As written; at query time it is followed through this file's imports.
 -- arity is the argument count written in a Java method call. NULL when the argument list could not be read, and for other calls.
 -- Java bare method calls, this.f() and this(...) get a same-file target when exactly one method of that name in the enclosing type fits the argument count.
 -- free is 1 for a Java bare method call when no enclosing or outer type declares that name and none can hold members the engine does not read; otherwise NULL.
 --   Only these calls link to statically imported methods (STATIC_IMPORTED in query.rs).
--- args holds the argument types of a Java method call, joined with ';' (literal types, written types of new and casts, declared types of names; '' where not read), as `Call::args` in extract.rs.
---   NULL when the argument list could not be read, and for other calls.
--- outer: for a Java bare call whose via is the T of the anonymous class (new T() { }) around it, the class whose body holds that anonymous class; otherwise NULL.
+-- outer is NULL everywhere: Python calls through super() are written in expr.
+-- expr is what a call is made on: with its arguments for Java, Rust, Go and Python (`java.rs`, `rust_read.rs`, `go_read.rs`, `python_read.rs`), for a call through an object in TypeScript and JavaScript as `ts_read.rs` describes. NULL for other languages.
 CREATE TABLE call (id INTEGER PRIMARY KEY, file INTEGER NOT NULL, line INTEGER NOT NULL, name TEXT NOT NULL, lexical INTEGER NOT NULL,
-    caller INTEGER, target INTEGER, receiver TEXT, via TEXT, field TEXT, value INTEGER, arg TEXT, arity INTEGER, free INTEGER, args TEXT, outer TEXT);
+    caller INTEGER, target INTEGER, receiver TEXT, via TEXT, field TEXT, value INTEGER, arg TEXT, arity INTEGER, free INTEGER, outer TEXT, expr TEXT);
 CREATE INDEX call_by_file ON call (file, name);
 CREATE INDEX call_by_name ON call (name);
 CREATE INDEX call_by_target ON call (target);
 CREATE INDEX call_by_value ON call (value) WHERE value IS NOT NULL;
+-- Calls whose expr holds a method reference, which no row names (`narrow_moved`).
+CREATE INDEX call_by_reference ON call (file) WHERE instr(expr, 'm(') > 0;
+-- Bare Python calls of a name a function or class binds: the definition may have any other name (`python_typed` in query.rs).
+CREATE INDEX call_by_other_name ON call (file) WHERE lexical = 1 AND receiver IS NOT NULL;
 -- Types written in the source. type is the type name written on property name of class holder. A property whose type is not written as one name has type ''.
 -- If name is '', it is an ancestor holder names with extends.
+-- A name starting with ':' is a static property of class holder (TypeScript, JavaScript).
 -- Names are as written. At query time they are followed through this file's imports to the defining file.
--- rank is the order in which an ancestor (name '') is named. Written from 1 only in languages that look up members in order (Python); otherwise 0.
+-- A name '<impl>' is a Rust trait impl of holder, written out in type (`rust_read.rs`). With rank 1, holder is a trait and the impl is for a type parameter.
+-- A row of holder '.' says only that a Java file writes a type with its package (`NAMED` in extract.rs).
+-- rank says more of an ancestor (name ''), with the numbers `SUPERCLASS`, `SAME` and `EITHER` of extract.rs; otherwise 0.
 CREATE TABLE typed (file INTEGER NOT NULL, holder TEXT NOT NULL, name TEXT NOT NULL, type TEXT NOT NULL, rank INTEGER NOT NULL);
 CREATE INDEX typed_by_holder ON typed (file, holder, name);
+-- What each name a TypeScript or JavaScript file declares is: a class with its members, an interface, an alias, a function, a variable, an enum. text is as `ts_read.rs` describes.
+-- 'NS.f' is what namespace NS declares, 'C~0' the first C declared inside a function. The row named '' holds the values the expr of the file's calls share.
+CREATE TABLE typing (file INTEGER NOT NULL, name TEXT NOT NULL, text TEXT NOT NULL, PRIMARY KEY (file, name)) WITHOUT ROWID;
 -- Exported names. With local, defined in this file; with from_name, a re-export. name '*' is export * from.
 -- from_file is an indexed file; from_other is the path of a non-indexed file in the repository (declaration files, json, ...) or of a Python namespace package (a folder without __init__.py).
+--   For TypeScript and JavaScript also the path a file of the repository would have that is not there. Without either the import is of something outside the repository.
 -- A Go file writes one row with name '' holding its package name as local. Files in the same folder with the same such name form one package.
 -- A Java file also writes one row with name '' holding its package clause's name as local (no row without a package clause). Each top-level type is a row whose name and local are that name.
 --   A Java package is this name, not a folder. Files in several folders with different source roots can be one package.
 --   A member type whose simple name no other type in the file has is a row too: name is its path from the top-level type ('Outer.Inner'), local its simple name.
-CREATE TABLE export (file INTEGER NOT NULL, name TEXT NOT NULL, local TEXT, from_spec TEXT, from_file INTEGER, from_other TEXT, from_name TEXT);
+CREATE TABLE export (file INTEGER NOT NULL, name TEXT NOT NULL, local TEXT, from_spec TEXT, from_file INTEGER, from_other TEXT, from_name TEXT, late INTEGER);
 CREATE INDEX export_by_file ON export (file, name);
-CREATE INDEX export_by_from ON export (from_file);
+CREATE INDEX export_by_from ON export (from_file, file);
 CREATE INDEX export_by_other ON export (from_other) WHERE from_other IS NOT NULL;
 -- Imported names. target, other are the file the import string points to; def_file, def_name the definition at the end of the re-export chain.
--- A member called through a whole-module import name (ns.f()) is one row too. name is f, local is 'ns.f'.
+-- A member called through a whole-module import name (ns.f()) is one row too. name is f, local is 'ns.f'. In Python only names used without a call have such a row.
+-- What functions and classes of a Python file import has local 'module:name', after what is imported ('module:name.f' for a member used through it).
 -- A Go import points to a package folder, not a file. That folder goes in other. The repository folder is ''; NULL if unresolved.
 -- A Go file writes a row with spec '' for each name called bare but not bound in that file. name and local are that name.
 -- If only one file of the same package exports that name, def_file, def_name are that definition. It is settled the same way as a bare call of an imported name.
@@ -119,28 +144,43 @@ CREATE INDEX export_by_other ON export (from_other) WHERE from_other IS NOT NULL
 --   Some rows are not import statements: spec is '' and name, local are a type name the file uses but does not declare (T in new T(), T.f()). Only files with a package line have them.
 --     def is the top-level type of that name in the same package, else the type from the only star-imported package that has it (`java_scope`). target and other are empty.
 --     So new T() and T.f() link the same way as calls through import {C}. Rows importing a member type are linked separately by MEMBER_TYPE in query.rs.
+--   Nor is a row whose local has a dot: a type or member reached through an imported type (Outer.Inner) or written with its package.
+-- late says that the import does not load the other file when this one loads (`extract::Late`). It holds for a re-export too. NULL if it does.
 CREATE TABLE import (file INTEGER NOT NULL, spec TEXT NOT NULL, name TEXT NOT NULL, local TEXT NOT NULL,
-    target INTEGER, other TEXT, def_file INTEGER, def_name TEXT);
+    target INTEGER, other TEXT, def_file INTEGER, def_name TEXT, late INTEGER);
 CREATE INDEX import_by_file ON import (file, local);
-CREATE INDEX import_by_target ON import (target);
-CREATE INDEX import_by_def ON import (def_file, def_name);
+CREATE INDEX import_by_target ON import (target, file) WHERE target IS NOT NULL;
+CREATE INDEX import_by_def ON import (def_file, def_name, file) WHERE def_file IS NOT NULL;
 CREATE INDEX import_by_other ON import (other) WHERE other IS NOT NULL;
+-- Names given another name where they are imported (`python_typed` in query.rs).
+CREATE INDEX import_renamed ON import (name, local) WHERE local <> name AND instr(local, '.') = 0 AND instr(local, ':') = 0;
 -- The empty-spec rows alone, with every column the walk reads from them (SIBLING, SIBLINGS, BRIDGE and RENAMED in query.rs). Each judging connection collects them once per chunk;
 -- without this index that read scans the whole table (vscode: 330,194 rows, 16 of them empty-spec, read by every worker of every chunk).
 CREATE INDEX import_by_package ON import (def_file, def_name, file, local, name) WHERE spec = '';
+-- Uses that are not calls (`uses.rs`): one row per file and name, at holds the lines and kinds packed. def is the definition of the same file the name means,
+-- 0 for a name linked at query time through this file's import row of that local name. '>X' is the name X that a re-export statement gives other files (the export row X).
+CREATE TABLE use (file INTEGER NOT NULL, name TEXT NOT NULL, def INTEGER NOT NULL, at BLOB NOT NULL, PRIMARY KEY (file, name, def)) WITHOUT ROWID;
 -- Config read while resolving TypeScript and JavaScript imports and re-exports. Connections that receive notifications differently read the same config again.
 CREATE TABLE typescript_input (path TEXT PRIMARY KEY) WITHOUT ROWID;
 -- Calls through an object, sorted ahead by which way the query answers them. Call call of file file called name name.
--- tied are calls confirmed as members of file def by following written types; loose are unconfirmed calls that could not be settled anywhere.
+-- tied are calls confirmed as members of file def by following written types, name being the member's; loose are unconfirmed calls that could not be settled anywhere.
+-- holder is the container of the definition a tied call reaches ('' for none), which tells same-named members of one file apart.
 -- Calls of the same name on the same file, line and enclosing definition keep one row. That is how the query's answer counts them.
+-- A tied line that reaches several holders of one file has a row for each, numbered by again from 0. So the rows with again 0 count the lines that reach the name.
 -- loose_file is the number of loose rows per name and file. Common names have many unconfirmed calls, so they are not counted per query but read in path order, the order of the answer.
-CREATE TABLE tied (def INTEGER NOT NULL, name TEXT NOT NULL, file INTEGER NOT NULL, call INTEGER NOT NULL, PRIMARY KEY (def, name, file, call)) WITHOUT ROWID;
+-- Its outside is the number of calls of that name known to be of something outside the repository. They have no row of their own.
+CREATE TABLE tied (def INTEGER NOT NULL, name TEXT NOT NULL, file INTEGER NOT NULL, call INTEGER NOT NULL, again INTEGER NOT NULL, holder TEXT NOT NULL, PRIMARY KEY (def, name, file, call, again)) WITHOUT ROWID;
 CREATE INDEX tied_by_file ON tied (file);
 CREATE TABLE loose (name TEXT NOT NULL, file INTEGER NOT NULL, call INTEGER NOT NULL, PRIMARY KEY (name, file, call)) WITHOUT ROWID;
-CREATE TABLE loose_file (name TEXT NOT NULL, path TEXT NOT NULL, file INTEGER NOT NULL, n INTEGER NOT NULL, PRIMARY KEY (name, path)) WITHOUT ROWID;
+CREATE TABLE loose_file (name TEXT NOT NULL, path TEXT NOT NULL, file INTEGER NOT NULL, n INTEGER NOT NULL, outside INTEGER NOT NULL, PRIMARY KEY (name, path)) WITHOUT ROWID;
 -- Files whose calls must be sorted again. If there is any row, the query does not use the sorted results and sorts on the spot.
 -- seed 1 means rows other files read from that file, or its imports, changed, and the widening to files that follow types through that file has not happened yet.
 CREATE TABLE stale (file INTEGER PRIMARY KEY, seed INTEGER NOT NULL);
+-- Names of TypeScript files that came to mean something else, or with export 1 names those files export, for as long as the files that read them are not all in stale (`follow`). done 1: followed already.
+CREATE TABLE moved (file INTEGER NOT NULL, export INTEGER NOT NULL, name TEXT NOT NULL, done INTEGER NOT NULL, PRIMARY KEY (file, export, name)) WITHOUT ROWID;
+CREATE INDEX moved_waiting ON moved (file) WHERE done = 0;
+-- Definitions of edited Python files that changed, from which the files to sort again are found by the names calls and definitions write (`python_refresh.rs`). owner is a class, '' for the top level or '^' for a function.
+CREATE TABLE renamed (file INTEGER NOT NULL, name TEXT NOT NULL, owner TEXT NOT NULL, PRIMARY KEY (file, name, owner)) WITHOUT ROWID;
 ";
 
 /// What to look at again.
@@ -350,10 +390,8 @@ fn seed(root: &Path, db: &Path) -> Result<Option<PathBuf>, Error> {
         return Err(format!("{} is in the way", beside(db, "-wal").display()).into());
     }
     let root = fs::canonicalize(root)?;
-    let listed = Command::new("git").arg("-C").arg(&root).args(["worktree", "list", "--porcelain"]).output();
-    let Some(listed) = listed.ok().filter(|listed| listed.status.success()) else { return Ok(None) };
-    let found = worktrees(&String::from_utf8_lossy(&listed.stdout)).into_iter().filter_map(|(path, head)| Some((fs::canonicalize(path).ok()?, head)));
-    let Some(donors) = donors(&root, found.collect()) else { return Ok(None) };
+    let Some(found) = listed(&root) else { return Ok(None) };
+    let Some(donors) = donors(&root, found) else { return Ok(None) };
     let staged = db.with_file_name(format!("{STAGED}{}", std::process::id()));
     let mut skipped = Vec::new();
     for donor in donors {
@@ -370,6 +408,17 @@ fn seed(root: &Path, db: &Path) -> Result<Option<PathBuf>, Error> {
         }
     }
     if skipped.is_empty() { Ok(None) } else { Err(skipped.join("; ").into()) }
+}
+
+/// The worktrees of the repository `root` is a worktree of, by canonical path. None if git does not say.
+fn listed(root: &Path) -> Option<Vec<(PathBuf, Option<String>)>> {
+    let listed = Command::new("git").arg("-C").arg(root).args(["worktree", "list", "--porcelain"]).output().ok().filter(|listed| listed.status.success())?;
+    Some(worktrees(&String::from_utf8_lossy(&listed.stdout)).into_iter().filter_map(|(path, head)| Some((fs::canonicalize(path).ok()?, head))).collect())
+}
+
+/// Whether both folders are worktrees of one repository. Both are canonical.
+pub(crate) fn siblings(ours: &Path, other: &Path) -> bool {
+    listed(ours).is_some_and(|found| found.iter().any(|(path, _)| path == ours) && found.iter().any(|(path, _)| path == other))
 }
 
 /// (folder, checked-out commit) from `git worktree list --porcelain`. Repository-only entries (bare) are left out.
@@ -527,6 +576,12 @@ pub fn reader(db_path: &Path) -> rusqlite::Result<Connection> {
     Ok(db)
 }
 
+/// Whether the file at `path` is the index `db` has open, not one made there after that was deleted.
+pub(crate) fn is_open(db: &Connection, path: &Path) -> bool {
+    let instance = |db: &Connection| meta(db, "instance").ok().flatten();
+    reader(path).is_ok_and(|now| instance(&now).is_some_and(|now| instance(db) == Some(now)))
+}
+
 fn meta(db: &Connection, key: &str) -> rusqlite::Result<Option<String>> {
     db.query_row("SELECT value FROM meta WHERE key = ?1", [key], |row| row.get(0)).optional()
 }
@@ -554,6 +609,15 @@ fn current_format(db: &Connection, path: &Path) -> Result<bool, Error> {
         return Err(wrong_file().into());
     }
     Ok(format.as_deref() == Some(FORMAT))
+}
+
+/// Fails once another version of galpi has rebuilt the index in its format. A server of the replaced version may still run. It must not read that index as its own, nor write rows into it.
+fn same_format(db: &Connection) -> rusqlite::Result<()> {
+    if meta(db, "format")?.as_deref() == Some(FORMAT) {
+        return Ok(());
+    }
+    let reason = "another version of galpi rebuilt this index: restart the agent to run that version here too";
+    Err(rusqlite::Error::SqliteFailure(ffi::Error::new(ffi::SQLITE_SCHEMA), Some(reason.into())))
 }
 
 fn initialize(db: &mut Connection, root: &Path, path: &Path) -> Result<(), Error> {
@@ -594,9 +658,10 @@ fn try_initialize(db: &mut Connection, root: &Path, path: &Path) -> Result<(), E
     if current_format(&tx, path)? {
         return Ok(());
     }
-    tx.execute_batch("DROP TABLE IF EXISTS meta; DROP TABLE IF EXISTS file; DROP TABLE IF EXISTS symbol;
-        DROP TABLE IF EXISTS call; DROP TABLE IF EXISTS typed; DROP TABLE IF EXISTS export; DROP TABLE IF EXISTS import;
-        DROP TABLE IF EXISTS tied; DROP TABLE IF EXISTS loose; DROP TABLE IF EXISTS loose_file; DROP TABLE IF EXISTS stale; DROP TABLE IF EXISTS typescript_input;")?;
+    let old: Vec<String> = tx.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'")?.query_map([], |row| row.get(0))?.collect::<Result<_, _>>()?;
+    for table in old {
+        tx.execute_batch(&format!("DROP TABLE \"{table}\""))?;
+    }
     tx.execute_batch(SCHEMA)?;
     let instance = instance(root);
     for (key, value) in [("format", FORMAT), ("root", &root.to_string_lossy()), ("instance", &instance), ("counter", "0")] {
@@ -622,6 +687,7 @@ pub enum View<'a> {
 /// Checks within one read snapshot whether the graph is `root`'s. The fingerprint is read in the same snapshot, so a `sync` that ends after the check does not mix into the answer.
 pub fn view<'a>(db: &'a Connection, root: &Path) -> rusqlite::Result<View<'a>> {
     let tx = db.unchecked_transaction()?;
+    same_format(&tx)?;
     if meta(&tx, "root")?.as_deref() == Some(&*root.to_string_lossy()) {
         return Ok(View::Mine(tx));
     }
@@ -653,6 +719,19 @@ impl Index {
         &self.db
     }
 
+    /// `query::confirmed`, judged on as many connections as there are cores: on one, a repository the size of vscode takes minutes. For measurements.
+    pub fn links(&self) -> rusqlite::Result<Vec<Confirmed>> {
+        let files: Vec<i64> = self.db.prepare("SELECT id FROM file")?.query_map([], |row| row.get(0))?.collect::<Result<_, _>>()?;
+        let path = PathBuf::from(self.db.path().expect("the index is in a file"));
+        let parts = std::thread::available_parallelism().map_or(1, |cores| cores.get());
+        let (files, path) = (&files, &path);
+        let typed: Vec<rusqlite::Result<Vec<Confirmed>>> = std::thread::scope(|scope| {
+            let running: Vec<_> = (0..parts).map(|part| scope.spawn(move || in_chunks(&reader(path)?, files.iter().skip(part).step_by(parts), typed_links))).collect();
+            running.into_iter().map(|worker| worker.join().expect("a worker died")).collect()
+        });
+        confirmed_with(&self.db, typed.into_iter().collect::<Result<Vec<_>, _>>()?.into_iter().flatten().collect())
+    }
+
     /// Config files TypeScript import resolution read in the last sync. Used by the watcher to keep indirect configs live even inside ignored folders.
     pub(crate) fn typescript_inputs(&self) -> rusqlite::Result<BTreeSet<String>> {
         let mut stmt = self.db.prepare("SELECT path FROM typescript_input")?;
@@ -661,12 +740,12 @@ impl Index {
     }
 
     /// Compiles the rules ahead of time, so a started server does not spend compile time when it reads the first edit.
-    pub fn warm(&mut self) {
-        let has = |lang: &&Lang| {
-            let like: Vec<String> = lang.grammars.iter().flat_map(|grammar| grammar.extensions).map(|extension| format!("path LIKE '%.{extension}'")).collect();
+    pub fn warm(&self) {
+        let has = |grammar: &&'static lang::Grammar| {
+            let like: Vec<String> = grammar.extensions.iter().map(|extension| format!("path LIKE '%.{extension}'")).collect();
             self.db.query_row(&format!("SELECT EXISTS (SELECT 1 FROM file WHERE {})", like.join(" OR ")), [], |row| row.get(0)).unwrap_or(true)
         };
-        self.extractor.warm(lang::LANGS.iter().filter(has));
+        extract::warm(lang::LANGS.iter().flat_map(|lang| lang.grammars).filter(has));
     }
 
     /// Matches the graph to the current state of the disk. Writes in one transaction.
@@ -674,6 +753,7 @@ impl Index {
         let root = &self.root;
         self.typescript.begin();
         let tx = self.db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        same_format(&tx)?;
         // A graph matched to files in another folder. Notifications cannot say which files differ, so every file is checked.
         // Checking happens inside the write lock, so of two processes that opened the same file only the one that writes first matches it.
         let foreign = meta(&tx, "root")?.as_deref() != Some(&*root.to_string_lossy());
@@ -758,14 +838,17 @@ impl Index {
         // Languages that resolve imports by module files: rows in the language table that list module files as config files. The module map is built only when files of that language exist.
         let moduled = |path: &String| lang::of(path).filter(|lang| lang.config.contains(&GoModules::MODULE));
         let rusted = |path: &String| lang::of(path).is_some_and(|lang| matches!(lang.resolver, lang::Resolver::Rust));
+        let mut rust_moved = false;
         if structural {
             let (disk, markers, configs, folders) = walk(root);
             self.folders = folders;
             removed = stored.iter().filter(|(path, _)| !disk.contains(*path)).map(|(_, &(id, _))| id).collect();
             added = disk.iter().filter(|path| !stored.contains_key(*path)).cloned().collect();
             submodules_moved = added.iter().any(packaged) || stored.keys().any(|path| packaged(path) && !disk.contains(path));
+            rust_moved = added.iter().any(rusted) || stored.keys().any(|path| rusted(path) && !disk.contains(path));
             self.python = disk.iter().find_map(rooted).map(|lang| Python::new(lang, root, &disk, &markers));
             self.go_modules = disk.iter().find_map(moduled).map(|lang| GoModules::new(lang, root, &disk, &configs));
+            self.typescript.packages = Some(NodePackages::new(root, &configs));
             self.rust_configs = disk.iter().any(rusted).then(|| configs.iter().filter(|c| c.rsplit('/').next() == Some("Cargo.toml")).cloned().collect());
             // When a whole folder disappears, the files in it may not get their own notifications. Forget paths that are gone now.
             self.seen.retain(|path| fs::symlink_metadata(path).is_ok());
@@ -783,8 +866,22 @@ impl Index {
         // When a file with a package row disappears, the definitions files in the same folder found by bare name may change. Record that folder before deleting the rows.
         let mut rescope: BTreeSet<String> = BTreeSet::new();
         let java_file = |path: &str| lang::of(path).is_some_and(|lang| matches!(lang.resolver, lang::Resolver::Java));
+        let typescript_file = |path: &str| lang::of(path).is_some_and(|lang| matches!(lang.resolver, lang::Resolver::Oxc));
+        let python_file = |path: &str| lang::of(path).is_some_and(|lang| matches!(lang.resolver, lang::Resolver::Python));
         let mut java_names_moved = stored.iter().any(|(path, &(id, _))| removed.contains(&id) && java_file(path));
+        let scripts_gone = stored.iter().any(|(path, (id, _))| removed.contains(id) && typescript_file(path));
+        // Type names of Java files declared or no longer declared, and packages with the files that joined them.
+        let mut java_types: HashSet<String> = HashSet::new();
+        let mut java_packages: HashMap<String, HashSet<i64>> = HashMap::new();
+        for id in stored.iter().filter(|(path, (id, _))| removed.contains(id) && java_file(path)).map(|(_, (id, _))| *id) {
+            java_types.extend(declared_types(&tx, id)?.into_iter().map(|(name, _)| name));
+            java_packages.extend(package_of(&tx, id)?.map(|package| (package, HashSet::new())));
+        }
+        // What names of Python files mean something else since this edit.
+        let mut renamed: Vec<python_refresh::Moved> = Vec::new();
         for id in &removed {
+            renamed.extend(python_refresh::member(&tx, *id)?);
+            mark_below(&tx, *id)?;
             let packaged: Option<String> =
                 tx.prepare_cached("SELECT f.path FROM file f JOIN export e ON e.file = f.id AND e.name = '' WHERE f.id = ?1")?.query_row([id], |row| row.get(0)).optional()?;
             rescope.extend(packaged.map(|path| parent(&path).to_string()));
@@ -793,8 +890,10 @@ impl Index {
                 tx.prepare_cached(MARK)?.execute(params![host, true])?;
             }
             forget(&tx, *id)?;
-            tx.execute("DELETE FROM stale WHERE file = ?1", [id])?;
-            for table in ["symbol", "call", "typed", "export", "import"] {
+            for table in ["stale", "moved", "renamed"] {
+                tx.execute(&format!("DELETE FROM {table} WHERE file = ?1"), [id])?;
+            }
+            for table in ["symbol", "call", "typed", "typing", "export", "import", "use"] {
                 tx.execute(&format!("DELETE FROM {table} WHERE file = ?1"), [id])?;
             }
             tx.execute("DELETE FROM file WHERE id = ?1", [id])?;
@@ -807,17 +906,22 @@ impl Index {
 
         // 3. Read files whose content changed again and write definitions, calls and exports.
         // ponytail: files are read one at a time. If the first index is slow, split per-file extraction across threads. Extraction is independent per file.
-        // Python roots and the Go module map are reused if the file set is unchanged. The first time in this process, the folders are walked to find them.
+        // Python roots, the Go module map and the npm packages are reused if the file set is unchanged. The first time in this process, the folders are walked to find them.
         let python = stored.keys().find_map(rooted).filter(|_| self.python.is_none());
         let go = stored.keys().find_map(moduled).filter(|_| self.go_modules.is_none());
         let rust_missing = stored.keys().any(rusted) && self.rust_configs.is_none();
-        if python.is_some() || go.is_some() || rust_missing {
+        let scripts = |path: &String| lang::of(path).is_some_and(|lang| matches!(lang.resolver, lang::Resolver::Oxc));
+        let packages_missing = self.typescript.packages.is_none() && stored.keys().any(scripts);
+        if python.is_some() || go.is_some() || rust_missing || packages_missing {
             let (disk, markers, configs, _) = walk(root);
             if let Some(lang) = python {
                 self.python = Some(Python::new(lang, root, &disk, &markers));
             }
             if let Some(lang) = go {
                 self.go_modules = Some(GoModules::new(lang, root, &disk, &configs));
+            }
+            if packages_missing {
+                self.typescript.packages = Some(NodePackages::new(root, &configs));
             }
             if rust_missing {
                 self.rust_configs = Some(configs.into_iter().filter(|c| c.rsplit('/').next() == Some("Cargo.toml")).collect());
@@ -827,8 +931,6 @@ impl Index {
         let python = self.python.as_ref().unwrap_or(&no_python);
         let no_modules = GoModules::default();
         let go_modules = self.go_modules.as_ref().unwrap_or(&no_modules);
-        let has_rust = self.rust_configs.is_some();
-        let rust_configs = self.rust_configs.as_deref().unwrap_or(&[]);
         // What was seen about whether a path is a file or a folder is used only within one refresh.
         python.seen.borrow_mut().clear();
         python.solved.borrow_mut().iter_mut().for_each(HashMap::clear);
@@ -838,19 +940,19 @@ impl Index {
             typescript: &self.typescript,
             python,
             go_modules,
-            rust_configs,
-            has_rust,
+            rust_configs: self.rust_configs.as_deref().unwrap_or(&[]),
             touched: RefCell::default(),
             rescope: RefCell::new(rescope),
             packages: RefCell::default(),
             names: RefCell::default(),
             java_types: RefCell::default(),
+            rust_manifests: OnceCell::new(),
             rust: RefCell::default(),
         };
         let mut rewritten: Vec<Rewritten> = Vec::new();
         // The first index reads every file. Compile all the rules ahead of time.
         if stored.is_empty() && !look.is_empty() {
-            self.extractor.warm(look.iter().filter_map(|path| lang::of(path)));
+            extract::warm(look.iter().filter_map(|path| lang::of(path)?.grammar(path)));
         }
         for rel in &look {
             let path = root.join(rel);
@@ -869,18 +971,34 @@ impl Index {
                 }
                 Err(_) => (0, Facts { unreadable: true, ..Facts::default() }),
             };
-            let id = work.file_id(rel)?.expect("file whose row was created above");
-            let types_before = if java_file(rel) { declared_types(&tx, id)? } else { Vec::new() };
-            let read = if !added.contains(rel) { Some(read_rows(&tx, id)?) } else { None };
+            let id = file_id(&tx, rel)?.expect("file whose row was created above");
+            let (types_before, package_before) = if java_file(rel) { (declared_types(&tx, id)?, package_of(&tx, id)?) } else { Default::default() };
+            // What other files read of a TypeScript file (`ts_types.rs`) and of a Python file (`python_types.rs`). On the first index every file is judged anyway.
+            let written = if typescript_file(rel) && !stored.is_empty() { Some(TypeScriptRows::of(&tx, id)?) } else { None };
+            let told = if python_file(rel) && !added.contains(rel) { Some(python_refresh::told(&tx, id)?) } else { None };
+            let read = if !added.contains(rel) && !typescript_file(rel) && !python_file(rel) { Some(read_rows(&tx, id)?) } else { None };
             let (exports_changed, kept, hosts, exports_before) = work.rewrite(id, &path, hash, &facts)?;
-            let types_moved = java_file(rel) && declared_types(&tx, id)? != types_before;
-            rewritten.push(Rewritten { id, path, calls: facts.calls.len(), imports: facts.imports, exports_changed, types_moved, kept, hosts, read, exports_before });
+            let types_after = if java_file(rel) { declared_types(&tx, id)? } else { Vec::new() };
+            let types_moved = types_after != types_before;
+            if java_file(rel) {
+                let differs = |one: &[(String, String)], other: &[(String, String)]| one.iter().filter(|of| !other.contains(of)).map(|(name, _)| name.clone()).collect::<Vec<_>>();
+                java_types.extend(differs(&types_before, &types_after).into_iter().chain(differs(&types_after, &types_before)));
+                let package = package_of(&tx, id)?;
+                if package != package_before {
+                    java_packages.extend(package_before.map(|package| (package, HashSet::new())));
+                    if let Some(package) = package {
+                        java_packages.entry(package).or_default().insert(id);
+                    }
+                }
+            }
+            rewritten.push(Rewritten { id, path, calls: facts.calls.len(), imports: facts.imports, late: facts.late, exports_changed, types_moved, kept, hosts, read, told, exports_before, written });
         }
         report.modified = rewritten.len() - report.added.min(rewritten.len());
 
         // Resolve Rust `pub use` / `pub mod` export links once every rewritten file's export/mod metadata is in SQLite.
+        let mut rust_names = Some(HashSet::new());
         if rewritten.iter().any(|file| file.exports_before.is_some()) {
-            work.resolve_rust_exports(&mut rewritten)?;
+            rust_names = work.resolve_rust_exports(&mut rewritten)?;
         }
 
         // For each folder whose package row or exported names changed, look up again the names unedited files found in the package.
@@ -902,19 +1020,12 @@ impl Index {
         }
 
         // 5. Match links of unedited files again.
-        // Java imports resolve by the package clauses and top-level types other files declare. Rust imports resolve by Cargo manifests, `mod` trees, and `pub use` re-exports.
-        // If any Java or Rust file changed its exports, resolve that language's imports again even if the file set is unchanged.
-        let java = |path: &Path| path.to_str().and_then(lang::of).is_some_and(|lang| matches!(lang.resolver, lang::Resolver::Java));
+        // Java imports resolve by the package clauses and top-level types other files declare. If any Java file changed its exports, resolve that language's imports again even if the file set is unchanged.
+        // Rust has its own rules for when and how (`relink_rust`).
         let rust_path = |path: &Path| path.to_str().and_then(lang::of).is_some_and(|lang| matches!(lang.resolver, lang::Resolver::Rust));
+        let java = |path: &Path| path.to_str().and_then(lang::of).is_some_and(|lang| matches!(lang.resolver, lang::Resolver::Java));
         let java_moved = rewritten.iter().any(|file| file.exports_changed && java(&file.path));
-        let rust_moved = rewritten.iter().any(|file| file.exports_changed && rust_path(&file.path));
-        let moved = match (structural, java_moved, rust_moved) {
-            (true, _, _) => work.resolve_again(ResolveFilter::All)?,
-            (false, true, true) => work.resolve_again(ResolveFilter::JavaAndRust)?,
-            (false, true, false) => work.resolve_again(ResolveFilter::Java)?,
-            (false, false, true) => work.resolve_again(ResolveFilter::Rust)?,
-            (false, false, false) => 0,
-        };
+        let moved = if structural || java_moved { work.resolve_again(structural)? } else { 0 };
         report.relinked += moved;
         if moved > 0 || submodules_moved {
             // A file an import or re-export points to has changed. Drop the definitions found before and match every link again.
@@ -922,11 +1033,38 @@ impl Index {
             report.relinked += work.relink_all(&mut memo)?;
         } else {
             // If the files pointed to are unchanged, the only links whose definition can change are those through files whose exported names changed.
-            for file in rewritten.iter().filter(|file| file.exports_changed) {
+            for file in rewritten.iter().filter(|file| file.exports_changed && !rust_path(&file.path)) {
                 report.relinked += work.relink_through(&mut memo, file.id)?;
             }
-            if rust_moved || (structural && has_rust) {
-                report.relinked += work.relink_rust(&mut memo)?;
+        }
+        // Where a Rust path leads follows from the export rows, the set of Rust files and the manifests alone. If none of them changed since the links were last matched, in this process or another, no link did.
+        if self.rust_configs.is_some() && structural {
+            let manifests = Some(crate::rust::fingerprint(work.rust_manifests()));
+            if meta(&tx, "rust_manifests")? != manifests {
+                tx.execute("INSERT OR REPLACE INTO meta (key, value) VALUES ('rust_manifests', ?1)", [manifests])?;
+                rust_moved = true;
+            }
+        }
+        if rust_moved {
+            rust_names = None;
+        }
+        if rust_names.as_ref().is_none_or(|names| !names.is_empty()) {
+            report.relinked += work.relink_rust(&rewritten, rust_names)?;
+        }
+
+        // A name every file has from outside is of the repository when a script here defines it (`ts_types.rs`): any file may call it then.
+        if scripts_gone || rewritten.iter().any(|file| file.path.to_str().is_some_and(typescript_file)) {
+            let own: String = tx
+                .prepare_cached(&format!(
+                    "SELECT COALESCE(group_concat(name, ' '), '') FROM (SELECT n.value AS name FROM json_each(?1) n WHERE EXISTS
+                       (SELECT 1 FROM symbol s CROSS JOIN file f ON f.id = s.file WHERE s.name = n.value AND s.container IS NULL AND s.binding IS NOT 'local' AND {}
+                           AND (s.binding IS NULL OR NOT EXISTS (SELECT 1 FROM import i WHERE i.file = f.id AND i.spec <> '') AND NOT EXISTS (SELECT 1 FROM export e WHERE e.file = f.id))) ORDER BY 1)",
+                    lang::sql_like("f.path", lang::Resolver::Oxc)
+                ))?
+                .query_row([json!(names_from_outside().collect::<Vec<_>>()).to_string()], |row| row.get(0))?;
+            if own != own_globals(&tx)? {
+                tx.execute("INSERT OR REPLACE INTO meta (key, value) VALUES ('globals', ?1)", [own])?;
+                tx.execute(&format!("INSERT OR IGNORE INTO stale (file, seed) SELECT id, 0 FROM file WHERE {}", lang::sql_like("path", lang::Resolver::Oxc)), [])?;
             }
         }
 
@@ -937,7 +1075,31 @@ impl Index {
             let mut mark = tx.prepare_cached(MARK)?;
             let mut reshaped: Vec<i64> = Vec::new();
             let mut narrowed: Vec<(i64, bool, Narrowed)> = Vec::new();
+            let mut moved: BTreeMap<i64, Moved> = BTreeMap::new();
             for file in &rewritten {
+                if file.path.to_str().is_some_and(typescript_file) {
+                    if let Some(before) = &file.written {
+                        moved.insert(file.id, before.moved(&TypeScriptRows::of(&tx, file.id)?));
+                    }
+                    mark.execute(params![file.id, false])?;
+                    continue;
+                }
+                // A Python file widens by the names of what changed in it. Of a new one that is its own name in its package: other names lead to it through imports (`touch`).
+                if file.path.to_str().is_some_and(python_file) {
+                    let names = match &file.told {
+                        Some(before) => python_refresh::moved(before, &python_refresh::told(&tx, file.id)?),
+                        None => {
+                            renamed.extend(python_refresh::member(&tx, file.id)?);
+                            if !stored.is_empty() {
+                                mark_below(&tx, file.id)?;
+                            }
+                            Some(BTreeSet::new())
+                        }
+                    };
+                    mark.execute(params![file.id, names.is_none()])?;
+                    renamed.extend(names.into_iter().flatten().map(|(name, owner)| (file.id, name, owner)));
+                    continue;
+                }
                 let same = match &file.kept {
                     Some((names, before)) => *before == work.links(file.id, names)?,
                     None => false,
@@ -962,8 +1124,41 @@ impl Index {
                     mark.execute(params![host, true])?;
                 }
             }
-            for id in work.touched.take() {
-                mark.execute(params![id, true])?;
+            let edited: HashSet<i64> = rewritten.iter().map(|file| file.id).collect();
+            for (id, touched) in work.touched.take() {
+                mark.execute(params![id, matches!(touched, Touched::Any)])?;
+                match touched {
+                    Touched::Any => {}
+                    Touched::TypeScript(names) => moved.entry(id).or_default().names.extend(names),
+                    // An edited file was compared above.
+                    Touched::Python(names) => renamed.extend(names.into_iter().filter(|_| !edited.contains(&id)).map(|(name, owner)| (id, name, owner))),
+                }
+            }
+            // Where few files depend on the edited ones, those to sort again are found now. Elsewhere it reads much, and `settle` does it. The first index sorts them all.
+            if !renamed.is_empty() && !stored.is_empty() {
+                match python_refresh::again(&tx, &renamed, FEW)? {
+                    Some(files) => {
+                        for file in files {
+                            mark.execute(params![file, false])?;
+                        }
+                    }
+                    None => {
+                        let mut keep = tx.prepare_cached("INSERT OR IGNORE INTO renamed (file, name, owner) VALUES (?1, ?2, ?3)")?;
+                        for (file, name, owner) in &renamed {
+                            keep.execute(params![file, name, owner])?;
+                            // While a file waits in stale, answers do not use what was sorted before.
+                            mark.execute(params![file, false])?;
+                        }
+                    }
+                }
+            }
+            let mut put = tx.prepare_cached("INSERT INTO moved (file, export, name, done) VALUES (?1, ?2, ?3, 0) ON CONFLICT DO UPDATE SET done = 0")?;
+            for (id, Moved { names, exports }) in moved {
+                for (export, names) in [(false, names), (true, exports)] {
+                    for name in names {
+                        put.execute(params![id, export, name])?;
+                    }
+                }
             }
             // Java's walk looks up ancestor names that no import resolves (outside the repository when no repo type has that name) and package-qualified ancestor names across all types and packages of the repository (`inherited` in query.rs).
             // That path has no import row, so widening (`settle_some`) never reaches it. When a Java file appears, disappears or changes the rows other files read, widen from every file naming such an ancestor.
@@ -981,6 +1176,24 @@ impl Index {
                 for (id, _) in unresolved.iter().filter(|(_, path)| java_file(path)) {
                     mark.execute(params![id, true])?;
                 }
+                // A name no file answers is a type outside the repository only while no file declares it and the repository lacks the package it is imported from (`simple`, `qualified` in java_types.rs).
+                let mut flipped: HashSet<&str> = HashSet::new();
+                for (package, joined) in &java_packages {
+                    let files: Vec<i64> = tx.prepare_cached("SELECT file FROM export WHERE name = '' AND local = ?1")?.query_map([package], |row| row.get(0))?.collect::<Result<_, _>>()?;
+                    if files.iter().all(|file| joined.contains(file)) {
+                        flipped.insert(package);
+                    }
+                }
+                let unanswered: Vec<(i64, String, String, String)> = tx
+                    .prepare_cached("SELECT i.file, i.spec, i.local, f.path FROM import i CROSS JOIN file f ON f.id = i.file WHERE i.def_file IS NULL AND i.name <> '*'")?
+                    .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)))?
+                    .collect::<Result<_, _>>()?;
+                let packaged = |spec: &str| spec.trim_start_matches("static ").split('.').take_while(|part| !part.starts_with(|c: char| c.is_ascii_uppercase())).collect::<Vec<_>>().join(".");
+                for (id, spec, local, _) in unanswered.iter().filter(|(.., path)| java_file(path)) {
+                    if spec.is_empty() && java_types.contains(local) || flipped.contains(packaged(spec).as_str()) {
+                        mark.execute(params![id, true])?;
+                    }
+                }
             } else {
                 let mut naming = tx.prepare_cached(NAMING)?;
                 for file in reshaped {
@@ -990,19 +1203,35 @@ impl Index {
                     }
                 }
             }
-            // The files widening would reach from such a file (and from the files naming its types package-qualified for Java) re-judge their calls only when they call a changed member name
+            // The files widening would reach from such a file (and from the files naming its types package-qualified for Java) re-judge their calls only when they call or refer to a changed member name
             // or import a changed exported function. Every lookup of a member or constructor in another file is by the called name (in that file), and every lookup of a module function in `made`
             // goes through an import row pointing to `(def_file, def_name)`.
             for (id, is_java, moved_names) in narrowed {
                 if !moved_names.members.is_empty() {
-                    let mut calling = tx.prepare_cached("SELECT DISTINCT file FROM call WHERE name = ?1")?;
-                    let mut callers: Vec<i64> = Vec::new();
+                    // A method reference (`T::m`) or a Go method value (`x.m`) uses the member too. Only `expr` keeps one.
+                    // A Java constructor, whose name is its class's, is also called as `super(...)` by a class naming that superclass and referred to as `T::new`.
+                    let (made, built) = match is_java {
+                        true => (
+                            " OR instr(expr, ';new)') > 0 AND instr(expr, ?1) > 0",
+                            format!(" UNION SELECT file FROM typed WHERE name = '' AND rank = {SUPERCLASS} AND (type = ?1 OR substr(type, -length(?1) - 1) = '.' || ?1)"),
+                        ),
+                        false => ("", String::new()),
+                    };
+                    let mut calling = tx.prepare_cached(&format!(
+                        "SELECT DISTINCT file FROM call WHERE name = ?1 UNION SELECT DISTINCT file FROM call WHERE instr(expr, 'm(') > 0 AND (instr(expr, ';' || ?1 || ')') > 0{made}){built}"
+                    ))?;
+                    let mut valued = tx.prepare_cached("SELECT DISTINCT file FROM symbol WHERE substr(written, 1, 1) = '=' AND instr(written, ';' || ?1 || ')') > 0")?;
+                    let mut callers: Vec<(i64, bool)> = Vec::new();
                     for name in &moved_names.members {
                         for file in calling.query_map([name], |row| row.get::<_, i64>(0))? {
                             let file = file?;
                             if file != id {
-                                callers.push(file);
+                                callers.push((file, false));
                             }
+                        }
+                        // A variable whose value names it is read by other files' calls, which do not name it.
+                        for file in valued.query_map([name], |row| row.get::<_, i64>(0))? {
+                            callers.push((file?, true));
                         }
                     }
                     if !callers.is_empty() {
@@ -1012,17 +1241,22 @@ impl Index {
                             false => format!("WITH RECURSIVE hit(file) AS (SELECT ?1 {widen}) SELECT file FROM hit"),
                         };
                         let hit: HashSet<i64> = tx.prepare_cached(&sql)?.query_map([id], |row| row.get(0))?.collect::<Result<_, _>>()?;
-                        for file in callers.into_iter().filter(|file| hit.contains(file)) {
-                            mark.execute(params![file, false])?;
+                        for (file, widens) in callers.into_iter().filter(|(file, _)| hit.contains(file)) {
+                            mark.execute(params![file, widens])?;
                         }
                     }
                 }
+                // A file holding the function's value in a top-level variable (`MADE`, or a Go variable's expression) also widens: other files' calls through that variable read the function's return type.
                 if !moved_names.exports.is_empty() {
-                    let mut importing = tx.prepare_cached("SELECT DISTINCT file FROM import WHERE def_file = ?1 AND def_name = ?2")?;
+                    let mut importing = tx.prepare_cached(&format!(
+                        "SELECT i.file, max(EXISTS (SELECT 1 FROM typed t WHERE t.file = i.file AND t.holder = '' AND t.rank = {MADE} AND t.type = i.local)
+                                OR EXISTS (SELECT 1 FROM symbol v WHERE v.file = i.file AND substr(v.written, 1, 1) = '=' AND instr(v.written, '(' || i.local || ')') > 0))
+                           FROM import i WHERE i.def_file = ?1 AND i.def_name = ?2 GROUP BY i.file"
+                    ))?;
                     for name in &moved_names.exports {
-                        let files: Vec<i64> = importing.query_map(params![id, name], |row| row.get(0))?.collect::<Result<_, _>>()?;
-                        for file in files {
-                            mark.execute(params![file, false])?;
+                        let files: Vec<(i64, bool)> = importing.query_map(params![id, name], |row| Ok((row.get(0)?, row.get(1)?)))?.collect::<Result<_, _>>()?;
+                        for (file, held) in files {
+                            mark.execute(params![file, held])?;
                         }
                     }
                 }
@@ -1031,8 +1265,9 @@ impl Index {
         // 7. If only this edit's files need sorting again and they are few, sort them here. Edits to bodies only are like that.
         // Then no file is left to sort when applying ends, and the very next query reads the sorted results too.
         // If there are files to widen to or earlier deferred work remains, leave it to `settle`. That work must not count toward the time to apply.
-        let (waiting, widening): (usize, usize) = tx.query_row("SELECT COUNT(*), COALESCE(SUM(seed), 0) FROM stale", [], |row| Ok((row.get(0)?, row.get(1)?)))?;
-        if waiting > 0 && widening == 0 && waiting == rewritten.len() && rewritten.iter().map(|file| file.calls).sum::<usize>() <= SETTLE {
+        let followed = follow(&tx, NEAR)?;
+        let (waiting, widening): (usize, usize) = tx.query_row("SELECT COUNT(*), COALESCE(SUM(seed), 0) + EXISTS (SELECT 1 FROM renamed) FROM stale", [], |row| Ok((row.get(0)?, row.get(1)?)))?;
+        if followed && waiting > 0 && widening == 0 && waiting == rewritten.len() && rewritten.iter().map(|file| file.calls).sum::<usize>() <= SETTLE {
             settle_some(&tx, usize::MAX, usize::MAX)?;
         }
 
@@ -1079,6 +1314,7 @@ impl Index {
         // The graph of a SQLite connection without a file cannot be read from another connection.
         let share = if self.db.path() == Some("") { usize::MAX } else { share };
         let tx = self.db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        same_format(&tx)?;
         let done = settle_some(&tx, calls, share)?;
         tx.commit()?;
         Ok(done)
@@ -1090,36 +1326,42 @@ impl Index {
         let path = |table: &str, id: &str| format!("CASE WHEN {id} IS NOT NULL AND {table}.id IS NULL THEN '!broken' ELSE {table}.path END");
         let queries = [
             "SELECT 'file', path, hash, unreadable, shape FROM file".to_string(),
-            "SELECT 'symbol', f.path, s.name, s.kind, s.container, s.binding, s.line, s.end_line, s.returns, s.passes, s.arity, s.params, s.accepts
+            "SELECT 'symbol', f.path, s.name, s.kind, s.container, s.binding, s.line, s.end_line, s.returns, s.passes, s.arity, s.params, s.access, s.written
                FROM symbol s JOIN file f ON f.id = s.file"
                 .to_string(),
             "SELECT 'call', f.path, c.line, c.name, c.lexical, c.caller IS NOT NULL, k.name, k.line, c.target IS NOT NULL, t.name, t.line,
-                    c.receiver, c.via, c.field, c.value IS NOT NULL, v.line, v.name, c.arg, c.arity, c.free, c.args, c.outer
+                    c.receiver, c.via, c.field, c.value IS NOT NULL, v.line, v.name, c.arg, c.arity, c.free, c.outer, c.expr
                FROM call c JOIN file f ON f.id = c.file LEFT JOIN symbol k ON k.id = c.caller LEFT JOIN symbol t ON t.id = c.target
                LEFT JOIN call v ON v.id = c.value"
                 .to_string(),
             "SELECT 'typed', f.path, t.holder, t.name, t.type FROM typed t JOIN file f ON f.id = t.file".to_string(),
+            "SELECT 'typing', f.path, t.name, t.text FROM typing t JOIN file f ON f.id = t.file".to_string(),
             format!(
-                "SELECT 'export', f.path, e.name, e.local, e.from_spec, {}, e.from_other, e.from_name
+                "SELECT 'export', f.path, e.name, e.local, e.from_spec, {}, e.from_other, e.from_name, e.late
                    FROM export e JOIN file f ON f.id = e.file LEFT JOIN file g ON g.id = e.from_file",
                 path("g", "e.from_file")
             ),
             format!(
-                "SELECT 'import', f.path, i.spec, i.name, i.local, {}, i.other, {}, i.def_name
+                "SELECT 'import', f.path, i.spec, i.name, i.local, {}, i.other, {}, i.def_name, i.late
                    FROM import i JOIN file f ON f.id = i.file LEFT JOIN file t ON t.id = i.target LEFT JOIN file d ON d.id = i.def_file",
                 path("t", "i.target"),
                 path("d", "i.def_file")
             ),
-            // Sorted calls. Which call remained as the representative is not written. Same line and same enclosing definition mean the same row.
-            "SELECT 'tied', h.name, f.path, CASE WHEN f.id IS NULL OR c.id IS NULL OR d.id IS NULL THEN '!broken' END, c.line, k.container, k.name, d.path
-               FROM tied h LEFT JOIN file f ON f.id = h.file LEFT JOIN call c ON c.id = h.call AND c.file = h.file AND c.name = h.name
-               LEFT JOIN symbol k ON k.id = c.caller LEFT JOIN file d ON d.id = h.def"
+            "SELECT 'use', f.path, u.name, CASE WHEN u.def <> 0 AND s.id IS NULL THEN '!broken' ELSE s.name END, s.line, hex(u.at)
+               FROM use u JOIN file f ON f.id = u.file LEFT JOIN symbol s ON s.id = u.def"
+                .to_string(),
+            // Sorted calls. Which call remained as the representative is not written. Same line and same enclosing definition mean the same row. A function may call a definition under another name.
+            "SELECT 'tied', h.name, f.path, CASE WHEN f.id IS NULL OR c.id IS NULL OR d.id IS NULL OR s.id IS NULL THEN '!broken' END, c.line, k.container, k.name, d.path, h.holder, h.again
+               FROM tied h LEFT JOIN file f ON f.id = h.file LEFT JOIN call c ON c.id = h.call AND c.file = h.file
+               LEFT JOIN symbol k ON k.id = c.caller LEFT JOIN file d ON d.id = h.def
+               LEFT JOIN symbol s ON s.id = (SELECT min(id) FROM symbol WHERE file = h.def AND name = h.name AND COALESCE(container, '') = h.holder)"
                 .to_string(),
             "SELECT 'loose', h.name, f.path, CASE WHEN f.id IS NULL OR c.id IS NULL THEN '!broken' END, c.line, k.container, k.name
                FROM loose h LEFT JOIN file f ON f.id = h.file LEFT JOIN call c ON c.id = h.call AND c.file = h.file AND c.name = h.name
                LEFT JOIN symbol k ON k.id = c.caller"
                 .to_string(),
-            "SELECT 'loose_file', l.name, l.path, l.n, CASE WHEN f.path IS NOT l.path THEN '!broken' END FROM loose_file l LEFT JOIN file f ON f.id = l.file".to_string(),
+            "SELECT 'loose_file', l.name, l.path, l.n, l.outside, CASE WHEN f.path IS NOT l.path THEN '!broken' END FROM loose_file l LEFT JOIN file f ON f.id = l.file".to_string(),
+            "SELECT 'globals', value FROM meta WHERE key = 'globals' AND value <> ''".to_string(),
         ];
         let mut lines = Vec::new();
         for sql in queries {
@@ -1304,23 +1546,27 @@ impl Python {
     }
 }
 
-/// Source folders `pyproject.toml` declares. Read from five places:
-/// setuptools `packages.find.where` and `package-dir`, pytest `pythonpath`, mypy `mypy_path`, pyright `extraPaths`.
+/// Source folders `pyproject.toml` declares, for an install (setuptools, uv, maturin, pdm, hatch, poetry) or for a tool that looks for modules (pytest, mypy, pyright).
 fn declared(project: &Path) -> Vec<PathBuf> {
     declared_in(project).unwrap_or_default()
 }
 
 fn declared_in(project: &Path) -> Option<Vec<PathBuf>> {
     let document = fs::read_to_string(project.join("pyproject.toml")).ok()?.parse::<toml_edit::DocumentMut>().ok()?;
+    let tool = document.as_item().get("tool")?;
+    let at = |keys: &[&str]| keys.iter().try_fold(tool, |item, key| item.get(key));
     let mut found: Vec<String> = Vec::new();
     for keys in [
         &["setuptools", "packages", "find", "where"][..],
         &["setuptools", "package-dir"],
+        &["uv", "build-backend", "module-root"],
+        &["maturin", "python-source"],
+        &["pdm", "build", "package-dir"],
         &["pytest", "ini_options", "pythonpath"],
         &["mypy", "mypy_path"],
         &["pyright", "extraPaths"],
     ] {
-        let Some(item) = keys.iter().try_fold(document.as_item().get("tool")?, |item, key| item.get(key)) else { continue };
+        let Some(item) = at(keys) else { continue };
         // Some places write several in one string. Split on spaces, colons and commas.
         match (item.as_str(), item.as_array(), item.as_table_like()) {
             (Some(text), ..) => found.extend(text.split([' ', ':', ',']).filter(|part| !part.is_empty()).map(str::to_string)),
@@ -1329,6 +1575,12 @@ fn declared_in(project: &Path) -> Option<Vec<PathBuf>> {
             _ => {}
         }
     }
+    let list = |keys: &[&str]| at(keys).and_then(|item| item.as_array()).into_iter().flatten();
+    // hatch lists the folders of the packages, and an install puts the folders above them in reach.
+    let packages = list(&["hatch", "build", "targets", "wheel", "packages"]).filter_map(|value| Path::new(value.as_str()?).parent()?.to_str());
+    // `{ include = "name", from = "folder" }`
+    let folders = list(&["poetry", "packages"]).filter_map(|value| value.as_inline_table()?.get("from")?.as_str());
+    found.extend(packages.chain(folders).map(str::to_string));
     // Tidies folder names (./src, src/). Ones pointing outside the project are kept as is. A root can be anywhere.
     Some(found.iter().map(|path| project.join(path).components().collect()).collect())
 }
@@ -1520,7 +1772,7 @@ fn directives(text: &str) -> Vec<(String, Vec<String>)> {
 }
 
 /// The folder in the repository that relative path `path` seen from folder `folder` points to. None if outside the repository.
-fn within(folder: &str, path: &str) -> Option<String> {
+pub(crate) fn within(folder: &str, path: &str) -> Option<String> {
     if path.starts_with('/') {
         return None;
     }
@@ -1536,7 +1788,7 @@ fn within(folder: &str, path: &str) -> Option<String> {
 }
 
 /// The folder holding a path. "" if it is directly in the repository folder.
-fn parent(path: &str) -> &str {
+pub(crate) fn parent(path: &str) -> &str {
     path.rsplit_once('/').map_or("", |(folder, _)| folder)
 }
 
@@ -1549,7 +1801,7 @@ fn directly(folder: &str) -> (&'static str, Vec<String>) {
 }
 
 /// A folder and the folders above it. Nearest first, repository folder ("") last.
-fn above(folder: &str) -> impl Iterator<Item = &str> {
+pub(crate) fn above(folder: &str) -> impl Iterator<Item = &str> {
     std::iter::successors(Some(folder), |folder| (!folder.is_empty()).then(|| parent(folder)))
 }
 
@@ -1599,12 +1851,12 @@ fn settle_some(tx: &Connection, calls: usize, share: usize) -> rusqlite::Result<
     let path = PathBuf::from(tx.path().expect("the index is in a file"));
     // Widen to files that follow types through the changed files. A walk moves only to the file where an imported name is defined (def_file), so the files reached by walking that path backward are all of them.
     // If a path is gone, the file that wrote it was rewritten. If it was the path of a type name, that file is here with a widening mark (its fingerprint or that name's link changed). Paths of names used only in bodies are not walked by other files.
-    // In languages that write members in a different file from the type, the walk goes one place further: from the file defining the type to the file that attached members to it (SIBLING in `query.rs`).
+    // In languages that write members in a different file from the type, a call goes one place further: from the file defining the type to the file that attached members to it (`methods` in `go_types.rs`).
     // So from a file that attached members, widen to the file defining that type too. Files without a package row (languages that do not write one) look once per file and end.
-    // From a file that gives a type another name (an alias), also widen to the file defining that type. The walk goes from that type through the alias to the file that attached members under the alias name (RENAMED in `query.rs`).
+    // From a file that gives a type another name (an alias), also widen to the file defining that type: another file attaches members under the alias name.
     // Files whose rows other files read are unchanged (seed 0) do not widen.
-    // Java static imports (their rows have a target but no def_file) are followed too: a bare call's overload choice among statically imported methods is judged here (`imported_typed` in query.rs),
-    // a walk can start from the method a static import supplies (`made().go()`), and a bare call no enclosing class answers links to a statically imported method (`outward` in query.rs).
+    // Java static imports (their rows have a target but no def_file) are followed too: a bare call's overload choice among statically imported methods is judged here (`choose_bare` in java_types.rs),
+    // a walk can start from the method a static import supplies (`made().go()`), and a bare call no enclosing class answers links to a statically imported method.
     if tx.query_row("SELECT EXISTS (SELECT 1 FROM stale WHERE seed = 1)", [], |row| row.get(0))? {
         let widen = widen_sql();
         tx.execute_batch(&format!(
@@ -1614,6 +1866,16 @@ fn settle_some(tx: &Connection, calls: usize, share: usize) -> rusqlite::Result<
              INSERT OR IGNORE INTO stale (file, seed) SELECT file, 0 FROM hit;
              UPDATE stale SET seed = 0 WHERE seed = 1;",
         ))?;
+    }
+    if !follow(tx, FAR)? {
+        return Ok(false);
+    }
+    let renamed: Vec<python_refresh::Moved> = tx.prepare_cached("SELECT file, name, owner FROM renamed")?.query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?.collect::<Result<_, _>>()?;
+    if !renamed.is_empty() {
+        for file in python_refresh::again(tx, &renamed, usize::MAX)?.unwrap_or_default() {
+            tx.prepare_cached(MARK)?.execute(params![file, false])?;
+        }
+        tx.execute("DELETE FROM renamed", [])?;
     }
     // Files to sort this time. Picked until the call count exceeds calls.
     let (mut files, mut picked): (Vec<i64>, usize) = (Vec::new(), 0);
@@ -1663,21 +1925,22 @@ fn settle_some(tx: &Connection, calls: usize, share: usize) -> rusqlite::Result<
         }),
     };
     {
-        let mut tie = tx.prepare_cached("INSERT INTO tied (def, name, file, call) VALUES (?1, ?2, ?3, ?4)")?;
+        let mut tie = tx.prepare_cached("INSERT INTO tied (def, name, file, call, again, holder) VALUES (?1, ?2, ?3, ?4, ?5, ?6)")?;
         let mut loosen = tx.prepare_cached("INSERT INTO loose (name, file, call) VALUES (?1, ?2, ?3)")?;
-        let mut count = tx.prepare_cached("INSERT INTO loose_file (name, path, file, n) SELECT ?1, path, id, ?3 FROM file WHERE id = ?2")?;
-        let mut totals: BTreeMap<(String, i64), usize> = BTreeMap::new();
-        for (name, file, call, def) in judged.into_iter().collect::<Result<Vec<_>, _>>()?.into_iter().flatten() {
-            match def {
-                Some(def) => drop(tie.execute(params![def, name, file, call])?),
-                None => {
+        let mut count = tx.prepare_cached("INSERT INTO loose_file (name, path, file, n, outside) SELECT ?1, path, id, ?3, ?4 FROM file WHERE id = ?2")?;
+        let mut totals: BTreeMap<(String, i64), (usize, usize)> = BTreeMap::new();
+        for (name, file, call, of) in judged.into_iter().collect::<Result<Vec<_>, _>>()?.into_iter().flatten() {
+            match of {
+                Of::Here(def, again, holder) => drop(tie.execute(params![def, name, file, call, again, holder])?),
+                Of::Open => {
                     loosen.execute(params![name, file, call])?;
-                    *totals.entry((name, file)).or_default() += 1;
+                    totals.entry((name, file)).or_default().0 += 1;
                 }
+                Of::Outside => totals.entry((name, file)).or_default().1 += 1,
             }
         }
-        for ((name, file), n) in totals {
-            count.execute(params![name, file, n])?;
+        for ((name, file), (open, outside)) in totals {
+            count.execute(params![name, file, open, outside])?;
         }
         let mut done = tx.prepare_cached("DELETE FROM stale WHERE file = ?1")?;
         for file in files {
@@ -1688,9 +1951,37 @@ fn settle_some(tx: &Connection, calls: usize, share: usize) -> rusqlite::Result<
     Ok(done)
 }
 
+/// Whether files may have to be sorted again that are not in `stale` yet: widening or following a name would still add them.
+pub(crate) const SPREADING: &str = "(EXISTS (SELECT 1 FROM stale WHERE seed = 1) OR EXISTS (SELECT 1 FROM moved WHERE done = 0) OR EXISTS (SELECT 1 FROM renamed))";
+
+/// Files whose sorted calls may be from before the last edits, those that widening and following names would still add included.
+/// Where names are still followed (`moved`, `renamed`), every file that leads to them through imports is taken: more than will be sorted again, but none is left out.
+pub(crate) fn waiting(db: &Connection) -> rusqlite::Result<BTreeSet<i64>> {
+    let widen = widen_sql();
+    db.prepare_cached(&format!(
+        "WITH RECURSIVE hit(file) AS (
+             SELECT file FROM stale WHERE seed = 1 UNION SELECT file FROM moved WHERE done = 0 UNION SELECT file FROM renamed
+             {widen}
+             UNION SELECT i.file FROM hit CROSS JOIN import i ON i.target = hit.file AND i.name = '*')
+         SELECT file FROM stale UNION SELECT file FROM hit"
+    ))?
+    .query_map([], |row| row.get(0))?
+    .collect()
+}
+
+/// A `conftest.py` comes or goes: the tests below it may be given other fixtures.
+fn mark_below(tx: &Connection, file: i64) -> rusqlite::Result<()> {
+    let below = lang::sql_conftest("f.path", "p.path");
+    tx.prepare_cached(&format!("INSERT INTO stale (file, seed) SELECT p.id, 1 FROM file f CROSS JOIN file p ON {below} WHERE f.id = ?1 AND p.id <> ?1 ON CONFLICT (file) DO UPDATE SET seed = 1"))?.execute([file])?;
+    Ok(())
+}
+
 /// The recursive part of widening (`settle_some`): from the files in `hit`, the files whose walk goes through them.
-fn widen_sql() -> String {
+pub(crate) fn widen_sql() -> String {
     let rust_like = lang::sql_like("f.path", lang::Resolver::Rust);
+    let python_like = lang::sql_like("f.path", lang::Resolver::Python);
+    let package = lang::sql_package("f.path");
+    let (conftest, python_below) = (lang::sql_conftest("f.path", "p.path"), lang::sql_like("p.path", lang::Resolver::Python));
     format!(
         "UNION SELECT i.file FROM hit CROSS JOIN import i ON i.def_file = hit.file
                  UNION SELECT i.file FROM hit CROSS JOIN import i ON i.target = hit.file AND i.spec LIKE 'static %'
@@ -1703,15 +1994,170 @@ fn widen_sql() -> String {
                         CROSS JOIN symbol s ON s.file = f.id AND s.binding IN ('member', 'shared', 'static') AND s.container IS NOT NULL
                         CROSS JOIN import j ON j.file = s.file AND j.local = s.container AND j.def_file IS NOT NULL AND j.def_file <> s.file
                  UNION SELECT j.def_file FROM hit CROSS JOIN file f ON f.id = hit.file AND {rust_like}
-                        CROSS JOIN typed t ON t.file = f.id AND t.name = ''
-                        CROSS JOIN import j ON j.file = t.file AND j.local = t.holder AND j.def_file IS NOT NULL AND j.def_file <> t.file"
+                        CROSS JOIN typed t ON t.file = f.id AND t.name IN ('', '<impl>')
+                        CROSS JOIN import j ON j.file = t.file AND j.local = t.holder AND j.def_file IS NOT NULL AND j.def_file <> t.file
+                 UNION SELECT i.file FROM hit CROSS JOIN file f ON f.id = hit.file AND {python_like} CROSS JOIN import i ON i.target = f.id
+                 UNION SELECT p.id FROM hit CROSS JOIN file f ON f.id = hit.file AND {python_like} CROSS JOIN file p ON p.path = {package}
+                 UNION SELECT p.id FROM hit CROSS JOIN file f ON f.id = hit.file CROSS JOIN file p ON {conftest} AND {python_below}"
     )
 }
 
-/// The files whose ancestor rows name a type of Java file ?1 package-qualified (a.b.C). Their walk lands in that file without an import row (`sync` 6).
+/// A name missing from a Python package file (`__init__.py`) is a submodule in the same folder (`from pkg import mod`).
+pub(crate) fn package_member(db: &Connection, lang: &Lang, path: &str, name: &str) -> rusqlite::Result<Option<(i64, String)>> {
+    match lang.package_init.first().and_then(|init| path.strip_suffix(init)) {
+        Some(folder) if folder.is_empty() || folder.ends_with('/') => submodule(db, folder.trim_end_matches('/'), name),
+        _ => Ok(None),
+    }
+}
+
+/// Submodule `name` of Python package folder `folder`. It points to the whole module, so the name on that side is "*".
+/// The importing file's language is not taken. Each language with package files is looked up by that language's file names.
+pub(crate) fn submodule(db: &Connection, folder: &str, name: &str) -> rusqlite::Result<Option<(i64, String)>> {
+    let below = if folder.is_empty() { name.to_string() } else { format!("{folder}/{name}") };
+    for lang in lang::LANGS {
+        let (Some(init), Some(end)) = (lang.package_init.first(), lang.module_suffixes.first()) else { continue };
+        for rel in [format!("{below}/{init}"), format!("{below}{end}")] {
+            if let Some(id) = file_id(db, &rel)? {
+                return Ok(Some((id, "*".to_string())));
+            }
+        }
+    }
+    Ok(None)
+}
+
+pub(crate) fn file_id(db: &Connection, rel: &str) -> rusqlite::Result<Option<i64>> {
+    db.prepare_cached("SELECT id FROM file WHERE path = ?1")?.query_row([rel], |row| row.get(0)).optional()
+}
+
+/// What means something else in a file whose import rows moved.
+enum Touched {
+    Any,
+    /// Names as `local_name` gives them.
+    TypeScript(HashSet<String>),
+    /// Names with their owners (`python_refresh.rs`).
+    Python(BTreeSet<(String, String)>),
+}
+
+/// The files that write a type of Java file ?1 package-qualified (a.b.C), as an ancestor or anywhere else (`NAMED`). Their walk lands in that file without an import row (`sync` 6).
 const NAMING: &str = "SELECT DISTINCT t.file FROM export p CROSS JOIN export e ON e.file = p.file AND e.from_name IS NULL AND e.name <> ''
                        CROSS JOIN typed t ON t.name = '' AND (t.type = p.local || '.' || e.name OR substr(t.type, 1, length(p.local || '.' || e.name) + 1) = p.local || '.' || e.name || '.')
                       WHERE p.file = ?1 AND p.name = ''";
+
+/// The rows of a TypeScript file that `ts_types.rs` reads for the calls of other files: its types by name, its exports, and where its imports lead.
+struct TypeScriptRows {
+    types: BTreeMap<String, String>,
+    exports: BTreeSet<[Option<String>; 3]>,
+    /// `local_name`, then local, name, spec, target, def_file and def_name.
+    imports: BTreeSet<(String, String, String, String, Option<i64>, Option<i64>, Option<String>)>,
+}
+
+/// Names of a TypeScript file that came to mean something else: its own or imported ones, and exported ones.
+#[derive(Default)]
+struct Moved {
+    names: HashSet<String>,
+    exports: HashSet<String>,
+}
+
+/// The name of an import row as the types of its file write it: `ns` for `ns.f`, the path for what `import('./m')` gives.
+fn local_name<'a>(local: &'a str, spec: &'a str) -> &'a str {
+    if local.starts_with("import ") { spec } else { outer_name(local) }
+}
+
+/// The name that leads to a member of a namespace.
+fn outer_name(name: &str) -> &str {
+    name.split('.').next().unwrap_or(name)
+}
+
+impl TypeScriptRows {
+    fn of(tx: &Connection, file: i64) -> rusqlite::Result<TypeScriptRows> {
+        // The row without a name is what the file's own calls name.
+        let types = tx.prepare_cached("SELECT name, text FROM typing WHERE file = ?1 AND name <> ''")?.query_map([file], |row| Ok((row.get(0)?, row.get(1)?)))?.collect::<Result<_, _>>()?;
+        let exports = tx.prepare_cached("SELECT name, local, from_name FROM export WHERE file = ?1")?.query_map([file], |row| Ok([row.get(0)?, row.get(1)?, row.get(2)?]))?.collect::<Result<_, _>>()?;
+        let imports = tx
+            .prepare_cached("SELECT local, name, spec, target, def_file, def_name FROM import WHERE file = ?1")?
+            .query_map([file], |row| {
+                let (local, spec): (String, String) = (row.get(0)?, row.get(2)?);
+                Ok((local_name(&local, &spec).to_string(), local, row.get(1)?, spec, row.get(3)?, row.get(4)?, row.get(5)?))
+            })?
+            .collect::<Result<_, _>>()?;
+        Ok(TypeScriptRows { types, exports, imports })
+    }
+
+    fn moved(&self, now: &TypeScriptRows) -> Moved {
+        let types = |one: &TypeScriptRows, other: &TypeScriptRows| one.types.iter().filter(|(name, text)| other.types.get(*name) != Some(text)).map(|(name, _)| outer_name(name).to_string()).collect::<Vec<_>>();
+        Moved {
+            names: types(self, now).into_iter().chain(types(now, self)).chain(self.imports.symmetric_difference(&now.imports).map(|(name, ..)| name.clone())).collect(),
+            exports: self.exports.symmetric_difference(&now.exports).filter_map(|[name, ..]| name.clone()).collect(),
+        }
+    }
+}
+
+/// Whether a text of `ts_read.rs` may name `name`. A digit or a letter that says what follows may stand right before a name.
+fn names(text: &str, name: &str) -> bool {
+    let inside = |byte: u8| byte.is_ascii_alphanumeric() || byte == b'_' || byte >= 0x80;
+    text.match_indices(name).any(|(at, _)| {
+        let before = text.as_bytes()[..at].last().is_none_or(|&byte| !inside(byte) || byte.is_ascii_digit() || b"NKSsi".contains(&byte));
+        before && text.as_bytes().get(at + name.len()).is_none_or(|&byte| !inside(byte) && byte != b'$')
+    })
+}
+
+/// How many files `follow` looks into while an edit is applied, and in one step of the deferred work.
+const NEAR: usize = 30;
+const FAR: usize = 1000;
+
+/// Marks the TypeScript files that read, through any number of others, names that moved (`moved`), looking into at most `files` of them. True when nothing is left to follow.
+/// A type leads on only to what its text names: names of its own file, and through that file's imports names of others.
+fn follow(tx: &Connection, files: usize) -> rusqlite::Result<bool> {
+    let mut next = tx.prepare_cached("SELECT file FROM moved WHERE done = 0 LIMIT 1")?;
+    let mut here = tx.prepare_cached("SELECT name, export, done FROM moved WHERE file = ?1")?;
+    let mut texts = tx.prepare_cached("SELECT name, text FROM typing WHERE file = ?1 AND name <> ''")?;
+    let mut exported = tx.prepare_cached("SELECT name, local FROM export WHERE file = ?1 AND from_name IS NULL AND local IS NOT NULL")?;
+    let mut importing = tx.prepare_cached("SELECT file, local, spec, NULLIF(def_name, '*') FROM import WHERE def_file = ?1 UNION SELECT file, local, spec, NULL FROM import WHERE target = ?1 AND name = '*'")?;
+    let mut reach = tx.prepare_cached("INSERT OR IGNORE INTO moved (file, export, name, done) VALUES (?1, 0, ?2, 0)")?;
+    let mut finish = tx.prepare_cached("UPDATE moved SET done = 1 WHERE file = ?1 AND done = 0")?;
+    let mut done = tx.prepare_cached("INSERT OR IGNORE INTO moved (file, export, name, done) VALUES (?1, 0, ?2, 1)")?;
+    let mut mark = tx.prepare_cached(MARK)?;
+    for _ in 0..files {
+        let Some(file) = next.query_row([], |row| row.get::<_, i64>(0)).optional()? else {
+            tx.prepare_cached("DELETE FROM moved")?.execute([])?;
+            return Ok(true);
+        };
+        let rows: Vec<(String, bool, bool)> = here.query_map([file], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?.collect::<Result<_, _>>()?;
+        let waiting = |exports: bool| rows.iter().filter(move |(_, export, done)| *export == exports && !done).map(|(name, ..)| name.clone());
+        let (mut fresh, mut exports): (Vec<String>, HashSet<String>) = (waiting(false).collect(), waiting(true).collect());
+        let mut followed: HashSet<String> = rows.iter().filter(|(_, export, _)| !export).map(|(name, ..)| name.clone()).collect();
+        let mut left: Vec<(String, String)> = texts.query_map([file], |row| Ok((row.get(0)?, row.get(1)?)))?.collect::<Result<_, _>>()?;
+        let mut at = 0;
+        while at < fresh.len() {
+            let name = fresh[at].clone();
+            left.retain(|(row, text)| {
+                let named = names(text, &name);
+                if named && followed.insert(outer_name(row).to_string()) {
+                    fresh.push(outer_name(row).to_string());
+                }
+                !named
+            });
+            at += 1;
+        }
+        let known: Vec<(String, String)> = exported.query_map([file], |row| Ok((row.get(0)?, row.get(1)?)))?.collect::<Result<_, _>>()?;
+        finish.execute([file])?;
+        for name in &fresh {
+            done.execute(params![file, name])?;
+        }
+        exports.extend(known.iter().filter(|(_, local)| fresh.iter().any(|name| name == outer_name(local))).map(|(name, _)| name.clone()));
+        let mut rows = importing.query([file])?;
+        while let Some(row) = rows.next()? {
+            let name: Option<String> = row.get(3)?;
+            // A name that is not among the exports is one of a namespace the file exports whole (`export = x`). A row without a name imports the whole file.
+            if name.map_or(!exports.is_empty(), |name| exports.contains(&name) || !known.iter().any(|(export, _)| *export == name)) {
+                let importer: i64 = row.get(0)?;
+                mark.execute(params![importer, false])?;
+                reach.execute(params![importer, local_name(&row.get::<_, String>(1)?, &row.get::<_, String>(2)?)])?;
+            }
+        }
+    }
+    Ok(false)
+}
 
 /// What other files' calls can read from a file, apart from `hosts`: its definitions without lines, its written types, its import rows, and its export rows. Each sorted.
 type Read = [Vec<Vec<rusqlite::types::Value>>; 4];
@@ -1726,8 +2172,8 @@ fn read_rows(tx: &Connection, file: i64) -> rusqlite::Result<Read> {
         tx.prepare_cached(sql)?.query_map([file], |row| (0..columns).map(|at| row.get(at)).collect())?.collect()
     };
     Ok([
-        rows("SELECT name, kind, container, binding, returns, passes, arity, params, accepts FROM symbol WHERE file = ?1 ORDER BY 1, 2, 3, 4, 5, 6, 7, 8, 9", 9)?,
-        rows("SELECT holder, name, type, rank FROM typed WHERE file = ?1 ORDER BY 1, 2, 3, 4", 4)?,
+        rows("SELECT name, kind, container, binding, returns, passes, arity, params, access, written FROM symbol WHERE file = ?1 ORDER BY 1, 2, 3, 4, 5, 6, 7, 8, 9, 10", 10)?,
+        rows("SELECT holder, name, type, rank FROM typed WHERE file = ?1 AND holder <> '.' ORDER BY 1, 2, 3, 4", 4)?,
         rows("SELECT spec, name, local, target, other, def_file, def_name FROM import WHERE file = ?1 ORDER BY 1, 2, 3, 4, 5, 6, 7", 7)?,
         rows("SELECT name, local, from_spec, from_file, from_other, from_name FROM export WHERE file = ?1 ORDER BY 1, 2, 3, 4, 5, 6", 6)?,
     ])
@@ -1749,8 +2195,10 @@ fn narrow_moved(tx: &Connection, file: i64, before: &Read, exports_changed: bool
             _ => "",
         }
     }
+    /// Names, and names with what they are taken through (`p.T`), as import rows have them.
     fn words(rows: &[&Vec<Value>]) -> HashSet<String> {
-        rows.iter().flat_map(|row| row.iter()).flat_map(|value| text(value).split(|c: char| !(c.is_alphanumeric() || c == '_' || c == '$'))).filter(|word| !word.is_empty()).map(str::to_string).collect()
+        let whole = rows.iter().flat_map(|row| row.iter()).flat_map(|value| text(value).split(|c: char| !(c.is_alphanumeric() || matches!(c, '_' | '$' | '.'))));
+        whole.flat_map(|word| word.split('.').chain([word])).filter(|word| !word.is_empty()).map(str::to_string).collect()
     }
     if is_java && exports_changed {
         return Ok(None);
@@ -1760,6 +2208,11 @@ fn narrow_moved(tx: &Connection, file: i64, before: &Read, exports_changed: bool
     let fixed_sym = |row: &&Vec<Value>| matches!(text(&row[1]), "class" | "interface" | "enum" | "record" | "annotation") || (text(&row[3]) == "module" && !func_sym(row));
     let fixed_syms = |read: &Read| read[0].iter().filter(fixed_sym).cloned().collect::<Vec<_>>();
     if before[1] != after[1] || fixed_syms(before) != fixed_syms(&after) {
+        return Ok(None);
+    }
+    // These rows do not tell which of several types of one name a member moved between.
+    let types: Vec<&str> = after[0].iter().filter(fixed_sym).map(|row| text(&row[0])).collect();
+    if is_java && types.windows(2).any(|two| two[0] == two[1]) {
         return Ok(None);
     }
     let params = |read: &Read| read[0].iter().any(|row| row[7] != Value::Null);
@@ -1780,15 +2233,30 @@ fn narrow_moved(tx: &Connection, file: i64, before: &Read, exports_changed: bool
     let (old_members, new_members) = (by(&before[0], 0, |row| !fixed_sym(row) && !func_sym(row)), by(&after[0], 0, |row| !fixed_sym(row) && !func_sym(row)));
     let (old_funcs, new_funcs) = (by(&before[0], 0, func_sym), by(&after[0], 0, func_sym));
     let mut members = moved(&old_members, &new_members);
+    // A lambda takes its parameter types from the one method its interface leaves without a body (`java_types.rs`), and its file never names that method.
+    // A method with a body counts too: it may be the body of an inherited one. Widen fully.
+    let interfaces: HashSet<&str> = after[0].iter().filter(|row| text(&row[1]) == "interface").map(|row| text(&row[0])).collect();
+    if is_java && members.iter().any(|name| old_members.get(name).into_iter().chain(new_members.get(name)).flatten().any(|row| interfaces.contains(text(&row[2])))) {
+        return Ok(None);
+    }
+    // `for x := range v.m` (Go) reads the parameter of a method that takes one function, and no call is named m.
+    if members.iter().any(|name| old_members.get(name).into_iter().chain(new_members.get(name)).flatten().any(|row| text(&row[9]).starts_with("(func("))) {
+        return Ok(None);
+    }
     let mut changed_funcs = moved(&old_funcs, &new_funcs);
     let mut exports = BTreeSet::new();
 
     // Fixed names that a module function must not collide with (types, non-function top-level symbols, typed holders/variables).
+    // A function a top-level variable of this file holds the value of (`MADE`) is one too: calls in other files reach its return type through that variable, not through an import of the function.
+    let made = |row: &&Vec<Value>| row[3] == Value::Integer(i64::from(MADE));
     let fixed_names: HashSet<&str> = before[0]
         .iter()
         .filter(fixed_sym)
         .map(|row| text(&row[0]))
         .chain(before[1].iter().flat_map(|row| [text(&row[0]), text(&row[1])]))
+        .chain(before[1].iter().filter(made).map(|row| text(&row[2])))
+        .chain(before[1].iter().filter_map(|row| led(text(&row[2]))))
+        .chain(before[0].iter().filter(fixed_sym).filter_map(|row| text(&row[9]).strip_prefix('=')).flat_map(|value| value.split(|c: char| !(c.is_alphanumeric() || c == '_'))))
         .filter(|name| !name.is_empty())
         .collect();
 
@@ -1811,11 +2279,9 @@ fn narrow_moved(tx: &Connection, file: i64, before: &Read, exports_changed: bool
     // Check changed import rows: any import mentioned by fixed rows falls back to full widening.
     let fixed_words = words(&before[1].iter().chain(before[0].iter().filter(fixed_sym)).collect::<Vec<_>>());
     for local in moved(&by(&before[2], 2, |_| true), &by(&after[2], 2, |_| true)) {
+        // A star import may give any name of the file another meaning.
         if local.is_empty() {
-            if !is_java {
-                return Ok(None);
-            }
-            continue;
+            return Ok(None);
         }
         if fixed_words.contains(&local) {
             return Ok(None);
@@ -1854,22 +2320,62 @@ fn narrow_moved(tx: &Connection, file: i64, before: &Read, exports_changed: bool
         }
     }
 
+    // A member or function is also read by a path step (`m()` in `T.m()`, the row of a top-level variable made by a call, METHOD_STEP; `m()` in the path of a value, HELD_VALUE in query.rs), where no call is
+    // named m: widen fully. A name with two leading underscores (Python's `__enter__`) is read where only the language names it.
+    if !members.is_empty() || !changed_funcs.is_empty() {
+        if members.iter().any(|name| name.starts_with("__")) {
+            return Ok(None);
+        }
+        // A class answering for properties it lacks (its row '*', UNKNOWN in extract.rs) is read by what it and its ancestors do not have, where no call is named that.
+        let had = |read: &Read| read[0].iter().map(|row| (text(&row[2]).to_string(), text(&row[0]).to_string())).collect::<BTreeSet<_>>();
+        if had(before) != had(&after) && tx.prepare_cached("SELECT EXISTS (SELECT 1 FROM typed WHERE name = '*')")?.query_row([], |row| row.get::<_, bool>(0))? {
+            return Ok(None);
+        }
+        let mut paths = tx.prepare_cached("SELECT type FROM typed WHERE holder = '' AND type LIKE '%()' OR instr(type, '/') > 0 UNION SELECT returns FROM symbol WHERE instr(returns, '/') > 0")?;
+        let stepped = paths.query_map([], |row| row.get::<_, String>(0))?.collect::<Result<Vec<_>, _>>()?;
+        if stepped.iter().flat_map(|path| path.split(['.', '/'])).filter_map(|step| step.trim_end_matches("[]").strip_suffix("()")).any(|step| members.contains(step) || changed_funcs.contains(step)) {
+            return Ok(None);
+        }
+    }
     Ok(Some(Narrowed { members, exports }))
 }
 
-/// Sorts out the calls of a few files.
 /// Page cache of a worker connection that judges calls, in KiB (negative cache_size). 16 MB, measured on java-netty only (16, 32, 64 and 256 MB took the same time there).
 const JUDGE_CACHE: &str = "PRAGMA cache_size = -16384;";
 
-fn judge_some<'a>(db: &Connection, files: impl Iterator<Item = &'a i64>) -> rusqlite::Result<Vec<(String, i64, i64, Option<i64>)>> {
-    db.execute_batch("CREATE TEMP TABLE IF NOT EXISTS chunk (file INTEGER PRIMARY KEY); DELETE FROM chunk;")?;
+/// Sorts out the calls of a few files.
+pub(crate) fn judge_some<'a>(db: &Connection, files: impl Iterator<Item = &'a i64>) -> rusqlite::Result<Vec<Judged>> {
+    in_chunks(db, files, judge)
+}
+
+/// Reads the calls of some files, with the files of one language at a time in the chunk table.
+fn in_chunks<'a, T>(db: &Connection, files: impl Iterator<Item = &'a i64>, read: impl Fn(&Connection) -> rusqlite::Result<Vec<T>>) -> rusqlite::Result<Vec<T>> {
+    db.execute_batch(
+        "CREATE TEMP TABLE IF NOT EXISTS chunk (file INTEGER PRIMARY KEY);
+         CREATE TEMP TABLE IF NOT EXISTS started (call INTEGER, member TEXT, file INTEGER, name TEXT, field TEXT, ofile INTEGER, oname TEXT, far INTEGER, trail TEXT, apart INTEGER);",
+    )?;
+    // Each language's files are judged apart: a step of the walk pays for the branches of every language in its chunk (immich: Python scripts among TypeScript files), and no answer depends on which files share one.
+    let mut groups: Vec<(Option<lang::Resolver>, Vec<i64>)> = Vec::new();
     {
+        let mut path = db.prepare_cached("SELECT path FROM file WHERE id = ?1")?;
+        for &file in files {
+            let resolver = lang::of(&path.query_row([file], |row| row.get::<_, String>(0))?).map(|lang| lang.resolver);
+            match groups.iter_mut().find(|group| group.0 == resolver) {
+                Some(group) => group.1.push(file),
+                None => groups.push((resolver, vec![file])),
+            }
+        }
+    }
+    let mut judged = Vec::new();
+    for (_, files) in groups {
+        db.execute_batch("DELETE FROM chunk")?;
         let mut put = db.prepare_cached("INSERT INTO chunk (file) VALUES (?1)")?;
         for file in files {
             put.execute([file])?;
         }
+        judged.extend(read(db)?);
     }
-    judge(db)
+    Ok(judged)
 }
 
 /// Deletes the sorted rows of one file's calls. Called before that file's calls are deleted. Rows recorded as unconfirmed are found by the names that file called.
@@ -1884,10 +2390,10 @@ fn forget(tx: &Connection, file: i64) -> rusqlite::Result<()> {
 /// Records files to sort again. Files already deleted are not recorded. A widening mark (seed 1), once recorded, stays.
 const MARK: &str = "INSERT INTO stale (file, seed) SELECT id, ?2 FROM file WHERE id = ?1 ON CONFLICT (file) DO UPDATE SET seed = MAX(seed, excluded.seed)";
 
-/// When file `file` attached members to another file's type, the files defining that type. A walk comes from those files to this file's members (SIBLING in `query.rs`).
+/// When file `file` attached members to another file's type, the files defining that type. Calls come from those files to this file's members (`methods` in `go_types.rs`).
 /// When that path disappears (member deleted, file deleted, dropped from the build, the row that found the type points elsewhere), calls that came through that file must be sorted again, but once it is gone which file it was is unknown.
 /// The def of sorted rows (tied) does not find them all either: calls that reached two or more definitions and were not confirmed are not there. So this is read before deleting or changing the path.
-/// Also includes the file of a type when the file gave that type another name (an alias). A walk goes from that file through the alias to the file that attached members under the alias name (RENAMED in `query.rs`).
+/// Also includes the file of a type when the file gave that type another name (an alias): another file attaches members under the alias name.
 fn hosts(tx: &Connection, file: i64) -> rusqlite::Result<Vec<i64>> {
     let rust_like = lang::sql_like("f.path", lang::Resolver::Rust);
     tx.prepare_cached(&format!(
@@ -1902,12 +2408,17 @@ fn hosts(tx: &Connection, file: i64) -> rusqlite::Result<Vec<i64>> {
           CROSS JOIN import j ON j.file = s.file AND j.local = s.container AND j.def_file IS NOT NULL AND j.def_file <> s.file
           WHERE f.id = ?1 AND {rust_like}
           UNION SELECT j.def_file FROM file f
-          CROSS JOIN typed t ON t.file = f.id AND t.name = ''
+          CROSS JOIN typed t ON t.file = f.id AND t.name IN ('', '<impl>')
           CROSS JOIN import j ON j.file = t.file AND j.local = t.holder AND j.def_file IS NOT NULL AND j.def_file <> t.file
           WHERE f.id = ?1 AND {rust_like} ORDER BY 1"
     ))?
     .query_map([file], |row| row.get(0))?
     .collect()
+}
+
+/// The top-level name of the file that a written path leads on at (`.x.p.m()`, `.asset`; HELD_PATH and STATIC_CLASS in query.rs). Walks from other files reach it whether or not it is exported.
+fn led(of: &str) -> Option<&str> {
+    of.strip_prefix('.')?.split('.').next().map(|name| name.trim_end_matches("()"))
 }
 
 /// Fingerprint of the rows read from this file when sorting other files' calls. Holds only what walks that follow types (THROUGH_TYPE, RECEIVER_SETTLED in `query.rs`) read from other files.
@@ -1916,12 +2427,21 @@ fn hosts(tx: &Connection, file: i64) -> rusqlite::Result<Vec<i64>> {
 /// - Return types of exported top-level definitions, and whether they return their first argument's type. It is the type of the value another file gets by calling that function.
 /// - Written types (properties, ancestors, top-level variables).
 ///
-/// The row a member-attaching file writes to find the type in its package (the row SIBLING in `query.rs` walks back) is not here. Whether that row exists is decided by this file's members and exported names,
+/// The row a member-attaching file writes to find the type in its package (the row `methods` in `go_types.rs` goes back on) is not here. Whether that row exists is decided by this file's members and exported names,
 /// but a file dropped from the build leaves its members as they were and just does not write that row. Where that row points is decided by other files too. So the row's end (`hosts`) is compared separately before and after the edit (6 in `sync`).
 ///
 /// Line numbers, calls, inner definitions and top-level definitions that are not exported are not included. Walks do not read them from other files. If walks read more, add it here too. If something is left out, an edit is taken as body-only and passed over, and unedited files' sorted rows go stale.
 fn shape(facts: &Facts) -> i64 {
-    let exported: HashSet<&str> = facts.exports.iter().filter_map(|export| export.local.as_deref()).collect();
+    // Where a file declares several types of one name, `java_types.rs` tells by lines whose a member is: the types around each.
+    let types: Vec<&Symbol> = facts.symbols.iter().filter(|symbol| symbol.written.is_some() && matches!(symbol.kind.as_str(), "class" | "interface" | "enum" | "record" | "annotation")).collect();
+    let mut names = HashSet::new();
+    let paths: Vec<(&Symbol, String)> = if types.iter().all(|of| names.insert(&of.name)) {
+        Vec::new()
+    } else {
+        let around = |inner: &Symbol| types.iter().filter(|of| of.line <= inner.line && inner.end_line <= of.end_line).map(|of| of.name.as_str()).collect::<Vec<_>>().join(".");
+        facts.symbols.iter().filter(|symbol| symbol.binding.is_some()).map(|symbol| (symbol, around(symbol))).collect()
+    };
+    let exported: HashSet<&str> = facts.exports.iter().filter_map(|export| export.local.as_deref()).chain(facts.typed.iter().filter_map(|typed| led(&typed.of))).collect();
     let mut seen: Vec<(u8, Option<&str>, &str, Option<&str>, Option<&str>, u32)> = Vec::new();
     for export in &facts.exports {
         let (spec, there) = export.from.as_ref().map_or((None, None), |(spec, there)| (Some(spec.as_str()), Some(there.as_str())));
@@ -1933,7 +2453,7 @@ fn shape(facts: &Facts) -> i64 {
     let packaged = facts.exports.iter().any(|export| export.name.is_empty());
     for symbol in facts.symbols.iter().filter(|symbol| matches!(symbol.kind.as_str(), "class" | "interface" | "record" | "annotation") || packaged && symbol.kind == "enum") {
         let known = classes.entry(&symbol.name).or_default();
-        *known = (known.0 + 1, known.1 || symbol.binding != Some(Binding::Module));
+        *known = (known.0 + 1, known.1 || !matches!(symbol.binding, Some(Binding::Module | Binding::Type)));
     }
     seen.extend(classes.into_iter().filter(|&(_, (count, inner))| count > 1 && inner).map(|(name, _)| (6, None, name, None, None, 0)));
     for symbol in &facts.symbols {
@@ -1946,15 +2466,37 @@ fn shape(facts: &Facts) -> i64 {
         };
         seen.push((kind, symbol.container.as_deref(), &symbol.name, symbol.returns.as_deref(), None, u32::from(symbol.passes)));
         // Java's overload gate and walk also read the argument count and parameter types of same-named methods, and the kind of a type (enum, record) (`inherited` in query.rs). Only Java files have such rows.
-        if symbol.params.is_some() || symbol.arity.is_some() {
-            seen.push((7, symbol.container.as_deref(), &symbol.name, symbol.params.as_deref(), symbol.accepts.as_deref(), symbol.arity.map_or(u32::MAX, |arity| arity as i32 as u32)));
+        if symbol.params.is_some() || symbol.arity.is_some() || symbol.access.is_some() {
+            seen.push((7, symbol.container.as_deref(), &symbol.name, symbol.params.as_deref(), symbol.access, symbol.arity.map_or(u32::MAX, |arity| arity as i32 as u32)));
         }
     }
+    // What the type readers (`java_types.rs`, `rust_types.rs`, `go_types.rs`, `python_types.rs`) read of a definition. In Python, what is around a definition and which of two of one name comes last count too, so each goes with its place in the order.
+    for (at, symbol) in facts.symbols.iter().filter(|symbol| symbol.written.is_some()).enumerate() {
+        seen.push((10, symbol.container.as_deref(), &symbol.name, symbol.written.as_deref(), None, at as u32));
+    }
+    // A Go name defined twice is neither definition (`go_types.rs`).
+    let mut once = HashSet::new();
+    for symbol in facts.symbols.iter().filter(|symbol| packaged && symbol.arity.is_none() && matches!(symbol.binding, Some(Binding::Module | Binding::Member))) {
+        if !once.insert((&symbol.container, &symbol.name)) {
+            seen.push((13, symbol.container.as_deref(), &symbol.name, None, None, 0));
+        }
+    }
+    for (symbol, path) in &paths {
+        seen.push((11, Some(path), &symbol.name, symbol.written.as_deref(), symbol.access, symbol.binding.map_or(0, |of| of as u32)));
+        seen.push((12, Some(path), &symbol.name, Some(symbol.kind.as_str()), None, 0));
+    }
     // class, enum and annotation in a file with a package row are Java's. Their presence tells them from interfaces.
-    for symbol in facts.symbols.iter().filter(|symbol| symbol.kind == "record" || (packaged && matches!(symbol.kind.as_str(), "enum" | "class" | "annotation"))) {
+    // A top-level class elsewhere: walks go from a call on its name to its static side (STATIC_CLASS in query.rs).
+    for symbol in facts.symbols.iter().filter(|symbol| symbol.kind == "record" || (packaged && matches!(symbol.kind.as_str(), "enum" | "class" | "annotation")) || (symbol.kind == "class" && symbol.binding == Some(Binding::Module))) {
         seen.push((8, symbol.container.as_deref(), &symbol.name, Some(symbol.kind.as_str()), None, 0));
     }
-    for typed in &facts.typed {
+    // Names written paths lead on at: whether each is a definition here, and of which kind (NAMED_SELECT in query.rs).
+    let led_to: HashSet<&str> = facts.typed.iter().filter_map(|typed| led(&typed.of)).collect();
+    for symbol in facts.symbols.iter().filter(|symbol| symbol.binding == Some(Binding::Module) && led_to.contains(symbol.name.as_str())) {
+        seen.push((9, None, &symbol.name, Some(symbol.kind.as_str()), None, 0));
+    }
+    // Only the file itself reads its open Rust locals, which hold numbers of its calls.
+    for typed in facts.typed.iter().filter(|typed| typed.holder != NAMED && typed.name != LET) {
         // Ancestors also record their written order. A changed order changes which class's member is picked.
         seen.push((4, Some(&typed.holder), &typed.name, Some(&typed.of), None, typed.rank));
     }
@@ -1973,6 +2515,11 @@ fn declared_types(tx: &Connection, file: i64) -> rusqlite::Result<Vec<(String, S
         .collect()
 }
 
+/// The package a Java file names.
+fn package_of(tx: &Connection, file: i64) -> rusqlite::Result<Option<String>> {
+    tx.prepare_cached("SELECT local FROM export WHERE file = ?1 AND name = ''")?.query_row([file], |row| row.get(0)).optional().map(Option::flatten)
+}
+
 /// Where one imported name links: (name inside this file, defining file, definition name).
 type Links = Vec<(String, Option<i64>, Option<String>)>;
 
@@ -1983,6 +2530,7 @@ struct Rewritten {
     /// Number of calls in this file.
     calls: usize,
     imports: Vec<Import>,
+    late: Late,
     exports_changed: bool,
     /// A Java file whose declared types (name, kind) differ from before the rewrite (`declared_types`).
     types_moved: bool,
@@ -1992,18 +2540,16 @@ struct Rewritten {
     hosts: Vec<i64>,
     /// A file that was indexed before: its rows before the rewrite (`read_rows`).
     read: Option<Read>,
+    /// The same for a Python file.
+    told: Option<python_refresh::Told>,
     /// For rewritten Rust files, export rows before the rewrite (compared after `resolve_rust_exports`).
     exports_before: Option<Vec<[rusqlite::types::Value; 6]>>,
+    /// For rewritten TypeScript files, the rows other files read, before the rewrite.
+    written: Option<TypeScriptRows>,
 }
 
-/// Which languages' imports `resolve_again` re-resolves.
-#[derive(Clone, Copy)]
-enum ResolveFilter {
-    All,
-    Java,
-    Rust,
-    JavaAndRust,
-}
+/// The columns `target`, `def_file` and `def_name` of a Rust import.
+type RustLink = (Option<i64>, Option<i64>, Option<String>);
 
 /// (file, exported name) -> the (file, name) where that name is actually defined
 type Memo = HashMap<(i64, String), Option<(i64, String)>>;
@@ -2016,9 +2562,8 @@ struct Work<'a> {
     python: &'a Python,
     go_modules: &'a GoModules,
     rust_configs: &'a [String],
-    has_rust: bool,
     /// Files not rewritten whose imports now point to a different definition. Their calls must be sorted again.
-    touched: RefCell<HashSet<i64>>,
+    touched: RefCell<HashMap<i64, Touched>>,
     /// Folders where a file with a package row changed its exported names, or where such a file disappeared. The definitions those folders' files find by bare name may change (`relink_folder`).
     rescope: RefCell<BTreeSet<String>>,
     /// Folder -> the packages its files form.
@@ -2028,6 +2573,8 @@ struct Work<'a> {
     names: RefCell<HashMap<(String, String), Rc<Scope>>>,
     /// Table that resolves Java imports. Like `packages`, built the first time Java imports are resolved after every file has been rewritten.
     java_types: RefCell<Option<Rc<JavaTypes>>>,
+    /// The path and text of every readable `Cargo.toml`, read from disk when first needed.
+    rust_manifests: OnceCell<Vec<(String, String)>>,
     /// Workspace & module-tree resolver for Rust. Built after every file has been rewritten.
     rust: RefCell<Option<Rc<RustWorkspace>>>,
 }
@@ -2062,10 +2609,6 @@ impl ImportTarget {
 }
 
 impl Work<'_> {
-    fn file_id(&self, rel: &str) -> rusqlite::Result<Option<i64>> {
-        self.tx.prepare_cached("SELECT id FROM file WHERE path = ?1")?.query_row([rel], |row| row.get(0)).optional()
-    }
-
     /// Where an import string points: one of (indexed file, path of a non-indexed file in the repository), or neither.
     /// A Python namespace package (folder without `__init__.py`) is returned as a non-indexed path. Names imported from that folder are submodules (`define`).
     /// A Go import points to a package folder. That folder is also returned as a non-indexed path. The repository folder is the empty string.
@@ -2084,20 +2627,19 @@ impl Work<'_> {
                     JavaTarget::Unresolved => ImportTarget::Unresolved,
                 });
             }
-            Some((_, lang::Resolver::Rust)) => {
-                let rel = from.strip_prefix(self.root).ok().and_then(Path::to_str).unwrap_or_default();
-                return Ok(match self.rust_workspace()?.resolve_spec(rel, spec) {
-                    Some(file) => ImportTarget::Indexed(file),
-                    None => ImportTarget::Unresolved,
-                });
-            }
-            Some((_, lang::Resolver::Oxc)) | None => self.typescript.resolve(from, spec),
+            // Rust files are linked by `rust_links` and `resolve_rust_exports`.
+            Some((_, lang::Resolver::Rust)) => return Ok(ImportTarget::Unresolved),
+            Some((_, lang::Resolver::Oxc)) | None => match self.typescript.resolve(from, spec, &|rel| Ok(file_id(self.tx, rel)?.is_some()))? {
+                // It still means something of the repository: a file not written yet, or gone.
+                None => return Ok(self.typescript.missing(self.root, from, spec).and_then(|path| Some(path.to_str()?.to_string())).map_or(ImportTarget::Unresolved, ImportTarget::Unindexed)),
+                found => found,
+            },
         };
         let Some(rel) = found.as_ref().and_then(|path| path.strip_prefix(self.root).ok()).and_then(Path::to_str) else { return Ok(ImportTarget::Unresolved) };
         if rel.split('/').any(lang::skips) {
             return Ok(ImportTarget::Unresolved);
         }
-        Ok(match self.file_id(rel)? {
+        Ok(match file_id(self.tx, rel)? {
             Some(id) => ImportTarget::Indexed(id),
             None => ImportTarget::Unindexed(rel.to_string()),
         })
@@ -2130,6 +2672,10 @@ impl Work<'_> {
         Ok(table)
     }
 
+    fn rust_manifests(&self) -> &[(String, String)] {
+        self.rust_manifests.get_or_init(|| self.rust_configs.iter().filter_map(|path| Some((path.clone(), fs::read_to_string(self.root.join(path)).ok()?))).collect())
+    }
+
     /// Workspace and module-tree resolver for Rust. Built once per sync from Cargo manifests and indexed `.rs` export rows.
     fn rust_workspace(&self) -> rusqlite::Result<Rc<RustWorkspace>> {
         if let Some(known) = self.rust.borrow().as_ref() {
@@ -2155,28 +2701,37 @@ impl Work<'_> {
                 raw_exports.entry(row.get(0)?).or_default().push((row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?));
             }
         }
-        let ws = Rc::new(RustWorkspace::build(self.root, self.rust_configs, &rs_files, &raw_exports));
+        let ws = Rc::new(RustWorkspace::build(self.rust_manifests(), &rs_files, &raw_exports));
         *self.rust.borrow_mut() = Some(ws.clone());
         Ok(ws)
     }
 
-    fn rust_uses(&self, file: i64) -> rusqlite::Result<Vec<(String, String, String)>> {
-        self.tx
-            .prepare_cached("SELECT spec, name, local FROM import WHERE file = ?1 AND spec <> ''")?
-            .query_map([file], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
-            .collect()
-    }
-
-    fn rust_scope(&self, path: &str, file: i64, name: &str, local: &str) -> rusqlite::Result<Option<(i64, String)>> {
-        let (mut uses, ws) = (self.rust_uses(file)?, self.rust_workspace()?);
-        let clash = ws.clashing(path, &uses);
+    /// Where the imports of the Rust file `rel` lead: for each, the file its path ends in, and the file and name of the definition (`RustWorkspace::columns`).
+    /// A row without a spec is a name looked up through the `use`s of the file.
+    fn rust_links(&self, rel: &str, imports: &[Import]) -> rusqlite::Result<Vec<RustLink>> {
+        let ws = self.rust_workspace()?;
+        let mut uses: Vec<_> = imports.iter().filter(|import| !import.spec.is_empty()).map(|import| (import.spec.clone(), import.name.clone(), import.local.clone())).collect();
+        let clash = ws.clashing(rel, &uses);
         uses.retain(|(_, _, local)| !clash.contains(local));
-        Ok(ws.resolve_scope(path, name, local, &uses))
+        let link = |import: &Import| {
+            if import.spec.is_empty() {
+                let (file, name) = ws.columns(ws.resolve_scope(rel, &import.name, &import.local, &uses));
+                return (None, file, name);
+            }
+            match ws.resolve_full(rel, &import.spec) {
+                Some((file, _)) if clash.contains(&import.local) => (Some(file), None, None),
+                Some((file, name)) => (Some(file), name.is_some().then_some(file), name),
+                None => (None, None, ws.columns(None).1.filter(|_| !clash.contains(&import.local))),
+            }
+        };
+        Ok(imports.iter().map(link).collect())
     }
 
     /// Resolves `from_file` on rewritten Rust files' re-exports once every file's export/mod metadata is written,
     /// then updates `exports_changed` against each file's pre-rewrite exports.
-    fn resolve_rust_exports(&self, rewritten: &mut [Rewritten]) -> rusqlite::Result<()> {
+    /// Returns the names whose rows changed, or `None` if a changed row can bring any name (`rust::named`).
+    fn resolve_rust_exports(&self, rewritten: &mut [Rewritten]) -> rusqlite::Result<Option<HashSet<String>>> {
+        let mut names = Some(HashSet::new());
         let ws = self.rust_workspace()?;
         let mut read_re = self.tx.prepare_cached("SELECT rowid, from_spec FROM export WHERE file = ?1 AND from_spec IS NOT NULL")?;
         let mut upd = self.tx.prepare_cached("UPDATE export SET from_file = ?2 WHERE rowid = ?1")?;
@@ -2189,9 +2744,21 @@ impl Work<'_> {
                     upd.execute(params![rowid, target])?;
                 }
             }
-            file.exports_changed = self.exports_of(file.id)? != before;
+            let after = self.exports_of(file.id)?;
+            file.exports_changed = after != before;
+            if !file.exports_changed {
+                continue;
+            }
+            // shortcut: every row is compared with every other. Sort both lists first if files with tens of thousands of top-level items show up.
+            for row in before.iter().filter(|row| !after.contains(row)).chain(after.iter().filter(|row| !before.contains(row))) {
+                let Some(known) = &mut names else { break };
+                match &row[0] {
+                    rusqlite::types::Value::Text(name) if let Some(name) = crate::rust::named(name) => drop(known.insert(name.to_string())),
+                    _ => names = None,
+                }
+            }
         }
-        Ok(())
+        Ok(names)
     }
 
     fn exports_of(&self, id: i64) -> rusqlite::Result<Vec<[rusqlite::types::Value; 6]>> {
@@ -2203,7 +2770,7 @@ impl Work<'_> {
 
     /// Where this file's imports link the type names `names`. A walk resolves type names written in another file through that file's imports.
     /// Other imports are used only by that file's own calls, so a change in them does not require sorting other files' calls again.
-    /// An import that no repository file answers is compared by its spec: Java's overload choice reads a type outside the repository by its qualified name (`overload.rs`).
+    /// An import that no repository file answers is compared by its spec: Java's overload choice reads a type outside the repository by its qualified name (`java_types.rs`).
     fn links(&self, id: i64, names: &HashSet<String>) -> rusqlite::Result<Links> {
         let mut links: Links =
             self.tx.prepare_cached("SELECT local, def_file, COALESCE(def_name, spec) FROM import WHERE file = ?1")?.query_map([id], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?.collect::<Result<_, _>>()?;
@@ -2225,23 +2792,45 @@ impl Work<'_> {
                 // The names a walk resolves through this file's imports are written types and return types.
                 // An imported name exported as is is recorded as a re-export (`extract.rs`), so if that name changes, links of importing files are matched again and those files are marked. A test in `extract.rs` checks that it is recorded that way.
                 let returns = facts.symbols.iter().filter_map(|symbol| symbol.returns.clone());
-                // Java: choosing overloads by argument type also reads parameter types (`Symbol::accepts`) through this file's imports (`overload.rs`).
-                let accepts = facts.symbols.iter().filter_map(|symbol| symbol.accepts.as_deref()).flat_map(|list| list.split(|c: char| !(c.is_alphanumeric() || c == '_' || c == '$')));
-                let names: HashSet<String> = facts.typed.iter().map(|typed| typed.of.clone()).chain(returns).chain(accepts.filter(|name| !name.is_empty()).map(str::to_string)).collect();
+                // A path a top-level variable's value was made by (`T.m()`, `.x.m()`) starts at a type or name resolved the same way.
+                let paths = facts.typed.iter().filter_map(|typed| led(&typed.of).or_else(|| typed.of.strip_suffix("()")?.split('.').next()).map(str::to_string));
+                let mut names: HashSet<String> = facts.typed.iter().map(|typed| typed.of.trim_start_matches('^').to_string()).chain(paths).chain(returns).collect();
+                // Java, Rust and Go: every type a definition writes is read through this file's imports too (`java_types.rs`, `rust_types.rs`, `go_types.rs`).
+                let written = facts.symbols.iter().filter_map(|symbol| symbol.written.as_deref());
+                match path.to_str().and_then(lang::of).map(|lang| lang.resolver) {
+                    Some(lang::Resolver::Rust) => {
+                        let impls = facts.typed.iter().filter(|typed| typed.name == IMPL).flat_map(|typed| [&*typed.of, &*typed.holder]);
+                        names.extend(written.chain(impls).flat_map(crate::rust_read::names).map(str::to_string));
+                    }
+                    Some(lang::Resolver::Java) => {
+                        names.extend(written.flat_map(|list| list.split(|c: char| !(c.is_alphanumeric() || c == '_' || c == '$'))).filter(|name| !name.is_empty()).map(str::to_string));
+                        // A star import, which has no local name, decides what a name no row links means.
+                        if facts.symbols.iter().any(|symbol| symbol.written.is_some()) {
+                            names.insert(String::new());
+                        }
+                    }
+                    Some(lang::Resolver::Go) => {
+                        for name in written.flat_map(|text| text.split(|c: char| !(c.is_alphanumeric() || matches!(c, '_' | '.')))) {
+                            // `p.X` is also X of a variable p.
+                            names.extend(name.split_once('.').into_iter().map(|(first, _)| first).chain([name]).filter(|name| !name.is_empty()).map(str::to_string));
+                        }
+                    }
+                    _ => {}
+                }
                 let links = self.links(id, &names)?;
                 Some((names, links))
             }
             false => None,
         };
         forget(tx, id)?;
-        for table in ["symbol", "call", "typed", "export", "import"] {
+        for table in ["symbol", "call", "typed", "typing", "export", "import", "use"] {
             tx.prepare_cached(&format!("DELETE FROM {table} WHERE file = ?1"))?.execute([id])?;
         }
         tx.prepare_cached("UPDATE file SET hash = ?2, unreadable = ?3, shape = ?4 WHERE id = ?1")?.execute(params![id, hash, facts.unreadable, shape])?;
 
         let mut ids = Vec::with_capacity(facts.symbols.len());
         let mut insert = tx.prepare_cached(
-            "INSERT INTO symbol (file, name, kind, container, binding, line, end_line, returns, passes, arity, params, accepts) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+            "INSERT INTO symbol (file, name, kind, container, binding, line, end_line, returns, passes, arity, params, access, written) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
         )?;
         for symbol in &facts.symbols {
             let binding = symbol.binding.map(|binding| match binding {
@@ -2250,17 +2839,18 @@ impl Work<'_> {
                 Binding::Member => "member",
                 Binding::Static => "static",
                 Binding::Shared => "shared",
+                Binding::Type => "type",
             });
-            insert.execute(params![id, symbol.name, symbol.kind, symbol.container, binding, symbol.line, symbol.end_line, symbol.returns, symbol.passes, symbol.arity, symbol.params, symbol.accepts])?;
+            insert.execute(params![id, symbol.name, symbol.kind, symbol.container, binding, symbol.line, symbol.end_line, symbol.returns, symbol.passes, symbol.arity, symbol.params, symbol.access, symbol.written])?;
             ids.push(tx.last_insert_rowid());
         }
         let mut insert = tx.prepare_cached(
-            "INSERT INTO call (file, line, name, lexical, caller, target, receiver, via, field, value, arg, arity, free, args, outer) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
+            "INSERT INTO call (file, line, name, lexical, caller, target, receiver, via, field, value, arg, arity, free, outer, expr) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
         )?;
         let mut calls = Vec::with_capacity(facts.calls.len());
         for call in &facts.calls {
             let (caller, target) = (call.caller.map(|i| ids[i]), call.target.map(|i| ids[i]));
-            insert.execute(params![id, call.line, call.name, call.lexical, caller, target, call.receiver, call.via, call.field, None::<i64>, call.arg, call.arity, call.free.then_some(1), call.args, call.outer])?;
+            insert.execute(params![id, call.line, call.name, call.lexical, caller, target, call.receiver, call.via, call.field, None::<i64>, call.arg, call.arity, call.free.then_some(1), call.outer, call.expr])?;
             calls.push(tx.last_insert_rowid());
         }
         // A call that produces a value may come after the call that uses it, so it is recorded after every id is assigned.
@@ -2274,8 +2864,12 @@ impl Work<'_> {
         for typed in &facts.typed {
             insert.execute(params![id, typed.holder, typed.name, typed.of, typed.rank])?;
         }
+        let mut insert = tx.prepare_cached("INSERT INTO typing (file, name, text) VALUES (?1, ?2, ?3)")?;
+        for (name, text) in &facts.typing {
+            insert.execute(params![id, name, text])?;
+        }
         let mut insert = tx.prepare_cached(
-            "INSERT INTO export (file, name, local, from_spec, from_file, from_other, from_name) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            "INSERT INTO export (file, name, local, from_spec, from_file, from_other, from_name, late) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
         )?;
         for export in &facts.exports {
             let (spec, there) = export.from.as_ref().map_or((None, None), |(spec, there)| (Some(spec), Some(there)));
@@ -2284,7 +2878,12 @@ impl Work<'_> {
                 _ => ImportTarget::Unresolved,
             };
             let (from_file, from_other) = target.columns();
-            insert.execute(params![id, export.name, export.local, spec, from_file, from_other, there])?;
+            let late = export.from.as_ref().and_then(|from| facts.late.get(from));
+            insert.execute(params![id, export.name, export.local, spec, from_file, from_other, there, late])?;
+        }
+        let mut insert = tx.prepare_cached("INSERT INTO use (file, name, def, at) VALUES (?1, ?2, ?3, ?4)")?;
+        for found in &facts.uses {
+            insert.execute(params![id, found.name, found.target.map_or(0, |i| ids[i]), crate::uses::pack(&found.at)])?;
         }
         if is_rust {
             return Ok((false, kept, hosts, Some(before)));
@@ -2327,7 +2926,7 @@ impl Work<'_> {
         // export * from does not pass on default. Python's from m import * does not pass on names starting with an underscore.
         // ponytail: __all__ is not read. Underscore names passed on by listing them there are not linked, and names left out there are linked.
         if lang.hidden.hides(name) {
-            return self.package_member(lang, &path, name);
+            return package_member(self.tx, lang, &path, name);
         }
         let stars: Vec<i64> = self
             .tx
@@ -2339,30 +2938,7 @@ impl Work<'_> {
                 return Ok(Some(found));
             }
         }
-        self.package_member(lang, &path, name)
-    }
-
-    /// A name missing from a Python package file (`__init__.py`) is a submodule in the same folder (`from pkg import mod`).
-    fn package_member(&self, lang: &Lang, path: &str, name: &str) -> rusqlite::Result<Option<(i64, String)>> {
-        match lang.package_init.first().and_then(|init| path.strip_suffix(init)) {
-            Some(folder) if folder.is_empty() || folder.ends_with('/') => self.submodule(folder.trim_end_matches('/'), name),
-            _ => Ok(None),
-        }
-    }
-
-    /// Submodule `name` of Python package folder `folder`. It points to the whole module, so the name on that side is "*".
-    /// The importing file's language is not taken. Each language with package files is looked up by that language's file names.
-    fn submodule(&self, folder: &str, name: &str) -> rusqlite::Result<Option<(i64, String)>> {
-        let below = if folder.is_empty() { name.to_string() } else { format!("{folder}/{name}") };
-        for lang in lang::LANGS {
-            let (Some(init), Some(end)) = (lang.package_init.first(), lang.module_suffixes.first()) else { continue };
-            for rel in [format!("{below}/{init}"), format!("{below}{end}")] {
-                if let Some(id) = self.file_id(&rel)? {
-                    return Ok(Some((id, "*".to_string())));
-                }
-            }
-        }
-        Ok(None)
+        package_member(self.tx, lang, &path, name)
     }
 
     /// Where one imported name is defined. When only a file is loaded without names, or imported whole, it is that file.
@@ -2370,7 +2946,7 @@ impl Work<'_> {
     fn define(&self, memo: &mut Memo, target: Option<i64>, other: Option<&str>, name: &str) -> rusqlite::Result<Option<(i64, String)>> {
         let Some(target) = target else {
             return match other {
-                Some(folder) if !name.is_empty() && name != "*" => self.submodule(folder, name),
+                Some(folder) if !name.is_empty() && name != "*" => submodule(self.tx, folder, name),
                 _ => Ok(None),
             };
         };
@@ -2408,10 +2984,8 @@ impl Work<'_> {
     /// - In other folders, only names starting with an uppercase letter are looked up (`imported`).
     /// A file without a package row (another language's `import x from ""`) has no package, so None. The same answer `define` gave for such rows.
     fn scope(&self, path: &str, file: i64, name: &str, local: &str) -> rusqlite::Result<Option<(i64, String)>> {
-        match lang::of(path).map(|lang| &lang.resolver) {
-            Some(lang::Resolver::Java) => return self.java_scope(path, file, name),
-            Some(lang::Resolver::Rust) => return self.rust_scope(path, file, name, local),
-            _ => {}
+        if let Some(lang::Resolver::Java) = lang::of(path).map(|lang| &lang.resolver) {
+            return self.java_scope(path, file, name);
         }
         let folder = parent(path);
         let package = self.package(folder)?;
@@ -2539,32 +3113,12 @@ impl Work<'_> {
 
     fn put_imports(&self, memo: &mut Memo, file: &Rewritten) -> rusqlite::Result<()> {
         let mut insert = self.tx.prepare_cached(
-            "INSERT INTO import (file, spec, name, local, target, other, def_file, def_name) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            "INSERT INTO import (file, spec, name, local, target, other, def_file, def_name, late) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
         )?;
         let rel = file.path.strip_prefix(self.root).ok().and_then(Path::to_str).unwrap_or_default();
         if lang::of(rel).is_some_and(|lang| matches!(lang.resolver, lang::Resolver::Rust)) {
-            let ws = self.rust_workspace()?;
-            let uses: Vec<_> = file.imports.iter().filter(|import| !import.spec.is_empty()).map(|import| (import.spec.clone(), import.name.clone(), import.local.clone())).collect();
-            let clash = ws.clashing(rel, &uses);
-            let mut explicit_uses: Vec<(String, String, String)> = Vec::new();
-            for import in &file.imports {
-                if import.spec.is_empty() {
-                    let found = ws.resolve_scope(rel, &import.name, &import.local, &explicit_uses);
-                    let (def_file, def_name) = found.unzip();
-                    insert.execute(params![file.id, import.spec, import.name, import.local, None::<i64>, None::<&str>, def_file, def_name])?;
-                } else {
-                    let clashes = clash.contains(&import.local);
-                    if !clashes {
-                        explicit_uses.push((import.spec.clone(), import.name.clone(), import.local.clone()));
-                    }
-                    let (target, def_file, def_name) = match ws.resolve_full(rel, &import.spec) {
-                        Some((id, Some(_))) if clashes => (Some(id), None, None),
-                        Some((id, Some(exp))) => (Some(id), Some(id), Some(exp)),
-                        Some((id, None)) => (Some(id), None, None),
-                        None => (None, None, None),
-                    };
-                    insert.execute(params![file.id, import.spec, import.name, import.local, target, None::<&str>, def_file, def_name])?;
-                }
+            for (import, (target, def_file, def_name)) in file.imports.iter().zip(self.rust_links(rel, &file.imports)?) {
+                insert.execute(params![file.id, import.spec, import.name, import.local, target, None::<&str>, def_file, def_name, None::<u8>])?;
             }
             return Ok(());
         }
@@ -2579,32 +3133,61 @@ impl Work<'_> {
                 false => self.define(memo, target, other, &import.name)?.map_or_else(|| self.member(target, &import.spec, &import.name), |found| Ok(Some(found)))?,
             };
             let (def_file, def_name) = found.unzip();
-            insert.execute(params![file.id, import.spec, import.name, import.local, target, other, def_file, def_name])?;
+            let late = file.late.get(&(import.spec.clone(), import.name.clone()));
+            insert.execute(params![file.id, import.spec, import.name, import.local, target, other, def_file, def_name, late])?;
         }
         Ok(())
     }
 
-    /// Resolves every import string again according to `filter`. Returns the number of changed rows.
+    /// The import row `local` of `file` points to a different definition.
+    fn touch(&self, file: i64, local: &str, spec: &str) -> rusqlite::Result<()> {
+        let mut touched = self.touched.borrow_mut();
+        let touched = match touched.entry(file) {
+            Entry::Occupied(known) => known.into_mut(),
+            Entry::Vacant(new) => {
+                let path: String = self.tx.prepare_cached("SELECT path FROM file WHERE id = ?1")?.query_row([file], |row| row.get(0))?;
+                new.insert(match lang::of(&path).map(|lang| lang.resolver) {
+                    Some(lang::Resolver::Oxc) => Touched::TypeScript(HashSet::new()),
+                    Some(lang::Resolver::Python) => Touched::Python(BTreeSet::new()),
+                    _ => Touched::Any,
+                })
+            }
+        };
+        match touched {
+            Touched::Any => {}
+            Touched::TypeScript(names) => drop(names.insert(local_name(local, spec).to_string())),
+            Touched::Python(names) => match python_refresh::bound(local) {
+                (python_refresh::STAR, _) => *touched = Touched::Any,
+                (name, owner) => drop(names.insert((name.to_string(), owner.to_string()))),
+            },
+        }
+        Ok(())
+    }
+
+    /// Resolves the import strings of every language but Rust again, or of Java alone. Returns the number of changed rows.
     // ponytail: resolved one at a time in order. If slow on large repositories, split resolving across threads.
-    fn resolve_again(&self, filter: ResolveFilter) -> rusqlite::Result<usize> {
+    fn resolve_again(&self, all: bool) -> rusqlite::Result<usize> {
+        let files = match all {
+            true => format!("NOT {}", lang::sql_like("path", lang::Resolver::Rust)),
+            false => lang::sql_like("path", lang::Resolver::Java),
+        };
         let paths: HashMap<i64, String> =
             self.tx.prepare("SELECT id, path FROM file")?.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?.collect::<Result<_, _>>()?;
         let mut updated = 0;
         for (is_import, select, update) in [
-            (true, "SELECT rowid, file, spec, target, other FROM import ORDER BY file", "UPDATE import SET target = ?2, other = ?3 WHERE rowid = ?1"),
+            (true, "SELECT rowid, file, spec, target, other, local FROM import WHERE", "UPDATE import SET target = ?2, other = ?3 WHERE rowid = ?1"),
             (
                 false,
-                "SELECT rowid, file, from_spec, from_file, from_other FROM export WHERE from_spec IS NOT NULL ORDER BY file",
+                "SELECT rowid, file, from_spec, from_file, from_other, '' FROM export WHERE from_spec IS NOT NULL AND",
                 "UPDATE export SET from_file = ?2, from_other = ?3 WHERE rowid = ?1",
             ),
         ] {
             // No writes while reading. Changed rows are collected and written after reading ends.
-            let mut changes: Vec<(i64, i64, Option<i64>, Option<String>)> = Vec::new();
-            let mut statement = self.tx.prepare(select)?;
+            let mut changes: Vec<(i64, i64, Option<i64>, Option<String>, String, String)> = Vec::new();
+            let mut statement = self.tx.prepare(&format!("{select} file IN (SELECT id FROM file WHERE {files}) ORDER BY file"))?;
             let mut rows = statement.query([])?;
             // The same string in the same file is resolved once. Rows arrive in file order.
             let mut file = 0;
-            let mut skip = false;
             let mut solved: HashMap<String, ImportTarget> = HashMap::new();
             while let Some(row) = rows.next()? {
                 let (rowid, from, spec): (i64, i64, String) = (row.get(0)?, row.get(1)?, row.get(2)?);
@@ -2612,15 +3195,6 @@ impl Work<'_> {
                 if from != file {
                     file = from;
                     solved.clear();
-                    skip = match filter {
-                        ResolveFilter::All => false,
-                        ResolveFilter::Java => !lang::of(&paths[&from]).is_some_and(|lang| matches!(lang.resolver, lang::Resolver::Java)),
-                        ResolveFilter::Rust => !lang::of(&paths[&from]).is_some_and(|lang| matches!(lang.resolver, lang::Resolver::Rust)),
-                        ResolveFilter::JavaAndRust => !lang::of(&paths[&from]).is_some_and(|lang| matches!(lang.resolver, lang::Resolver::Java | lang::Resolver::Rust)),
-                    };
-                }
-                if skip {
-                    continue;
                 }
                 if !solved.contains_key(&spec) {
                     let now = self.resolve(&self.root.join(&paths[&from]), &spec)?;
@@ -2628,14 +3202,14 @@ impl Work<'_> {
                 }
                 let (target, other) = solved[&spec].columns();
                 if (target, other) != (before.0, before.1.as_deref()) {
-                    changes.push((rowid, from, target, other.map(str::to_string)));
+                    changes.push((rowid, from, target, other.map(str::to_string), row.get::<_, String>(5)?, spec));
                 }
             }
             let mut update = self.tx.prepare(update)?;
-            for (rowid, from, target, other) in &changes {
+            for (rowid, from, target, other, local, spec) in &changes {
                 update.execute(params![rowid, target, other])?;
                 if is_import {
-                    self.touched.borrow_mut().insert(*from);
+                    self.touch(*from, local, spec)?;
                 }
             }
             updated += changes.len();
@@ -2643,9 +3217,13 @@ impl Work<'_> {
         Ok(updated)
     }
 
-    /// Looks up the definitions of every imported name again. Returns the number of changed rows.
+    /// Looks up the definitions of every name imported in a language other than Rust again. Returns the number of changed rows.
     fn relink_all(&self, memo: &mut Memo) -> rusqlite::Result<usize> {
-        self.relink(memo, "SELECT rowid, target, name, def_file, def_name, file, other, CASE spec WHEN '' THEN (SELECT path FROM file WHERE id = import.file) END, local FROM import", [])
+        let select = format!(
+            "SELECT i.rowid, i.target, i.name, i.def_file, i.def_name, i.file, i.other, CASE i.spec WHEN '' THEN f.path END, i.local FROM import i JOIN file f ON f.id = i.file WHERE NOT {}",
+            lang::sql_like("f.path", lang::Resolver::Rust)
+        );
+        self.relink(memo, &select, [])
     }
 
     /// Links again the empty-path import rows of files directly in folder `folder` and of files importing that folder as a whole. Called when that folder's package rows or exported names change.
@@ -2677,17 +3255,78 @@ impl Work<'_> {
         Ok(relinked)
     }
 
-    /// Relinks all import rows (both explicit and empty-spec) of Rust files when any Rust file's exports or Cargo manifests change.
-    fn relink_rust(&self, memo: &mut Memo) -> rusqlite::Result<usize> {
-        let rust_like_f = lang::sql_like("f.path", lang::Resolver::Rust);
-        self.relink(
-            memo,
-            &format!(
-                "SELECT i.rowid, i.target, i.name, i.def_file, i.def_name, i.file, i.other, CASE i.spec WHEN '' THEN f.path END, i.local
-                   FROM import i CROSS JOIN file f ON f.id = i.file WHERE {rust_like_f}"
-            ),
-            [],
-        )
+    /// Links the imports and re-exports of the Rust files that were not rewritten again. Those of `rewritten` have just been linked by the same workspace. Returns the number of changed rows.
+    /// With `names`, only what can lead through a name of them (`RustWorkspace::reached`): imports by whole files, since a path may start at a name another import of the file binds.
+    fn relink_rust(&self, rewritten: &[Rewritten], names: Option<HashSet<String>>) -> rusqlite::Result<usize> {
+        let rust = lang::sql_like("path", lang::Resolver::Rust);
+        let mut files: BTreeMap<i64, String> =
+            self.tx.prepare(&format!("SELECT id, path FROM file WHERE {rust}"))?.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?.collect::<Result<_, _>>()?;
+        rewritten.iter().for_each(|file| drop(files.remove(&file.id)));
+        if files.is_empty() {
+            return Ok(0);
+        }
+        let ws = self.rust_workspace()?;
+        let names = names.and_then(|names| ws.reached(names));
+        let led = |path: &str| names.as_ref().is_none_or(|names| crate::rust::mentions(path, names));
+        // The files are picked first: reading the rows twice costs less than copying the text of all of them.
+        let mut reached: HashSet<i64> = HashSet::new();
+        let mut statement = self.tx.prepare("SELECT file, spec, name, local FROM import")?;
+        let mut rows = statement.query([])?;
+        while let Some(row) = rows.next()? {
+            if led(row.get_ref(1)?.as_str()?) || led(row.get_ref(2)?.as_str()?) || led(row.get_ref(3)?.as_str()?) {
+                reached.insert(row.get(0)?);
+            }
+        }
+        // Rows are read in one pass and put together per file: a lookup per file would seek every row by itself.
+        let mut imports: HashMap<i64, (Vec<Import>, Vec<(i64, RustLink)>)> = HashMap::new();
+        let mut statement = self.tx.prepare("SELECT file, spec, name, local, rowid, target, def_file, def_name FROM import ORDER BY rowid")?;
+        let mut rows = statement.query([])?;
+        while let Some(row) = rows.next()? {
+            let file = row.get(0)?;
+            if reached.contains(&file) && files.contains_key(&file) {
+                let (written, before) = imports.entry(file).or_default();
+                written.push(Import { spec: row.get(1)?, name: row.get(2)?, local: row.get(3)? });
+                before.push((row.get(4)?, (row.get(5)?, row.get(6)?, row.get(7)?)));
+            }
+        }
+        let mut update = self.tx.prepare_cached("UPDATE import SET target = ?2, def_file = ?3, def_name = ?4 WHERE rowid = ?1")?;
+        let mut holds = self.tx.prepare_cached(
+            "SELECT EXISTS (SELECT 1 FROM symbol WHERE file = ?1 AND container = ?2 AND binding IN ('member', 'shared', 'static'))
+                 OR EXISTS (SELECT 1 FROM typed WHERE file = ?1 AND holder = ?2 AND name = '')",
+        )?;
+        let mut updated = 0;
+        for (file, path) in &files {
+            let Some((written, before)) = imports.get(file) else { continue };
+            for ((import, (rowid, before)), now) in written.iter().zip(before).zip(self.rust_links(path, written)?) {
+                if now == *before {
+                    continue;
+                }
+                update.execute(params![rowid, now.0, now.1, now.2])?;
+                updated += 1;
+                self.touched.borrow_mut().insert(*file, Touched::Any);
+                // If the row was finding a method's holder, also widen from the file that defined that type. Calls through that file read this file's methods (`hosts`).
+                if let Some(host) = before.1.filter(|_| (before.1, &before.2) != (now.1, &now.2)) {
+                    if holds.query_row(params![file, import.local], |row| row.get(0))? {
+                        self.touched.borrow_mut().insert(host, Touched::Any);
+                    }
+                }
+            }
+        }
+        let again: Vec<(i64, i64, String, Option<i64>)> = self
+            .tx
+            .prepare("SELECT rowid, file, from_spec, from_file FROM export WHERE from_spec IS NOT NULL")?
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)))?
+            .collect::<Result<_, _>>()?;
+        let mut update = self.tx.prepare_cached("UPDATE export SET from_file = ?2 WHERE rowid = ?1")?;
+        for (rowid, file, spec, before) in again {
+            let Some(path) = files.get(&file).filter(|_| led(&spec)) else { continue };
+            let now = ws.resolve_spec(path, &spec);
+            if now != before {
+                update.execute(params![rowid, now])?;
+                updated += 1;
+            }
+        }
+        Ok(updated)
     }
 
     /// When the exports of file `id` changed, matches again the links of files importing that file and of files importing files that re-export it.
@@ -2711,39 +3350,11 @@ impl Work<'_> {
         let mut update = self.tx.prepare_cached("UPDATE import SET def_file = ?2, def_name = ?3 WHERE rowid = ?1")?;
         let mut updated = 0;
         let mut holds = self.tx.prepare_cached("SELECT EXISTS (SELECT 1 FROM symbol WHERE file = ?1 AND container = ?2 AND binding = 'member')")?;
-        let mut holds_rust = self.tx.prepare_cached(
-            "SELECT EXISTS (SELECT 1 FROM symbol WHERE file = ?1 AND container = ?2 AND binding IN ('member', 'shared', 'static'))
-                 OR EXISTS (SELECT 1 FROM typed WHERE file = ?1 AND holder = ?2 AND name = '')",
-        )?;
         let mut spec = self.tx.prepare_cached("SELECT spec FROM import WHERE rowid = ?1")?;
-        let mut file_path = self.tx.prepare_cached("SELECT path FROM file WHERE id = ?1")?;
-        let mut rs_paths: HashMap<i64, Option<String>> = HashMap::new();
-        let mut rs_clash: HashMap<i64, HashSet<String>> = HashMap::new();
         for (rowid, target, name, def_file, def_name, file, other, scoped, local) in rows {
-            let rust_rel = if self.has_rust {
-                rs_paths
-                    .entry(file)
-                    .or_insert_with(|| {
-                        let p: String = file_path.query_row([file], |row| row.get(0)).ok()?;
-                        lang::of(&p).is_some_and(|l| matches!(l.resolver, lang::Resolver::Rust)).then_some(p)
-                    })
-                    .as_deref()
-            } else {
-                None
-            };
-            let found = match (&scoped, rust_rel) {
-                (Some(path), _) => self.scope(path, file, &name, &local)?,
-                (None, Some(path)) => {
-                    if !rs_clash.contains_key(&file) {
-                        rs_clash.insert(file, self.rust_workspace()?.clashing(path, &self.rust_uses(file)?));
-                    }
-                    let raw_spec: String = spec.query_row([rowid], |row| row.get(0))?;
-                    match self.rust_workspace()?.resolve_full(path, &raw_spec) {
-                        Some((id, Some(exp))) if !rs_clash[&file].contains(&local) => Some((id, exp)),
-                        _ => None,
-                    }
-                }
-                (None, None) => match self.define(memo, target, other.as_deref(), &name)? {
+            let found = match &scoped {
+                Some(path) => self.scope(path, file, &name, &local)?,
+                None => match self.define(memo, target, other.as_deref(), &name)? {
                     Some(found) => Some(found),
                     None if target.is_some() => self.member(target, &spec.query_row([rowid], |row| row.get::<_, String>(0))?, &name)?,
                     None => None,
@@ -2752,13 +3363,11 @@ impl Work<'_> {
             let now = found.unzip();
             if now != (def_file, def_name) {
                 update.execute(params![rowid, now.0, now.1])?;
-                self.touched.borrow_mut().insert(file);
+                self.touch(file, &local, &spec.query_row([rowid], |row| row.get::<_, String>(0))?)?;
                 // If the row was finding a method's holder, also widen from the file that defined that type. Calls through that file read this file's methods (`hosts`).
                 if let Some(host) = def_file {
                     if scoped.is_some() && holds.query_row(params![file, local], |row| row.get(0))? {
-                        self.touched.borrow_mut().insert(host);
-                    } else if rust_rel.is_some() && holds_rust.query_row(params![file, local], |row| row.get(0))? {
-                        self.touched.borrow_mut().insert(host);
+                        self.touched.borrow_mut().insert(host, Touched::Any);
                     }
                 }
                 updated += 1;

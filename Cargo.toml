@@ -1,6 +1,6 @@
 [package]
 name = "galpi"
-version = "0.2.1"
+version = "0.3.0"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 publish = false
@@ -15,6 +15,7 @@ oxc_span = "=0.162.0"
 oxc_syntax = "=0.162.0"
 rmcp = { version = "=3.13.0", default-features = false, features = ["server", "transport-io"] }
 rusqlite = { version = "0.44", features = ["bundled", "fallible_uint"] }
+saphyr-parser = "=0.4.1"
 serde_json = "1"
 toml_edit = "=0.25.21"
 tokio = { version = "1", features = ["rt"] }

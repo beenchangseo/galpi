@@ -47,7 +47,7 @@ function compare(name) {
     }
     const got = new Map(); // file → spec → targets the engine pointed at
     for (const r of db.prepare(`SELECT f.path AS file, i.spec, t.path AS target, i.other FROM import i JOIN file f ON f.id = i.file LEFT JOIN file t ON t.id = i.target
-                                 WHERE f.path LIKE '%.java' AND i.spec <> ''`).all()) { // rows with an empty spec are not import statements (type names looked up in the same package)
+                                 WHERE f.path LIKE '%.java' AND i.spec <> '' AND instr(i.local, '.') = 0`).all()) { // rows with an empty spec (type names looked up in the same package) or a dot in local (types reached through an import, or written with their package) are not import statements
         if (!got.has(r.file)) got.set(r.file, new Map());
         const to = r.target !== null ? [r.target] : r.other !== null ? [...(folders.get(r.other) ?? [])] : [];
         got.get(r.file).set(r.spec, new Set(to));

@@ -1,0 +1,8 @@
+# name repository commit  (commits are the default-branch tips on 2026-12-23, except langchain, which python.txt has too)
+# Fetch: sh measure/fetch-corpus.sh <.corpus folder> measure/corpus/unseen.txt
+# Repositories no rule was written against. To stay that, a repository leaves this list once a rule is changed because of it.
+typeorm typeorm/typeorm a68efbacdfceca3f2b76ffcbdf7de7c1ab8b09a5
+py-langchain langchain-ai/langchain 8026ff076cee81e111c2deea4ab9e20d5c254fa7
+go-traefik traefik/traefik 65afa7ef5788e1bbbb4f2185d05ab6d473f06ee5
+java-mybatis mybatis/mybatis-3 b5f9844693e53d45f1add2e4be961acbca0d8458
+rust-clap clap-rs/clap 275db34ea9ac56b0f07bba784ab77a535bb492cc

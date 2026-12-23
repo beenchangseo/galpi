@@ -7,7 +7,7 @@ export const readAnswer = (text) => {
     const body = lines.slice(lines[at]?.startsWith('analysis: ') ? at + 1 : at);
     // If the same name is in only a few files, the answer has one section per file. Each section has definition lines, source, count lines and call sites. A one-file answer has the shape of one such section
     const parts = +(/^".*" is defined in (\d+) files$/.exec(body[0] ?? '')?.[1] ?? 0);
-    const totals = [...text.matchAll(/^callers: (\d+) confirmed, (\d+) unconfirmed$/gm)];
+    const totals = [...text.matchAll(/^callers: (\d+) confirmed, (\d+) unconfirmed(?:; .+)?$/gm)];
     // The sum of the ranges in definition lines (<file>:<first>-<last> <kind> <name>) is the full source line count. The answer carries source lines only up to the limit
     // Source lines (<line>| ) and call sites (indented lines) are not definition lines even if their content looks like one
     let sourceLines = 0;
@@ -24,6 +24,14 @@ export const readAnswer = (text) => {
             full = null;
         }
     }
+    // Lines under `other uses` look like call sites but are none
+    let uses = false;
+    let returned = 0;
+    for (const line of lines) {
+        if (line.startsWith('other uses')) uses = true;
+        else if (/^(?:callers|unconfirmed): /.test(line)) uses = false;
+        if (/^  call /.test(line) || (!uses && /^  \d+ /.test(line))) returned += 1;
+    }
     return {
         revision: head?.[1] ?? null,
         busy,
@@ -35,7 +43,7 @@ export const readAnswer = (text) => {
         several: lines.some((line) => /^".*" is defined in \d+ files; /.test(line)),
         // Resolved counts belong to each section's own definition, so they are summed. Unresolved counts belong to the name and repeat in every section, so they count once
         total: totals.length ? totals.reduce((sum, part) => sum + +part[1], 0) + +totals[0][2] : null,
-        returned: lines.filter((line) => /^  (?:\d+ |call )/.test(line)).length,
+        returned,
         sourceLines,
     };
 };
