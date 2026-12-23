@@ -314,39 +314,41 @@ fn rejoined(one: &str, other: &str) -> Option<String> {
     if one == other {
         return Some(one.to_string());
     }
-    let check = |text: &str| -> Option<[String; 3]> {
-        let inner = enclosed(text, "!n").or_else(|| enclosed(text, "!p"))?;
-        let (how, rest) = inner.split_once(',')?;
+    // The check, and whether it held: yes, no, or either (`!p`).
+    let check = |text: &str| -> Option<([String; 3], Option<bool>)> {
+        let either = enclosed(text, "!p");
+        let (how, rest) = either.or_else(|| enclosed(text, "!n"))?.split_once(',')?;
         let parts = split(rest, ',');
-        let how = match how {
-            "x" => "i",
-            "X" => "I",
-            "G" => "g",
-            "C" => "c",
-            how => how,
+        let (how, held) = match how {
+            "x" => ("i", false),
+            "X" => ("I", false),
+            "G" => ("g", false),
+            "C" => ("c", false),
+            how => (how, true),
         };
-        Some([how.to_string(), parts.first()?.to_string(), parts.get(1..)?.join(",")])
+        Some(([how.to_string(), parts.first()?.to_string(), parts.get(1..)?.join(",")], either.is_none().then_some(held)))
     };
     let (first, second) = (check(one), check(other));
     for (known, other) in [(&first, other), (&second, one)] {
-        if let Some([how, of, by]) = known {
+        if let Some(([how, of, by], held)) = known {
             if of == other {
-                return Some(format!("!p({how},{of},{by})"));
+                // What it is not adds nothing to what it may be.
+                return Some(if *held == Some(false) { other.to_string() } else { format!("!p({how},{of},{by})") });
             }
         }
     }
-    if let (Some(first), Some(second)) = (&first, &second) {
+    if let (Some((first, _)), Some((second, _))) = (&first, &second) {
         if first == second {
             return Some(format!("!p({})", first.join(",")));
         }
     }
-    // A second check of what a first one left: `elif`.
+    // A second check of what a first one left: `elif`. One that held one way only is not folded in, or it would add what it ruled out.
+    // A check by a function is: any call in a condition may be one, but few are, and the text would double each time.
     for (known, other) in [(&first, other), (&second, one)] {
-        if let Some([how, of, by]) = known {
-            if of.len() > 3 && (of.starts_with("!n(") || of.starts_with("!p(")) {
-                if let Some(of) = rejoined(of, other) {
-                    return Some(format!("!p({how},{of},{by})"));
-                }
+        let Some(([how, of, by], held)) = known else { continue };
+        if (held.is_none() || how == "g") && (of.starts_with("!n(") || of.starts_with("!p(")) {
+            if let Some(of) = rejoined(of, other) {
+                return Some(if *held == Some(false) { of } else { format!("!p({how},{of},{by})") });
             }
         }
     }
@@ -846,7 +848,7 @@ impl<'a> Reader<'a, '_> {
             "conditional_expression" => {
                 let parts = children(node);
                 let [then, condition, other] = parts[..] else { return "?".to_string() };
-                self.value(condition);
+                self.condition(condition);
                 let (mut first, mut second) = (String::new(), String::new());
                 self.fork(
                     |this| {
@@ -1112,7 +1114,7 @@ impl<'a> Reader<'a, '_> {
                 }
                 "if_clause" => {
                     if let Some(condition) = part.named_child(0) {
-                        self.value(condition);
+                        self.condition(condition);
                         self.narrow(condition, true);
                     }
                 }
@@ -1138,6 +1140,25 @@ impl<'a> Reader<'a, '_> {
         };
         self.levels.pop();
         text
+    }
+
+    /// Reads a condition. What a part says of a name goes no further than the parts after it: `narrow` says it to what follows. A name the condition assigns keeps its value.
+    fn condition(&mut self, node: Node<'a>) {
+        match node.kind() {
+            "boolean_operator" => {
+                let (Some(left), Some(right), Some(op)) = (node.child_by_field_name("left"), node.child_by_field_name("right"), node.child_by_field_name("operator")) else { return };
+                self.condition(left);
+                let (mark, dead, from) = (self.mark(), self.top().dead, self.top().assigned.len());
+                self.narrow(left, op.kind() == "and");
+                self.condition(right);
+                let assigned: Vec<Name> = self.top().assigned[from..].iter().map(|(name, ..)| name.clone()).collect();
+                let mut after = self.undo(mark, dead);
+                after.vars.retain(|name, _| assigned.contains(name));
+                self.merge(vec![Changes { dead, ..Changes::default() }, after]);
+            }
+            "not_operator" | "parenthesized_expression" => children(node).into_iter().for_each(|inner| self.condition(inner)),
+            _ => drop(self.value(node)),
+        }
     }
 
     /// Narrows names to what a condition says of them when it holds (`yes`) or does not.
@@ -1212,7 +1233,15 @@ impl<'a> Reader<'a, '_> {
         }
     }
 
-    fn narrow_to(&mut self, node: Node<'a>, how: &str, class: &str) {
+    fn narrow_to(&mut self, mut node: Node<'a>, how: &str, class: &str) {
+        // `isinstance(x := f(), A)` says it of x.
+        while let Some(inner) = match node.kind() {
+            "parenthesized_expression" => node.named_child(0),
+            "named_expression" => node.child_by_field_name("name"),
+            _ => None,
+        } {
+            node = inner;
+        }
         let Some(key) = self.key(node) else { return };
         let of = self.value(node);
         let text = format!("!n({how},{of},{class})");
@@ -1416,7 +1445,7 @@ impl<'a> Reader<'a, '_> {
             "while_statement" => {
                 let Some(condition) = node.child_by_field_name("condition") else { return };
                 self.looped(node, |this| {
-                    this.value(condition);
+                    this.condition(condition);
                     this.narrow(condition, true);
                 });
                 if always(self, condition) != Some(true) {
@@ -1475,9 +1504,10 @@ impl<'a> Reader<'a, '_> {
                 level.dead = true;
             }
             "assert_statement" => {
-                self.walk(node);
-                if let Some(condition) = node.named_child(0) {
-                    self.narrow(condition, true);
+                if let Some((condition, said)) = children(node).split_first() {
+                    self.condition(*condition);
+                    said.iter().for_each(|said| drop(self.value(*said)));
+                    self.narrow(*condition, true);
                 }
             }
             "delete_statement" => {
@@ -1559,7 +1589,7 @@ impl<'a> Reader<'a, '_> {
     /// An if or elif with what follows it.
     fn branches(&mut self, node: Node<'a>, rest: &[Node<'a>]) {
         let Some(condition) = node.child_by_field_name("condition") else { return };
-        self.value(condition);
+        self.condition(condition);
         let known = always(self, condition);
         let (mark, dead) = (self.mark(), self.top().dead);
         self.narrow(condition, true);
