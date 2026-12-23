@@ -124,7 +124,9 @@ fn answers(index: &Index) -> Vec<String> {
     for (file, name) in definitions {
         let mut cursor = None;
         loop {
-            let request = Request { name: Some(name.clone()), file: Some(file.clone()), limit: 3, cursor, source: true, snippets: true };
+            // While files wait, every page judges all calls of the name again, which takes long for Python: its later pages are larger.
+            let limit = if cursor.is_some() && file.ends_with(".py") { 100 } else { 3 };
+            let request = Request { name: Some(name.clone()), file: Some(file.clone()), limit, cursor, source: true, snippets: true };
             let answer = find(db, index.root(), &request, &Pending::default(), || {}).unwrap();
             pages.push(answer.to_string());
             cursor = answer.get("cursor").map(|cursor| cursor.as_str().unwrap().to_string());
@@ -515,6 +517,47 @@ fn in_python_the_files_whose_calls_write_the_name_of_what_changed_are_judged_aga
     fs::write(&mid, format!("# moved\n{WHOLE}    hub.both()\n")).unwrap();
     bench.check(&mut index, &[mid.clone()], "body only");
     assert_eq!(bench.marked, [], "body only");
+}
+
+/// pytest gives a test the fixture of its parameter's name, from a conftest.py no import row leads to.
+#[test]
+fn python_tests_are_judged_again_when_a_fixture_they_ask_for_changes() {
+    let mut bench = Bench::new("fixtures-py");
+    bench.write("lib/a.py", "class A:\n    def run(self): ...\n");
+    bench.write("lib/b.py", "class B:\n    def run(self): ...\n");
+    const MORE: &str = "import pytest\nfrom lib.a import A\nfrom lib.b import B\n@pytest.fixture\ndef brought(): return A()\n";
+    const WHOLE: &str = "import pytest\nfrom lib.a import A\nfrom lib.b import B\nfrom lib.more import brought\n@pytest.fixture\ndef given(): return A()\n@pytest.fixture(name=\"named\")\ndef make(): return A()\n";
+    let more = bench.write("lib/more.py", MORE);
+    let above = bench.write("suite/conftest.py", WHOLE);
+    for (path, asked) in [("apart/test_given.py", "given"), ("suite/deep/test_named.py", "named"), ("suite/test_brought.py", "brought"), ("suite/test_given.py", "given"), ("suite/test_other.py", "other")] {
+        bench.write(path, &format!("def test({asked}): {asked}.run()\n"));
+    }
+    let mut index = bench.open();
+    let linked = |index: &Index| ["lib/a.py", "lib/b.py"].map(|of| callers_of(index, "run", of).into_iter().filter_map(|line| Some(line.strip_suffix(":1 confirmed")?.to_string())).collect::<Vec<_>>());
+    assert_eq!(linked(&index), [vec!["suite/deep/test_named.py", "suite/test_brought.py", "suite/test_given.py"], vec![]]);
+
+    let again = |bench: &Bench| bench.marked.iter().map(|(path, _)| path.clone()).filter(|path| path != "suite/conftest.py").collect::<Vec<_>>();
+    fs::write(&above, WHOLE.replace("given(): return A()", "given(): return B()")).unwrap();
+    bench.check(&mut index, &[above.clone()], "a fixture gives something else");
+    assert_eq!(linked(&index), [vec!["suite/deep/test_named.py", "suite/test_brought.py"], vec!["suite/test_given.py"]]);
+    assert_eq!(again(&bench), ["suite/test_given.py"]);
+
+    fs::write(&above, WHOLE.replace("name=\"named\"", "name=\"other\"")).unwrap();
+    bench.check(&mut index, &[above.clone()], "a fixture has another name");
+    assert_eq!(linked(&index), [vec!["suite/test_brought.py", "suite/test_given.py", "suite/test_other.py"], vec![]]);
+    assert_eq!(again(&bench), ["suite/deep/test_named.py", "suite/test_given.py", "suite/test_other.py"]);
+
+    fs::write(&more, MORE.replace("return A()", "return B()")).unwrap();
+    bench.check(&mut index, &[more], "a fixture the conftest.py imports gives something else");
+    assert_eq!(linked(&index), [vec!["suite/test_given.py", "suite/test_other.py"], vec!["suite/test_brought.py"]]);
+
+    let near = bench.write("suite/deep/conftest.py", "import pytest\nfrom lib.b import B\n@pytest.fixture\ndef named(): return B()\n");
+    bench.check(&mut index, &[near], "a nearer conftest.py comes");
+    assert_eq!(linked(&index), [vec!["suite/test_given.py", "suite/test_other.py"], vec!["suite/deep/test_named.py", "suite/test_brought.py"]]);
+
+    fs::remove_file(&above).unwrap();
+    bench.check(&mut index, &[above], "a conftest.py goes");
+    assert_eq!(linked(&index), [vec![], vec!["suite/deep/test_named.py"]]);
 }
 
 #[test]
@@ -2803,6 +2846,8 @@ const GO_VARS: [&str; 2] = ["G0", "g1"];
 const RETURNED: [&str; 4] = ["C", "K", "alpha", "beta"];
 /// File names used by the random edit tests. Only the first four exist at the start.
 const STEMS: [&str; 6] = ["m0", "m1", "m2", "m3", "m4", "m5"];
+const PY_STEMS: [&str; 6] = ["conftest", "m1", "m2", "m3", "m4", "m5"];
+const FIXTURES: [&str; 3] = ["fix0", "fix1", "fix2"];
 /// Go mixes in files whose names end in an operating system. The build the index reads (linux/amd64, cgo off) does not compile `_windows` and does compile `_linux`.
 const GO_STEMS: [&str; 6] = ["m0", "m1", "m2", "m3", "m4_windows", "m5_linux"];
 /// Build lines written at the top of Go files, and whether the build the index reads excludes the file. Answers written by hand from Go's rules. `set_aside` uses these answers without going through the engine.
@@ -2943,10 +2988,10 @@ fn content_py(dice: &mut Dice) -> String {
     let mut spaces = vec!["obj".to_string()];
     // A name written without a dot (m3) resolves differently depending on where the root is. The folder holding pyproject.toml is the root.
     let module = |dice: &mut Dice| match dice.roll(4) {
-        0 => format!(".m{}", dice.roll(6)),
-        1 => format!("..{}.m{}", dice.pick(&FOLDERS), dice.roll(6)),
-        2 => format!("m{}", dice.roll(6)),
-        _ => format!("{}.m{}", dice.pick(&FOLDERS), dice.roll(6)),
+        0 => format!(".{}", dice.pick(&PY_STEMS)),
+        1 => format!("..{}.{}", dice.pick(&FOLDERS), dice.pick(&PY_STEMS)),
+        2 => dice.pick(&PY_STEMS).to_string(),
+        _ => format!("{}.{}", dice.pick(&FOLDERS), dice.pick(&PY_STEMS)),
     };
     for n in 0..dice.roll(4) {
         let (name, from) = (*dice.pick(&NAMES), module(dice));
@@ -2956,12 +3001,12 @@ fn content_py(dice: &mut Dice) -> String {
             2 => lines.push(format!("from {from} import {name} as {}", dice.pick(&NAMES))),
             3 => {
                 // The name imported from the package is a submodule.
-                lines.push(format!("from {} import m{} as ns{n}", [".", "..", "a", "b", "c"][dice.roll(5)], dice.roll(6)));
+                lines.push(format!("from {} import {} as ns{n}", [".", "..", "a", "b", "c"][dice.roll(5)], dice.pick(&PY_STEMS)));
                 spaces.push(format!("ns{n}"));
             }
             4 => {
                 // After import a.m0, it is called as a.m0.f().
-                let dotted = format!("{}.m{}", dice.pick(&FOLDERS), dice.roll(6));
+                let dotted = format!("{}.{}", dice.pick(&FOLDERS), dice.pick(&PY_STEMS));
                 lines.push(format!("import {dotted}"));
                 spaces.push(dotted);
             }
@@ -3070,12 +3115,35 @@ fn content_py(dice: &mut Dice) -> String {
     ));
     lines.push(format!("from {} import {} as again9\n@again9.{}()\ndef again9() -> C9: ...", module(dice), dice.pick(&["k", "C", "alpha"]), name(dice)));
     if dice.roll(3) == 0 {
-        lines.push(format!("m{} = {}", dice.roll(6), ["None", "C9()", "C9", "again9"][dice.roll(4)]));
+        lines.push(format!("{} = {}", dice.pick(&PY_STEMS), ["None", "C9()", "C9", "again9"][dice.roll(4)]));
     }
     // A name assigned again, one bound by two with statements, and positions of a written list.
     lines.push(format!(
         "def split9() -> Tuple[C9, {}]: ...\ndef again(flag):\n    v = C9()\n    v.{}()\n    v = v.{}()\n    v.{}()\n    if flag:\n        v = {}\n        v.{}()\n    v.{}()\n    with C9() as u: u.{}()\n    with mk9() as u: u.{}()\n    one, two = split9(); one.{}(); two.{}()",
         ["C9", "K9", "H9"][dice.roll(3)], name(dice), name(dice), name(dice), dice.pick(&held[..5]), name(dice), name(dice), name(dice), name(dice), name(dice), name(dice)
+    ));
+    // Fixtures, which reach tests of other files without an import, and the tests that ask for them.
+    lines.push(format!("import pytest\nfrom {} import Tests9 as T9", module(dice)));
+    for fixture in FIXTURES {
+        let (other, kind) = (*dice.pick(&FIXTURES), dice.pick(&held[..5]));
+        match dice.roll(8) {
+            0 => lines.push(format!("@pytest.fixture\ndef {fixture}({other}): return {other}")),
+            1 => lines.push(format!("@pytest.fixture\ndef {fixture}({other}): yield {}", [kind.to_string(), format!("{other}.{}()", name(dice))][dice.roll(2)])),
+            2 => lines.push(format!("@pytest.fixture(name=\"{fixture}\")\ndef made{fixture}(): return {kind}")),
+            3 => lines.push(format!("from {} import {} as {fixture}", module(dice), other)),
+            _ => {}
+        }
+    }
+    let within = |dice: &mut Dice| match dice.roll(3) {
+        0 => format!("    @pytest.fixture\n    def {}(self, {}): return {}\n", dice.pick(&FIXTURES), dice.pick(&FIXTURES), dice.pick(&held[..5])),
+        1 => format!("    @pytest.fixture\n    def {}(self): self.fixed = {}; return self\n", dice.pick(&FIXTURES), dice.pick(&held[..5])),
+        _ => String::new(),
+    };
+    lines.push(format!(
+        "class Tests9{}:\n{}    def test_in(self, fix0, fix1, fix2):\n        fix0.{}(); fix1.{}(); fix2.{}(); self.fixed.{}()\ndef test_out(fix0, fix1, fix2):\n    fix0.{}(); fix1.{}(); fix2.{}()",
+        ["", "(T9)", "(C9)"][dice.roll(3)],
+        within(dice),
+        name(dice), name(dice), name(dice), name(dice), name(dice), name(dice), name(dice)
     ));
     lines.join("\n") + "\n"
 }
@@ -3927,7 +3995,7 @@ fn typescript(name: &'static str) -> Flavor {
 
 fn python(name: &'static str) -> Flavor {
     let (other, define) = (|dice: &mut Dice| format!("m{}.pyi", dice.roll(6)), |name: &str| format!("def {name}(): pass\n"));
-    Flavor { name, ext: "py", content: content_py, tinker: tinker_py, config: config_py, other, returns: "-> ", define, head: "", stems: STEMS, planted: &[], by_package: false, retyped: RETYPED }
+    Flavor { name, ext: "py", content: content_py, tinker: tinker_py, config: config_py, other, returns: "-> ", define, head: "", stems: PY_STEMS, planted: &[], by_package: false, retyped: RETYPED }
 }
 
 /// Go resolves imports to folders and links bare calls up to other files of the same package and folders imported with a dot import, and calls through a package name up to the folder imported under that name.
@@ -6524,6 +6592,7 @@ fn python_calls_link_to_what_their_lines_say() {
     const FILES: &[(&str, &str)] = &files![
         "shapes.py" "use.py" "inferred.py" "exports.py" "exported.py" "picked.py" "named.py" "bound.py" "later.py" "later_used.py" "itself.py" "itself_used.py" "decorated.py" "made.py"
         "outer.py" "pkg/__init__.py" "pkg/inner.py" "pkg/mapper.py" "pkg/tools.py" "pkg/settings.py" "pkg/loose.py"
+        "conftest.py" "fixed.py" "suite/conftest.py" "suite/test_given.py" "suite/deep/test_deep.py"
     ];
     let bench = Bench::new("python-lines");
     for (path, text) in FILES {

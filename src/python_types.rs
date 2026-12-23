@@ -310,6 +310,9 @@ pub(crate) struct Rules<'a> {
     slots: HashMap<Class, HashMap<Name, Slot>>,
     /// Modules imported by a dotted name, by file.
     dotted: HashMap<i64, Rc<[(Name, Place)]>>,
+    /// The fixtures a file defines at its top level, and the files whose fixtures its tests see.
+    fixtures: HashMap<i64, Rc<HashMap<Name, u32>>>,
+    seen: HashMap<i64, Rc<[i64]>>,
     kept: HashMap<Key, Kept>,
     /// Values being read.
     open: Vec<Key>,
@@ -555,6 +558,8 @@ impl<'a> Rules<'a> {
             signatures: HashMap::new(),
             slots: HashMap::new(),
             dotted: HashMap::new(),
+            fixtures: HashMap::new(),
+            seen: HashMap::new(),
             kept: HashMap::new(),
             open: Vec::new(),
             lowest: usize::MAX,
@@ -2214,6 +2219,11 @@ impl Rules<'_> {
     fn inferred_parameter(&mut self, file: i64, def: u32, nth: usize, at: &At) -> Read<Ty> {
         let signature = self.signature(file, def)?;
         let param = &signature.params[nth];
+        if param.stars == 0 && param.value.is_none() {
+            if let Some(of) = self.from_fixture(file, def, &param.name)? {
+                return Ok(of);
+            }
+        }
         let of = self.file(file)?;
         let (name, above) = (of.defs[def as usize].name.clone(), of.defs[def as usize].above);
         if let Some(class) = above.filter(|above| of.defs[*above as usize].kind == 'C') {
@@ -2239,6 +2249,139 @@ impl Rules<'_> {
             }
         }
         self.of_default(param, at)
+    }
+
+    /// What pytest gives a parameter of a test or a fixture: the value of the fixture of that name, looked for in the class, in the file, and in the conftest.py of its folder and of those above.
+    /// shortcut: fixtures of the modules `pytest_plugins` names are not looked for; follow the names if a repository needs them.
+    fn from_fixture(&mut self, id: i64, def: u32, name: &str) -> Read<Option<Ty>> {
+        let file = self.file(id)?;
+        let mut around = file.defs[def as usize].above;
+        if !file.defs[def as usize].name.starts_with("test") && self.fixture_name(id, def)?.is_none() || self.parametrized(id, def, name)? {
+            return Ok(None);
+        }
+        while let Some(class) = around {
+            if file.defs[class as usize].kind != 'C' || self.parametrized(id, class, name)? {
+                return Ok(None);
+            }
+            match self.slot((id, class), name, None)? {
+                Slot::Absent => {}
+                Slot::Unknown => return Ok(Some(Ty::Unknown)),
+                Slot::At { of, args, defs, .. } => {
+                    if let Some(&found) = defs.last().filter(|found| (of.0, **found) != (id, def)) {
+                        if self.fixture_name(of.0, found)?.is_some_and(|known| *known == *name) {
+                            let params = self.info(of)?.map_or(Vec::new(), |info| info.params.clone());
+                            let (vars, this) = (self.filled(&params, &args)?, self.itself((id, class)));
+                            let of = self.fixture_value(of.0, found)?;
+                            return Ok(Some(Fill { vars: &vars, this: Some(&this), open: true }.of(&of)));
+                        }
+                    }
+                }
+            }
+            around = file.defs[class as usize].above;
+        }
+        for &there in self.fixture_files(id)?.iter() {
+            let own = self.fixtures(there)?.get(name).copied();
+            if let Some(found) = own.filter(|found| (there, *found) != (id, def)) {
+                return self.fixture_value(there, found).map(Some);
+            }
+            // One it imports.
+            if let Some(Place::Defs(from, defs)) = if own.is_none() { self.place(there, name)? } else { None } {
+                if let Some(&found) = defs.last().filter(|_| from > 0 && from != there) {
+                    if self.fixture_name(from, found)?.is_some() {
+                        return self.fixture_value(from, found).map(Some);
+                    }
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    /// The calls or names a class or function is decorated with, each with its arguments.
+    fn decorators(&mut self, file: i64, def: u32) -> Read<Vec<(String, String)>> {
+        let file = self.file(file)?;
+        let def = &file.defs[def as usize];
+        let pieces = split(&def.written, ';');
+        let (decorators, calls) = match def.kind {
+            'C' => (4, 6),
+            'F' => (5, 9),
+            _ => return Ok(Vec::new()),
+        };
+        let calls = pieces.get(calls..).unwrap_or_default();
+        let decorators = list(pieces.get(decorators).copied().unwrap_or("")).into_iter();
+        Ok(decorators.map(|one| halves(one.strip_prefix('#').and_then(|call| calls.get(call.parse::<usize>().ok()?).copied()).unwrap_or(one))).map(|(of, args)| (of.to_string(), args.to_string())).collect())
+    }
+
+    /// The name a function is a fixture under. What makes one is called `fixture`, pytest's own or one around it.
+    fn fixture_name(&mut self, file: i64, def: u32) -> Read<Option<Name>> {
+        const IMPORTED: &str = "SELECT name FROM import WHERE file = ?1 AND local = ?2";
+        for (by, args) in self.decorators(file, def)? {
+            let mut called = by.rsplit(['.', ':']).next().unwrap_or("").to_string();
+            if called == by && called != "fixture" {
+                called = self.db.prepare_cached(IMPORTED)?.query_row(params![file, by], |row| row.get(0)).optional()?.unwrap_or(called);
+            }
+            if called == "fixture" || called == "yield_fixture" {
+                let named = list(&args).into_iter().filter_map(keyword).find(|(name, _)| *name == "name").map(|(_, value)| value.trim_matches('"').into());
+                return Ok(Some(named.unwrap_or(self.file(file)?.defs[def as usize].name.clone())));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Whether `pytest.mark.parametrize` gives the parameter its values. Not where it hands them to the fixture of that name.
+    fn parametrized(&mut self, file: i64, def: u32, name: &str) -> Read<bool> {
+        Ok(self.decorators(file, def)?.iter().any(|(by, args)| {
+            let args = list(args);
+            let names = args.iter().find_map(|one| one.strip_prefix("argnames=")).or(args.first().copied()).unwrap_or("");
+            by.ends_with("parametrize")
+                && !args.iter().any(|one| one.starts_with("indirect="))
+                && names.split('"').skip(1).step_by(2).any(|names| names.split(',').any(|one| one.trim() == name))
+        }))
+    }
+
+    /// The fixtures at the top level of a file by their names.
+    fn fixtures(&mut self, id: i64) -> Read<Rc<HashMap<Name, u32>>> {
+        if let Some(known) = self.fixtures.get(&id) {
+            return Ok(known.clone());
+        }
+        let file = self.file(id)?;
+        let mut found = HashMap::new();
+        for (at, _) in file.defs.iter().enumerate().filter(|(_, def)| def.kind == 'F' && def.above.is_none()) {
+            if let Some(name) = self.fixture_name(id, at as u32)? {
+                found.insert(name, at as u32);
+            }
+        }
+        let found = Rc::new(found);
+        self.fixtures.insert(id, found.clone());
+        Ok(found)
+    }
+
+    /// The files whose fixtures the tests of a file see, the nearest first.
+    fn fixture_files(&mut self, id: i64) -> Read<Rc<[i64]>> {
+        if let Some(known) = self.seen.get(&id) {
+            return Ok(known.clone());
+        }
+        let path: String = self.db.prepare_cached("SELECT path FROM file WHERE id = ?1")?.query_row([id], |row| row.get(0))?;
+        let mut files = vec![id];
+        let mut folder = &path[..path.rfind('/').map_or(0, |end| end + 1)];
+        loop {
+            files.extend(index::file_id(self.db, &format!("{folder}{}", lang::CONFTEST))?.filter(|there| *there != id));
+            let Some(inner) = folder.strip_suffix('/') else { break };
+            folder = &inner[..inner.rfind('/').map_or(0, |end| end + 1)];
+        }
+        let files: Rc<[i64]> = files.into();
+        self.seen.insert(id, files.clone());
+        Ok(files)
+    }
+
+    /// What a fixture gives those that ask for it: what it yields or returns.
+    fn fixture_value(&mut self, file: i64, def: u32) -> Read<Ty> {
+        let flags = self.signature(file, def)?.flags.clone();
+        let of = self.returned(file, def)?;
+        match (flags.contains('y'), flags.contains('a')) {
+            (true, asynchronous) => self.element(&of, asynchronous),
+            (false, true) => self.awaited(&of),
+            _ => Ok(of),
+        }
     }
 
     fn of_default(&mut self, param: &Param, at: &At) -> Read<Ty> {

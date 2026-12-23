@@ -4,6 +4,7 @@
 //! So starting from the definitions an edit changed, every definition that writes the name of a changed one counts as changed too. The files whose calls write the name of any of them are judged again.
 //! Names are followed, not types: some files are judged again for nothing, but none is left out.
 //! - A name of a file's top level is followed to other files through their import rows. A member is looked for by its name alone.
+//! - pytest gives a parameter the fixture of its name. The name of a parameter leads to the function of that name wherever it is, and a `conftest.py` to the files below it.
 //! - A member can be read without its name being written: `with` reads `__enter__`, an overload is chosen by the members a protocol asks for, a named tuple is taken apart by places. Then its class counts as changed.
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
@@ -130,10 +131,16 @@ fn parts(written: &str) -> (Vec<&str>, Vec<(&str, Vec<&str>)>) {
     (with_calls(head, calls), fields)
 }
 
-/// The names a function declares global and sets.
-fn sets(written: &str) -> impl Iterator<Item = &str> {
-    let globals = if written.starts_with('F') { split(written, ';').get(8).copied().unwrap_or("") } else { "" };
-    split(globals, ',').into_iter().filter_map(|one| one.split_once('=')).map(|(name, _)| name)
+/// The names a function gives a meaning besides its own: those it declares global and sets, and the one a decorator gives it (`fixture(name="x")`).
+fn sets(written: &str) -> Vec<&str> {
+    let pieces = if written.starts_with('F') { split(written, ';') } else { Vec::new() };
+    let piece = |at: usize| split(pieces.get(at).copied().unwrap_or(""), ',');
+    let globals = piece(8).into_iter().filter_map(|one| Some(one.split_once('=')?.0));
+    let named = piece(5).into_iter().filter_map(|by| {
+        let call = pieces.get(9 + by.strip_prefix('#')?.parse::<usize>().ok()?)?;
+        call.split_once("name=\"")?.1.split('"').next()
+    });
+    globals.chain(named).collect()
 }
 
 /// The definitions that differ, by name and owner. None: any name may mean something else.
@@ -166,7 +173,7 @@ pub(crate) fn moved(before: &Told, after: &Told) -> Option<BTreeSet<(String, Str
         }
         for (name, owner, written) in [old, new].into_iter().flatten() {
             names.insert((name.clone(), owner.clone()));
-            names.extend(sets(written).map(|name| (name.to_string(), String::new())));
+            names.extend(sets(written).into_iter().map(|name| (name.to_string(), String::new())));
         }
     }
     Some(names)
@@ -183,6 +190,8 @@ enum Key<'t> {
     Member(&'t str),
     /// `^m/x`: a parameter of a method takes its type from the method of an ancestor when it has none of its own.
     Above(&'t str),
+    /// `^f/x`: the fixture named x gives the parameter its value.
+    Given(&'t str),
 }
 
 fn is_special(name: &str) -> bool {
@@ -204,7 +213,12 @@ fn keys<'t>(text: &'t str, file: i64, class: &'t str, out: &mut impl FnMut(Key<'
             }
             b'\'' => at += 2,
             b'&' => at += text[at..].find(':').unwrap_or(0) + 1,
-            b'!' | b'/' => at += 1 + word(at + 1),
+            b'!' => at += 1 + word(at + 1),
+            b'/' => {
+                let end = at + 1 + word(at + 1);
+                out(Key::Given(&text[at + 1..end]));
+                at = end;
+            }
             b'0'..=b'9' => at += word(at),
             _ => {
                 let length = word(at);
@@ -312,7 +326,7 @@ pub(crate) fn again(tx: &Connection, moved: &[Moved], most: usize) -> Read<Optio
                 // The names of the parameters are not names of the file.
                 let params = split(texts.remove(3), ',');
                 texts.extend(params.into_iter().map(|one| one.trim_start_matches('*').trim_start_matches(|c: char| c.is_alphanumeric() || c == '_')));
-                let names: Vec<&str> = sets(&def.written).collect();
+                let names = sets(&def.written);
                 if !names.is_empty() {
                     writing.sets.insert(writing.places.len() as u32, names);
                 }
@@ -350,12 +364,12 @@ pub(crate) fn again(tx: &Connection, moved: &[Moved], most: usize) -> Read<Optio
         match owner {
             INSIDE => {}
             "" => {
-                leading.push(Key::Member(name));
+                leading.extend([Key::Member(name), Key::Given(name)]);
                 todo.extend(leads.get(&(file, name)).into_iter().flatten());
                 todo.extend(stars.get(&file).into_iter().flatten().map(|&file| (file, name, "")));
             }
             class => {
-                leading.extend([Key::Own(file, class, name), Key::Member(name), Key::Above(name)]);
+                leading.extend([Key::Own(file, class, name), Key::Member(name), Key::Above(name), Key::Given(name)]);
                 if is_special(name) || asked.contains(name) {
                     todo.extend(classes.get(&(file, class)).into_iter().flatten().map(|owner| (file, class, *owner)));
                 }

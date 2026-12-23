@@ -821,6 +821,7 @@ impl Index {
         let mut renamed: Vec<python_refresh::Moved> = Vec::new();
         for id in &removed {
             renamed.extend(python_refresh::member(&tx, *id)?);
+            mark_below(&tx, *id)?;
             let packaged: Option<String> =
                 tx.prepare_cached("SELECT f.path FROM file f JOIN export e ON e.file = f.id AND e.name = '' WHERE f.id = ?1")?.query_row([id], |row| row.get(0)).optional()?;
             rescope.extend(packaged.map(|path| parent(&path).to_string()));
@@ -996,6 +997,9 @@ impl Index {
                         Some(before) => python_refresh::moved(before, &python_refresh::told(&tx, file.id)?),
                         None => {
                             renamed.extend(python_refresh::member(&tx, file.id)?);
+                            if !stored.is_empty() {
+                                mark_below(&tx, file.id)?;
+                            }
                             Some(BTreeSet::new())
                         }
                     };
@@ -1802,11 +1806,19 @@ fn settle_some(tx: &Connection, calls: usize, share: usize) -> rusqlite::Result<
     Ok(done)
 }
 
+/// A `conftest.py` comes or goes: the tests below it may be given other fixtures.
+fn mark_below(tx: &Connection, file: i64) -> rusqlite::Result<()> {
+    let below = lang::sql_conftest("f.path", "p.path");
+    tx.prepare_cached(&format!("INSERT INTO stale (file, seed) SELECT p.id, 1 FROM file f CROSS JOIN file p ON {below} WHERE f.id = ?1 AND p.id <> ?1 ON CONFLICT (file) DO UPDATE SET seed = 1"))?.execute([file])?;
+    Ok(())
+}
+
 /// The recursive part of widening (`settle_some`): from the files in `hit`, the files whose walk goes through them.
 pub(crate) fn widen_sql() -> String {
     let rust_like = lang::sql_like("f.path", lang::Resolver::Rust);
     let python_like = lang::sql_like("f.path", lang::Resolver::Python);
     let package = lang::sql_package("f.path");
+    let (conftest, python_below) = (lang::sql_conftest("f.path", "p.path"), lang::sql_like("p.path", lang::Resolver::Python));
     format!(
         "UNION SELECT i.file FROM hit CROSS JOIN import i ON i.def_file = hit.file
                  UNION SELECT i.file FROM hit CROSS JOIN import i ON i.target = hit.file AND i.spec LIKE 'static %'
@@ -1822,7 +1834,8 @@ pub(crate) fn widen_sql() -> String {
                         CROSS JOIN typed t ON t.file = f.id AND t.name IN ('', '<impl>')
                         CROSS JOIN import j ON j.file = t.file AND j.local = t.holder AND j.def_file IS NOT NULL AND j.def_file <> t.file
                  UNION SELECT i.file FROM hit CROSS JOIN file f ON f.id = hit.file AND {python_like} CROSS JOIN import i ON i.target = f.id
-                 UNION SELECT p.id FROM hit CROSS JOIN file f ON f.id = hit.file AND {python_like} CROSS JOIN file p ON p.path = {package}"
+                 UNION SELECT p.id FROM hit CROSS JOIN file f ON f.id = hit.file AND {python_like} CROSS JOIN file p ON p.path = {package}
+                 UNION SELECT p.id FROM hit CROSS JOIN file f ON f.id = hit.file CROSS JOIN file p ON {conftest} AND {python_below}"
     )
 }
 
@@ -1849,7 +1862,7 @@ pub(crate) fn submodule(db: &Connection, folder: &str, name: &str) -> rusqlite::
     Ok(None)
 }
 
-fn file_id(db: &Connection, rel: &str) -> rusqlite::Result<Option<i64>> {
+pub(crate) fn file_id(db: &Connection, rel: &str) -> rusqlite::Result<Option<i64>> {
     db.prepare_cached("SELECT id FROM file WHERE path = ?1")?.query_row([rel], |row| row.get(0)).optional()
 }
 
