@@ -105,8 +105,15 @@ fn a_newer_release_replaces_the_binary_and_a_running_server_still_answers() {
     let asked = fs::read_to_string(dir.join("asked")).unwrap();
     assert!(asked.starts_with("attestation verify /") && asked.contains(" --repo beenchangseo/galpi --signer-workflow beenchangseo/galpi/.github/workflows/release.yml"), "{asked}");
 
-    writeln!(stdin, r#"{{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{{"name":"find_symbol","arguments":{{"name":"first"}}}}}}"#).unwrap();
-    let answer = lines.next().unwrap().unwrap();
+    // On a slow machine the first index is still being built. The server says so, and a client asks again.
+    let answer = loop {
+        writeln!(stdin, r#"{{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{{"name":"find_symbol","arguments":{{"name":"first"}}}}}}"#).unwrap();
+        let answer = lines.next().unwrap().unwrap();
+        if !answer.contains("error not_ready") {
+            break answer;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    };
     assert!(answer.contains("export function first"), "{answer}");
     server.kill().unwrap();
     server.wait().unwrap();
