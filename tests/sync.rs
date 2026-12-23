@@ -63,7 +63,7 @@ impl Bench {
         let report = index.sync(Scan::Paths(events)).unwrap();
         self.marked = marked(index);
         // Right after applying, files to judge again remain. The answers at that point must equal the answers after everything is judged.
-        let unsettled = answers(index);
+        let unsettled = answers(index, what);
         settle(index);
         assert_eq!(unsettled, both_ways(index, what), "{what}: answers before judging again differ from answers after");
         let (got, want) = (index.dump().unwrap(), self.rebuilt());
@@ -110,8 +110,10 @@ fn settle(index: &mut Index) {
     while !index.settle(galpi::index::SETTLE, share).unwrap() {}
 }
 
-/// Every answer asked per definition. Collected by paging to the end with a small limit.
-fn answers(index: &Index) -> Vec<String> {
+/// Every answer asked per definition. Judging calls on the spot starts anew with each page and each walk over callers, and that is most of what these tests cost.
+/// So one definition in eight is paged through with a small limit and the others are asked for at once, and one in four has its callers' callers followed. `what` picks them: other ones at each step, the same ones each time a step asks.
+fn answers(index: &Index, what: &str) -> Vec<String> {
+    let turn = what.bytes().fold(0usize, |sum, byte| sum.wrapping_mul(31).wrapping_add(byte.into()));
     let db = index.db();
     let definitions: Vec<(String, String)> = db
         .prepare("SELECT DISTINCT f.path, s.name FROM symbol s JOIN file f ON f.id = s.file ORDER BY 1, 2")
@@ -123,13 +125,16 @@ fn answers(index: &Index) -> Vec<String> {
     // Import cycles go through every import row.
     let cycles = Request { show: Show::Cycles, limit: 1000, ..Default::default() };
     let mut pages = vec![find(db, index.root(), &cycles, &Pending::default(), || {}).unwrap().to_string()];
-    for (file, name) in definitions {
+    for (at, (file, name)) in definitions.into_iter().enumerate() {
         // Following callers of callers reads what was judged ahead in its own way.
-        let request = Request { name: Some(name.clone()), file: Some(file.clone()), limit: 1000, show: Show::Impact, ..Default::default() };
-        pages.push(find(db, index.root(), &request, &Pending::default(), || {}).unwrap().to_string());
+        if turn.wrapping_add(at) % 4 == 1 {
+            let request = Request { name: Some(name.clone()), file: Some(file.clone()), limit: 1000, show: Show::Impact, ..Default::default() };
+            pages.push(find(db, index.root(), &request, &Pending::default(), || {}).unwrap().to_string());
+        }
+        let limit = if turn.wrapping_add(at) % 8 == 0 { 3 } else { 1000 };
         let mut cursor = None;
         loop {
-            let request = Request { name: Some(name.clone()), file: Some(file.clone()), limit: 3, cursor, source: true, snippets: true, ..Default::default() };
+            let request = Request { name: Some(name.clone()), file: Some(file.clone()), limit, cursor, source: true, snippets: true, ..Default::default() };
             let answer = find(db, index.root(), &request, &Pending::default(), || {}).unwrap();
             pages.push(answer.to_string());
             cursor = answer.get("cursor").map(|cursor| cursor.as_str().unwrap().to_string());
@@ -147,10 +152,10 @@ fn both_ways(index: &Index, what: &str) -> Vec<String> {
     // While files to judge remain, calls are judged on the spot instead of reading what was judged ahead. That makes the comparison below compare like with like.
     let left: i64 = index.db().query_row("SELECT COUNT(*) FROM stale", [], |row| row.get(0)).unwrap();
     assert_eq!(left, 0, "{what}: files to judge remain after judging everything");
-    let kept = answers(index);
+    let kept = answers(index, what);
     // Following calls judges 64 files on the spot at most (`ON_THE_SPOT`) and says so when more wait. 0 is no file: it marks where there is none.
     index.db().execute("INSERT INTO stale (file, seed) SELECT 0, 0 UNION ALL SELECT * FROM (SELECT id, 0 FROM file ORDER BY id LIMIT 64)", []).unwrap();
-    let judged = answers(index);
+    let judged = answers(index, what);
     index.db().execute("DELETE FROM stale", []).unwrap();
     for (kept, judged) in kept.iter().zip(&judged) {
         assert_eq!(kept, judged, "{what}: answers judged ahead (left) differ from answers judged on the spot");
@@ -5796,7 +5801,7 @@ fn assert_same(got: &[String], want: &[String], what: &str) {
 /// Called right after applying (before judging again). Checks that it equals `want`, the graph of that worktree indexed from scratch.
 /// With `touched`, also checks that the three query answers (before judging, after judging, judged on the spot) are equal. A side whose index and disk did not change equals the answer seen in the previous step.
 fn agree(index: &mut Index, want: &[String], what: &str, touched: bool) {
-    let unsettled = touched.then(|| answers(index));
+    let unsettled = touched.then(|| answers(index, what));
     settle(index);
     if let Some(unsettled) = unsettled {
         assert_eq!(unsettled, both_ways(index, what), "{what}: answers before judging again differ from answers after");
@@ -6386,6 +6391,39 @@ fn callers_of(index: &Index, name: &str, file: &str) -> Vec<String> {
     let answer = find(index.db(), index.root(), &request, &Pending::default(), || {}).unwrap();
     let callers = answer["callers"].as_array().unwrap().iter();
     callers.map(|caller| format!("{}:{} {}", caller["file"].as_str().unwrap(), caller["line"], caller["certainty"].as_str().unwrap())).collect()
+}
+
+/// How many calls of that name the answer leaves out because they are made on something from outside the repository.
+fn outside_calls(index: &Index, name: &str, file: &str) -> u64 {
+    let request = Request { name: Some(name.to_string()), file: Some(file.to_string()), limit: 100, ..Default::default() };
+    find(index.db(), index.root(), &request, &Pending::default(), || {}).unwrap()["total"]["outside_calls"].as_u64().unwrap_or(0)
+}
+
+/// A call on something from outside the repository is of no definition here. It is counted, not listed as one that may be. A name every file has from outside is the repository's own once a file here defines it.
+#[test]
+fn calls_on_what_is_from_outside_are_counted_and_not_listed() {
+    let mut bench = Bench::new("outside");
+    bench.write("lib/check.ts", "export class Check { toBe(x: number) {} static make() { return new Check(); } }\n");
+    bench.write("app/a.ts", "import { far } from 'far';\nexpect(1).toBe(2);\nfar.toBe(3); far.toBe(4);\nfar.toBe(5); given.toBe(6);\nfar(7).deep.toBe(8);\n");
+    bench.write("app/b.ts", "import { Check } from '../lib/check';\nimport { far } from 'far';\nCheck.make().toBe(1);\nfar(Check).toBe(2);\nfar.toBe(Check.make().toBe(3));\n");
+    let mut index = bench.open();
+    let at = |index: &Index, wanted: &[&str], outside: u64| {
+        let all = [&["app/b.ts:3 confirmed", "app/b.ts:5 confirmed"], wanted].concat();
+        assert_eq!((callers_of(index, "toBe", "lib/check.ts"), outside_calls(index, "toBe", "lib/check.ts")), (all.iter().map(|line| line.to_string()).collect(), outside));
+    };
+    at(&index, &["app/a.ts:4 unconfirmed", "app/b.ts:4 unconfirmed"], 6);
+    let own = bench.write("lib/expect.ts", "import { Check } from './check';\nexport function expect(x: number) { return new Check(); }\n");
+    bench.check(&mut index, &[own.clone()], "a module defines the name: other files do not get it");
+    at(&index, &["app/a.ts:4 unconfirmed", "app/b.ts:4 unconfirmed"], 6);
+    bench.write("lib/expect.ts", "function expect(x: number) { return null; }\n");
+    bench.check(&mut index, &[own.clone()], "a script gives every file the name");
+    at(&index, &["app/a.ts:2 unconfirmed", "app/a.ts:4 unconfirmed", "app/b.ts:4 unconfirmed"], 5);
+    fs::remove_file(&own).unwrap();
+    bench.check(&mut index, &[own], "that file is gone");
+    at(&index, &["app/a.ts:4 unconfirmed", "app/b.ts:4 unconfirmed"], 6);
+    let far = bench.write("app/a.ts", "import { far } from './far';\nfar.toBe(3);\n");
+    bench.check(&mut index, &[far], "the import leads to a file that is not there");
+    at(&index, &["app/a.ts:2 unconfirmed", "app/b.ts:4 unconfirmed"], 1);
 }
 
 /// The measurement (`measure/calls.sh`) extracts confirmed calls all at once and compares them with the compiler's answer. If the extract differs from the query's answer, the measurement measures the wrong thing.
@@ -7351,11 +7389,12 @@ fn an_import_naming_a_workspace_package_leads_to_its_source_before_an_install_an
     let user = "packages/a/src/use.ts";
     bench.write(user, &format!("import {{ helper }} from '@x/b';\nimport {{ entry }} from '@x/c';\nimport {{ gone }} from '@x/gone';\nexport const use = () => helper(entry(gone()));\n{subpaths}"));
     let mut index = bench.open();
+    // An import that finds nothing in its package has the path it asks for.
     let told = |b: &str, two: &str| {
-        let c = ["@x/c/closed>", "@x/c/jsx>packages/c/jsx/index.d.ts", "@x/c/live>packages/c/lib/live.ts", "@x/c/made>", "@x/c/sub/one>packages/c/src/sub/one.ts"];
+        let c = ["@x/c/closed>packages/c/closed", "@x/c/jsx>packages/c/jsx/index.d.ts", "@x/c/live>packages/c/lib/live.ts", "@x/c/made>packages/c/made", "@x/c/sub/one>packages/c/src/sub/one.ts"];
         [vec![format!("@x/b>{b}")], c.map(String::from).to_vec(), vec![format!("@x/c/sub/two>{two}"), "@x/c>packages/c/src/index.ts".into(), "@x/gone>".into()]].concat()
     };
-    assert_eq!(leads(&index, user), told("packages/b/code/index.ts", ""));
+    assert_eq!(leads(&index, user), told("packages/b/code/index.ts", "packages/c/sub/two"));
     assert_eq!(callers_of(&index, "helper", "packages/b/code/index.ts"), ["packages/a/src/use.ts:4 confirmed"]);
     assert_eq!(callers_of(&index, "entry", "packages/c/src/index.ts"), ["packages/a/src/use.ts:4 confirmed"]);
 
@@ -7375,7 +7414,7 @@ fn an_import_naming_a_workspace_package_leads_to_its_source_before_an_install_an
     let twin = bench.write("packages/twin/package.json", r#"{ "name": "@x/b", "main": "index.ts" }"#);
     bench.write("packages/twin/index.ts", "export function helper() {}\n");
     bench.check(&mut index, &[twin.parent().unwrap().to_path_buf()], "second package of the same name added");
-    assert_eq!(leads(&index, user), after(""), "nothing tells the two apart");
+    assert_eq!(leads(&index, user), after("packages/b"), "nothing tells the two apart");
     bench.write("pnpm-workspace.yaml", "packages:\n  - 'packages/*'\n  - '!packages/twin'\n");
     bench.check(&mut index, &[listed], "the workspace leaves the second one out");
     assert_eq!(leads(&index, user), after("packages/b/code/index.ts"));
@@ -7526,7 +7565,7 @@ fn a_package_entry_that_is_built_leads_to_the_one_file_that_fits() {
             bench.write(&format!("packages/{name}/{file}"), "export function helper() {}\n");
         }
         uses += &format!("import {{ helper as {name} }} from '@x/{name}';\n");
-        wanted.push(format!("@x/{name}>{}", if target.is_empty() { String::new() } else { format!("packages/{name}/{target}") }));
+        wanted.push(format!("@x/{name}>packages/{name}{}", if target.is_empty() { String::new() } else { format!("/{target}") }));
     }
     wanted.sort();
     bench.write("use.ts", &uses);

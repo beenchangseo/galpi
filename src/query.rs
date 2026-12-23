@@ -553,8 +553,8 @@ const NONE: &str = "none(x) AS (SELECT NULL)";
 /// The table from which `Scope::Chunk` picks calls.
 const CHUNK: &str = "temp.chunk q CROSS JOIN call c ON c.file = q.file";
 
-/// Calls settled by following written types.
-fn through_type(db: &Connection, scope: Scope) -> rusqlite::Result<Vec<Typed>> {
+/// Calls settled by following written types. `outside` takes those on values of types from outside the repository: they are of no definition here.
+fn through_type(db: &Connection, scope: Scope, outside: &mut HashSet<i64>) -> rusqlite::Result<Vec<Typed>> {
     // Every class chain below reads this snapshot; types read by an earlier call may be stale.
     READ.with(|read| read.take());
     // Calls without a written object (most bare calls) cannot start a walk. If they are not dropped up front, every branch that picks starting points reads them again.
@@ -615,7 +615,7 @@ fn through_type(db: &Connection, scope: Scope) -> rusqlite::Result<Vec<Typed>> {
         by_types.extend(python_typed(db, scope)?);
     }
     if ts_files {
-        by_types.extend(ts_typed(db, scope)?);
+        by_types.extend(ts_typed(db, scope, outside)?);
     }
     if !java_files {
         return Ok(by_types);
@@ -888,7 +888,7 @@ fn through_type(db: &Connection, scope: Scope) -> rusqlite::Result<Vec<Typed>> {
 }
 
 /// TypeScript and JavaScript calls nothing above linked, by the types and values the code writes (`ts_types.rs`). A call has a row per definition: each overload, each member of a union.
-fn ts_typed(db: &Connection, scope: Scope) -> rusqlite::Result<Vec<Typed>> {
+fn ts_typed(db: &Connection, scope: Scope, outside: &mut HashSet<i64>) -> rusqlite::Result<Vec<Typed>> {
     const TYPED: &str = "SELECT c.id, s.id, k.container, k.name, f.path, c.line, c.name, c.lexical, d.path, s.name, s.line, s.end_line, c.file, s.file
            FROM call c CROSS JOIN symbol s ON s.id = ?2 CROSS JOIN file f ON f.id = c.file CROSS JOIN file d ON d.id = s.file LEFT JOIN symbol k ON k.id = c.caller WHERE c.id = ?1";
     let ours = written_in(&scope, lang::Resolver::Oxc);
@@ -897,25 +897,19 @@ fn ts_typed(db: &Connection, scope: Scope) -> rusqlite::Result<Vec<Typed>> {
         Scope::Everything => ("call c", "", None),
         Scope::Chunk => (CHUNK, "", None),
     };
-    let mut rows: Vec<(i64, i64, String, String)> = db
+    let rows: Vec<(i64, i64, String, String)> = db
         .prepare_cached(&format!("SELECT c.id, c.file, c.name, c.expr FROM {calls} WHERE c.target IS NULL AND c.expr IS NOT NULL{asked}{ours}"))?
         .query_map(rusqlite::params_from_iter(name), |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)))?
         .collect::<Result<_, _>>()?;
-    // Only names the repository defines can link.
-    let mut defined: HashMap<String, bool> = HashMap::new();
-    let mut known = db.prepare_cached("SELECT EXISTS (SELECT 1 FROM symbol WHERE name = ?1)")?;
-    for (.., name, _) in &rows {
-        if !defined.contains_key(name) {
-            defined.insert(name.to_string(), known.query_row([name], |row| row.get(0))?);
-        }
-    }
-    rows.retain(|(.., name, _)| defined[name]);
     // Calls other queries link through an imported name are theirs.
     let mut theirs = db.prepare_cached(&format!("SELECT {} FROM call c WHERE c.id = ?1", receiver_settled()))?;
     let mut out = Vec::new();
     for (call, defs) in ts_types::links(db, &rows)? {
         if theirs.query_row([call], |row| row.get(0))? {
             continue;
+        }
+        if defs.is_empty() {
+            outside.insert(call);
         }
         for def in defs {
             out.push(db.prepare_cached(TYPED)?.query_row(params![call, def], |row| {
@@ -1443,8 +1437,17 @@ fn inherited_type(db: &Connection, holder: &(i64, String), name: &str) -> rusqli
 /// The condition for calls made through an object whose object could not be settled (`a.name()`). Calls settled by following written types are not excluded here.
 const LOOSE: &str = "c.lexical = 0 AND c.target IS NULL";
 
-/// One sorted-out call: called name, calling file, call, and for a confirmed one the definition's file, how many earlier rows count the same line for that file, and the definition's holder ('' for none).
-pub(crate) type Judged = (String, i64, i64, Option<(i64, usize, String)>);
+/// What a call through an object is of.
+pub(crate) enum Of {
+    /// The definition's file, how many earlier rows count the same line for that file, and the definition's holder ('' for none).
+    Here(i64, usize, String),
+    /// Any definition of its name may be the one.
+    Open,
+    Outside,
+}
+
+/// One sorted-out call: called name, calling file, call, and what it is of.
+pub(crate) type Judged = (String, i64, i64, Of);
 
 /// Sorts out the calls in the files listed in the temporary table chunk. Unconfirmed ones have no definition.
 /// Same conditions as when `find` sorts them on the spot, and calls of the same name on the same line in the same enclosing definition keep only one.
@@ -1452,10 +1455,10 @@ pub(crate) fn judge(db: &Connection) -> rusqlite::Result<Vec<Judged>> {
     // The earliest call per (name of the definition or else called name, calling file, definition file, line, holder and name of the enclosing definition), then per holder of the definition.
     type Place = (String, i64, Option<i64>, usize, Option<String>, Option<String>);
     let mut first: BTreeMap<(Place, String), i64> = BTreeMap::new();
-    let mut settled: HashSet<i64> = HashSet::new();
+    let (mut settled, mut outside): (HashSet<i64>, HashSet<i64>) = Default::default();
     let mut holders: HashMap<i64, String> = HashMap::new();
     let mut holder = db.prepare_cached("SELECT COALESCE(container, '') FROM symbol WHERE id = ?1")?;
-    for (call, symbol, container, within, (_, line, _, _, _, name, _), file, def) in through_type(db, Scope::Chunk)? {
+    for (call, symbol, container, within, (_, line, _, _, _, name, _), file, def) in through_type(db, Scope::Chunk, &mut outside)? {
         settled.insert(call);
         if !holders.contains_key(&symbol) {
             holders.insert(symbol, holder.query_row([symbol], |row| row.get(0))?);
@@ -1466,19 +1469,22 @@ pub(crate) fn judge(db: &Connection) -> rusqlite::Result<Vec<Judged>> {
     let mut loose = db.prepare_cached(&format!(
         "SELECT c.id, c.name, c.file, c.line, k.container, k.name FROM {CHUNK} LEFT JOIN symbol k ON k.id = c.caller WHERE {LOOSE} AND NOT {settled_sql}"
     ))?;
+    let mut judged = Vec::new();
     let mut rows = loose.query([])?;
     while let Some(row) = rows.next()? {
         let call: i64 = row.get(0)?;
-        if !settled.contains(&call) {
+        if outside.contains(&call) {
+            judged.push((row.get(1)?, row.get(2)?, call, Of::Outside));
+        } else if !settled.contains(&call) {
             let place = (row.get(1)?, row.get(2)?, None, row.get(3)?, row.get(4)?, row.get(5)?);
             first.entry((place, String::new())).and_modify(|kept| *kept = call.min(*kept)).or_insert(call);
         }
     }
     let mut last: Option<(Place, usize)> = None;
-    let mut judged = Vec::with_capacity(first.len());
+    judged.reserve(first.len());
     for ((place, holder), call) in first {
         let again = last.filter(|(last, _)| *last == place).map_or(0, |(_, again)| again + 1);
-        judged.push((place.0.clone(), place.1, call, place.2.map(|def| (def, again, holder))));
+        judged.push((place.0.clone(), place.1, call, place.2.map_or(Of::Open, |def| Of::Here(def, again, holder))));
         last = Some((place, again));
     }
     Ok(judged)
@@ -2117,8 +2123,15 @@ fn one_file(tx: &Connection, root: &Path, name: &str, named: &[Found], found: &[
     let whole = named.iter().filter(|row| row.1 == file_id).count() == found.len();
     let holders: BTreeSet<&str> = found.iter().map(|row| row.4.as_deref().unwrap_or_default()).collect();
     let picked = if whole { None } else { holders.first().copied() };
+    // Calls of something outside the repository are counted, not listed.
+    let mut left_out = 0;
     let kept: Option<usize> = match (whole || holders.len() == 1) && tx.prepare_cached("SELECT NOT EXISTS (SELECT 1 FROM stale)")?.query_row([], |row| row.get(0))? {
-        true => Some(tx.prepare_cached(&format!("SELECT COALESCE(SUM(n), 0) FROM loose_file WHERE name = ?1 AND {same_path}"))?.query_row([name], |row| row.get(0))?),
+        true => {
+            let mut counts = tx.prepare_cached(&format!("SELECT COALESCE(SUM(n), 0), COALESCE(SUM(outside), 0) FROM loose_file WHERE name = ?1 AND {same_path}"))?;
+            let (open, outside) = counts.query_row([name], |row| Ok((row.get(0)?, row.get(1)?)))?;
+            left_out = outside;
+            Some(open)
+        }
         false => None,
     };
     if kept.is_some() {
@@ -2130,8 +2143,8 @@ fn one_file(tx: &Connection, root: &Path, name: &str, named: &[Found], found: &[
             confirmed.keep(row.get(0)?, row.get(1)?, row.get(2)?);
         }
     } else {
-        let mut settled: HashSet<i64> = HashSet::new();
-        for (call, symbol, container, within, (file, line, ..), ..) in through_type(tx, Scope::Named(name))? {
+        let (mut settled, mut outside): (HashSet<i64>, HashSet<i64>) = Default::default();
+        for (call, symbol, container, within, (file, line, ..), ..) in through_type(tx, Scope::Named(name), &mut outside)? {
             settled.insert(call);
             if ids.contains(&symbol) {
                 confirmed.add((file, line, container, within));
@@ -2141,7 +2154,10 @@ fn one_file(tx: &Connection, root: &Path, name: &str, named: &[Found], found: &[
         let mut loose = tx.prepare_cached(&format!("{SHOWN}, c.id FROM call c {PLACE} WHERE c.name = ?1 AND {LOOSE} AND NOT {settled_sql} AND {same_f}"))?;
         let mut rows = loose.query([name])?;
         while let Some(row) = rows.next()? {
-            if !settled.contains(&row.get(4)?) {
+            let call = row.get(4)?;
+            if outside.contains(&call) {
+                left_out += 1;
+            } else if !settled.contains(&call) {
                 unconfirmed.add(caller(row)?);
             }
         }
@@ -2275,7 +2291,7 @@ fn one_file(tx: &Connection, root: &Path, name: &str, named: &[Found], found: &[
     let (skip, stop) = (unknown_page.start, unknown_page.end);
     if kept.is_some() {
         // Read in path order and count positions by sites per file. Read call lines only for files on the page, and stop when the page is full.
-        let mut files = tx.prepare_cached(&format!("SELECT path, file, n FROM loose_file WHERE name = ?1 AND {same_path} ORDER BY path"))?;
+        let mut files = tx.prepare_cached(&format!("SELECT path, file, n FROM loose_file WHERE name = ?1 AND n > 0 AND {same_path} ORDER BY path"))?;
         let mut rows = files.query([name])?;
         let mut at = 0;
         while at < stop {
@@ -2339,6 +2355,10 @@ fn one_file(tx: &Connection, root: &Path, name: &str, named: &[Found], found: &[
     answer["calls"] = json!(calls);
     answer["tests"] = json!(tests);
     answer["total"] = json!({ "source_lines": source_lines, "confirmed_callers": callers_confirmed, "unconfirmed_callers": callers_unconfirmed });
+    // Only a member is called through an object.
+    if left_out > 0 && found.iter().any(|row| row.4.is_some()) {
+        answer["total"]["outside_calls"] = json!(left_out);
+    }
     if callers_unconfirmed > 0 {
         // Candidate definitions an unconfirmed link may point to. Every definition of the same name.
         answer["unconfirmed_candidates"] = json!({ "count": candidate_count, "definitions": listed });
@@ -2472,7 +2492,8 @@ pub fn render(answer: &Value) -> String {
             let uses = &answer["uses"];
             if answer["callers"].is_array() {
                 let others = uses["counts"].as_str().map(|counts| format!("; other uses: {counts}")).unwrap_or_default();
-                line!("callers: {} confirmed, {} unconfirmed{others}", answer["total"]["confirmed_callers"], answer["total"]["unconfirmed_callers"]);
+                let library = answer["total"]["outside_calls"].as_u64().map(|calls| format!("; {calls} more on library types")).unwrap_or_default();
+                line!("callers: {} confirmed, {} unconfirmed{library}{others}", answer["total"]["confirmed_callers"], answer["total"]["unconfirmed_callers"]);
             }
             let changed = list(&answer["changed"]);
             // The calling file's name is written once while that file's call sites continue. Unconfirmed sites are grouped apart from confirmed ones.
@@ -2525,12 +2546,12 @@ pub type Confirmed = (String, usize, String, bool, String, String, Option<(usize
 
 /// Every call linked as confirmed. The same conditions as what `find` answers as confirmed. Used by measurements against compiler answers.
 pub fn confirmed(db: &Connection) -> rusqlite::Result<Vec<Confirmed>> {
-    confirmed_with(db, through_type(db, Scope::Everything)?.into_iter().map(|typed| typed.4).collect())
+    confirmed_with(db, through_type(db, Scope::Everything, &mut HashSet::new())?.into_iter().map(|typed| typed.4).collect())
 }
 
 /// The calls of the chunk table linked by following types.
 pub(crate) fn typed_links(db: &Connection) -> rusqlite::Result<Vec<Confirmed>> {
-    Ok(through_type(db, Scope::Chunk)?.into_iter().map(|typed| typed.4).collect())
+    Ok(through_type(db, Scope::Chunk, &mut HashSet::new())?.into_iter().map(|typed| typed.4).collect())
 }
 
 pub(crate) fn confirmed_with(db: &Connection, typed: Vec<Confirmed>) -> rusqlite::Result<Vec<Confirmed>> {

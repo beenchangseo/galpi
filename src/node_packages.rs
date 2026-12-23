@@ -111,6 +111,16 @@ impl NodePackages {
         self.solved.borrow_mut().clear();
     }
 
+    /// The path `spec` would have in the package of this repository it names. If nothing tells several of that name apart, in the first of them.
+    pub(super) fn missing(&self, from: &Path, spec: &str) -> Option<PathBuf> {
+        let at = spec.match_indices('/').nth(spec.starts_with('@') as usize).map_or(spec.len(), |(at, _)| at);
+        self.names.get(&spec[..at])?;
+        let user = parent(from.strip_prefix(&self.root).ok()?.to_str()?);
+        let twins = || self.fits(user, &spec[..at]).filter(|(.., fits)| fits.len() > 1).map(|(.., fits)| fits[0]);
+        let folder = self.package(user, &spec[..at]).map(|(folder, _)| folder).or_else(twins)?;
+        Some([folder, &spec[at..]].concat().into())
+    }
+
     /// `found` is what the config files and installed packages lead to. It stays unless `spec` names a package of this repository and `found` is missing or a build output.
     pub(super) fn resolve(&self, imports: &TypeScriptImports, from: &Path, spec: &str, found: Option<PathBuf>, indexed: Indexed) -> rusqlite::Result<Option<PathBuf>> {
         // `@scope/name/sub/path` is the package `@scope/name` and the subpath `./sub/path`. The entry is `.`.
@@ -146,6 +156,20 @@ impl NodePackages {
         Ok(source.map(|path| self.root.join(path)).or(found))
     }
 
+    /// The folder of the nearest workspace above `folder` that has a package `name`, that workspace, and the folders of those packages.
+    fn fits<'a, 'b>(&'a self, folder: &'b str, name: &str) -> Option<(&'b str, &'a Workspace, Vec<&'a str>)> {
+        let folders = &self.names[name];
+        above(folder).find_map(|top| {
+            let workspace = self.workspaces.get(top)?;
+            let mut fits: Vec<&str> = folders.iter().map(String::as_str).filter(|folder| workspace.members.contains(*folder)).collect();
+            // The workspace folder is a package too. A member with the same name comes first.
+            if fits.is_empty() {
+                fits.extend(folders.iter().map(String::as_str).filter(|folder| *folder == top));
+            }
+            (!fits.is_empty()).then_some((top, workspace, fits))
+        })
+    }
+
     /// The folder of the package `name` means to files in `folder`, and whether it can only be the one in this repository (`workspace:`, a folder, a link, its own name).
     /// That some package.json has the name is not enough: a sample or a test fixture may carry the name of an outside package.
     fn package(&self, folder: &str, name: &str) -> Option<(&str, bool)> {
@@ -168,16 +192,7 @@ impl NodePackages {
         {
             return own(&within(at, path)?).map(|(at, _)| (at, true));
         }
-        let folders = &self.names[name];
-        let (top, workspace, fits) = above(folder).find_map(|top| {
-            let workspace = self.workspaces.get(top)?;
-            let mut fits: Vec<&str> = folders.iter().map(String::as_str).filter(|folder| workspace.members.contains(*folder)).collect();
-            // The workspace folder is a package too. A member with the same name comes first.
-            if fits.is_empty() {
-                fits.extend(folders.iter().map(String::as_str).filter(|folder| *folder == top));
-            }
-            (!fits.is_empty()).then_some((top, workspace, fits))
-        })?;
+        let (top, workspace, fits) = self.fits(folder, name)?;
         let [one] = fits[..] else { return None };
         match asked {
             Some((_, range)) if range.starts_with("workspace:") => Some((one, true)),

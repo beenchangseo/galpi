@@ -436,9 +436,12 @@ fn left(db: &Connection, gone: &Touched, unmet: &BTreeMap<String, Vec<Unmet>>, m
             None => file.is_none() && (ends.contains(&end) || Path::new(&import.spec).file_stem().is_some_and(|stem| ends.iter().any(|end| stem == *end))),
         }
     };
-    // Without its `__init__.py` a Python package is still a folder, so the import finds that.
+    // Without its `__init__.py` a Python package is still a folder, so the import finds that. A TypeScript import has the path the file would have, mostly without its ending, or the folder of the package it names.
     let folder = Path::new(path).parent().map(|folder| folder.to_string_lossy());
-    let means = |by: &str, import: &Unmet| if import.other.is_some() { import.other.as_deref() == folder.as_deref() } else { means(by, import) };
+    let means = |by: &str, import: &Unmet| match import.other.as_deref() {
+        Some(other) => Some(other) == folder.as_deref() || path.strip_prefix(other).is_some_and(|rest| rest.is_empty() || rest.starts_with('.') || rest.starts_with("/index.") || rest.starts_with('/') && !import.spec.starts_with('.')),
+        None => means(by, import),
+    };
     let imported = unmet.iter().filter(|(by, imports)| imports.iter().any(|import| names.contains(&import.name) && means(by, import))).map(|(by, _)| by.as_str());
     // Whether a call's name, or the object it is made on, was imported from outside the repository.
     let outside = |by: &str, name: &str| unmet.get(by).is_some_and(|imports| imports.iter().any(|import| (import.local == name || import.spec == name) && import.target.is_none() && import.other.is_none() && !means(by, import)));
@@ -448,18 +451,19 @@ fn left(db: &Connection, gone: &Touched, unmet: &BTreeMap<String, Vec<Unmet>>, m
     let mut called = db.prepare_cached(&format!(
         "SELECT c.id, c.file, f.path, c.line, COALESCE(c.receiver, c.name),
                 c.file IS ?2 OR c.lexical = 1 AND ?3 OR EXISTS (SELECT 1 FROM json_each(?4) n WHERE COALESCE(c.receiver, c.via) = n.value OR COALESCE(c.receiver, c.via) LIKE '%.' || n.value OR COALESCE(c.receiver, c.via) LIKE '%:' || n.value)
-                  OR EXISTS (SELECT 1 FROM import i WHERE i.file = c.file AND i.local = c.receiver AND (i.target = ?2 OR i.other = ?7)) AS near
+                  OR EXISTS (SELECT 1 FROM import i WHERE i.file = c.file AND i.local = c.receiver AND (i.target = ?2 OR i.other = ?7)) AS near, c.lexical = 0
            FROM call c CROSS JOIN file f ON f.id = c.file
           WHERE c.name = ?1 AND c.target IS NULL AND (near OR ?5 OR ?3 AND c.receiver IS NOT NULL) AND {same} ORDER BY near DESC, f.path, c.line LIMIT ?6",
     ))?;
     let through = holder.map_or(ends.to_vec(), |holder| vec![holder]);
-    let calls: Vec<(i64, i64, String, usize, String)> = called.query_map(params![name, file, holder.is_none(), json!(through).to_string(), member, CALLS, folder], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)))?.collect::<Result<_, _>>()?;
+    let calls: Vec<(i64, i64, String, usize, String, bool)> =
+        called.query_map(params![name, file, holder.is_none(), json!(through).to_string(), member, CALLS, folder], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(6)?)))?.collect::<Result<_, _>>()?;
     let mut places = Vec::new();
     let mut calling: HashSet<&str> = HashSet::new();
     for calls in calls.chunk_by(|a, b| a.1 == b.1) {
         let linked = reached_by(db, calls[0].1, lang::of(&calls[0].2).map(|lang| lang.resolver), &calls.iter().map(|call| call.0).collect::<Vec<_>>())?;
-        let linked: HashSet<i64> = linked.into_iter().map(|link| link.1).collect();
-        for call in calls.iter().filter(|call| !linked.contains(&call.0) && !outside(&call.2, &call.4)) {
+        let known: HashSet<i64> = linked.found.into_iter().map(|link| link.1).collect();
+        for call in calls.iter().filter(|call| !known.contains(&call.0) && (!call.5 || linked.open.contains(&(name.to_string(), call.3))) && !outside(&call.2, &call.4)) {
             places.push(format!("{}:{}", call.2, call.3));
             calling.insert(&call.2);
         }

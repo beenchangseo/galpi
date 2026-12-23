@@ -16,19 +16,22 @@ use std::{
 use ignore::{IncrementalIgnore, WalkBuilder};
 use rusqlite::{Connection, ErrorCode, OpenFlags, OptionalExtension, Transaction, TransactionBehavior, config::DbConfig, params};
 
+use serde_json::json;
+
 use crate::{
     extract::{self, Binding, Extractor, Facts, Import, Late, MADE, NAMED, Symbol},
     lang::{self, Lang},
     node_packages::NodePackages,
     python_refresh,
-    query::{Confirmed, Judged, confirmed_with, judge, typed_links},
+    query::{Confirmed, Judged, Of, confirmed_with, judge, typed_links},
     rust_read::IMPL,
     rust::RustWorkspace,
+    ts_types::{names_from_outside, own_globals},
     typescript::TypeScriptImports,
 };
 
 /// Raise this when the storage format changes. If it differs, the index is discarded and rebuilt.
-pub const FORMAT: &str = "33";
+pub const FORMAT: &str = "34";
 /// Number of calls the server tries to sort out in one `settle`. It cuts at file boundaries, so one file with many calls can exceed it. A long run delays applying edits that arrive meanwhile.
 pub const SETTLE: usize = 4000;
 /// Number of calls one worker takes when sorting in parallel. Workers open new connections and drop what they read after each write, so with little work not splitting is faster.
@@ -119,6 +122,7 @@ CREATE INDEX typed_by_holder ON typed (file, holder, name);
 CREATE TABLE typing (file INTEGER NOT NULL, name TEXT NOT NULL, text TEXT NOT NULL, PRIMARY KEY (file, name)) WITHOUT ROWID;
 -- Exported names. With local, defined in this file; with from_name, a re-export. name '*' is export * from.
 -- from_file is an indexed file; from_other is the path of a non-indexed file in the repository (declaration files, json, ...) or of a Python namespace package (a folder without __init__.py).
+--   For TypeScript and JavaScript also the path a file of the repository would have that is not there. Without either the import is of something outside the repository.
 -- A Go file writes one row with name '' holding its package name as local. Files in the same folder with the same such name form one package.
 -- A Java file also writes one row with name '' holding its package clause's name as local (no row without a package clause). Each top-level type is a row whose name and local are that name.
 --   A Java package is this name, not a folder. Files in several folders with different source roots can be one package.
@@ -167,10 +171,11 @@ CREATE TABLE typescript_input (path TEXT PRIMARY KEY) WITHOUT ROWID;
 -- Calls of the same name on the same file, line and enclosing definition keep one row. That is how the query's answer counts them.
 -- A tied line that reaches several holders of one file has a row for each, numbered by again from 0. So the rows with again 0 count the lines that reach the name.
 -- loose_file is the number of loose rows per name and file. Common names have many unconfirmed calls, so they are not counted per query but read in path order, the order of the answer.
+-- Its outside is the number of calls of that name known to be of something outside the repository. They have no row of their own.
 CREATE TABLE tied (def INTEGER NOT NULL, name TEXT NOT NULL, file INTEGER NOT NULL, call INTEGER NOT NULL, again INTEGER NOT NULL, holder TEXT NOT NULL, PRIMARY KEY (def, name, file, call, again)) WITHOUT ROWID;
 CREATE INDEX tied_by_file ON tied (file);
 CREATE TABLE loose (name TEXT NOT NULL, file INTEGER NOT NULL, call INTEGER NOT NULL, PRIMARY KEY (name, file, call)) WITHOUT ROWID;
-CREATE TABLE loose_file (name TEXT NOT NULL, path TEXT NOT NULL, file INTEGER NOT NULL, n INTEGER NOT NULL, PRIMARY KEY (name, path)) WITHOUT ROWID;
+CREATE TABLE loose_file (name TEXT NOT NULL, path TEXT NOT NULL, file INTEGER NOT NULL, n INTEGER NOT NULL, outside INTEGER NOT NULL, PRIMARY KEY (name, path)) WITHOUT ROWID;
 -- Files whose calls must be sorted again. If there is any row, the query does not use the sorted results and sorts on the spot.
 -- seed 1 means rows other files read from that file, or its imports, changed, and the widening to files that follow types through that file has not happened yet.
 CREATE TABLE stale (file INTEGER PRIMARY KEY, seed INTEGER NOT NULL);
@@ -856,6 +861,7 @@ impl Index {
         let typescript_file = |path: &str| lang::of(path).is_some_and(|lang| matches!(lang.resolver, lang::Resolver::Oxc));
         let python_file = |path: &str| lang::of(path).is_some_and(|lang| matches!(lang.resolver, lang::Resolver::Python));
         let mut java_names_moved = stored.iter().any(|(path, &(id, _))| removed.contains(&id) && java_file(path));
+        let scripts_gone = stored.iter().any(|(path, (id, _))| removed.contains(id) && typescript_file(path));
         // Type names of Java files declared or no longer declared, and packages with the files that joined them.
         let mut java_types: HashSet<String> = HashSet::new();
         let mut java_packages: HashMap<String, HashSet<i64>> = HashMap::new();
@@ -1035,6 +1041,22 @@ impl Index {
         }
         if rust_names.as_ref().is_none_or(|names| !names.is_empty()) {
             report.relinked += work.relink_rust(&rewritten, rust_names)?;
+        }
+
+        // A name every file has from outside is of the repository when a script here defines it (`ts_types.rs`): any file may call it then.
+        if scripts_gone || rewritten.iter().any(|file| file.path.to_str().is_some_and(typescript_file)) {
+            let own: String = tx
+                .prepare_cached(&format!(
+                    "SELECT COALESCE(group_concat(name, ' '), '') FROM (SELECT n.value AS name FROM json_each(?1) n WHERE EXISTS
+                       (SELECT 1 FROM symbol s CROSS JOIN file f ON f.id = s.file WHERE s.name = n.value AND s.container IS NULL AND s.binding IS NOT 'local' AND {}
+                           AND (s.binding IS NULL OR NOT EXISTS (SELECT 1 FROM import i WHERE i.file = f.id AND i.spec <> '') AND NOT EXISTS (SELECT 1 FROM export e WHERE e.file = f.id))) ORDER BY 1)",
+                    lang::sql_like("f.path", lang::Resolver::Oxc)
+                ))?
+                .query_row([json!(names_from_outside().collect::<Vec<_>>()).to_string()], |row| row.get(0))?;
+            if own != own_globals(&tx)? {
+                tx.execute("INSERT OR REPLACE INTO meta (key, value) VALUES ('globals', ?1)", [own])?;
+                tx.execute(&format!("INSERT OR IGNORE INTO stale (file, seed) SELECT id, 0 FROM file WHERE {}", lang::sql_like("path", lang::Resolver::Oxc)), [])?;
+            }
         }
 
         // 6. Files whose content changed and files whose imports were matched again must have their calls sorted out again. The sorting is done by 7 below or by `settle`.
@@ -1315,7 +1337,8 @@ impl Index {
                FROM loose h LEFT JOIN file f ON f.id = h.file LEFT JOIN call c ON c.id = h.call AND c.file = h.file AND c.name = h.name
                LEFT JOIN symbol k ON k.id = c.caller"
                 .to_string(),
-            "SELECT 'loose_file', l.name, l.path, l.n, CASE WHEN f.path IS NOT l.path THEN '!broken' END FROM loose_file l LEFT JOIN file f ON f.id = l.file".to_string(),
+            "SELECT 'loose_file', l.name, l.path, l.n, l.outside, CASE WHEN f.path IS NOT l.path THEN '!broken' END FROM loose_file l LEFT JOIN file f ON f.id = l.file".to_string(),
+            "SELECT 'globals', value FROM meta WHERE key = 'globals' AND value <> ''".to_string(),
         ];
         let mut lines = Vec::new();
         for sql in queries {
@@ -1881,19 +1904,20 @@ fn settle_some(tx: &Connection, calls: usize, share: usize) -> rusqlite::Result<
     {
         let mut tie = tx.prepare_cached("INSERT INTO tied (def, name, file, call, again, holder) VALUES (?1, ?2, ?3, ?4, ?5, ?6)")?;
         let mut loosen = tx.prepare_cached("INSERT INTO loose (name, file, call) VALUES (?1, ?2, ?3)")?;
-        let mut count = tx.prepare_cached("INSERT INTO loose_file (name, path, file, n) SELECT ?1, path, id, ?3 FROM file WHERE id = ?2")?;
-        let mut totals: BTreeMap<(String, i64), usize> = BTreeMap::new();
-        for (name, file, call, def) in judged.into_iter().collect::<Result<Vec<_>, _>>()?.into_iter().flatten() {
-            match def {
-                Some((def, again, holder)) => drop(tie.execute(params![def, name, file, call, again, holder])?),
-                None => {
+        let mut count = tx.prepare_cached("INSERT INTO loose_file (name, path, file, n, outside) SELECT ?1, path, id, ?3, ?4 FROM file WHERE id = ?2")?;
+        let mut totals: BTreeMap<(String, i64), (usize, usize)> = BTreeMap::new();
+        for (name, file, call, of) in judged.into_iter().collect::<Result<Vec<_>, _>>()?.into_iter().flatten() {
+            match of {
+                Of::Here(def, again, holder) => drop(tie.execute(params![def, name, file, call, again, holder])?),
+                Of::Open => {
                     loosen.execute(params![name, file, call])?;
-                    *totals.entry((name, file)).or_default() += 1;
+                    totals.entry((name, file)).or_default().0 += 1;
                 }
+                Of::Outside => totals.entry((name, file)).or_default().1 += 1,
             }
         }
-        for ((name, file), n) in totals {
-            count.execute(params![name, file, n])?;
+        for ((name, file), (open, outside)) in totals {
+            count.execute(params![name, file, open, outside])?;
         }
         let mut done = tx.prepare_cached("DELETE FROM stale WHERE file = ?1")?;
         for file in files {
@@ -2572,7 +2596,11 @@ impl Work<'_> {
             }
             // Rust files are linked by `rust_links` and `resolve_rust_exports`.
             Some((_, lang::Resolver::Rust)) => return Ok(ImportTarget::Unresolved),
-            Some((_, lang::Resolver::Oxc)) | None => self.typescript.resolve(from, spec, &|rel| Ok(file_id(self.tx, rel)?.is_some()))?,
+            Some((_, lang::Resolver::Oxc)) | None => match self.typescript.resolve(from, spec, &|rel| Ok(file_id(self.tx, rel)?.is_some()))? {
+                // It still means something of the repository: a file not written yet, or gone.
+                None => return Ok(self.typescript.missing(self.root, from, spec).and_then(|path| Some(path.to_str()?.to_string())).map_or(ImportTarget::Unresolved, ImportTarget::Unindexed)),
+                found => found,
+            },
         };
         let Some(rel) = found.as_ref().and_then(|path| path.strip_prefix(self.root).ok()).and_then(Path::to_str) else { return Ok(ImportTarget::Unresolved) };
         if rel.split('/').any(lang::skips) {

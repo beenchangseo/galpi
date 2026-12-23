@@ -1712,7 +1712,8 @@ impl Rules<'_> {
             return self.outer(spec, name);
         }
         let row: Option<(Option<i64>, Option<String>)> =
-            self.db.prepare_cached("SELECT target, other FROM import WHERE file = ?1 AND spec = ?2 AND name = ?3")?.query_row(params![file, spec, name], |row| Ok((row.get(0)?, row.get(1)?))).optional()?;
+            // The `+` keeps SQLite from preparing this again for every value, to see whether the index of empty specs fits.
+            self.db.prepare_cached("SELECT target, other FROM import WHERE file = ?1 AND +spec = ?2 AND name = ?3")?.query_row(params![file, spec, name], |row| Ok((row.get(0)?, row.get(1)?))).optional()?;
         match row {
             Some((target, other)) => self.brought(spec, target, other.as_deref(), name),
             None => self.outer(spec, name),

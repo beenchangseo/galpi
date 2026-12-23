@@ -1759,6 +1759,37 @@ fn import_cycles_are_those_that_load_together() {
     assert_eq!(body(&client.find_settled(json!({ "file": "web/none.ts", "show": "cycles" }))), ["web/none.ts is not in the index"]);
 }
 
+/// What is gone is looked for by the path its import had, by an alias or a base folder too, and calls on what comes from outside are not taken for calls of it.
+#[test]
+fn a_change_names_what_still_calls_a_member_that_is_gone() {
+    let dir = scratch("diff-gone");
+    committed(
+        &dir,
+        &[
+            ("tsconfig.json", r#"{ "compilerOptions": { "baseUrl": ".", "paths": { "@app/*": ["./src/*"] } } }"#),
+            ("src/store.ts", "export class Store {\n  save() {}\n}\nexport const store = new Store();\n"),
+            ("src/other.ts", "export class Other {\n  save() {}\n}\n"),
+            ("src/alias.ts", "import { store } from '@app/store';\nstore.save();\n"),
+            ("src/base.ts", "import { store } from 'src/store';\nstore.save();\n"),
+            ("src/near.ts", "import { store } from './store';\nstore.save();\n"),
+            ("src/far.ts", "import { far } from 'far';\nfar.save();\nfar.open().save();\n"),
+            ("src/mine.ts", "import { Other } from './other';\nnew Other().save();\n"),
+        ],
+    );
+    let ask = || Client::handshake(&dir, &[]).find_settled(json!({ "diff": "HEAD" }));
+    let gone = |answer: &str| body(answer).into_iter().filter(|line| line.contains("taken out: ")).map(str::to_string).collect::<Vec<_>>();
+    fs::write(dir.join("src/store.ts"), "export class Store {\n}\nexport const store = new Store();\n").unwrap();
+    assert_eq!(gone(&ask()), ["  taken out: method Store.save; 3 unconfirmed calls of that name: src/alias.ts:2, src/base.ts:2, src/near.ts:2"]);
+    fs::remove_file(dir.join("src/store.ts")).unwrap();
+    assert_eq!(
+        gone(&ask()),
+        [
+            "  taken out: class Store; no call or import of that name is left, other uses are not known",
+            "  taken out: variable store; still imported by src/alias.ts, src/base.ts, src/near.ts",
+        ]
+    );
+}
+
 #[test]
 fn a_change_since_a_commit_is_told_by_definition_with_what_calls_it() {
     let dir = scratch("diff");
