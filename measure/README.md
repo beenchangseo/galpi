@@ -134,13 +134,13 @@ Rules written while looking at a repository fit that repository. These five, one
 
 ## Questions beyond callers
 
-New in 0.3.0. The answers were compared with the same compiler links, for definitions and pairs picked at random. The scripts for this section and the next are not in this repository yet.
+New in 0.3.0. The answers were compared with the same compiler links, for definitions and pairs picked at random. The outline numbers of `impact` and `A -> B` are from 0.3.1 (2026-12-24), which follows calls through a wrapper. In five other TypeScript repositories that changes the numbers by 0.1 points at most. The scripts for this section and the next are not in this repository yet.
 
 | Question | Sample | Result |
 | --- | --- | --- |
 | `show: "calls"`: what a definition calls | 300 definitions in each of 14 repositories | 99.8–100% of the targets listed are the compiler's, and 98.3–100% of the compiler's are listed |
-| `show: "impact"`: who reaches it, at any distance | 195 to 300 definitions in each of 14 repositories | 97.2–100% of the callers listed are reached by the compiler's links too. 99.6–100% of the compiler's are listed, but 68.4% in outline |
-| `A -> B`: a way from one to the other | about 100 connected pairs in each of 14 repositories | a way is found for 1,307 of 1,308 pairs in 13 repositories and for 80 of 100 in outline. In 4 of the ways one call is not among the compiler's |
+| `show: "impact"`: who reaches it, at any distance | 195 to 300 definitions in each of 14 repositories | 97.2–100% of the callers listed are reached by the compiler's links too, but 92.8% in outline. 99.6–100% of the compiler's are listed |
+| `A -> B`: a way from one to the other | about 100 connected pairs in each of 14 repositories | a way is found for 1,307 of 1,308 pairs in 13 repositories and for 99 of 100 in outline. In 4 of the ways one call is not among the compiler's |
 | The words of a name in another order | 349 definitions in six repositories | the definition comes first for 80% and is among the first ten for 97% |
 | `diff`: what an edit touched | 215 edits in outline | every edited definition is named, and no other |
 | `diff`: what still calls a removed definition | 180 functions and 180 methods removed in each of five repositories | every removed definition is named, and no other. Of the calls left behind 1,844 of 1,854 are listed for functions and 1,330 of 1,352 for methods |
@@ -149,7 +149,8 @@ New in 0.3.0. The answers were compared with the same compiler links, for defini
 - Of the callers `impact` lists beyond the compiler's, two contradict it (both in django). For the others the compiler resolved nothing at the call.
 - After a removal, a call counts as listed when its line is named or its file is named as still importing the function. Of the calls listed as finding no definition, 3,084 of 3,112 were calls of the removed function. Calls of a removed method are listed as unconfirmed, together with other calls of the same name: 2,194 of 3,003 were calls of that method. 202 more calls of removed methods reach another definition afterwards, such as the method of a base class, and are not listed. The 10 missing calls of functions are in ripgrep, where a re-export gives the function another name. 21 of the 22 missing calls of methods are in ripgrep too.
 - nest is counted with its packages linked. Without them the compiler has no targets for calls between its packages, and 41% of the callers listed could not be judged.
-- outline wraps most of its components (`export default observer(Avatar)`). galpi lists those as other uses, not as calls, so the callers of a wrapped component are missing from `impact` and `A -> B`.
+- outline wraps most of its components (`export default observer(Avatar)`). 0.3.0 did not follow that: it listed 68.4% of the compiler's callers there and found a way for 80 of the 100 pairs. What 0.3.1 lists beyond the compiler's is all reached through components made with `styled(ListItem)` and the like. They draw what they are given, but their types do not say so.
+- Asked directly for the 221 functions of outline that are called through a wrapper, 0.3.1 names 528 of the 542 files that call them, and 0.3.0 named 108.
 
 ## Uses that are not calls
 
@@ -218,6 +219,7 @@ Measured on 2026-12-23 with [perf.sh](perf.sh) on an Apple M4 with 24 GB of memo
 - The other three rows are callers of a symbol. CodeGraph's middle query is faster in flask, outline and netty, by up to 0.9 ms. SpannerCG's slowest is faster in flask (0.5 against 0.6 ms). Over all repositories measured, the slowest query takes galpi 1.4 ms, SpannerCG 10.2, Gortex 17.4 and CodeGraph 129.6.
 - Gortex found no callers of one symbol in flask, and SpannerCG none of one in ripgrep. Those cells cover the other two symbols. Gortex was not run on tokio and rust-analyzer, to keep the measurement short.
 - One more first index of each repository of the accuracy tables, in turns and without Gortex: galpi is the fastest in 27 of 29 (nest counts with and without its packages linked). It takes 1.07 times as long as the fastest in tokio and 1.06 times in rust-analyzer. Over all of them CodeGraph takes 1.78 and SpannerCG 1.61 times as long as galpi (medians).
+- 0.3.1 was compared with 0.3.0 in outline, immich, gin, flask, gson and fd on 2026-12-24. The first index, memory, index size and both times after an edit are level. Answers about TypeScript and JavaScript take longer, because they also look for wrappers and for files that are not read: callers of a symbol take 1.4 / 1.5 ms instead of 0.8 / 1.1 in outline, and about 2 ms more in immich, which has 415 `.svelte` files. It shows most for a name used in thousands of files: `URI` in vscode takes 59 ms instead of 26.
 - A new session gets its first right answer after 8 to 10 ms from galpi, 425 to 703 ms from CodeGraph and 263 to 427 ms from SpannerCG (outline, netty and rust-analyzer, index present).
 
 ### Speed against 0.2.1

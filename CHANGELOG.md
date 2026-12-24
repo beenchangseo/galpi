@@ -2,6 +2,16 @@
 
 Notable changes per release. An index written by an older storage format is rebuilt on first open, so no release needs a manual migration.
 
+## 0.3.1
+
+Galpi no longer answers "no callers" for a component that is only used through a wrapper, and it says which template files it has not read. Confirmed links are the same as in 0.3.0. Storage format stays at 35, so an index written by 0.3.0 opens without a rebuild.
+
+- Calls that reach a TypeScript or JavaScript definition through what another function makes of it (`export default observer(Avatar)`, `memo(Avatar)`, `styled(Avatar)`) or through another name for it are listed after the confirmed callers, under the line that makes it, and counted apart (`32 through a wrapper`). `impact`, `tests`, `A -> B` and `diff` follow them too. In `outline`, the answers about 221 wrapped functions now name 528 of the 542 files that call them instead of 108, and `impact` lists `100%` of the callers the compiler reaches instead of `68.4%` ([details](measure/README.md#questions-beyond-callers)).
+- If `.vue`, `.svelte` or `.astro` files name a definition, the answer says how many and which: `not read: 13 .svelte files name getAssetBulkActions: …`. Their calls are still not read.
+- `find_symbol` asks Claude Code to load it from the start instead of showing only its name. Its description, about 1,200 tokens, is then in every session. [How to switch that off](docs/installation.md#when-an-agent-searches-files-first).
+- `galpi install` ends with a line to add to `CLAUDE.md` or `AGENTS.md`, so that an agent asks galpi before it searches files. It does not edit those files.
+- Answers about TypeScript and JavaScript take longer: `1.4 ms` instead of `0.8 ms` for the middle query in `outline`, and `59 ms` instead of `26 ms` for `URI` in `vscode`, which thousands of files use ([numbers](measure/README.md#speed-against-the-other-tools)).
+
 ## 0.3.0
 
 Galpi now follows the types and values the code writes to find what a call refers to, in all five languages, and answers more than who calls a symbol. Storage format goes to 35, so an index written by an older version is rebuilt on first open.
