@@ -86,6 +86,12 @@ The [reference](docs/reference.md#questions) lists all questions and what galpi 
 
 `install.sh` recognizes [33 agents](docs/installation.md#agent-configuration) and registers Galpi with the ones it finds. Follow the steps below only if you prefer the Claude Code marketplace plugin or want to verify registration.
 
+An agent may still search files first. To have it ask Galpi first, add this line to your instructions for it, such as `CLAUDE.md` or `AGENTS.md`. The installer does not edit those files.
+
+```text
+Before you search or read code files, use galpi's `find_symbol` tool to find the relevant definitions and their callers.
+```
+
 ### Claude Code plugin
 
 The plugin looks for `galpi` on your `PATH`. If `command -v galpi` returns no path or the installer already registered Galpi with Claude Code, follow the [plugin setup steps](docs/installation.md#claude-code-marketplace-plugin) first.
