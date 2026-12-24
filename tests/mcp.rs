@@ -1675,6 +1675,7 @@ fn callers_of_what_a_wrapper_makes_are_given_apart_with_the_line_that_makes_it()
             ("src/inline.tsx", "import { memo } from 'react';\nexport default memo(function Inline() {\n  function within() { return 1; }\n  return within();\n});\n"),
             ("src/arrow.tsx", "import { memo } from 'react';\nimport Inline from './inline';\nexport const Arrow = memo(() => {\n  function inside() {}\n  return <Inline />;\n});\nexport const top = <Arrow />;\n"),
             // None of these is what a call makes of the page itself: an object that holds it, a function that gives it, what it gave, an instance.
+            ("src/circle.ts", "export function base() { return 1; }\nexport const one = wrap(two, () => base());\nexport const two = wrap(one, () => base());\nexport const end = () => two();\n"),
             ("src/other.tsx", "import { Page } from './page';\nconst table = { Page };\nconst given = make(() => Page);\nconst made = make(Page());\nconst own = new Holder(Page);\nexport const all = () => [table(), given(), made(), own()];\n"),
         ],
     );
@@ -1706,6 +1707,15 @@ fn callers_of_what_a_wrapper_makes_are_given_apart_with_the_line_that_makes_it()
         let (_, answer) = client.find(json!({ "name": inside, "source": false }));
         assert!(!answer.contains("through"), "{answer}");
     }
+    // Two variables that are made of each other, and that both call what is asked about.
+    let (_, circle) = client.find(json!({ "name": "end -> base" }));
+    let want = [
+        "path: end reaches base in 2 calls",
+        "  src/circle.ts:4 end | export const end = () => two();",
+        "  src/circle.ts:3 two | export const two = wrap(one, () => base());",
+        "  src/circle.ts:1-1 function base",
+    ];
+    assert_eq!(body(&circle), want);
 
     // Pages of any size join to the same list, and every page says what its first calls go through.
     for limit in [1, 2, 3] {

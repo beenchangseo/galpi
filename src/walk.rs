@@ -51,7 +51,8 @@ pub(crate) struct Walk {
     pub stopped: bool,
     /// The last step is a definition it was to reach.
     reached: bool,
-    /// Variables on the way that stand for a definition, with what each stands for.
+    /// Variables whose callers were asked for as they stand for a definition (`links::Wrapper`), with that definition.
+    /// Each is asked for once, after what it stands for, so this has no circles even where two variables are made of each other.
     wrappers: HashMap<i64, i64>,
     /// Files whose calls through objects wait to be sorted out again and were left out.
     pub unsorted: usize,
@@ -66,8 +67,6 @@ struct Around {
     symbols: Vec<(i64, String)>,
     /// The first of them that is not local.
     named: i64,
-    /// Those of them that stand for another (`links::Wrapper`), with the one they stand for.
-    wrappers: Vec<(i64, i64)>,
 }
 
 /// A local function runs as part of the function around it, and a constructor when its class is called: their callers count too.
@@ -79,7 +78,7 @@ fn around(db: &Connection, file: i64, symbol: i64) -> rusqlite::Result<Around> {
     type Row = (String, String, Option<String>, Option<String>, usize, usize);
     let mut read = |id: i64| about.query_row([id], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?)));
     let mut row: Row = read(symbol)?;
-    let mut found = Around { name: full(row.2.as_deref(), &row.0), holder: row.2.clone(), symbols: Vec::new(), named: symbol, wrappers: Vec::new() };
+    let mut found = Around { name: full(row.2.as_deref(), &row.0), holder: row.2.clone(), symbols: Vec::new(), named: symbol };
     let mut at = symbol;
     let mut local = true;
     loop {
@@ -104,17 +103,6 @@ fn around(db: &Connection, file: i64, symbol: i64) -> rusqlite::Result<Around> {
     }
 }
 
-/// The same, and the variables that stand for what it found (`memo(F)`): their callers run it too.
-fn run_by(callers: &mut Callers, db: &Connection, file: i64, resolver: Option<Resolver>, symbol: i64) -> rusqlite::Result<Around> {
-    let mut found = around(db, file, symbol)?;
-    let symbols: Vec<i64> = found.symbols.iter().map(|symbol| symbol.0).collect();
-    for wrapper in callers.wrappers(resolver, &symbols)? {
-        found.wrappers.push((wrapper.symbol, wrapper.of));
-        found.symbols.push((wrapper.symbol, wrapper.name));
-    }
-    Ok(found)
-}
-
 /// The definition that `row` is part of: itself unless it is local.
 pub(crate) fn named(db: &Connection, row: &Found) -> rusqlite::Result<i64> {
     if row.5.as_deref().is_some_and(|binding| binding != "local") { Ok(row.0) } else { Ok(around(db, row.1, row.0)?.named) }
@@ -126,9 +114,11 @@ pub(crate) fn direct(callers: &mut Callers, db: &Connection, row: &Found) -> rus
     let mut path_of = db.prepare_cached("SELECT path FROM file WHERE id = ?1")?;
     let mut about = db.prepare_cached("SELECT name, container FROM symbol WHERE id = ?1")?;
     let resolver = lang::of(&row.2).map(|lang| lang.resolver);
-    let start = run_by(callers, db, row.1, resolver, row.0)?;
-    let symbols: Vec<i64> = start.symbols.iter().map(|symbol| symbol.0).collect::<BTreeSet<_>>().into_iter().collect();
-    let through = |symbol: i64| start.wrappers.iter().any(|wrapper| wrapper.0 == symbol).then(|| start.symbols.iter().find(|known| known.0 == symbol)).flatten().map_or(String::new(), |known| format!(" > {}", known.1));
+    let start = around(db, row.1, row.0)?;
+    let mut symbols: Vec<i64> = start.symbols.iter().map(|symbol| symbol.0).collect::<BTreeSet<_>>().into_iter().collect();
+    let wrappers = callers.wrappers(resolver, &symbols)?;
+    symbols.extend(wrappers.iter().map(|wrapper| wrapper.symbol));
+    let through = |symbol: i64| wrappers.iter().find(|wrapper| wrapper.symbol == symbol).map_or(String::new(), |wrapper| format!(" > {}", wrapper.name));
     let mut calls: BTreeMap<(String, Option<String>, usize), (String, usize, bool)> = BTreeMap::new();
     for site in callers.of(resolver, &symbols)? {
         let holder: Option<(String, Option<String>)> = site.caller.map(|caller| about.query_row([caller], |row| Ok((row.get(0)?, row.get(1)?)))).transpose()?;
@@ -203,10 +193,9 @@ fn follow(callers: &mut Callers, db: &Connection, found: &[&Found], inside: &Has
         }
     };
     let mut own: HashSet<(i64, String)> = HashSet::new();
-    let starts = found.iter().map(|row| run_by(callers, db, row.1, lang::of(&row.2).map(|lang| lang.resolver), row.0)).collect::<rusqlite::Result<Vec<_>>>()?;
+    let starts = found.iter().map(|row| around(db, row.1, row.0)).collect::<rusqlite::Result<Vec<_>>>()?;
     let several = starts.iter().any(|start| start.name != starts[0].name);
     for (row, start) in found.iter().zip(starts) {
-        walk.wrappers.extend(start.wrappers);
         for (symbol, name) in start.symbols {
             if !asked.contains_key(&symbol) {
                 asked.insert(symbol, ((several || name != start.name).then_some(name), None));
@@ -228,7 +217,21 @@ fn follow(callers: &mut Callers, db: &Connection, found: &[&Found], inside: &Has
         }
         depth += 1;
         let mut sites = Vec::new();
-        for (resolver, definitions) in std::mem::take(&mut level) {
+        for (resolver, mut definitions) in std::mem::take(&mut level) {
+            // The callers of a variable that stands for one of them (`memo(F)`) run it too.
+            for wrapper in callers.wrappers(resolver, &definitions)? {
+                let part = asked[&wrapper.of].1;
+                if let (Until::Reaches(wanted), Some(at)) = (&until, part) && wanted.contains(&wrapper.symbol) {
+                    walk.steps.truncate(at + 1);
+                    walk.reached = true;
+                    return Ok((walk, asked.into_keys().collect()));
+                }
+                if !asked.contains_key(&wrapper.symbol) {
+                    asked.insert(wrapper.symbol, (Some(wrapper.name), part));
+                    walk.wrappers.insert(wrapper.symbol, wrapper.of);
+                    definitions.push(wrapper.symbol);
+                }
+            }
             sites.extend(callers.of(resolver, &definitions)?);
         }
         for site in &sites {
@@ -242,9 +245,7 @@ fn follow(callers: &mut Callers, db: &Connection, found: &[&Found], inside: &Has
             let around = match site.caller {
                 Some(caller) => {
                     if !arounds.contains_key(&caller) {
-                        let around = run_by(callers, db, site.file, lang::of(path).map(|lang| lang.resolver), caller)?;
-                        walk.wrappers.extend(around.wrappers.iter().copied());
-                        arounds.insert(caller, around);
+                        arounds.insert(caller, around(db, site.file, caller)?);
                     }
                     arounds.get(&caller)
                 }

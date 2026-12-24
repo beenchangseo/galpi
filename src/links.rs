@@ -198,16 +198,14 @@ impl<'a> Callers<'a> {
         let mut variable = self.db.prepare_cached("SELECT id, line, end_line FROM symbol WHERE file = ?1 AND name = ?2 AND kind = 'variable' AND binding = 'module'")?;
         // A function written where it is wrapped has no name to look for: `export default memo(function F() {})`. It takes the lines of the variable.
         let mut written = self.db.prepare_cached(
-            "SELECT w.id, w.file, w.name, w.line FROM symbol s CROSS JOIN symbol w ON w.file = s.file AND w.name = s.container AND w.kind = 'variable' AND w.binding = 'module' AND w.line = s.line AND w.end_line = s.end_line
-              WHERE s.id = ?1 AND s.kind = 'function' AND s.binding = 'local'",
+            "SELECT w.id, s.id, w.file, w.name, w.line FROM json_each(?1) q CROSS JOIN symbol s ON s.id = q.value AND s.kind = 'function' AND s.binding = 'local'
+               CROSS JOIN symbol w ON w.file = s.file AND w.name = s.container AND w.kind = 'variable' AND w.binding = 'module' AND w.line = s.line AND w.end_line = s.end_line",
         )?;
-        for of in next.clone() {
-            for row in written.query_map([of], |row| Ok(Wrapper { symbol: row.get(0)?, of, file: row.get(1)?, name: row.get(2)?, line: row.get(3)?, at: row.get(3)? }))? {
-                let row = row?;
-                if !symbols.contains(&row.symbol) && self.rules.get_or_insert_with(|| Rules::new(self.db)).stands_for(row.file, &row.name, None)? {
-                    next.push(row.symbol);
-                    found.push(row);
-                }
+        for row in written.query_map([json!(next).to_string()], |row| Ok(Wrapper { symbol: row.get(0)?, of: row.get(1)?, file: row.get(2)?, name: row.get(3)?, line: row.get(4)?, at: row.get(4)? }))? {
+            let row = row?;
+            if !symbols.contains(&row.symbol) && found.iter().all(|at| at.symbol != row.symbol) && self.rules.get_or_insert_with(|| Rules::new(self.db)).stands_for(row.file, &row.name, None)? {
+                next.push(row.symbol);
+                found.push(row);
             }
         }
         while !next.is_empty() {
