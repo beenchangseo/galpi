@@ -46,6 +46,12 @@ claude "Galpi를 사용해 함수 하나의 정의, 확정 호출 위치, 닿는
 codex "Galpi를 사용해 함수 하나의 정의, 확정 호출 위치, 닿는 테스트를 보여 주세요."
 ```
 
+등록한 뒤에도 에이전트가 파일부터 검색할 수 있습니다. Galpi에 먼저 묻게 하려면 `CLAUDE.md`나 `AGENTS.md`처럼 에이전트에게 주는 지침 파일에 아래 한 줄을 넣습니다. 설치 프로그램은 그 파일들을 고치지 않습니다.
+
+```text
+Before you search or read code files, use galpi's `find_symbol` tool to find the relevant definitions and their callers.
+```
+
 ## 물어볼 수 있는 것
 
 에이전트는 도구 하나(`find_symbol`)로 묻습니다. 터미널에서도 똑같이 물을 수 있습니다.
@@ -85,12 +91,6 @@ codex "Galpi를 사용해 함수 하나의 정의, 확정 호출 위치, 닿는 
 ## 플러그인 및 에이전트 확인
 
 `install.sh`는 [에이전트 33종(영문)](docs/installation.md#agent-configuration)을 감지해 설치된 도구에 Galpi를 자동 등록합니다. Claude Code 마켓플레이스 플러그인을 쓰거나 등록 상태를 직접 확인할 때만 아래를 참고하세요.
-
-등록한 뒤에도 에이전트가 파일부터 검색할 수 있습니다. Galpi에 먼저 묻게 하려면 `CLAUDE.md`나 `AGENTS.md`처럼 에이전트에게 주는 지침 파일에 아래 한 줄을 넣습니다. 설치 프로그램은 그 파일들을 고치지 않습니다.
-
-```text
-Before you search or read code files, use galpi's `find_symbol` tool to find the relevant definitions and their callers.
-```
 
 ### Claude Code 플러그인
 

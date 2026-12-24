@@ -46,6 +46,12 @@ claude "Use Galpi to show a function definition, its confirmed callers, and affe
 codex "Use Galpi to show a function definition, its confirmed callers, and affected tests."
 ```
 
+An agent may still search files first. To have it ask Galpi first, add this line to your instructions for it, such as `CLAUDE.md` or `AGENTS.md`. The installer does not edit those files.
+
+```text
+Before you search or read code files, use galpi's `find_symbol` tool to find the relevant definitions and their callers.
+```
+
 ## What you can ask
 
 Agents ask through one tool, `find_symbol`. The same questions work in the terminal.
@@ -85,12 +91,6 @@ The [reference](docs/reference.md#questions) lists all questions and what galpi 
 ## Plugin & agent verification
 
 `install.sh` recognizes [33 agents](docs/installation.md#agent-configuration) and registers Galpi with the ones it finds. Follow the steps below only if you prefer the Claude Code marketplace plugin or want to verify registration.
-
-An agent may still search files first. To have it ask Galpi first, add this line to your instructions for it, such as `CLAUDE.md` or `AGENTS.md`. The installer does not edit those files.
-
-```text
-Before you search or read code files, use galpi's `find_symbol` tool to find the relevant definitions and their callers.
-```
 
 ### Claude Code plugin
 
