@@ -1,28 +1,50 @@
 <div align="center">
 
-<img src="assets/logo.svg" width="92" height="92" alt="Galpi">
+<img src="assets/logo.svg" width="72" height="72" alt="Galpi">
 
 # galpi
 
-See who calls a function, what a change could affect, and which tests reach it.<br>
-Galpi answers your coding agent through MCP, using a local index of your Git worktree.
+**See who calls a function, what a change could affect, and which tests reach it.**
+
+Local call-graph MCP server backed by per-worktree SQLite.<br>
+When a receiver type is unknown, Galpi lists candidates instead of guessing.
+
+`TypeScript` · `JavaScript` · `Python` · `Go` · `Java` · `Rust`
+
+<sub>**Single Rust binary** · 1 MCP tool (`find_symbol`) · 33 auto-detected agents · No cloud or API key</sub>
+
+**0.03% missed · 0.04% wrong** median across 28 repos &nbsp;·&nbsp; **6.1× smaller responses** vs `rg + Read` &nbsp;·&nbsp; **8–10 ms** cold start<br>
+<sub>Checked against 5 compilers ([accuracy](measure/README.md#call-links-across-tools)) · 1,153 vs 6,979 est. tokens, capped `rg + Read` ([tokens](measure/README.md#stratified-100-symbol-response-efficiency)) · 115–290 MB peak RAM ([speed](measure/README.md#speed-and-size))</sub>
+
+[Quick start](#quick-start) &nbsp;·&nbsp; [What you can ask](#what-you-can-ask) &nbsp;·&nbsp; [Benchmarks](measure/README.md) &nbsp;·&nbsp; [한국어](README.ko.md)
 
 <a href="#example"><img src="docs/galpi-teaser.gif" width="780" alt="Galpi demo showing the definition of Greeter.greet, one confirmed caller, and two candidates for one unconfirmed call."></a>
-
-[Quick start](#quick-start) &nbsp; [Benchmarks](measure/README.md) &nbsp; [한국어](README.ko.md)
 
 </div>
 
 ## Quick start
 
-With Codex installed, run these commands from the Git worktree you want to index. Galpi supports macOS and Linux on arm64 and x86_64.
+Run from the Git worktree you want to index (macOS and Linux on arm64 and x86_64). The installer auto-registers Galpi with [33 supported agents](docs/installation.md#agent-configuration) and verifies the connection.
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/beenchangseo/galpi/main/install.sh | sh
-codex "Use Galpi to show a function definition and its confirmed callers."
 ```
 
-For Claude Code, replace `codex` with `claude` on the second line. The installer registers Galpi with the agents it detects and checks the connection. Restart any running agent from this worktree.
+<sub>Or install via Homebrew: `brew install beenchangseo/tap/galpi && galpi install`</sub>
+
+Then ask from the same worktree (restart any already-running agent):
+
+**Claude Code**
+
+```sh
+claude "Use Galpi to show a function definition, its confirmed callers, and affected tests."
+```
+
+**Codex**
+
+```sh
+codex "Use Galpi to show a function definition, its confirmed callers, and affected tests."
+```
 
 ## What you can ask
 
@@ -39,17 +61,30 @@ Agents ask through one tool, `find_symbol`. The same questions work in the termi
 
 The [reference](docs/reference.md#questions) lists all questions and what galpi does not find.
 
+## Benchmarks at a glance
+
+| Measured (default settings) | **galpi 0.3.0** | CodeGraph 1.6.7 | SpannerCG 0.1.19 | Gortex v0.64.14 |
+| --- | ---: | ---: | ---: | ---: |
+| Call links missed / wrong (median, 28 repos) | **0.03% / 0.04%** | 10.37% / 2.09% | 31.30% / 22.18% | 28.18% / 20.34% |
+| `outline` (2,560 files) first index / peak RAM | **3.5 s / 115 MB** | 6.8 s / 1,609 MB | 5.1 s / 1,836 MB | 28.6 s / 3,658 MB |
+| `outline` edit-to-answer (live server) | **80 ms** | 1,147 ms | 343 ms | 196 ms |
+| Cold session first answer | **8–10 ms** | 425–703 ms | 263–427 ms | — |
+| Fixed MCP schema tax per turn (tools) | **1,197 tok (1)** | 1,224 tok (1) | — | 4,863 tok (21) |
+
+<sub>Measured 2026-12-23 on Apple M4 (24 GB) against compiler oracles (`tsc`, `pyright`, `go/types`, `javac`, `rust-analyzer`). Full 28-repo tables, 5 unseen holdout repos, and reproduction scripts: [measure/README.md](measure/README.md).</sub>
+
 ## Code graph tools
 
 | Tool | Where the index lives | Typical use |
 | --- | --- | --- |
-| Galpi | SQLite in each Git worktree | Trace a symbol's callers, the potential impact of a change, the tests that reach it, and call paths between symbols. Unconfirmed calls include candidate targets. |
+| **Galpi** | SQLite in each Git worktree | Trace callers, transitive change impact, affected tests, and call paths between symbols. Unconfirmed calls include candidate targets instead of guessing. |
 | [CodeGraph](https://github.com/colbymchenry/codegraph#how-it-works) | SQLite in the local project | Explore source, call paths, change impact, and affected tests in a local project. |
+| [Gortex](https://github.com/zzet/gortex) | Local daemon SQLite store (multi-repo) | Multi-repo code graph, semantic search, and broad MCP tool suite (with optional LSP). |
 | [SpannerCG](https://github.com/cloudspannerecosystem/spannercg#get-started) | Shared Cloud Spanner or local Spanner Omni | Query call paths, change impact, and affected tests across indexed repositories. |
 
-## Agent setup
+## Plugin & agent verification
 
-The installer recognizes [33 agents](docs/installation.md#agent-configuration) and registers Galpi with the ones it finds.
+`install.sh` recognizes [33 agents](docs/installation.md#agent-configuration) and registers Galpi with the ones it finds. Follow the steps below only if you prefer the Claude Code marketplace plugin or want to verify registration.
 
 ### Claude Code plugin
 
