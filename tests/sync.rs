@@ -620,6 +620,20 @@ fn in_python_the_files_whose_calls_write_the_name_of_what_changed_are_judged_aga
     assert_eq!(bench.marked, [], "body only");
 }
 
+/// Switching to a branch far away changes hundreds of files at once. SQLite takes at most 500 parts in one compound SELECT.
+#[test]
+fn python_files_edited_by_the_hundreds_at_once_are_applied() {
+    let mut bench = Bench::new("many-py");
+    let text = |n: usize, class: &str| format!("class A{n}:\n    def run(self): ...\nclass B{n}:\n    def run(self): ...\ndef make{n}(): return {class}{n}()\n");
+    let paths: Vec<PathBuf> = (0..501).map(|n| bench.write(&format!("m{n}.py"), &text(n, "A"))).collect();
+    bench.write("user.py", "from m500 import make500\nmake500().run()\n");
+    let mut index = bench.open();
+    for (n, path) in paths.iter().enumerate() {
+        fs::write(path, text(n, "B")).unwrap();
+    }
+    bench.check(&mut index, &paths, "every module changed");
+}
+
 /// pytest gives a test the fixture of its parameter's name, from a conftest.py no import row leads to.
 #[test]
 fn python_tests_are_judged_again_when_a_fixture_they_ask_for_changes() {

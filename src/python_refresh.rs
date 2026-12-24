@@ -9,6 +9,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use rusqlite::Connection;
+use serde_json::json;
 
 use crate::index::widen_sql;
 use crate::lang;
@@ -291,9 +292,8 @@ fn asked(tx: &Connection) -> Read<HashSet<String>> {
 /// The files whose calls can link to something else since these definitions changed. That the calls of an edited file themselves changed is the caller's to know. None: more than `most` files depend on the edited ones.
 pub(crate) fn again(tx: &Connection, moved: &[Moved], most: usize) -> Read<Option<Vec<i64>>> {
     let edited: BTreeSet<i64> = moved.iter().map(|(file, ..)| *file).collect();
-    let seeds: Vec<String> = edited.into_iter().map(|file| format!("({file})")).collect();
-    let sql = format!("WITH RECURSIVE hit(file) AS (VALUES {} {}) SELECT file FROM hit LIMIT {}", seeds.join(","), widen_sql(), most.saturating_add(1).min(i64::MAX as usize));
-    let hit: Vec<i64> = tx.prepare(&sql)?.query_map([], |row| row.get(0))?.collect::<Read<_>>()?;
+    let sql = format!("WITH RECURSIVE hit(file) AS (SELECT value FROM json_each(?1) {}) SELECT file FROM hit LIMIT {}", widen_sql(), most.saturating_add(1).min(i64::MAX as usize));
+    let hit: Vec<i64> = tx.prepare(&sql)?.query_map([json!(edited).to_string()], |row| row.get(0))?.collect::<Read<_>>()?;
     if hit.len() > most {
         return Ok(None);
     }
