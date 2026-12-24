@@ -10,6 +10,7 @@ on:
       - "rules/**"
       - "Cargo.toml"
       - "Cargo.lock"
+      - ".cargo/config.toml"
       - "measure/perf.mjs"
       - "measure/perf.sh"
       - "measure/gate.sh"
@@ -92,7 +93,9 @@ jobs:
           base_sha=$(git rev-parse --verify "$BASE_REF^{commit}" 2>/dev/null || git rev-parse --verify "origin/$BASE_REF^{commit}")
           git worktree add --detach "$RUNNER_TEMP/base-tree" "$base_sha"
           trap 'git worktree remove --force "$RUNNER_TEMP/base-tree" || true' EXIT
-          CARGO_TARGET_DIR="$PWD/target" cargo +stable build --release --locked --manifest-path "$RUNNER_TEMP/base-tree/Cargo.toml"
+          # Cargo reads .cargo/config.toml from the folder it is started in, so each build has to start in its own tree.
+          target="$PWD/target"
+          (cd "$RUNNER_TEMP/base-tree" && CARGO_TARGET_DIR="$target" cargo +stable build --release --locked)
           cp target/release/galpi "$RUNNER_TEMP/galpi-base"
 
       - name: Run interleaved performance and parity gate
