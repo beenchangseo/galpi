@@ -112,7 +112,7 @@ Continue a paginated reply with its `cursor` and the same `name` and `file`. For
 | `call path:line …` | A confirmed call site can appear before the definition's source. |
 | `number\| …` | Source line of the definition. |
 | `callers: …` | Total confirmed and unconfirmed call sites. `N more on library types` counts calls of the same name that are known to be on a type from outside the repository (TypeScript and JavaScript). They are not listed. `N through a wrapper` counts calls of what another function makes of the definition, as in `export default observer(Avatar)` (TypeScript and JavaScript). `other uses` counts the uses that are no calls. |
-| `not read: …` | Files of a kind Galpi does not read (`.vue`, `.svelte`, `.astro`) that name the definition. Search them for the calls. Listed are those that import it, call it by that name, or name it next to something else they import from its file. Where only a member's name fits, more than five files are counted without being listed. |
+| `not read: …` | Files of a kind Galpi does not read (`.vue`, `.svelte`, `.astro`) that use the definition. Search them for the calls. Listed are those that import it, also by another name or through a file that exports it again. What is reached through something else, such as a method, counts where the file names it and imports from its file. In `.vue` files a call or a tag also counts without an import, because Nuxt and others import by themselves. Where only a member's name fits, more than five files are counted without being listed. |
 | A file path followed by numbered lines | Call sites in that file. A file that changed since indexing is marked as such. |
 | `through name: path:line …` | The line where a wrapper takes the definition. The calls below it call `name`, not the definition itself. |
 | `unconfirmed: …` and `candidate …` | Calls whose target could not be established. The answer shows up to 10 possible definitions, subject to the line budget. |
@@ -153,8 +153,9 @@ Continue a paginated reply with its `cursor` and the same `name` and `file`. For
 ### Known limits
 
 - A call through an interface, a trait or a base class is linked to the method that type declares. Its implementations and overrides do not list the call, so a method that is only reached that way shows no callers.
-- Calls through a wrapper are found where a variable or a default export holds what the wrapper gives. A variable with a written type (`const Small: FC = memo(Avatar)`), `lazy(() => import("./Avatar"))` and wrapped components in objects or lists are not followed.
-- `.vue`, `.svelte` and `.astro` files are not read. A `not read:` line names those that use a definition, but not the lines, and `impact`, `tests` and `->` do not go on through them.
+- Calls through a wrapper are found where a variable or a default export holds what the wrapper gives, and its value or a call shows that it can be called. Not followed are wrapped methods (`cache(UserService.load)`), `load.bind(null, 1)`, variables that get their value later or inside a function, `lazy(() => import("./Avatar"))`, `module.exports = memo(Avatar)` and wrapped components in objects or lists.
+- What a wrapper gives need not call the definition: after `const stop = subscribe(listener)`, calls of `stop` are listed for `listener`. The `through` line shows how it was made.
+- `.vue`, `.svelte` and `.astro` files are not read. A `not read:` line names those that use the definition asked about, but not the lines, nor the files that use its callers. `impact`, `tests` and `->` do not go on through them.
 - `callers: 0 confirmed, 0 unconfirmed` is not proof that code is unused. Check `other uses` and search for the name before removing anything.
 
 See the [benchmark notes](../measure/README.md) for measurements and known differences from compiler or language server results.

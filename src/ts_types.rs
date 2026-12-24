@@ -363,7 +363,8 @@ enum Kind {
     Alias(NodeId),
     Enum(Rc<[Name]>),
     Function(Option<SigId>),
-    Variable { ty: Option<NodeId>, value: Option<ValueId> },
+    /// `made` is what it gets where a type is written (`ts_read.rs`).
+    Variable { ty: Option<NodeId>, value: Option<ValueId>, made: Option<ValueId> },
     Space,
 }
 
@@ -407,6 +408,28 @@ enum By {
 
 /// The nth definition of a name in a file.
 type Def = (i64, Name, u32);
+
+/// Something a value is made of (`Rules::sources`).
+#[derive(PartialEq)]
+enum Source {
+    /// What the file gives this name, maybe a dotted one.
+    Named(Name),
+    /// A function written there, if it has a name.
+    Function(Option<Def>),
+    /// A class written there, by its row.
+    Class(Name),
+    /// Of ``styled.div`…` `` or ``styled(F)`…` ``. What a plain name makes of a template is mostly text (``css`…` ``).
+    Template,
+}
+
+/// None where a name leads back to itself or too far.
+fn settled<T>(read: Read<T>) -> rusqlite::Result<Option<T>> {
+    match read {
+        Ok(found) => Ok(Some(found)),
+        Err(Stop::Sql(error)) => Err(error),
+        Err(Stop::Cycle | Stop::Deep) => Ok(None),
+    }
+}
 
 /// One way to call something.
 #[derive(Clone)]
@@ -610,6 +633,8 @@ pub(crate) struct Rules<'a> {
     values: Vec<Value>,
     value_block: Vec<BlockId>,
     sigs: Vec<Rc<Sig>>,
+    /// Functions written in values with a name of their own: that name and which of the file's definitions of it.
+    named: HashMap<SigId, (Name, u32)>,
     vars: Vec<VarInfo>,
     /// Names given by `infer` in the text being read.
     infers: Vec<Var>,
@@ -750,6 +775,7 @@ impl<'a> Rules<'a> {
             values: Vec::new(),
             value_block: Vec::new(),
             sigs: Vec::new(),
+            named: HashMap::new(),
             vars: vec![VarInfo { home: None, bound: None, default: None, this_of: None }],
             infers: Vec::new(),
             types: Vec::new(),
@@ -803,55 +829,101 @@ impl<'a> Rules<'a> {
         }
     }
 
-    /// Whether calling the variable `name` of `file` runs what `file` calls `given`: its value is another name of it, or what a call makes of it (`memo(F)`, `connect(a)(F)`). Without `given`, whether a call makes it of a function written there.
-    pub(crate) fn stands_for(&mut self, file: i64, name: &str, given: Option<&str>) -> rusqlite::Result<bool> {
-        let given = given.map(|given| self.name(given));
-        Ok(self.held(file, name)?.into_iter().any(|value| self.made_of(value, given, true)))
+    /// Whether calling the variable `name` of `file` runs what `file` calls `given`: its value is another name of it, or what a call makes of it (`memo(F)`, `connect(a)(F)`).
+    pub(crate) fn stands_for(&mut self, file: i64, name: &str, given: &str) -> rusqlite::Result<bool> {
+        let given = self.name(given);
+        Ok(self.sources(file, name)?.iter().any(|(source, _)| *source == Source::Named(given)))
     }
 
-    /// Whether the variable `name` of `file` holds an object, a list or a plain value, which nothing can call.
-    pub(crate) fn holds_data(&mut self, file: i64, name: &str) -> rusqlite::Result<bool> {
-        let values = self.held(file, name)?;
-        Ok(!values.is_empty() && values.into_iter().all(|value| self.data(value)))
+    /// The functions and classes written in that value: `memo(function F() {})`.
+    pub(crate) fn written_in(&mut self, file: i64, name: &str) -> rusqlite::Result<Vec<i64>> {
+        let mut found = Vec::new();
+        for (source, _) in self.sources(file, name)? {
+            let defs = match source {
+                Source::Function(def) => def.into_iter().collect(),
+                Source::Class(row) => settled(self.decl(file, row))?.flatten().map(|decl| self.defs_of(decl)).unwrap_or_default(),
+                _ => Vec::new(),
+            };
+            for def in defs {
+                found.extend(settled(self.symbol(def))?.flatten());
+            }
+        }
+        Ok(found)
     }
 
-    /// The values the variable `name` of `file` is declared with, where no type is written.
-    fn held(&mut self, file: i64, name: &str) -> rusqlite::Result<Vec<ValueId>> {
+    /// Whether that value shows that the variable can be called: a function or class is in it, or what is made by a template (``styled.div`…` ``).
+    pub(crate) fn runs(&mut self, file: i64, name: &str) -> rusqlite::Result<bool> {
         let name = self.name(name);
-        match self.decl(file, name) {
-            Ok(Some(decl)) => Ok(self.decls[decl as usize].parts.iter().filter_map(|part| if let Kind::Variable { value, .. } = part.kind { value } else { None }).collect()),
-            Err(Stop::Sql(error)) => Err(error),
-            Ok(None) | Err(Stop::Cycle | Stop::Deep) => Ok(Vec::new()),
+        let (mut next, mut seen) = (vec![(file, name)], HashSet::new());
+        while let Some((file, name)) = next.pop() {
+            let Some(Thing::Decl(decl)) = settled(self.thing(file, name, false))?.flatten() else { continue };
+            if !seen.insert(decl) {
+                continue;
+            }
+            let Decl { file, name, .. } = self.decls[decl as usize];
+            if self.decls[decl as usize].parts.iter().any(|part| matches!(part.kind, Kind::Class { .. } | Kind::Function(_))) {
+                return Ok(true);
+            }
+            let name = self.text(name);
+            for (source, _) in self.sources(file, &name)?.into_iter().filter(|(_, wrapped)| *wrapped) {
+                let Source::Named(name) = source else { return Ok(true) };
+                next.push((file, name));
+            }
         }
+        Ok(false)
     }
 
-    fn data(&mut self, value: ValueId) -> bool {
-        match self.values[value as usize] {
-            Value::Piece(n) => {
-                let piece = self.piece(self.value_block[value as usize], n);
-                self.data(piece)
-            }
-            Value::Fixed(of) => self.data(of),
-            Value::Object(_) | Value::List(_) => true,
-            // Not what a comparison gives: styled.div<Props>`…` is read as two of them.
-            Value::Typed(node) => matches!(self.nodes[node as usize], Node::Known(ty) if matches!(ty, UNDEFINED | STRING | NUMBER | SYMBOL | BIGINT | TRUE | FALSE) || matches!(self.types[ty as usize], Type::Text(_) | Type::Digits(_))),
-            _ => false,
-        }
+    /// Whether what a call of `callee` gives is likely to run the functions it is given: not when they are given to a method of a value (`list.map(f)`, `z.object(o).refine(f)`).
+    fn wraps(&mut self, file: i64, callee: ValueId) -> rusqlite::Result<bool> {
+        let Value::Prop(_, of) = self.values[callee as usize] else { return Ok(true) };
+        let Value::Name(name) = self.values[of as usize] else { return Ok(false) };
+        Ok(match settled(self.thing(file, name, false))?.flatten() {
+            Some(Thing::Decl(decl)) => self.decls[decl as usize].parts.iter().any(|part| matches!(part.kind, Kind::Class { .. })),
+            Some(_) => true,
+            None => settled(self.import(file, name))?.flatten().is_some(),
+        })
     }
 
-    /// Whether a value is what a call, or a call of what that gives, makes of `given`, or is that itself where that counts.
-    fn made_of(&mut self, value: ValueId, given: Option<Name>, itself: bool) -> bool {
-        match self.values[value as usize].clone() {
-            Value::Piece(n) => {
-                let piece = self.piece(self.value_block[value as usize], n);
-                self.made_of(piece, given, itself)
+    /// What the variable `name` of `file` is made of, as its value is written, and for each whether it is so by calls that wrap (`wraps`).
+    fn sources(&mut self, file: i64, name: &str) -> rusqlite::Result<Vec<(Source, bool)>> {
+        let name = self.name(name);
+        let Some(decl) = settled(self.decl(file, name))?.flatten() else { return Ok(Vec::new()) };
+        let parts = self.decls[decl as usize].parts.clone();
+        // `itself` is whether a value counts alone, not only what a call makes of it.
+        let mut next: Vec<(ValueId, bool, bool)> = parts.iter().filter_map(|part| if let Kind::Variable { value, made, .. } = part.kind { made.or(value) } else { None }).map(|value| (value, true, true)).collect();
+        let (mut seen, mut found) = (HashSet::new(), Vec::new());
+        while let Some(at @ (value, itself, wrapped)) = next.pop() {
+            if !seen.insert(at) {
+                continue;
             }
-            Value::Name(name) => itself && given == Some(name),
-            Value::Func(_) => itself && given.is_none(),
-            Value::Prop(_, of) => self.made_of(of, given, false),
-            Value::Call(call) if !call.new => self.made_of(call.callee, given, false) || call.given.iter().any(|&(_, of)| self.made_of(of, given, true)),
-            _ => false,
+            match self.values[value as usize].clone() {
+                Value::Piece(n) => next.push((self.piece(self.value_block[value as usize], n), itself, wrapped)),
+                Value::Checked(_, of) => next.push((of, itself, wrapped)),
+                Value::Either(list) => next.extend(list.iter().map(|one| (*one, itself, wrapped))),
+                Value::Or(one, other) => next.extend([(one, itself, wrapped), (other, itself, wrapped)]),
+                Value::And(_, other) => next.push((other, itself, wrapped)),
+                Value::Name(name) if itself => found.push((Source::Named(name), wrapped)),
+                Value::Func(sig) if itself => found.push((Source::Function(self.named.get(&sig).map(|&(name, nth)| (file, name, nth))), wrapped)),
+                Value::Class(row) if itself => found.push((Source::Class(row), wrapped)),
+                Value::Prop(member, of) => {
+                    if let (Value::Name(whole), true) = (&self.values[of as usize], itself) {
+                        let name = format!("{}.{}", self.text(*whole), self.text(member));
+                        found.push((Source::Named(self.name(&name)), wrapped));
+                    }
+                    next.push((of, false, wrapped));
+                }
+                Value::Call(call) if !call.new => {
+                    if !matches!(self.values[call.callee as usize], Value::Name(_)) && matches!(call.given[..], [(true, given)] if matches!(self.values[given as usize], Value::Unread)) {
+                        found.push((Source::Template, wrapped));
+                    }
+                    let wrapped = wrapped && self.wraps(file, call.callee)?;
+                    next.push((call.callee, false, wrapped));
+                    next.extend(call.given.iter().map(|&(_, of)| (of, true, wrapped)));
+                }
+                _ => {}
+            }
         }
+        Ok(found)
     }
 
     fn link_read(&mut self, file: i64, name: &str, expr: &str) -> Read<Option<Vec<i64>>> {
@@ -1466,7 +1538,10 @@ impl<'a> Rules<'a> {
             b'a' => Value::List(Rc::from(self.read_spread(block, at))),
             b'f' => {
                 let wanted = self.read_wanted(block, at);
-                Value::Func(self.read_sig(block, at, wanted))
+                let named = Self::nth(at).map(|nth| (self.name(at.until(b';')), nth));
+                let sig = self.read_sig(block, at, wanted);
+                self.named.extend(named.map(|named| (sig, named)));
+                Value::Func(sig)
             }
             b'P' => {
                 let of = at.number();
@@ -1682,8 +1757,9 @@ impl<'a> Rules<'a> {
                 } else {
                     value = Some(self.read_value(block, &mut at));
                 }
+                let made = at.eat(b'=').then(|| self.read_value(block, &mut at));
                 nth = Self::nth(&mut at);
-                Kind::Variable { ty, value }
+                Kind::Variable { ty, value, made }
             }
             _ => Kind::Space,
         };

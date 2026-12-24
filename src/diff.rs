@@ -56,9 +56,9 @@ enum Touched {
 
 impl Touched {
     /// How files that are not read would name it.
-    fn asked(&self, db: &Connection) -> rusqlite::Result<Option<Asked>> {
+    fn asked(&self, db: &Connection, callers: &mut Callers) -> rusqlite::Result<Option<Asked>> {
         match self {
-            Touched::Is { found, name, .. } => Asked::new(db, last(name), &[found]),
+            Touched::Is { found, name, .. } => Asked::new(db, callers, last(name), &[found]),
             // Its own name comes last, whether it was exported or not.
             Touched::Was { path, file, name, member, names, .. } => Asked::gone(db, path, *file, name, *member, &names[..names.len() - 1]),
         }
@@ -351,9 +351,9 @@ pub(crate) fn answer(tx: &Connection, root: &Path, request: &Request, asked: &st
             let importing = Importing { what: "what changed".to_string(), paths: importing.difference(&changed).cloned().collect() };
             let walk = walk::callers(tx, &found.iter().map(|row| row.0).collect::<Vec<_>>(), &HashSet::new())?;
             let mut list = if show == Show::Tests { walk.tests(importing, &changed) } else { walk.impact(importing) };
-            let mut asked = Vec::new();
+            let (mut asked, mut callers) = (Vec::new(), Callers::new(tx)?);
             for row in groups.iter().flat_map(|group| &group.1) {
-                asked.extend(row.asked(tx)?);
+                asked.extend(row.asked(tx, &mut callers)?);
             }
             list.also(unread::naming(tx, root, &[&asked])?[0].told("what changed", request.limit));
             list
@@ -377,7 +377,7 @@ fn direct(db: &Connection, root: &Path, groups: &[(String, Vec<Touched>)], page:
     let mut callers = Callers::new(db)?;
     let mut asked = Vec::new();
     for (at, (_, row)) in rows.iter().enumerate() {
-        asked.push(if page.contains(&at) { row.asked(db)? } else { None });
+        asked.push(if page.contains(&at) { row.asked(db, &mut callers)? } else { None });
     }
     let unread = unread::naming(db, root, &asked.iter().map(Option::as_slice).collect::<Vec<_>>())?;
     let mut unmet: Option<BTreeMap<String, Vec<Unmet>>> = None;

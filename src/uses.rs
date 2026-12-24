@@ -660,8 +660,9 @@ fn places(db: &Connection, file: i64, name: &str, ids: &[i64], locals: &BTreeSet
 pub(crate) fn passed_on(db: &Connection, symbols: &[i64]) -> rusqlite::Result<Vec<(i64, i64, String, Vec<usize>)>> {
     let mut used = db.prepare_cached(
         "SELECT s.id, u.file, u.name, u.at FROM json_each(?1) q CROSS JOIN symbol s CROSS JOIN use u ON u.file = s.file AND u.name = s.name AND u.def = s.id WHERE s.id = q.value AND s.binding = 'module'
-         UNION ALL SELECT s.id, u.file, u.name, u.at FROM json_each(?1) q CROSS JOIN symbol s CROSS JOIN export e ON e.file = s.file AND e.local = s.name AND e.from_name IS NULL
-             CROSS JOIN import i ON i.def_file = e.file AND i.def_name = e.name CROSS JOIN use u ON u.file = i.file AND u.name = i.local AND u.def = 0 WHERE s.id = q.value AND s.binding = 'module'",
+         UNION ALL SELECT s.id, u.file, u.name, u.at FROM (SELECT DISTINCT s.file FROM json_each(?1) q CROSS JOIN symbol s WHERE s.id = q.value) f
+             CROSS JOIN export e ON e.file = f.file AND e.from_name IS NULL CROSS JOIN symbol s ON s.file = e.file AND s.name = e.local AND s.binding = 'module' AND +s.id IN (SELECT value FROM json_each(?1))
+             CROSS JOIN import i ON i.def_file = e.file AND i.def_name = e.name CROSS JOIN use u ON u.file = i.file AND u.name = i.local AND u.def = 0",
     )?;
     let mut found = Vec::new();
     let mut rows = used.query([json!(symbols).to_string()])?;

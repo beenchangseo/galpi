@@ -1300,8 +1300,7 @@ fn files_that_are_not_read_are_told_when_they_name_what_was_asked_about() {
             ("src/Page.vue", "<script setup lang=\"ts\">\nimport { load, store } from './api';\nload();\nstore.reset();\n</script>\n"),
             // What a function returns is reached through that function. A word of a text is no use.
             ("src/List.svelte", "<script lang=\"ts\">\n  import { useList } from './api';\n  const { add } = useList();\n</script>\n<button onclick={add}>load and save</button>\n"),
-            // A framework may import by itself.
-            ("src/pages/index.astro", "---\nconst one = load();\n---\n<p>{one}</p>\n"),
+            ("src/pages/index.astro", "---\nimport * as api from '../api';\nconst one = api.load();\n---\n<p>{one}</p>\n"),
             ("out/Old.vue", "<script>\nimport { load, save } from '../src/api';\n</script>\n"),
         ],
     );
@@ -1352,6 +1351,53 @@ fn files_that_are_not_read_are_told_when_they_name_what_was_asked_about() {
     assert!(changed.contains("  taken out: function save; ") && changed.contains("; not read: 2 .vue files name it: src/New.vue, src/Page.vue\n"), "{changed}");
     let impact = ask(json!({ "diff": "HEAD", "file": "src/api.ts", "show": "impact" }));
     assert!(impact.contains("; not read: 3 .svelte/.vue files name what changed: "), "{impact}");
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn files_that_are_not_read_name_a_definition_only_where_their_imports_lead_to_it() {
+    let dir = scratch("unread-paths");
+    committed(
+        &dir,
+        &[
+            ("tsconfig.json", "{ \"compilerOptions\": { \"paths\": { \"@/*\": [\"./src/*\"] } } }\n"),
+            ("src/api.ts", "export function load() { return 1; }\nexport interface Props { id: string }\nconst service = makeService();\nexport default service;\nfunction loadUser() { return 2; }\nexport const useUser = createSharedComposable(loadUser);\nexport function importUsers() {}\n"),
+            // Another file with the same names, and one that exports them again.
+            ("src/other.ts", "export function load() { return 2; }\nexport interface Props { name: string }\nexport default function other() {}\n"),
+            ("src/index.ts", "export * from './api';\nexport { default as first, load as start } from './api';\n"),
+            ("src/main.ts", "import { load } from '@/other';\nexport const main = () => load();\n"),
+            ("src/Near.vue", "<script setup lang=\"ts\">\nimport http, { load } from './api';\n</script>\n"),
+            ("src/Far.vue", "<script setup lang=\"ts\">\nimport { load } from '@/other';\nimport { load as other } from 'load';\nload();\n</script>\n"),
+            ("src/Again.vue", "<script setup lang=\"ts\">\nimport { first, start, importUsers } from '.';\n</script>\n"),
+            ("src/Whole.svelte", "<script lang=\"ts\">\n  import * as api from '@/api';\n  api.load();\n</script>\n"),
+            ("src/User.vue", "<script setup lang=\"ts\">\nimport { useUser } from '@/api';\nconst { user } = useUser();\n</script>\n"),
+            // Nothing is imported: in a Vue file a framework may do that, unless the name is the file's own.
+            ("src/Auto.vue", "<script setup lang=\"ts\">\nconst one = load();\n</script>\n"),
+            ("src/Own.vue", "<script lang=\"ts\">\ninterface Props { title: string }\nexport default defineComponent({ methods: { load() { return 3; } } });\n</script>\n<template><p @click=\"load()\" v-if=\"i < load\"></p></template>\n"),
+            ("src/Auto.svelte", "<script lang=\"ts\">\n  let { load }: { load: () => void } = $props();\n  load();\n</script>\n"),
+        ],
+    );
+    let mut client = Client::handshake(&dir, &[]);
+    client.find_settled(json!({ "name": "main" }));
+    let mut told = |name: &str, file: &str| {
+        let (_, answer) = client.find(json!({ "name": name, "file": file, "source": false }));
+        answer.lines().find_map(|line| line.strip_prefix("not read: ")).and_then(|line| line.split_once(": ")).map_or(String::new(), |(_, files)| files.to_string())
+    };
+    for (name, file, want) in [
+        ("load", "src/api.ts", "src/Again.vue, src/Auto.vue, src/Near.vue, src/Whole.svelte"),
+        ("load", "src/other.ts", "src/Auto.vue, src/Far.vue"),
+        ("service", "src/api.ts", "src/Again.vue, src/Near.vue"),
+        ("other", "src/other.ts", ""),
+        ("Props", "src/api.ts", ""),
+        ("loadUser", "src/api.ts", "src/User.vue"),
+        ("importUsers", "src/api.ts", "src/Again.vue"),
+    ] {
+        assert_eq!(told(name, file), want, "{name} of {file}");
+    }
+    // Also where the whole file is gone.
+    fs::remove_file(dir.join("src/other.ts")).unwrap();
+    let gone = Client::handshake(&dir, &[]).find_settled(json!({ "diff": "HEAD", "file": "src/other.ts" }));
+    assert!(gone.lines().any(|line| line.starts_with("  taken out: function load; ") && line.ends_with("; not read: 2 .vue files name it: src/Auto.vue, src/Far.vue")), "{gone}");
     let _ = fs::remove_dir_all(dir);
 }
 
@@ -1660,6 +1706,110 @@ fn a_change_is_followed_to_indirect_callers_and_to_the_tests_that_reach_it() {
 }
 
 /// A component is often exported as what a call makes of it (`export default observer(Avatar)`). Its users call that value, not the component: they are counted apart, under the line that makes it.
+#[test]
+fn wrappers_are_followed_in_every_way_they_are_written_and_only_for_what_can_be_called() {
+    let dir = scratch("wrapped-forms");
+    committed(
+        &dir,
+        &[
+            ("src/parts.tsx", "import styled from 'styled-components';\ntype P = { wide: boolean };\nexport const Button = styled.button<P>`padding: 0;`;\nexport function helper() { return 1; }\nexport const Box = styled.div<P & { tall: boolean }>`margin: 0;`;\n"),
+            (
+                "src/forms.tsx",
+                "import React, { forwardRef, memo } from 'react';
+import { observer } from 'mobx-react';
+import styled from 'styled-components';
+import * as S from './parts';
+export const Deep = memo(
+  forwardRef(function DeepInner(props, ref) {
+    function within() { return 1; }
+    return <i onClick={within} />;
+  }),
+);
+export const Compared = React.memo(
+  function ComparedInner() { return <i />; },
+  (one, other) => one.id === other.id,
+);
+export default observer(
+  class ListInner extends React.Component {
+    render() { return null; }
+  },
+);
+function TableInner<T>() { return null; }
+export const Table = memo(TableInner) as typeof TableInner;
+function TypedInner() { return null; }
+export const Typed: React.FC = memo(TypedInner);
+function WayInner() { return null; }
+export const Way = process.env.FAST ? memo(WayInner) : WayInner;
+export const Primary = styled(S.Button)`color: red;`;
+export const short = S.helper;
+export const Wide = styled(S.Box)`color: blue;`;
+export const Arrow = memo(() => {
+  const inside = () => 1;
+  return <i onClick={inside} />;
+});
+",
+            ),
+            (
+                "src/data.ts",
+                "export const routing = defineRouting({ locales: ['en'] });
+export const { Link } = createNavigation(routing);
+const userSchema = new Schema({});
+export const User = model('User', userSchema);
+const config: Config = { a: 1 };
+export const { auth } = NextAuth(config);
+const signUp = z.object({}).refine((data) => data.ok);
+export const register = validated(signUp, async () => 1);
+const past = createHistory();
+export const push = past.push.bind(past);
+const base = css`color: red;`;
+export const box = compose(base);
+const Param = createParam('x');
+export const Alias = Param;
+",
+            ),
+            (
+                "src/page.tsx",
+                "import List, { Arrow, Compared, Deep, Primary, Table, Typed, Way, Wide, short } from './forms';
+import { Alias, Link, User, auth, box, push, register } from './data';
+export const page = () => <><List /><Arrow /><Compared /><Deep /><Primary /><Table /><Typed /><Way /><Wide /></>;
+export const rest = () => [short(), Alias(), Link(), new User(), auth(), box(), push(), register()];
+",
+            ),
+            ("src/param.ts", "import { Param } from './data';\nconst Param = createParam('y');\nexport const Other = Param;\nexport const run = () => [Param(), Other()];\n"),
+        ],
+    );
+    let mut client = Client::handshake(&dir, &[]);
+    client.find_settled(json!({ "name": "page" }));
+    let mut through = |name: &str, file: &str| {
+        let (_, answer) = client.find(json!({ "name": name, "file": file, "source": false }));
+        answer.lines().filter_map(|line| line.strip_prefix("through ")).map(|line| line.split(" | ").next().unwrap().to_string()).collect::<Vec<_>>()
+    };
+    let forms = [
+        ("DeepInner", "Deep: src/forms.tsx:5"),
+        ("ComparedInner", "Compared: src/forms.tsx:11"),
+        ("ListInner", "default: src/forms.tsx:15"),
+        ("TableInner", "Table: src/forms.tsx:21"),
+        ("TypedInner", "Typed: src/forms.tsx:23"),
+        ("WayInner", "Way: src/forms.tsx:25"),
+    ];
+    for (name, want) in forms {
+        assert_eq!(through(name, "src/forms.tsx"), [want], "{name}");
+    }
+    for (name, want) in [("Button", "Primary: src/forms.tsx:26"), ("helper", "short: src/forms.tsx:27"), ("Box", "Wide: src/forms.tsx:28")] {
+        assert_eq!(through(name, "src/parts.tsx"), [want], "{name}");
+    }
+    // Written in what is wrapped, and not what is wrapped.
+    for name in ["within", "inside"] {
+        assert_eq!(through(name, "src/forms.tsx"), [""; 0], "{name}");
+    }
+    // Nothing shows that these can be called: settings, a schema, an instance, a text. `Param` of data.ts is as little known, and that of param.ts is called.
+    for name in ["routing", "userSchema", "config", "signUp", "past", "base", "Param"] {
+        assert_eq!(through(name, "src/data.ts"), [""; 0], "{name}");
+    }
+    assert_eq!(through("Param", "src/param.ts"), ["Other: src/param.ts:3"]);
+    let _ = fs::remove_dir_all(dir);
+}
+
 #[test]
 fn callers_of_what_a_wrapper_makes_are_given_apart_with_the_line_that_makes_it() {
     let dir = scratch("wrapped");

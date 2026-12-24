@@ -2204,7 +2204,7 @@ fn one_file(tx: &Connection, root: &Path, name: &str, named: &[Found], found: &[
     // A call of a variable that stands for the definition (`export default memo(F)`) runs it as well, but calls something else: those follow its own calls, under the line that makes the variable.
     let uses = uses::of(tx, name, found)?;
     let mut wrappers: Vec<(String, Wrapper)> = Vec::new();
-    if uses.as_ref().is_some_and(Uses::any_value) || found.iter().any(|row| row.5.as_deref() == Some("local")) {
+    if uses.as_ref().is_some_and(Uses::any_value) || found.iter().any(|row| row.5.as_deref() == Some("local") || row.3 == "class" && row.4.is_some()) {
         let resolver = lang::of(&path).map(|lang| lang.resolver);
         let mut callers = Callers::new(tx)?;
         let mut path_of = tx.prepare_cached("SELECT path FROM file WHERE id = ?1")?;

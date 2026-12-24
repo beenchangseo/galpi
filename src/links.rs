@@ -192,45 +192,50 @@ impl<'a> Callers<'a> {
     /// The variables that stand for the definitions `symbols`, which are of one language, and those that stand for these. Only for TypeScript the index keeps what values variables have.
     pub fn wrappers(&mut self, resolver: Option<Resolver>, symbols: &[i64]) -> rusqlite::Result<Vec<Wrapper>> {
         let mut found: Vec<Wrapper> = Vec::new();
-        let mut next = Vec::new();
-        if resolver == Some(Resolver::Oxc) {
-            // An object, a list or a plain value is passed on as well, but nothing calls it.
-            let mut holding = self.db.prepare_cached("SELECT file, name FROM symbol WHERE id = ?1 AND kind = 'variable' AND binding = 'module'")?;
-            for &symbol in symbols {
-                let held: Option<(i64, String)> = holding.query_row([symbol], |row| Ok((row.get(0)?, row.get(1)?))).optional()?;
-                if let Some((file, name)) = held
-                    && self.rules.get_or_insert_with(|| Rules::new(self.db)).holds_data(file, &name)?
-                {
-                    continue;
+        if resolver != Some(Resolver::Oxc) {
+            return Ok(found);
+        }
+        let mut variable = self.db.prepare_cached("SELECT id, line, end_line FROM symbol WHERE file = ?1 AND name = ?2 AND kind = 'variable' AND binding = 'module'")?;
+        let mut asked = self.db.prepare_cached("SELECT file, name, kind, container FROM symbol WHERE id = ?1 AND (binding = 'module' OR binding = 'local' OR kind = 'class')")?;
+        let (mut seen, mut next, mut unsure): (HashSet<i64>, Vec<i64>, Vec<i64>) = (symbols.iter().copied().collect(), Vec::new(), Vec::new());
+        for &symbol in symbols {
+            let Some((file, name, kind, container)) = asked.query_row([symbol], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?, row.get::<_, Option<String>>(3)?))).optional()? else { continue };
+            match (kind.as_str(), container) {
+                ("variable", None) if !self.rules.get_or_insert_with(|| Rules::new(self.db)).runs(file, &name)? => unsure.push(symbol),
+                ("variable" | "function" | "class", None) => next.push(symbol),
+                // One written where it is wrapped has no name to look for: `export default memo(function F() {})`.
+                ("function" | "class", Some(holder)) => {
+                    for row in variable.query_map(params![file, holder], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, usize>(1)?)))? {
+                        let (wrapper, line) = row?;
+                        if !seen.contains(&wrapper) && self.rules.get_or_insert_with(|| Rules::new(self.db)).written_in(file, &holder)?.contains(&symbol) {
+                            seen.insert(wrapper);
+                            next.push(wrapper);
+                            found.push(Wrapper { symbol: wrapper, of: symbol, file, name: holder.clone(), line, at: line });
+                        }
+                    }
                 }
-                next.push(symbol);
+                _ => {}
             }
+        }
+        // An object, a list or a plain value is passed on as well, but nothing calls it.
+        if !unsure.is_empty() {
+            let called: HashSet<i64> = self.of(resolver, &unsure)?.into_iter().map(|site| site.symbol).collect();
+            next.extend(unsure.into_iter().filter(|symbol| called.contains(symbol)));
         }
         // Only variables whose value names the definition are read: a file may use a definition in many places, and hubs are used in thousands of files.
-        let mut naming = self.db.prepare_cached("SELECT name FROM typing WHERE file = ?1 AND name > '' AND instr(text, 'N' || ?2 || ';') > 0 AND (substr(text, 1, 2) = 'V=' OR instr(text, char(13) || 'V=') > 0)")?;
-        let mut variable = self.db.prepare_cached("SELECT id, line, end_line FROM symbol WHERE file = ?1 AND name = ?2 AND kind = 'variable' AND binding = 'module'")?;
-        // A function written where it is wrapped has no name to look for: `export default memo(function F() {})`. It takes the lines of the variable.
-        let mut written = self.db.prepare_cached(
-            "SELECT w.id, s.id, w.file, w.name, w.line FROM json_each(?1) q CROSS JOIN symbol s ON s.id = q.value AND s.kind = 'function' AND s.binding = 'local'
-               CROSS JOIN symbol w ON w.file = s.file AND w.name = s.container AND w.kind = 'variable' AND w.binding = 'module' AND w.line = s.line AND w.end_line = s.end_line",
-        )?;
-        for row in written.query_map([json!(next).to_string()], |row| Ok(Wrapper { symbol: row.get(0)?, of: row.get(1)?, file: row.get(2)?, name: row.get(3)?, line: row.get(4)?, at: row.get(4)? }))? {
-            let row = row?;
-            if !symbols.contains(&row.symbol) && found.iter().all(|at| at.symbol != row.symbol) && self.rules.get_or_insert_with(|| Rules::new(self.db)).stands_for(row.file, &row.name, None)? {
-                next.push(row.symbol);
-                found.push(row);
-            }
-        }
+        let mut naming = self.db.prepare_cached("SELECT name FROM typing WHERE file = ?1 AND name > '' AND instr(text, ?2) > 0 AND (substr(text, 1, 1) = 'V' OR instr(text, char(13) || 'V') > 0)")?;
         while !next.is_empty() {
             let known = found.len();
             for (of, file, given, lines) in passed_on(self.db, &next)? {
-                let names = naming.query_map(params![file, given], |row| row.get(0))?.collect::<Result<Vec<String>, _>>()?;
+                let written = given.rsplit_once('.').map_or_else(|| format!("N{given};"), |(whole, member)| format!(".{member};N{whole};"));
+                let names = naming.query_map(params![file, written], |row| row.get(0))?.collect::<Result<Vec<String>, _>>()?;
                 for name in names {
                     for row in variable.query_map(params![file, name], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, usize>(1)?, row.get::<_, usize>(2)?)))? {
                         let (symbol, line, end_line) = row?;
                         // Most values that name it only call it, somewhere in a function they hold.
-                        let Some(at) = lines.iter().copied().find(|at| (line..=end_line).contains(at)) else { continue };
-                        if !symbols.contains(&symbol) && found.iter().all(|at| at.symbol != symbol) && self.rules.get_or_insert_with(|| Rules::new(self.db)).stands_for(file, &name, Some(&given))? {
+                        let Some(&at) = lines.get(lines.partition_point(|at| *at < line)).filter(|at| **at <= end_line) else { continue };
+                        if !seen.contains(&symbol) && self.rules.get_or_insert_with(|| Rules::new(self.db)).stands_for(file, &name, &given)? {
+                            seen.insert(symbol);
                             found.push(Wrapper { symbol, of, file, name: name.clone(), line, at });
                         }
                     }
