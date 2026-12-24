@@ -49,8 +49,10 @@ pub(crate) struct Walk {
     pub steps: Vec<Step>,
     /// It ended at `MOST` with callers left to follow. What is no further than the last step is complete.
     pub stopped: bool,
-    /// The last step is a definition it was to reach.
+    /// The last step is a definition it was to reach, or `wrapped` is.
     reached: bool,
+    /// A variable it was to reach, which stands for the last step or, without steps, for the definition the walk began at.
+    wrapped: Option<i64>,
     /// Variables whose callers were asked for as they stand for a definition (`links::Wrapper`), with that definition.
     /// Each is asked for once, after what it stands for, so this has no circles even where two variables are made of each other.
     wrappers: HashMap<i64, i64>,
@@ -179,7 +181,7 @@ fn follow(callers: &mut Callers, db: &Connection, found: &[&Found], inside: &Has
     let mut path_of = db.prepare_cached("SELECT path FROM file WHERE id = ?1")?;
     let mut paths: HashMap<i64, String> = HashMap::new();
     let mut arounds: HashMap<i64, Around> = HashMap::new();
-    let mut walk = Walk { steps: Vec::new(), stopped: false, reached: false, wrappers: HashMap::new(), unsorted: 0, unconfirmed: Vec::new() };
+    let mut walk = Walk { steps: Vec::new(), stopped: false, reached: false, wrapped: None, wrappers: HashMap::new(), unsorted: 0, unconfirmed: Vec::new() };
     let mut place: HashMap<(i64, Option<String>), usize> = HashMap::new();
     // Definitions whose callers have been or will be asked for, with their names and the step they are part of. No name for the one asked about.
     let mut asked: HashMap<i64, (Option<String>, Option<usize>)> = HashMap::new();
@@ -220,17 +222,18 @@ fn follow(callers: &mut Callers, db: &Connection, found: &[&Found], inside: &Has
         for (resolver, mut definitions) in std::mem::take(&mut level) {
             // The callers of a variable that stands for one of them (`memo(F)`) run it too.
             for wrapper in callers.wrappers(resolver, &definitions)? {
+                if asked.contains_key(&wrapper.symbol) {
+                    continue;
+                }
                 let part = asked[&wrapper.of].1;
-                if let (Until::Reaches(wanted), Some(at)) = (&until, part) && wanted.contains(&wrapper.symbol) {
-                    walk.steps.truncate(at + 1);
-                    walk.reached = true;
+                asked.insert(wrapper.symbol, (Some(wrapper.name), part));
+                walk.wrappers.insert(wrapper.symbol, wrapper.of);
+                if matches!(&until, Until::Reaches(wanted) if wanted.contains(&wrapper.symbol)) {
+                    walk.steps.truncate(part.map_or(0, |at| at + 1));
+                    (walk.reached, walk.wrapped) = (true, Some(wrapper.symbol));
                     return Ok((walk, asked.into_keys().collect()));
                 }
-                if !asked.contains_key(&wrapper.symbol) {
-                    asked.insert(wrapper.symbol, (Some(wrapper.name), part));
-                    walk.wrappers.insert(wrapper.symbol, wrapper.of);
-                    definitions.push(wrapper.symbol);
-                }
+                definitions.push(wrapper.symbol);
             }
             sites.extend(callers.of(resolver, &definitions)?);
         }
@@ -399,24 +402,28 @@ impl Walk {
         type Row = (String, usize, usize, String, Option<String>, String);
         let mut read = |symbol: i64| -> rusqlite::Result<Row> { about.query_row([symbol], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?))) };
         let (mut count, mut items, mut at) = (0, Vec::new(), self.steps.last());
-        while let Some(step) = at {
+        let mut reached = self.wrapped;
+        loop {
+            if let Some(mut symbol) = reached {
+                let mut row = read(symbol)?;
+                while let Some(&of) = self.wrappers.get(&symbol) {
+                    let (path, line, .., name) = row;
+                    items.push(Item { text: format!("{path}:{line} {name}"), quote: Some((path, line, String::new())) });
+                    symbol = of;
+                    row = read(symbol)?;
+                }
+                if at.is_none() {
+                    let (path, line, end_line, kind, holder, name) = row;
+                    items.push(Item { text: format!("{path}:{line}-{end_line} {kind} {}", full(holder.as_deref(), &name)), quote: None });
+                }
+            }
+            let Some(step) = at else { return Ok((count, items)) };
             count += 1;
-            let mut symbol = step.reaches;
-            let (mut path, mut line, mut end_line, mut kind, mut holder, mut name) = read(symbol)?;
             // A variable may go by another name where it is called (`default`).
-            let called = if self.wrappers.contains_key(&symbol) { String::new() } else { name.clone() };
+            let called = if self.wrappers.contains_key(&step.reaches) { String::new() } else { read(step.reaches)?.5 };
             items.push(Item { text: format!("{}:{} {}", step.path, step.lines[0], step.name.as_deref().unwrap_or("-")), quote: Some((step.path.clone(), step.lines[0], called)) });
-            while let Some(&of) = self.wrappers.get(&symbol) {
-                items.push(Item { text: format!("{path}:{line} {name}"), quote: Some((path, line, String::new())) });
-                symbol = of;
-                (path, line, end_line, kind, holder, name) = read(symbol)?;
-            }
-            at = step.next.map(|next| &self.steps[next]);
-            if at.is_none() {
-                items.push(Item { text: format!("{path}:{line}-{end_line} {kind} {}", full(holder.as_deref(), &name)), quote: None });
-            }
+            (reached, at) = (Some(step.reaches), step.next.map(|next| &self.steps[next]));
         }
-        Ok((count, items))
     }
 
     /// Callers outside of tests, nearest first, then the files that only import the definition.

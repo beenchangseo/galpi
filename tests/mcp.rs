@@ -1776,6 +1776,22 @@ fn callers_of_what_a_wrapper_makes_are_given_apart_with_the_line_that_makes_it()
         "  src/Avatar.tsx:8-8 function load",
     ];
     assert_eq!(body(&way), want);
+    // What stands for a definition runs what that calls, and needs no call to reach it.
+    let (_, way) = client.find(json!({ "name": "Small -> load" }));
+    let want = [
+        "path: Small reaches load in 1 call",
+        "  src/Avatar.tsx:6 Small | export const Small = memo(Avatar);",
+        "  src/Avatar.tsx:4 Avatar | return load();",
+        "  src/Avatar.tsx:8-8 function load",
+    ];
+    assert_eq!(body(&way), want);
+    let (_, way) = client.find(json!({ "name": "Avatar -> Small" }));
+    let want = [
+        "path: no confirmed calls lead from Avatar to Small; Small reaches Avatar in 0 calls",
+        "  src/Avatar.tsx:6 Small | export const Small = memo(Avatar);",
+        "  src/Avatar.tsx:3-5 function Avatar",
+    ];
+    assert_eq!(body(&way), want);
     fs::write(dir.join("src/page.tsx"), fs::read_to_string(dir.join("src/page.tsx")).unwrap().replace("<Avatar />", "<Avatar small />")).unwrap();
     drop(client);
     let change = Client::handshake(&dir, &[]).find_settled(json!({ "diff": "HEAD" }));
