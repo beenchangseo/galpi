@@ -1,0 +1,4 @@
+# SQLite counts the memory it uses under one lock for the whole process, and nothing here reads that count. The program switches it off in src/main.rs.
+# Tests and examples do not go through main, so it is switched off here too. Keep both: a build started outside this folder does not read this file.
+[env]
+LIBSQLITE3_FLAGS = "-DSQLITE_DEFAULT_MEMSTATUS=0"
