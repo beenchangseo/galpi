@@ -805,14 +805,38 @@ impl<'a> Rules<'a> {
 
     /// Whether calling the variable `name` of `file` runs what `file` calls `given`: its value is another name of it, or what a call makes of it (`memo(F)`, `connect(a)(F)`). Without `given`, whether a call makes it of a function written there.
     pub(crate) fn stands_for(&mut self, file: i64, name: &str, given: Option<&str>) -> rusqlite::Result<bool> {
-        let (name, given) = (self.name(name), given.map(|given| self.name(given)));
-        let decl = match self.decl(file, name) {
-            Ok(Some(decl)) => decl,
-            Err(Stop::Sql(error)) => return Err(error),
-            Ok(None) | Err(Stop::Cycle | Stop::Deep) => return Ok(false),
-        };
-        let values: Vec<ValueId> = self.decls[decl as usize].parts.iter().filter_map(|part| if let Kind::Variable { value, .. } = part.kind { value } else { None }).collect();
-        Ok(values.into_iter().any(|value| self.made_of(value, given, true)))
+        let given = given.map(|given| self.name(given));
+        Ok(self.held(file, name)?.into_iter().any(|value| self.made_of(value, given, true)))
+    }
+
+    /// Whether the variable `name` of `file` holds an object, a list or a plain value, which nothing can call.
+    pub(crate) fn holds_data(&mut self, file: i64, name: &str) -> rusqlite::Result<bool> {
+        let values = self.held(file, name)?;
+        Ok(!values.is_empty() && values.into_iter().all(|value| self.data(value)))
+    }
+
+    /// The values the variable `name` of `file` is declared with, where no type is written.
+    fn held(&mut self, file: i64, name: &str) -> rusqlite::Result<Vec<ValueId>> {
+        let name = self.name(name);
+        match self.decl(file, name) {
+            Ok(Some(decl)) => Ok(self.decls[decl as usize].parts.iter().filter_map(|part| if let Kind::Variable { value, .. } = part.kind { value } else { None }).collect()),
+            Err(Stop::Sql(error)) => Err(error),
+            Ok(None) | Err(Stop::Cycle | Stop::Deep) => Ok(Vec::new()),
+        }
+    }
+
+    fn data(&mut self, value: ValueId) -> bool {
+        match self.values[value as usize] {
+            Value::Piece(n) => {
+                let piece = self.piece(self.value_block[value as usize], n);
+                self.data(piece)
+            }
+            Value::Fixed(of) => self.data(of),
+            Value::Object(_) | Value::List(_) => true,
+            // Not what a comparison gives: styled.div<Props>`…` is read as two of them.
+            Value::Typed(node) => matches!(self.nodes[node as usize], Node::Known(ty) if matches!(ty, UNDEFINED | STRING | NUMBER | SYMBOL | BIGINT | TRUE | FALSE) || matches!(self.types[ty as usize], Type::Text(_) | Type::Digits(_))),
+            _ => false,
+        }
     }
 
     /// Whether a value is what a call, or a call of what that gives, makes of `given`, or is that itself where that counts.

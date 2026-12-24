@@ -1675,6 +1675,7 @@ fn callers_of_what_a_wrapper_makes_are_given_apart_with_the_line_that_makes_it()
             ("src/inline.tsx", "import { memo } from 'react';\nexport default memo(function Inline() {\n  function within() { return 1; }\n  return within();\n});\n"),
             ("src/arrow.tsx", "import { memo } from 'react';\nimport Inline from './inline';\nexport const Arrow = memo(() => {\n  function inside() {}\n  return <Inline />;\n});\nexport const top = <Arrow />;\n"),
             // None of these is what a call makes of the page itself: an object that holds it, a function that gives it, what it gave, an instance.
+            ("src/theme.tsx", "const start = { dark: false };\nconst sizes = [1, 2] as const;\nconst mode = 'dark';\nconst Theme = createContext(start, sizes, mode);\nconst Row = styled.div<{ wide: boolean }>`color: red;`;\nconst Wide = styled(Row)`color: blue;`;\nexport const themed = () => <Theme><Wide /></Theme>;\n"),
             ("src/circle.ts", "export function base() { return 1; }\nexport const one = wrap(two, () => base());\nexport const two = wrap(one, () => base());\nexport const end = () => two();\n"),
             ("src/other.tsx", "import { Page } from './page';\nconst table = { Page };\nconst given = make(() => Page);\nconst made = make(Page());\nconst own = new Holder(Page);\nexport const all = () => [table(), given(), made(), own()];\n"),
         ],
@@ -1707,6 +1708,13 @@ fn callers_of_what_a_wrapper_makes_are_given_apart_with_the_line_that_makes_it()
         let (_, answer) = client.find(json!({ "name": inside, "source": false }));
         assert!(!answer.contains("through"), "{answer}");
     }
+    // What nothing can call has no callers, whatever it is passed to.
+    for data in ["start", "sizes", "mode"] {
+        let (_, answer) = client.find(json!({ "name": data, "source": false }));
+        assert!(answer.contains("\ncallers: 0 confirmed, 0 unconfirmed; other uses: 1 read\n"), "{answer}");
+    }
+    let (_, styled) = client.find(json!({ "name": "Row", "source": false }));
+    assert!(styled.contains("; 1 through a wrapper; ") && styled.contains("\nthrough Wide: src/theme.tsx:6 | const Wide = styled(Row)`color: blue;`;\n"), "{styled}");
     // Two variables that are made of each other, and that both call what is asked about.
     let (_, circle) = client.find(json!({ "name": "end -> base" }));
     let want = [

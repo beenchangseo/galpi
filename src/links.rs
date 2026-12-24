@@ -192,7 +192,20 @@ impl<'a> Callers<'a> {
     /// The variables that stand for the definitions `symbols`, which are of one language, and those that stand for these. Only for TypeScript the index keeps what values variables have.
     pub fn wrappers(&mut self, resolver: Option<Resolver>, symbols: &[i64]) -> rusqlite::Result<Vec<Wrapper>> {
         let mut found: Vec<Wrapper> = Vec::new();
-        let mut next = if resolver == Some(Resolver::Oxc) { symbols.to_vec() } else { Vec::new() };
+        let mut next = Vec::new();
+        if resolver == Some(Resolver::Oxc) {
+            // An object, a list or a plain value is passed on as well, but nothing calls it.
+            let mut holding = self.db.prepare_cached("SELECT file, name FROM symbol WHERE id = ?1 AND kind = 'variable' AND binding = 'module'")?;
+            for &symbol in symbols {
+                let held: Option<(i64, String)> = holding.query_row([symbol], |row| Ok((row.get(0)?, row.get(1)?))).optional()?;
+                if let Some((file, name)) = held
+                    && self.rules.get_or_insert_with(|| Rules::new(self.db)).holds_data(file, &name)?
+                {
+                    continue;
+                }
+                next.push(symbol);
+            }
+        }
         // Only variables whose value names the definition are read: a file may use a definition in many places, and hubs are used in thousands of files.
         let mut naming = self.db.prepare_cached("SELECT name FROM typing WHERE file = ?1 AND name > '' AND instr(text, 'N' || ?2 || ';') > 0 AND (substr(text, 1, 2) = 'V=' OR instr(text, char(13) || 'V=') > 0)")?;
         let mut variable = self.db.prepare_cached("SELECT id, line, end_line FROM symbol WHERE file = ?1 AND name = ?2 AND kind = 'variable' AND binding = 'module'")?;
@@ -213,13 +226,11 @@ impl<'a> Callers<'a> {
             for (of, file, given, lines) in passed_on(self.db, &next)? {
                 let names = naming.query_map(params![file, given], |row| row.get(0))?.collect::<Result<Vec<String>, _>>()?;
                 for name in names {
-                    if !self.rules.get_or_insert_with(|| Rules::new(self.db)).stands_for(file, &name, Some(&given))? {
-                        continue;
-                    }
                     for row in variable.query_map(params![file, name], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, usize>(1)?, row.get::<_, usize>(2)?)))? {
                         let (symbol, line, end_line) = row?;
-                        if !symbols.contains(&symbol) && found.iter().all(|at| at.symbol != symbol) {
-                            let at = lines.iter().copied().find(|at| (line..=end_line).contains(at)).unwrap_or(line);
+                        // Most values that name it only call it, somewhere in a function they hold.
+                        let Some(at) = lines.iter().copied().find(|at| (line..=end_line).contains(at)) else { continue };
+                        if !symbols.contains(&symbol) && found.iter().all(|at| at.symbol != symbol) && self.rules.get_or_insert_with(|| Rules::new(self.db)).stands_for(file, &name, Some(&given))? {
                             found.push(Wrapper { symbol, of, file, name: name.clone(), line, at });
                         }
                     }
