@@ -462,6 +462,14 @@ pub fn is_module(path: &str) -> bool {
     LANGS.iter().any(|lang| lang.module_suffixes.iter().any(|end| path.ends_with(end)))
 }
 
+/// Files with scripts in them that use TypeScript and JavaScript definitions. They are not read.
+const UNREAD: [&str; 3] = [".vue", ".svelte", ".astro"];
+
+/// Whether this file may use definitions and is not read.
+pub fn is_unread(path: &str) -> bool {
+    UNREAD.iter().any(|end| path.ends_with(end))
+}
+
 fn named(patterns: &[&str], name: &str) -> bool {
     patterns.iter().any(|pattern| match pattern.split_once('*') {
         Some((start, end)) => name.starts_with(start) && name.ends_with(end),

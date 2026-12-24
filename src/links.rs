@@ -13,6 +13,8 @@ use crate::{
     query::{
         Found, IMPORTED, IMPORTED_ONLY, MEMBER_TYPE, MEMBER_TYPE_ONLY, Of, STATIC_IMPORTED_ONLY, STATIC_IMPORTED_UNIQUE, THROUGH_HOLDER, THROUGH_MODULE, THROUGH_MODULE_ONLY, through_holder_only,
     },
+    ts_types::Rules,
+    uses::passed_on,
 };
 
 /// Longest `calls:` line of an answer about something else. Every answer pays for it, so what does not fit is only counted.
@@ -165,12 +167,83 @@ pub(crate) struct Callers<'a> {
     /// What it sorted out itself: calls by the file, name and holder they reach, and (name, file) of those that stay unconfirmed.
     sorted: HashMap<(i64, String, String), Vec<i64>>,
     loose: Vec<(String, i64)>,
+    /// Reads what values are made of. Made when first needed.
+    rules: Option<Rules<'a>>,
+}
+
+/// A variable that stands for a definition: what a call makes of it (`export default observer(F)`, `const A = connect(a)(F)`), or another name of it. Who calls the variable runs the definition.
+pub(crate) struct Wrapper {
+    pub symbol: i64,
+    /// The definition, or the variable that stands for it in turn.
+    pub of: i64,
+    pub file: i64,
+    pub name: String,
+    pub line: usize,
+    /// Where the definition is named in what makes the variable.
+    pub at: usize,
 }
 
 impl<'a> Callers<'a> {
     pub fn new(db: &'a Connection) -> rusqlite::Result<Self> {
         let waiting = waiting(db)?;
-        Ok(Self { db, unmet: waiting.clone(), waiting, unsorted: BTreeSet::new(), sorted: HashMap::new(), loose: Vec::new() })
+        Ok(Self { db, unmet: waiting.clone(), waiting, unsorted: BTreeSet::new(), sorted: HashMap::new(), loose: Vec::new(), rules: None })
+    }
+
+    /// The variables that stand for the definitions `symbols`, which are of one language, and those that stand for these. Only for TypeScript the index keeps what values variables have.
+    pub fn wrappers(&mut self, resolver: Option<Resolver>, symbols: &[i64]) -> rusqlite::Result<Vec<Wrapper>> {
+        let mut found: Vec<Wrapper> = Vec::new();
+        if resolver != Some(Resolver::Oxc) {
+            return Ok(found);
+        }
+        let mut variable = self.db.prepare_cached("SELECT id, line, end_line FROM symbol WHERE file = ?1 AND name = ?2 AND kind = 'variable' AND binding = 'module'")?;
+        let mut asked = self.db.prepare_cached("SELECT file, name, kind, container FROM symbol WHERE id = ?1 AND (binding = 'module' OR binding = 'local' OR kind = 'class')")?;
+        let (mut seen, mut next, mut unsure): (HashSet<i64>, Vec<i64>, Vec<i64>) = (symbols.iter().copied().collect(), Vec::new(), Vec::new());
+        for &symbol in symbols {
+            let Some((file, name, kind, container)) = asked.query_row([symbol], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?, row.get::<_, Option<String>>(3)?))).optional()? else { continue };
+            match (kind.as_str(), container) {
+                ("variable", None) if !self.rules.get_or_insert_with(|| Rules::new(self.db)).runs(file, &name)? => unsure.push(symbol),
+                ("variable" | "function" | "class", None) => next.push(symbol),
+                // One written where it is wrapped has no name to look for: `export default memo(function F() {})`.
+                ("function" | "class", Some(holder)) => {
+                    for row in variable.query_map(params![file, holder], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, usize>(1)?)))? {
+                        let (wrapper, line) = row?;
+                        if !seen.contains(&wrapper) && self.rules.get_or_insert_with(|| Rules::new(self.db)).written_in(file, &holder)?.contains(&symbol) {
+                            seen.insert(wrapper);
+                            next.push(wrapper);
+                            found.push(Wrapper { symbol: wrapper, of: symbol, file, name: holder.clone(), line, at: line });
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        // An object, a list or a plain value is passed on as well, but nothing calls it.
+        if !unsure.is_empty() {
+            let called: HashSet<i64> = self.of(resolver, &unsure)?.into_iter().map(|site| site.symbol).collect();
+            next.extend(unsure.into_iter().filter(|symbol| called.contains(symbol)));
+        }
+        // Only variables whose value names the definition are read: a file may use a definition in many places, and hubs are used in thousands of files.
+        let mut naming = self.db.prepare_cached("SELECT name FROM typing WHERE file = ?1 AND name > '' AND instr(text, ?2) > 0 AND (substr(text, 1, 1) = 'V' OR instr(text, char(13) || 'V') > 0)")?;
+        while !next.is_empty() {
+            let known = found.len();
+            for (of, file, given, lines) in passed_on(self.db, &next)? {
+                let written = given.rsplit_once('.').map_or_else(|| format!("N{given};"), |(whole, member)| format!(".{member};N{whole};"));
+                let names = naming.query_map(params![file, written], |row| row.get(0))?.collect::<Result<Vec<String>, _>>()?;
+                for name in names {
+                    for row in variable.query_map(params![file, name], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, usize>(1)?, row.get::<_, usize>(2)?)))? {
+                        let (symbol, line, end_line) = row?;
+                        // Most values that name it only call it, somewhere in a function they hold.
+                        let Some(&at) = lines.get(lines.partition_point(|at| *at < line)).filter(|at| **at <= end_line) else { continue };
+                        if !seen.contains(&symbol) && self.rules.get_or_insert_with(|| Rules::new(self.db)).stands_for(file, &name, &given)? {
+                            seen.insert(symbol);
+                            found.push(Wrapper { symbol, of, file, name: name.clone(), line, at });
+                        }
+                    }
+                }
+            }
+            next = found[known..].iter().map(|at| at.symbol).collect();
+        }
+        Ok(found)
     }
 
     /// Every confirmed call of the definitions, which are of one language. A call of several that share name and holder may be given for one of them only.

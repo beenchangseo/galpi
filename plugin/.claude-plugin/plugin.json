@@ -1,7 +1,7 @@
 {
   "name": "galpi",
-  "version": "0.3.0",
-  "description": "Ask for a name, get that symbol's source and every call site, from a local code graph. Needs the galpi binary on your PATH.",
+  "version": "0.3.1",
+  "description": "See who calls a function, what a change could affect, and which tests reach it, from a local index of your Git worktree. Needs the galpi binary on your PATH.",
   "icon": "./icon.png",
   "author": { "name": "beenchangseo" },
   "homepage": "https://github.com/beenchangseo/galpi",

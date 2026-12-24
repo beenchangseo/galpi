@@ -694,6 +694,14 @@ fn a_missing_agent_is_not_a_failure_and_only_chosen_agents_are_handled() {
     }
     let run = galpi(&dir, &dir.join("plain"), &["install", "--agent", "codex,claude"]);
     assert!(run.ok && run.lines == ["codex: registered", "claude: registered"], "{:?}\n{}", run.lines, run.notes);
+    // Whoever has just registered an agent is told what to write into its instructions. It is the line of the READMEs.
+    let advice = |run: &Run| run.notes.lines().find_map(|line| line.strip_prefix("  ").filter(|line| line.contains("`find_symbol`"))).map(str::to_string);
+    let line = advice(&run).unwrap_or_else(|| panic!("{}", run.notes));
+    for readme in ["README.md", "README.ko.md"] {
+        let text = fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join(readme)).unwrap();
+        assert!(text.lines().any(|other| other == line), "{readme} does not have: {line}");
+    }
+    assert_eq!(advice(&galpi(&dir, &dir.join("plain"), &["install", "--agent", "codex,claude"])), None);
     for agent in AGENTS.iter().filter(|agent| !matches!(agent.name, "codex" | "claude")) {
         assert_eq!(fs::read_to_string(config_of(agent, &dir)).unwrap(), fixtures(agent)[0].0);
     }

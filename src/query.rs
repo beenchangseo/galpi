@@ -19,7 +19,12 @@ use crate::{
     cycles, diff,
     extract::{EITHER, MADE, NESTED, SUPERCLASS, fits},
     index::{View, fingerprint, view},
-    go_types, java_types, lang, links, overview, python_types, rust_types, several, ts_types, uses, walk, words,
+    go_types, java_types, lang,
+    links::{self, Callers, Wrapper},
+    overview, python_types, rust_types, several, ts_types,
+    unread,
+    uses::{self, Uses},
+    walk, words,
 };
 
 /// Default number of answer lines given at once.
@@ -1512,17 +1517,29 @@ struct Group {
     count: usize,
 }
 
-/// List of call sites. In path order, and within a file in order of line and enclosing definition.
+/// What the calls are of, and the file they are in: 0 for the definition itself, else the number of a variable that stands for it (`links::Wrapper`).
+type Place = (usize, String);
+
+/// List of call sites. In path order, and within a file in order of line and enclosing definition. Those of variables that stand for the definition follow its own.
 #[derive(Default)]
-struct Listing(BTreeMap<String, Group>);
+struct Listing(BTreeMap<Place, Group>);
+
+/// Lines that open the call sites of a place on a page where those of `last` stand before them: the file, and before it what its calls go through.
+fn headings(last: Option<&Place>, place: &Place) -> usize {
+    if last == Some(place) { 0 } else { 1 + usize::from(place.0 > 0 && last.is_none_or(|last| last.0 != place.0)) }
+}
 
 impl Listing {
-    fn add(&mut self, (path, line, container, name): Caller) {
-        self.0.entry(path).or_default().found.insert((line, container, name));
+    fn add(&mut self, caller: Caller) {
+        self.add_through(0, caller);
+    }
+
+    fn add_through(&mut self, wrapper: usize, (path, line, container, name): Caller) {
+        self.0.entry((wrapper, path)).or_default().found.insert((line, container, name));
     }
 
     fn keep(&mut self, path: String, file: i64, count: usize) {
-        self.0.entry(path).or_default().kept = Some((file, count));
+        self.0.entry((0, path)).or_default().kept = Some((file, count));
     }
 
     /// Counts the sites per file and returns the total. Sorted-out rows are read and merged only when found and sorted-out rows share a file.
@@ -1543,14 +1560,14 @@ impl Listing {
         Ok(total)
     }
 
-    /// Counts how many items starting at `skip` fit within `max_items` and `max_lines`, charging one header
-    /// line only when the file changes (`carry_path` is the file already opened on this page, if any).
-    fn fit(&self, skip: usize, max_items: usize, max_lines: usize, carry_path: Option<&str>) -> (usize, usize) {
+    /// Counts how many items starting at `skip` fit within `max_items` and `max_lines`, charging header
+    /// lines only when the place changes (`carry` is the place already opened on this page, if any).
+    fn fit(&self, skip: usize, max_items: usize, max_lines: usize, carry: Option<&Place>) -> (usize, usize) {
         let mut at = 0;
         let mut taken = 0;
         let mut used = 0;
-        let mut last = carry_path;
-        for (path, group) in &self.0 {
+        let mut last = carry;
+        for (place, group) in &self.0 {
             if taken >= max_items || used >= max_lines {
                 break;
             }
@@ -1560,7 +1577,7 @@ impl Listing {
                 continue;
             }
             let avail = (end - skip.max(at)).min(max_items - taken);
-            let header = usize::from(last != Some(path.as_str()));
+            let header = headings(last, place);
             if used + header + 1 > max_lines {
                 break;
             }
@@ -1568,7 +1585,7 @@ impl Listing {
             let take = avail.min(room);
             taken += take;
             used += header + take;
-            last = Some(path.as_str());
+            last = Some(place);
             at = end;
             if take < avail {
                 break;
@@ -1578,10 +1595,10 @@ impl Listing {
     }
 
     /// The items at positions [from, to) of the list.
-    fn slice(&self, from: usize, to: usize, mut read: impl FnMut(i64) -> rusqlite::Result<BTreeSet<Spot>>) -> rusqlite::Result<Vec<(&str, Spot)>> {
+    fn slice(&self, from: usize, to: usize, mut read: impl FnMut(i64) -> rusqlite::Result<BTreeSet<Spot>>) -> rusqlite::Result<Vec<(&Place, Spot)>> {
         let mut page = Vec::new();
         let mut at = 0;
-        for (path, group) in &self.0 {
+        for (place, group) in &self.0 {
             if at >= to {
                 break;
             }
@@ -1592,7 +1609,7 @@ impl Listing {
                     None => BTreeSet::new(),
                 };
                 let spots = if group.kept.is_some() { &spots } else { &group.found };
-                page.extend(spots.iter().skip(start - at).take(end - start).map(|spot| (path.as_str(), spot.clone())));
+                page.extend(spots.iter().skip(start - at).take(end - start).map(|spot| (place, spot.clone())));
             }
             at += group.count;
         }
@@ -2009,7 +2026,7 @@ pub(crate) fn exported_as(name: &str, found: &[&Found]) -> BTreeSet<String> {
 
 /// Answers what is asked about the definitions of one file (`found`). `named` is every definition of that name.
 fn section(tx: &Connection, root: &Path, show: Show, name: &str, named: &[Found], found: &[&Found], mut window: Window, answer: &mut Value) -> rusqlite::Result<PageEnd> {
-    let list = match show {
+    let mut list = match show {
         Show::Callers => return one_file(tx, root, name, named, found, window, answer),
         Show::Cycles => cycles::listing(tx, root, found[0].2.as_str())?.unwrap_or_default(),
         Show::Calls => links::listing(tx, found)?,
@@ -2017,6 +2034,9 @@ fn section(tx: &Connection, root: &Path, show: Show, name: &str, named: &[Found]
         Show::Tests => walk::callers(tx, found, &HashSet::new())?.tests(walk::importing(tx, found, name)?, &BTreeSet::new()),
         Show::Uses => uses::listing(tx, name, found, &window)?,
     };
+    if matches!(show, Show::Impact | Show::Tests | Show::Uses) {
+        list.also(unread::note(tx, root, name, found, window.limit)?);
+    }
     // The definitions head the list: each, or how many when they would crowd it out.
     let heads = if found.len() <= SEVERAL { found } else { &[] };
     answer["symbol"] = json!({
@@ -2181,7 +2201,28 @@ fn one_file(tx: &Connection, root: &Path, name: &str, named: &[Found], found: &[
             kept_loose.query_map(params![name, file], spot)?.collect()
         }
     };
-    let callers_confirmed = confirmed.seal(|file| read(file, true))?;
+    // A call of a variable that stands for the definition (`export default memo(F)`) runs it as well, but calls something else: those follow its own calls, under the line that makes the variable.
+    let uses = uses::of(tx, name, found)?;
+    let mut wrappers: Vec<(String, Wrapper)> = Vec::new();
+    if uses.as_ref().is_some_and(Uses::any_value) || found.iter().any(|row| row.5.as_deref() == Some("local") || row.3 == "class" && row.4.is_some()) {
+        let resolver = lang::of(&path).map(|lang| lang.resolver);
+        let mut callers = Callers::new(tx)?;
+        let mut path_of = tx.prepare_cached("SELECT path FROM file WHERE id = ?1")?;
+        for wrapper in callers.wrappers(resolver, &ids)? {
+            wrappers.push((path_of.query_row([wrapper.file], |row| row.get(0))?, wrapper));
+        }
+        wrappers.sort_by(|(a, one), (b, other)| (*a != path, a, one.line, one.symbol).cmp(&(*b != path, b, other.line, other.symbol)));
+        let mut holder = tx.prepare_cached("SELECT container, name FROM symbol WHERE id = ?1")?;
+        for (number, (_, wrapper)) in wrappers.iter().enumerate() {
+            for site in callers.of(resolver, &[wrapper.symbol])? {
+                let (container, within) = site.caller.map_or(Ok((None, None)), |caller| holder.query_row([caller], |row| Ok((row.get(0)?, row.get(1)?))))?;
+                confirmed.add_through(number + 1, (path_of.query_row([site.file], |row| row.get(0))?, site.line, container, within));
+            }
+        }
+    }
+    let callers_known = confirmed.seal(|file| read(file, true))?;
+    let callers_through: usize = confirmed.0.iter().filter(|(place, _)| place.0 > 0).map(|(_, group)| group.count).sum();
+    let callers_confirmed = callers_known - callers_through;
     let callers_unconfirmed = match kept {
         Some(count) => count,
         None => unconfirmed.seal(|file| read(file, false))?,
@@ -2193,19 +2234,23 @@ fn one_file(tx: &Connection, root: &Path, name: &str, named: &[Found], found: &[
     let source_lines: usize = found.iter().map(|row| row.7 - row.6 + 1).sum();
     let lead = if source { source_lines } else { 0 };
     let definitions = if found.len() > 1 { found.len() } else { 0 };
-    let total = definitions + lead + callers_confirmed + callers_unconfirmed;
+    let total = definitions + lead + callers_known + callers_unconfirmed;
     let last = if skip_unconfirmed { total - callers_unconfirmed } else { total };
     let start = offset.min(last);
     // What the definition calls follows its source, on the first page.
     let calls = if source && offset == 0 && line_limit > ROOM_FOR_CALLS { links::summary(tx, found)? } else { None };
     // So do the nearest tests, if the callers do not show one. A definition with very many callers is left alone: following them takes long.
-    let tests = if source && offset == 0 && line_limit > ROOM_FOR_CALLS && (1..walk::FEW).contains(&callers_confirmed) { walk::nearest_tests(tx, found)? } else { None };
+    let tests = if source && offset == 0 && line_limit > ROOM_FOR_CALLS && (1..walk::FEW).contains(&callers_known) { walk::nearest_tests(tx, found)? } else { None };
+    // The files that are not read may call it too. Said even where that leaves no room for a call.
+    let unread = if offset == 0 { unread::note(tx, root, name, found, limit)? } else { None };
     // One line each for the definition's location (or the definition list summary), the call count and the cursor.
-    let mut pagination = Page { skip: start, limit, lines: line_limit - 3 - usize::from(calls.is_some()) - usize::from(tests.is_some()), shown: 0, full: false };
-    let priority = usize::from(callers_confirmed > 0);
-    // Splitting lines across four sections can leave a single line. That line carries both the call location and the path.
-    let inline_first = skip_unconfirmed && pagination.lines == 1 && priority > 0;
-    let priority_page = pagination.take(priority, if inline_first { 1 } else { 2 }, 0);
+    let mut pagination = Page { skip: start, limit, lines: line_limit - 3 - [&calls, &tests, &unread].into_iter().flatten().count(), shown: 0, full: false };
+    let priority = usize::from(callers_known > 0);
+    let opened = confirmed.0.keys().next();
+    let first_lines = 1 + opened.map_or(0, |place| headings(None, place));
+    // Splitting lines across four sections can leave too few. Then one line carries both the call location and the path.
+    let inline_first = skip_unconfirmed && pagination.lines < first_lines && priority > 0;
+    let priority_page = pagination.take(priority, if inline_first { 1 } else { first_lines }, 0);
     let opening = if definitions > 0 { lead.min(1) } else { 0 };
     let first_source = pagination.take(opening, 1, 0);
     let definitions_page = pagination.take(definitions, 1, 0);
@@ -2215,13 +2260,13 @@ fn one_file(tx: &Connection, root: &Path, name: &str, named: &[Found], found: &[
     // Pack confirmed call sites using exact per-file line counts: one line for a file path header only when
     // the file changes (carrying the file opened by `priority_page` when present), plus one line per site.
     let confirmed_page = {
-        let rem = callers_confirmed - priority;
+        let rem = callers_known - priority;
         if pagination.full {
             0..0
         } else {
             let first_rem = pagination.skip.min(rem);
             pagination.skip -= first_rem;
-            let carry = (!priority_page.is_empty()).then(|| confirmed.0.keys().next().map(String::as_str)).flatten();
+            let carry = opened.filter(|_| !priority_page.is_empty());
             let (shown, used) = confirmed.fit(priority + first_rem, (rem - first_rem).min(pagination.limit), pagination.lines, carry);
             pagination.limit -= shown;
             pagination.shown += shown;
@@ -2233,9 +2278,8 @@ fn one_file(tx: &Connection, root: &Path, name: &str, named: &[Found], found: &[
     };
     // On the page the confirmed calls end on, the first uses that are not calls. They are no part of the paged list,
     // so they leave room for an unconfirmed call (`unknown_page` below): a page without anything of the list would end in the cursor it began with.
-    let uses = uses::of(tx, name, found)?;
     let remaining_unconfirmed = if skip_unconfirmed { 0 } else { callers_unconfirmed };
-    if let Some(uses) = uses.as_ref().filter(|_| !pagination.full && start <= definitions + lead + callers_confirmed) {
+    if let Some(uses) = uses.as_ref().filter(|_| !pagination.full && start <= definitions + lead + callers_known) {
         let next = usize::from(remaining_unconfirmed > 0);
         // One line more than there is: this list needs none for a cursor.
         let few = Window { source, snippets, offset: 0, limit: pagination.limit.saturating_sub(next).min(FIRST_USES), lines: (pagination.lines + 1).saturating_sub(4 * next), skip_unconfirmed };
@@ -2290,9 +2334,9 @@ fn one_file(tx: &Connection, root: &Path, name: &str, named: &[Found], found: &[
         answer["source"] = json!(chunks);
         texts.insert(path.clone(), text);
     }
-    let mut page: Vec<(String, Spot, &str)> = Vec::new();
-    for (path, spot) in confirmed.slice(first, past, |file| read(file, true))? {
-        page.push((path.to_string(), spot, "confirmed"));
+    let mut page: Vec<(Place, Spot, &str)> = Vec::new();
+    for (place, spot) in confirmed.slice(first, past, |file| read(file, true))? {
+        page.push((place.clone(), spot, if place.0 > 0 { "through" } else { "confirmed" }));
     }
     // Unconfirmed comes after confirmed. Among unconfirmed alone, the positions are [skip, stop).
     let (skip, stop) = (unknown_page.start, unknown_page.end);
@@ -2308,20 +2352,21 @@ fn one_file(tx: &Connection, root: &Path, name: &str, named: &[Found], found: &[
             if start < end {
                 let path: String = row.get(0)?;
                 for spot in read(row.get(1)?, false)?.into_iter().skip(start - at).take(end - start) {
-                    page.push((path.clone(), spot, "unconfirmed"));
+                    page.push(((0, path.clone()), spot, "unconfirmed"));
                 }
             }
             at += count;
         }
     } else {
-        for (path, spot) in unconfirmed.slice(skip, stop, |file| read(file, false))? {
-            page.push((path.to_string(), spot, "unconfirmed"));
+        for (place, spot) in unconfirmed.slice(skip, stop, |file| read(file, false))? {
+            page.push((place.clone(), spot, "unconfirmed"));
         }
     }
     if snippets {
         // Each calling file is read only once per answer.
         let mut hash_of = tx.prepare_cached("SELECT hash FROM file WHERE path = ?1")?;
-        for (path, ..) in &page {
+        let made = page.iter().filter_map(|((number, _), ..)| Some(&wrappers.get(number.checked_sub(1)?)?.0));
+        for path in page.iter().map(|((_, path), ..)| path).chain(made) {
             if !texts.contains_key(path) {
                 let hash: i64 = hash_of.query_row([path], |row| row.get(0))?;
                 texts.insert(path.clone(), unchanged(root, path, hash));
@@ -2331,13 +2376,19 @@ fn one_file(tx: &Connection, root: &Path, name: &str, named: &[Found], found: &[
     let lines: HashMap<&str, Vec<&str>> = texts.iter().filter(|_| snippets).filter_map(|(path, text)| Some((path.as_str(), text.as_deref()?.lines().collect()))).collect();
     let mut changed: BTreeSet<&str> = BTreeSet::new();
     let mut callers: Vec<Value> = Vec::new();
-    for (at, (path, (line, container, within), certainty)) in page.iter().enumerate() {
+    for (at, ((wrapper, path), (line, container, within), certainty)) in page.iter().enumerate() {
         let within = match (container, within) {
             (Some(container), Some(within)) => Some(format!("{container}.{within}")),
             (None, Some(within)) => Some(within.clone()),
             _ => None,
         };
         let mut site = json!({ "file": path, "line": line, "in": within, "certainty": certainty });
+        if let Some((path, made)) = wrapper.checked_sub(1).map(|at| &wrappers[at]) {
+            let text = |line: usize| Some(clip(lines.get(path.as_str())?.get(line - 1)?));
+            let last = if made.at > made.line { text(made.at).map(|last| format!(" … {last}")) } else { None };
+            let text = text(made.line).map(|first| format!(" | {first}{}", last.unwrap_or_default())).unwrap_or_default();
+            site["through"] = json!(format!("{}: {path}:{}{text}", made.name, made.line));
+        }
         if inline_first && at == 0 {
             site["inline"] = json!(true);
         }
@@ -2361,7 +2412,11 @@ fn one_file(tx: &Connection, root: &Path, name: &str, named: &[Found], found: &[
     }
     answer["calls"] = json!(calls);
     answer["tests"] = json!(tests);
+    answer["unread"] = json!(unread);
     answer["total"] = json!({ "source_lines": source_lines, "confirmed_callers": callers_confirmed, "unconfirmed_callers": callers_unconfirmed });
+    if callers_through > 0 {
+        answer["total"]["through_callers"] = json!(callers_through);
+    }
     // Only a member is called through an object.
     if left_out > 0 && found.iter().any(|row| row.4.is_some()) {
         answer["total"]["outside_calls"] = json!(left_out);
@@ -2500,11 +2555,16 @@ pub fn render(answer: &Value) -> String {
             if answer["callers"].is_array() {
                 let others = uses["counts"].as_str().map(|counts| format!("; other uses: {counts}")).unwrap_or_default();
                 let library = answer["total"]["outside_calls"].as_u64().map(|calls| format!("; {calls} more on library types")).unwrap_or_default();
-                line!("callers: {} confirmed, {} unconfirmed{library}{others}", answer["total"]["confirmed_callers"], answer["total"]["unconfirmed_callers"]);
+                let through = answer["total"]["through_callers"].as_u64().map(|calls| format!("; {calls} through a wrapper")).unwrap_or_default();
+                line!("callers: {} confirmed, {} unconfirmed{through}{library}{others}", answer["total"]["confirmed_callers"], answer["total"]["unconfirmed_callers"]);
+                if let Some(unread) = answer["unread"].as_str() {
+                    line!("{unread}");
+                }
             }
             let changed = list(&answer["changed"]);
-            // The calling file's name is written once while that file's call sites continue. Unconfirmed sites are grouped apart from confirmed ones.
+            // The calling file's name is written once while that file's call sites continue. Unconfirmed sites are grouped apart from confirmed ones, and so are those of each variable that stands for the definition.
             let mut run: Option<(&str, &str)> = None;
+            let mut through = "";
             let callers = list(&answer["callers"]);
             let (confirmed, unconfirmed) = callers.split_at(callers.iter().position(|site| site["certainty"] == "unconfirmed").unwrap_or(callers.len()));
             for site in confirmed.iter().map(Some).chain([None]).chain(unconfirmed.iter().map(Some)) {
@@ -2513,6 +2573,13 @@ pub fn render(answer: &Value) -> String {
                     continue;
                 };
                 let (file, certainty) = (text(&site["file"]), text(&site["certainty"]));
+                let wrapper = text(&site["through"]);
+                if wrapper != through && site["inline"] != true {
+                    (run, through) = (None, wrapper);
+                    if !wrapper.is_empty() {
+                        line!("through {wrapper}");
+                    }
+                }
                 if certainty == "unconfirmed" && run.is_none_or(|(_, certainty)| certainty != "unconfirmed") {
                     let candidates = &answer["unconfirmed_candidates"];
                     let listed = list(&candidates["definitions"]);

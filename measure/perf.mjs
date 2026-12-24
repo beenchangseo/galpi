@@ -851,8 +851,8 @@ const selfCheck = async () => {
     assert.equal(galpi.read(textAt(tuned.request[1].limit)).returned, 50);
     assert.deepEqual(galpi.sees({ text: 'worktree /r @ none.ab.1\nno definition named "p"\n' }), { seen: false, busy: false });
     // Counts after the two, and lines that name the definition without calling it
-    const used = 'worktree /r @ none.ab.1\na.ts:1-2 function f\ncalls: b.ts g:3\ncallers: 2 confirmed, 1 unconfirmed; 4 more on library types; other uses: 1 value, 1 import\nb.ts\n  4 g\n  9 -\nother uses (1 of 2 lines; `show: "uses"` lists all):\nb.ts\n  7 value h\nunconfirmed: the receiver\'s type is unknown; 2 definitions are named f\n  candidate a.ts:1 function\nc.ts\n  2 k\n';
-    assert.deepEqual(galpi.read({ text: used }), { returned: 3, total: 3, busy: false });
+    const used = 'worktree /r @ none.ab.1\na.ts:1-2 function f\ncalls: b.ts g:3\ncallers: 2 confirmed, 1 unconfirmed; 1 through a wrapper; 4 more on library types; other uses: 1 value, 1 import\nnot read: 2 .vue files name f: a.vue, b.vue\nb.ts\n  4 g\n  9 -\nthrough default: a.ts:9 | export default memo(f);\nd.ts\n  3 m\nother uses (1 of 2 lines; `show: "uses"` lists all):\nb.ts\n  7 value h\nunconfirmed: the receiver\'s type is unknown; 2 definitions are named f\n  candidate a.ts:1 function\nc.ts\n  2 k\n';
+    assert.deepEqual(galpi.read({ text: used }), { returned: 4, total: 4, busy: false });
     assert.deepEqual(galpi.sees({ text: used }), { seen: true, busy: false });
     // An answer split per file. Indented calling lines and source lines are not counted even if they look like definition lines, and the 2 unconfirmed sites count once even though each section lists them
     const split = 'worktree /r @ none.ab.1\n"f" is defined in 2 files\na.ts:3-5 function f\n3| function f() {\ncallers: 1 confirmed, 2 unconfirmed\nb.ts\n  4 g | a.ts:1-9 function f\nmore: 4 omitted; file a.ts cursor 2:3.none.ab.1\nc.ts:1-2 function f\nc.ts:7-7 method K.f\n1| a.ts:1-9 function f\ncallers: 5 confirmed, 2 unconfirmed\nd.ts\n  2 h\n  8 -\nmore: 6 omitted; file c.ts cursor 3:3.none.ab.1\n';

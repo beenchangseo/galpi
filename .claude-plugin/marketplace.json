@@ -6,7 +6,7 @@
     {
       "name": "galpi",
       "source": "./plugin",
-      "description": "Ask for a name, get that symbol's source and every call site, from a local code graph. Needs the galpi binary on your PATH."
+      "description": "See who calls a function, what a change could affect, and which tests reach it, from a local index of your Git worktree. Needs the galpi binary on your PATH."
     }
   ]
 }

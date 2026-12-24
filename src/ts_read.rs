@@ -12,6 +12,7 @@
 //! - `C<vars>#n;` a class, then `^Base` or `=V` for the value it extends and `|Face` for each interface. A line per member: `.` of an instance or `:` static, `-` when optional, its name and `;` (`[Hook.API];` when computed),
 //!   then `:T`, `=V`, a signature, `&` and a signature for a getter, or nothing for the body of an overloaded method, and `#n;`.
 //! - `I<vars>^Face..{members}` an interface, `A<vars>=T` an alias, `E` an enum with its names, each ending in `;`, `F` a function: its signature and `#n;`, `V` a variable: `:T`, `=V` or `=_`, and `#n;`, `N` a namespace.
+//!   `=V` before that `#n;` is the call or name a variable with a written type gets (`const f: T = g(h)`, `g(h) as T`). Types are not read from it: it says what the variable stands for (`links.rs`).
 //! - the row '' begins with a piece for the type parameters in scope of its calls: `%n;=Row;k;,` the kth of that row, `%n;:Bound,` or `%n;,` one of a function. `NS.f~0` is one that namespace NS does not export.
 //!
 //! A type: `Name<T,..>` or `Name;` (dotted through a namespace), `%n;` a type parameter, `"text"` `#1;` `!t` `!f` literals, `=x` a built-in one (`PREDEFINED`) or this (`=t`), `|(T,..)` union, `&(T,..)` intersection, `[T,-T,*T]` a tuple
@@ -24,7 +25,7 @@
 //!
 //! A value: `_` not read, `:T` something of type T, `Nname;` a name of the file, an import or a global, `Ln;` a shared one, `.name;V` a property, `[VV` an element, `nk;V` item k, `rnames;V` an object without these, `Rk;V` a list
 //! from k on, `(V` or `wV` a call or `new` of V, then type arguments `<T,..>`, then `A` and arguments (`*V` spread) and `)`, `{..}` an object literal of `=name;V` `~name;V` (shorthand) `&name;V` (getter) `*V` (spread), `aV..)` a list,
-//! `f` a function (what it is written for, its signature), `Pn;k;` parameter k of function n, `|V..)` one of these, `oVV` a || b, `yVV` a && b, `+VV` their sum, `cV` V as const, `!V` awaited, `eV` what a loop over V takes, `Kname;` a class itself,
+//! `f` a function (what it is written for, `#n;name;` if it has a name of its own, its signature), `Pn;k;` parameter k of function n, `|V..)` one of these, `oVV` a || b, `yVV` a && b, `+VV` their sum, `cV` V as const, `!V` awaited, `eV` what a loop over V takes, `Kname;` a class itself,
 //! `$name;` this in class name, `Tn;` this in object literal n, `Sname;` super in class name, `ispec;` an imported module, `G..)V` V as the checks around it narrow it.
 //!
 //! A check: a letter, `+` when it holds or `-`, then `iV` it is an instance of V, `tname;` typeof, `cn;k;` call n says so of its argument k (-1: of what it is called on), `=name;V..)` its property (or it itself) is one of V, `hname;` it has
@@ -130,6 +131,8 @@ enum Returns {
 struct Func {
     sig: Sig,
     wanted: Wanted,
+    /// The name it is written with, and which of the file's definitions of that name it is.
+    named: Option<(String, usize)>,
 }
 
 /// What a function, object or list is written for. It gives parameters their types.
@@ -298,6 +301,8 @@ struct Reader<'a, 't> {
     hidden: bool,
     whole: HashSet<&'t str>,
     counted: HashMap<String, usize>,
+    /// What each value with a type written on it is (`cast`), or one the grammar does not take for the call it is (`tagged`).
+    casts: HashMap<Id, Id>,
     /// Top-level names declared without a value, with the local that collects what they are given.
     given: HashMap<String, usize>,
     /// The constructor being read: its `this` (`thises`), and how many functions and scopes are around its statements.
@@ -441,6 +446,16 @@ fn operator<'t>(node: Node<'t>) -> &'t str {
     node.child_by_field_name("operator").map_or("", |operator| operator.kind())
 }
 
+/// The grammar takes ``f<T>`x` `` for comparisons unless T can only be a type: f and the template. Comparisons are not written that close.
+fn tagged(node: Node) -> Option<(Node, Node)> {
+    let binary = |node: &Node| node.kind() == "binary_expression";
+    let last = std::iter::successors(Some(node), |node| node.child_by_field_name("right").filter(binary)).last()?;
+    let first = std::iter::successors(Some(node), |node| node.child_by_field_name("left").filter(binary)).filter(|node| operator(*node) == "<").last()?;
+    let (callee, template) = (first.child_by_field_name("left")?, last.child_by_field_name("right")?);
+    let close = callee.end_byte() == first.child_by_field_name("operator")?.start_byte() && last.child_by_field_name("operator")?.end_byte() == template.start_byte();
+    (close && operator(last).ends_with('>') && template.kind() == "template_string" && matches!(callee.kind(), "identifier" | "member_expression" | "call_expression")).then_some((callee, template))
+}
+
 /// The grammar takes `!f`, `await f` or `1 + f` for what `!f<T>()` calls and for what is not null in `!f!`: what goes around instead, the outermost first, and f.
 fn misread(node: Node) -> (Vec<Node>, Option<Node>) {
     let mut inner = if node.kind() == "non_null_expression" { first(node) } else { node.child_by_field_name("function") };
@@ -572,6 +587,7 @@ pub(crate) fn read<'t>(root: Node<'t>, text: &'t str, names: &[&str], symbol_at:
         hidden: false,
         whole: HashSet::new(),
         counted: HashMap::new(),
+        casts: HashMap::new(),
         given: HashMap::new(),
         making: None,
         made: HashMap::new(),
@@ -606,6 +622,13 @@ impl<'t> Reader<'_, 't> {
 
     fn typed(&mut self, ty: impl Into<String>) -> Id {
         self.put(Value::Typed(ty.into()))
+    }
+
+    /// `of as ty`
+    fn cast(&mut self, of: Id, ty: String) -> Id {
+        let id = self.typed(ty);
+        self.casts.insert(id, of);
+        id
     }
 
     /// A property name without quotes. None when it is computed or cannot be written in a row.
@@ -1985,7 +2008,7 @@ impl<'t> Reader<'_, 't> {
             Some(Bound::Local(local)) => {
                 let id = self.put(Value::Unread);
                 let sig = self.function_sig(node, Some(id), 0);
-                self.values[id] = Value::Func(Box::new(Func { sig, wanted: Wanted::Nothing }));
+                self.values[id] = Value::Func(Box::new(Func { sig, wanted: Wanted::Nothing, named: None }));
                 let known = &mut self.locals[local];
                 known.value = known.value.or(Some(id));
                 known.definition = known.definition.or(definition);
@@ -2455,7 +2478,7 @@ impl<'t> Reader<'_, 't> {
                 // `as const` has no type node.
                 let of = self.expr(inner, ty.clone().map_or(wanted, Wanted::Type));
                 match ty {
-                    Some(ty) if node.kind() == "as_expression" => self.typed(ty),
+                    Some(ty) if node.kind() == "as_expression" => self.cast(of, ty),
                     None if matches!(self.values[of], Value::List(_)) => self.put(Value::Fixed(of)),
                     _ => of,
                 }
@@ -2463,10 +2486,8 @@ impl<'t> Reader<'_, 't> {
             "type_assertion" => {
                 let parts = children(node);
                 let ty = parts.first().and_then(|given| first(*given)).map(|ty| self.ty(ty));
-                if let Some(&inner) = parts.last() {
-                    self.expr(inner, ty.clone().map_or(Wanted::Nothing, Wanted::Type));
-                }
-                ty.map_or(UNREAD, |ty| self.typed(ty))
+                let of = parts.last().map_or(UNREAD, |inner| self.expr(*inner, ty.clone().map_or(Wanted::Nothing, Wanted::Type)));
+                ty.map_or(UNREAD, |ty| self.cast(of, ty))
             }
             "ternary_expression" => {
                 let condition = field("condition");
@@ -2481,6 +2502,15 @@ impl<'t> Reader<'_, 't> {
                 self.put(Value::Either(values))
             }
             "binary_expression" => {
+                if let Some((callee, template)) = tagged(node) {
+                    let callee = self.expr(callee, Wanted::Nothing);
+                    self.visit(template);
+                    let call = self.put(Value::Call(Box::new(Made { callee, new: false, types: Vec::new(), given: Some(vec![(true, UNREAD)]) })));
+                    // T is not read, so what it gives stays what the grammar says.
+                    let id = self.binary("<", UNREAD, UNREAD);
+                    self.casts.insert(id, call);
+                    return id;
+                }
                 let (Some(left), Some(right)) = (field("left"), field("right")) else { return UNREAD };
                 let operator = operator(node);
                 match operator {
@@ -2604,9 +2634,9 @@ impl<'t> Reader<'_, 't> {
 
     fn func(&mut self, node: Node<'t>, wanted: Wanted, this: usize) -> Id {
         let id = self.put(Value::Unread);
-        // Its parameters ask what it is written for while its body is read.
-        self.values[id] = Value::Func(Box::new(Func { sig: Sig::default(), wanted }));
         let named = node.child_by_field_name("name").filter(|_| node.kind() != "method_definition");
+        // Its parameters ask what it is written for while its body is read.
+        self.values[id] = Value::Func(Box::new(Func { sig: Sig::default(), wanted, named: named.and_then(|name| Some((self.text(name).to_string(), self.definition(name)?))) }));
         self.scopes.push(HashMap::new());
         if let Some(name) = named {
             self.local(self.text(name), Local { value: Some(id), constant: true, ..Local::default() });
@@ -3242,6 +3272,14 @@ impl<'t> Reader<'_, 't> {
                     }
                     _ => out.push_str("=_"),
                 }
+                let (mut made, mut typed) = (*value, ty.is_some());
+                while let Some(&of) = made.and_then(|made| self.casts.get(&made)) {
+                    (made, typed) = (Some(of), true);
+                }
+                if let Some(made) = made.map(|made| self.bare(made)).filter(|made| whole && typed && matches!(self.values[*made], Value::Call(_) | Value::Free(_))) {
+                    out.push('=');
+                    self.write(made, block, out);
+                }
                 nth(*definition, out);
             }),
             Part::Space => "N".to_string(),
@@ -3464,6 +3502,9 @@ impl<'t> Reader<'_, 't> {
             Value::Func(func) => {
                 out.push('f');
                 self.write_wanted(&func.wanted, block, out);
+                if let Some((name, nth)) = &func.named {
+                    write!(out, "#{nth};{name};").expect("a String");
+                }
                 let mut text = String::new();
                 self.write_sig(&func.sig, &mut |id, out| write!(out, "{VALUE}{id};").expect("a String"), &mut text);
                 self.copy(&text, block, out);

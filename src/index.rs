@@ -31,7 +31,7 @@ use crate::{
 };
 
 /// Raise this when the storage format changes. If it differs, the index is discarded and rebuilt.
-pub const FORMAT: &str = "35";
+pub const FORMAT: &str = "36";
 /// Number of calls the server tries to sort out in one `settle`. It cuts at file boundaries, so one file with many calls can exceed it. A long run delays applying edits that arrive meanwhile.
 pub const SETTLE: usize = 4000;
 /// Number of calls one worker takes when sorting in parallel. Workers open new connections and drop what they read after each write, so with little work not splitting is faster.
@@ -123,6 +123,8 @@ CREATE TABLE typing (file INTEGER NOT NULL, name TEXT NOT NULL, text TEXT NOT NU
 --   A member type whose simple name no other type in the file has is a row too: name is its path from the top-level type ('Outer.Inner'), local its simple name.
 CREATE TABLE export (file INTEGER NOT NULL, name TEXT NOT NULL, local TEXT, from_spec TEXT, from_file INTEGER, from_other TEXT, from_name TEXT, late INTEGER);
 CREATE INDEX export_by_file ON export (file, name);
+-- From a definition to what it is exported as. A file can export thousands.
+CREATE INDEX export_by_local ON export (file, local);
 CREATE INDEX export_by_from ON export (from_file, file);
 CREATE INDEX export_by_other ON export (from_other) WHERE from_other IS NOT NULL;
 -- Imported names. target, other are the file the import string points to; def_file, def_name the definition at the end of the re-export chain.
@@ -813,7 +815,7 @@ impl Index {
                     // so when the non-indexed one (a stub, a .py in the ignore list) disappears, that import links to the one left.
                     // If it was a folder or link, an import may have looked below it. The notification comes only for that one path.
                     // ponytail: what the index does not record is judged only by name and the list from the last walk. A whole ignored folder disappearing goes unseen. If that matters, record in the index the paths seen while resolving imports.
-                    let probed = lang::is_module(rel) || self.folders.contains(rel);
+                    let probed = lang::is_module(rel) || lang::is_unread(rel) || self.folders.contains(rel);
                     let (below, after) = (format!("{rel}/"), format!("{rel}0"));
                     let pointed: bool = tx
                         .prepare_cached(
@@ -839,9 +841,16 @@ impl Index {
         let moduled = |path: &String| lang::of(path).filter(|lang| lang.config.contains(&GoModules::MODULE));
         let rusted = |path: &String| lang::of(path).is_some_and(|lang| matches!(lang.resolver, lang::Resolver::Rust));
         let mut rust_moved = false;
+        let mut unread_moved = false;
         if structural {
-            let (disk, markers, configs, folders) = walk(root);
+            let Walked { code: disk, markers, configs, folders, unread } = walk(root);
             self.folders = folders;
+            // For the answers that say which of them name a definition (`unread.rs`).
+            let unread = json!(unread).to_string();
+            if meta(&tx, "unread")?.as_ref() != Some(&unread) {
+                unread_moved = true;
+                tx.execute("INSERT OR REPLACE INTO meta (key, value) VALUES ('unread', ?1)", [unread])?;
+            }
             removed = stored.iter().filter(|(path, _)| !disk.contains(*path)).map(|(_, &(id, _))| id).collect();
             added = disk.iter().filter(|path| !stored.contains_key(*path)).cloned().collect();
             submodules_moved = added.iter().any(packaged) || stored.keys().any(|path| packaged(path) && !disk.contains(path));
@@ -913,7 +922,7 @@ impl Index {
         let scripts = |path: &String| lang::of(path).is_some_and(|lang| matches!(lang.resolver, lang::Resolver::Oxc));
         let packages_missing = self.typescript.packages.is_none() && stored.keys().any(scripts);
         if python.is_some() || go.is_some() || rust_missing || packages_missing {
-            let (disk, markers, configs, _) = walk(root);
+            let Walked { code: disk, markers, configs, .. } = walk(root);
             if let Some(lang) = python {
                 self.python = Some(Python::new(lang, root, &disk, &markers));
             }
@@ -1276,7 +1285,7 @@ impl Index {
             tx.execute("UPDATE meta SET value = ?1 WHERE key = 'root'", [&*root.to_string_lossy()])?;
             tx.execute("UPDATE meta SET value = ?1 WHERE key = 'instance'", [instance(root)])?;
         }
-        report.changed = foreign || report.removed + rewritten.len() + report.relinked > 0;
+        report.changed = foreign || unread_moved || report.removed + rewritten.len() + report.relinked > 0;
         if report.changed {
             tx.execute("UPDATE meta SET value = CAST(value AS INTEGER) + 1 WHERE key = 'counter'", [])?;
         }
@@ -1362,6 +1371,7 @@ impl Index {
                 .to_string(),
             "SELECT 'loose_file', l.name, l.path, l.n, l.outside, CASE WHEN f.path IS NOT l.path THEN '!broken' END FROM loose_file l LEFT JOIN file f ON f.id = l.file".to_string(),
             "SELECT 'globals', value FROM meta WHERE key = 'globals' AND value <> ''".to_string(),
+            "SELECT 'unread', value FROM meta WHERE key = 'unread' AND value <> '[]'".to_string(),
         ];
         let mut lines = Vec::new();
         for sql in queries {
@@ -1816,33 +1826,47 @@ pub(crate) fn ignore_matcher(root: &Path) -> IncrementalIgnore {
     walker(root).build_matchers().into_iter().next().expect("WalkBuilder with one root yields one matcher")
 }
 
-/// Code files to index, project marker files, config files, folders and links. Repository-relative paths. Follows .gitignore and does not follow links.
-fn walk(root: &Path) -> (BTreeSet<String>, Vec<String>, Vec<String>, HashSet<String>) {
+/// What is in the folders of a repository, as repository-relative paths.
+#[derive(Default)]
+struct Walked {
+    /// Files to index.
+    code: BTreeSet<String>,
+    /// Project marker files.
+    markers: Vec<String>,
+    configs: Vec<String>,
+    /// Folders and links.
+    folders: HashSet<String>,
+    /// Files that may use definitions and are not read.
+    unread: BTreeSet<String>,
+}
+
+/// Follows .gitignore and does not follow links.
+fn walk(root: &Path) -> Walked {
     let walker = walker(root)
         .filter_entry(|entry| !entry.file_name().to_str().is_some_and(|name| matches!(name, ".git" | ".galpi") || lang::skips(name)))
         .build();
-    let mut found = BTreeSet::new();
-    let mut markers = Vec::new();
-    let mut configs = Vec::new();
-    let mut folders = HashSet::new();
+    let mut found = Walked::default();
     for entry in walker.flatten() {
         let Some(rel) = entry.path().strip_prefix(root).ok().and_then(Path::to_str) else { continue };
         if entry.file_type().is_some_and(|kind| kind.is_file()) {
             let name = rel.rsplit('/').next().unwrap_or(rel);
             if lang::is_marker(name) {
-                markers.push(rel.to_string());
+                found.markers.push(rel.to_string());
             }
             if lang::is_config(name) {
-                configs.push(rel.to_string());
+                found.configs.push(rel.to_string());
             }
             if lang::of(rel).is_some() {
-                found.insert(rel.to_string());
+                found.code.insert(rel.to_string());
+            }
+            if lang::is_unread(rel) {
+                found.unread.insert(rel.to_string());
             }
         } else {
-            folders.insert(rel.to_string());
+            found.folders.insert(rel.to_string());
         }
     }
-    (found, markers, configs, folders)
+    found
 }
 
 /// The work `Index::settle` does inside one transaction. `sync` also calls it inside the applying transaction when there is little to sort.
