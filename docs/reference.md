@@ -74,7 +74,7 @@ Every question goes to `galpi find` or to the MCP tool `find_symbol`. The middle
 | Which tests to run for those changes | `--diff main --show tests` | `diff: "main", show: "tests"` |
 | The same in another worktree | `--root <dir>` | `root: "<dir>"` |
 
-- `impact`, `tests` and `->` follow confirmed calls and calls through a wrapper, such as `memo(Avatar)`. Unconfirmed calls they had to leave out are counted in a `not followed:` line.
+- `impact`, `tests` and `->` follow confirmed calls and calls through a wrapper, such as `memo(Avatar)`. `->` lists the line that makes the wrapper and does not count it as a call. Unconfirmed calls they had to leave out are counted in a `not followed:` line.
 - `uses` covers types, `extends` and `implements`, values passed or read, and imports. It answers for definitions that a file can name directly, not for members of a class.
 - `cycles` counts an import only if it loads the other file when this one loads. Type-only imports and imports inside functions are named in a note.
 - `diff` compares the files on disk with the commit. It goes with `file` and with `show` set to `callers`, `impact` or `tests`.
