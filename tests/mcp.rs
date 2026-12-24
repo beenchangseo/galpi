@@ -528,6 +528,7 @@ fn an_unknown_folder_is_not_guessed_and_answers_no_project() {
     let mut client = Client::handshake(&dir, &[]);
     let tools = client.request("tools/list", json!({}));
     assert_eq!(tools["result"]["tools"][0]["name"], "find_symbol", "{tools}");
+    assert_eq!(tools["result"]["tools"][0]["_meta"], json!({ "anthropic/alwaysLoad": true }), "{tools}");
     let (failed, answer) = client.find(json!({ "name": "target" }));
     assert!(failed && error(&answer) == Some("no_project"), "{answer}");
     assert!(!dir.join(".galpi").exists(), "writes nothing when not bound");
@@ -1287,6 +1288,73 @@ fn unindexed_language_file_and_empty_worktree_state_why_nothing_was_found() {
     let _ = fs::remove_dir_all(dir);
 }
 
+#[test]
+fn files_that_are_not_read_are_told_when_they_name_what_was_asked_about() {
+    let dir = scratch("unread");
+    committed(
+        &dir,
+        &[
+            (".gitignore", "out/\n"),
+            ("src/api.ts", "export function load() { return 1; }\nexport const save = () => load();\nfunction inner() { return 2; }\nexport class Store {\n  reset() { return inner(); }\n}\nexport const store = new Store();\nexport function useList() {\n  const add = () => save();\n  return { add };\n}\nexport default function plain() {}\n"),
+            ("src/api.py", "def load():\n    return 1\n"),
+            ("src/Page.vue", "<script setup lang=\"ts\">\nimport { load, store } from './api';\nload();\nstore.reset();\n</script>\n"),
+            // What a function returns is reached through that function. A word of a text is no use.
+            ("src/List.svelte", "<script lang=\"ts\">\n  import { useList } from './api';\n  const { add } = useList();\n</script>\n<button onclick={add}>load and save</button>\n"),
+            // A framework may import by itself.
+            ("src/pages/index.astro", "---\nconst one = load();\n---\n<p>{one}</p>\n"),
+            ("out/Old.vue", "<script>\nimport { load, save } from '../src/api';\n</script>\n"),
+        ],
+    );
+    let mut client = Client::handshake(&dir, &[]);
+    let told = |answer: &str| answer.lines().find(|line| line.starts_with("not read: ")).map(str::to_string);
+    let load = client.find_settled(json!({ "name": "load", "file": "src/api.ts", "source": false }));
+    let line = "not read: 2 .astro/.vue files name load: src/Page.vue, src/pages/index.astro";
+    assert_eq!(body(&load), ["src/api.ts:1-1 function load", "callers: 1 confirmed, 0 unconfirmed; other uses: 0", line, "src/api.ts", "  2 save | export const save = () => load();"]);
+    for show in ["impact", "tests", "uses"] {
+        let (_, answer) = client.find(json!({ "name": "load", "file": "src/api.ts", "show": show }));
+        assert_eq!(told(&answer).as_deref(), Some(line), "{show}: {answer}");
+    }
+    for (name, want) in [("Store.reset", Some("not read: 1 .vue file names reset: src/Page.vue")), ("add", Some("not read: 1 .svelte file names add: src/List.svelte")), ("save", None), ("inner", None), ("plain", None)] {
+        let (_, answer) = client.find(json!({ "name": name }));
+        assert_eq!(told(&answer).as_deref(), want, "{answer}");
+    }
+    let (_, python) = client.find(json!({ "name": "load", "file": "src/api.py" }));
+    assert_eq!(told(&python), None, "{python}");
+    // Every part of an answer has its own, even where that leaves no room for a call.
+    let (_, parts) = client.find(json!({ "name": "load, useList, add", "file": "src/api.ts", "limit": 1 }));
+    assert_eq!(parts.lines().filter(|line| line.starts_with("not read: ")).count(), 3, "{parts}");
+    assert!(parts.lines().count() <= 20, "{parts}");
+
+    // What is in them is read at the time of the question, and which there are is kept up to date.
+    fs::write(dir.join("src/Page.vue"), "<script>\nimport plain, { save } from './api';\n</script>\n").unwrap();
+    fs::remove_file(dir.join("src/pages/index.astro")).unwrap();
+    fs::write(dir.join("src/New.vue"), "<script>\nimport { save as keep } from './api';\n</script>\n").unwrap();
+    let began = Instant::now();
+    loop {
+        let save = client.find_settled(json!({ "name": "save" }));
+        if told(&save).as_deref() == Some("not read: 2 .vue files name save: src/New.vue, src/Page.vue") {
+            break;
+        }
+        assert!(began.elapsed() < WAIT, "{save}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let (_, load) = client.find(json!({ "name": "load", "file": "src/api.ts" }));
+    assert_eq!(told(&load), None, "{load}");
+    let (_, plain) = client.find(json!({ "name": "plain" }));
+    assert_eq!(told(&plain).as_deref(), Some("not read: 1 .vue file names plain: src/Page.vue"), "{plain}");
+
+    // So does a change: also of what is no longer there, which those files still ask for.
+    let api = fs::read_to_string(dir.join("src/api.ts")).unwrap();
+    fs::write(dir.join("src/api.ts"), api.replace("export const save = () => load();\n", "").replace("save()", "load()").replace("plain() {}", "plain() { return 4; }")).unwrap();
+    let ask = |arguments: Value| Client::handshake(&dir, &[]).find_settled(arguments);
+    let changed = ask(json!({ "diff": "HEAD", "file": "src/api.ts" }));
+    assert!(changed.contains(" function plain: no caller found; not read: 1 .vue file names it: src/Page.vue\n"), "{changed}");
+    assert!(changed.contains("  taken out: function save; ") && changed.contains("; not read: 2 .vue files name it: src/New.vue, src/Page.vue\n"), "{changed}");
+    let impact = ask(json!({ "diff": "HEAD", "file": "src/api.ts", "show": "impact" }));
+    assert!(impact.contains("; not read: 3 .svelte/.vue files name what changed: "), "{impact}");
+    let _ = fs::remove_dir_all(dir);
+}
+
 /// The line that counts the callers and the other uses.
 fn counted(answer: &str) -> &str {
     answer.lines().find(|line| line.starts_with("callers: ")).unwrap_or_else(|| panic!("no counts: {answer}"))
@@ -1588,6 +1656,112 @@ fn a_change_is_followed_to_indirect_callers_and_to_the_tests_that_reach_it() {
     assert_eq!([items(&first), items(&next)].concat(), items(&impact));
     let refused = client.request("tools/call", json!({ "name": "find_symbol", "arguments": { "name": "query", "show": "everything" } }));
     assert!(refused["error"]["message"].as_str().is_some_and(|message| message.contains("callers, calls, impact, tests")), "{refused}");
+    let _ = fs::remove_dir_all(dir);
+}
+
+/// A component is often exported as what a call makes of it (`export default observer(Avatar)`). Its users call that value, not the component: they are counted apart, under the line that makes it.
+#[test]
+fn callers_of_what_a_wrapper_makes_are_given_apart_with_the_line_that_makes_it() {
+    let dir = scratch("wrapped");
+    committed(
+        &dir,
+        &[
+            ("src/Avatar.tsx", "import { observer } from 'mobx-react';\nimport { memo } from 'react';\nexport function Avatar() {\n  return load();\n}\nexport const Small = memo(Avatar);\nexport default observer(Small);\nfunction load() { return null; }\n"),
+            ("src/page.tsx", "import Avatar, { Small, Avatar as Plain } from './Avatar';\nexport function Page() {\n  return <Avatar />;\n}\nexport const row = () => <Small />;\nexport const cell = () => <Plain />;\n"),
+            // In another file, by a call of what a call gives, over several lines.
+            ("src/linked.tsx", "import { connect } from 'react-redux';\nimport { Page } from './page';\nexport default connect(\n  (state) => state,\n)(Page);\n"),
+            ("src/linked.test.tsx", "import Linked from './linked';\nit('shows', () => { render(<Linked />); });\n"),
+            // A function written where it is wrapped. What is inside such a function is not what is wrapped.
+            ("src/inline.tsx", "import { memo } from 'react';\nexport default memo(function Inline() {\n  function within() { return 1; }\n  return within();\n});\n"),
+            ("src/arrow.tsx", "import { memo } from 'react';\nimport Inline from './inline';\nexport const Arrow = memo(() => {\n  function inside() {}\n  return <Inline />;\n});\nexport const top = <Arrow />;\n"),
+            // None of these is what a call makes of the page itself: an object that holds it, a function that gives it, what it gave, an instance.
+            ("src/other.tsx", "import { Page } from './page';\nconst table = { Page };\nconst given = make(() => Page);\nconst made = make(Page());\nconst own = new Holder(Page);\nexport const all = () => [table(), given(), made(), own()];\n"),
+        ],
+    );
+    let mut client = Client::handshake(&dir, &[]);
+    let avatar = client.find_settled(json!({ "name": "Avatar", "source": false }));
+    let want = [
+        "src/Avatar.tsx:3-5 function Avatar",
+        "callers: 1 confirmed, 0 unconfirmed; 2 through a wrapper; other uses: 1 value, 1 import",
+        "src/page.tsx",
+        "  6 cell | export const cell = () => <Plain />;",
+        "through Small: src/Avatar.tsx:6 | export const Small = memo(Avatar);",
+        "src/page.tsx",
+        "  5 row | export const row = () => <Small />;",
+        "through default: src/Avatar.tsx:7 | export default observer(Small);",
+        "src/page.tsx",
+        "  3 Page | return <Avatar />;",
+        "other uses (1 of 2 lines; `show: \"uses\"` lists all):",
+        "src/Avatar.tsx",
+        "  6 value Small | export const Small = memo(Avatar);",
+    ];
+    assert_eq!(body(&avatar), want);
+    let (_, page) = client.find(json!({ "name": "Page", "source": false }));
+    assert!(page.contains("; 1 through a wrapper; ") && page.contains("\nthrough default: src/linked.tsx:3 | export default connect( … )(Page);\nsrc/linked.test.tsx\n  2 - | "), "{page}");
+
+    let (_, inline) = client.find(json!({ "name": "Inline", "source": false }));
+    let want = ["callers: 0 confirmed, 0 unconfirmed; 1 through a wrapper; other uses: 0", "through default: src/inline.tsx:2 | export default memo(function Inline() {", "src/arrow.tsx", "  5 Arrow | return <Inline />;"];
+    assert_eq!(body(&inline)[1..], want);
+    for inside in ["within", "inside"] {
+        let (_, answer) = client.find(json!({ "name": inside, "source": false }));
+        assert!(!answer.contains("through"), "{answer}");
+    }
+
+    // Pages of any size join to the same list, and every page says what its first calls go through.
+    for limit in [1, 2, 3] {
+        let (mut listed, mut cursor) = (Vec::new(), None);
+        loop {
+            let mut asked = json!({ "name": "Avatar", "source": false, "limit": limit });
+            if let Some(cursor) = &cursor {
+                asked["cursor"] = json!(cursor);
+            }
+            let (_, answer) = client.find(asked);
+            let mut through = "";
+            for line in answer.lines().take_while(|line| !line.starts_with("other uses")) {
+                if let Some(name) = line.strip_prefix("through ") {
+                    through = name.split(':').next().unwrap();
+                } else if let Some(site) = line.strip_prefix("  ") {
+                    listed.push(format!("{through} {}", site.split(' ').next().unwrap()));
+                }
+            }
+            cursor = more(&answer).map(|(_, cursor)| cursor.to_string());
+            if cursor.is_none() {
+                break;
+            }
+        }
+        assert_eq!(listed, [" 6", "Small 5", "default 3"], "limit {limit}");
+    }
+
+    // What follows calls goes on through the wrapper and says so.
+    let (_, impact) = client.find(json!({ "name": "load", "show": "impact" }));
+    let want = [
+        "impact: 1 direct and 5 indirect callers in 3 files, and 1 test file",
+        "directly",
+        "  src/Avatar.tsx Avatar:4",
+        "2 calls away",
+        "  src/page.tsx Page:3 > default; row:5 > Small; cell:6 > Avatar",
+        "3 calls away",
+        "  src/other.tsx made:4 > Page",
+        "4 calls away",
+        "  src/other.tsx all:6 > made",
+    ];
+    assert_eq!(body(&impact)[1..], want);
+    let (_, tests) = client.find(json!({ "name": "load", "show": "tests" }));
+    assert_eq!(body(&tests)[1..], ["tests: reached by calls from 1 file", "3 calls away", "  src/linked.test.tsx 2 > default"]);
+    let (_, way) = client.find(json!({ "name": "Page -> load" }));
+    let want = [
+        "path: Page reaches load in 2 calls",
+        "  src/page.tsx:3 Page | return <Avatar />;",
+        "  src/Avatar.tsx:7 default | export default observer(Small);",
+        "  src/Avatar.tsx:6 Small | export const Small = memo(Avatar);",
+        "  src/Avatar.tsx:4 Avatar | return load();",
+        "  src/Avatar.tsx:8-8 function load",
+    ];
+    assert_eq!(body(&way), want);
+    fs::write(dir.join("src/page.tsx"), fs::read_to_string(dir.join("src/page.tsx")).unwrap().replace("<Avatar />", "<Avatar small />")).unwrap();
+    drop(client);
+    let change = Client::handshake(&dir, &[]).find_settled(json!({ "diff": "HEAD" }));
+    assert!(change.contains("\n  2-4 function Page: 1 caller and 1 in tests: src/other.tsx made:4, src/linked.test.tsx:2 > default\n"), "{change}");
     let _ = fs::remove_dir_all(dir);
 }
 

@@ -551,6 +551,11 @@ pub(crate) fn of(db: &Connection, name: &str, found: &[&Found]) -> rusqlite::Res
 }
 
 impl Uses {
+    /// Whether one of them is a value passed on or read.
+    pub fn any_value(&self) -> bool {
+        self.places.values().flat_map(BTreeMap::values).any(|kinds| kinds & 1 << Kind::Value as u8 != 0)
+    }
+
     /// How many lines have each kind of use: `2 read, 1 import`, or `0`.
     pub fn counted(&self) -> String {
         let mut count = [0; 8];
@@ -646,6 +651,24 @@ fn places(db: &Connection, file: i64, name: &str, ids: &[i64], locals: &BTreeSet
                     next.push(step);
                 }
             }
+        }
+    }
+    Ok(found)
+}
+
+/// Files that pass on the definitions `symbols` as values, or read them: the definition, the file, the name it goes by there, the lines. Members are left out.
+pub(crate) fn passed_on(db: &Connection, symbols: &[i64]) -> rusqlite::Result<Vec<(i64, i64, String, Vec<usize>)>> {
+    let mut used = db.prepare_cached(
+        "SELECT s.id, u.file, u.name, u.at FROM json_each(?1) q CROSS JOIN symbol s CROSS JOIN use u ON u.file = s.file AND u.name = s.name AND u.def = s.id WHERE s.id = q.value AND s.binding = 'module'
+         UNION ALL SELECT s.id, u.file, u.name, u.at FROM json_each(?1) q CROSS JOIN symbol s CROSS JOIN export e ON e.file = s.file AND e.local = s.name AND e.from_name IS NULL
+             CROSS JOIN import i ON i.def_file = e.file AND i.def_name = e.name CROSS JOIN use u ON u.file = i.file AND u.name = i.local AND u.def = 0 WHERE s.id = q.value AND s.binding = 'module'",
+    )?;
+    let mut found = Vec::new();
+    let mut rows = used.query([json!(symbols).to_string()])?;
+    while let Some(row) = rows.next()? {
+        let lines: Vec<usize> = unpack(row.get_ref(3)?.as_blob()?).into_iter().filter(|(_, kinds)| kinds & 1 << Kind::Value as u8 != 0).map(|(line, _)| line).collect();
+        if !lines.is_empty() {
+            found.push((row.get(0)?, row.get(1)?, row.get(2)?, lines));
         }
     }
     Ok(found)

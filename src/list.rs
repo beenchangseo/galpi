@@ -48,6 +48,11 @@ fn fit(groups: impl Iterator<Item = usize>, mut skip: usize, mut items: usize, m
 }
 
 impl List {
+    /// Adds to what is said of what was not looked at.
+    pub fn also(&mut self, note: Option<String>) {
+        self.note = Some(self.note.take().into_iter().chain(note).collect::<Vec<_>>().join("; ")).filter(|note| !note.is_empty());
+    }
+
     /// Writes the summary and the items that fit into `answer`. `window.lines` is what is left for them and the cursor.
     pub fn write(&self, db: &Connection, root: &Path, window: &Window, answer: &mut Value) -> rusqlite::Result<PageEnd> {
         let total = self.groups.iter().map(|group| group.1.len()).sum();

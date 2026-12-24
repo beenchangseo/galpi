@@ -204,6 +204,16 @@ fn a_graph_that_applied_set_edits_equals_the_reindexed_graph() {
     fs::remove_file(&data).unwrap();
     bench.check(&mut index, &[data], "unindexed file deleted");
 
+    // Of the files that are not read but use definitions, the index keeps which there are.
+    let page = bench.write("app/page.vue", "<script>\nimport { work } from '../lib';\n</script>\n");
+    assert!(bench.check(&mut index, &[page.clone()], "template added").changed);
+    bench.write("app/page.vue", "<p></p>\n");
+    assert!(!bench.check(&mut index, &[page.clone()], "template edited").changed);
+    fs::remove_file(&page).unwrap();
+    assert!(bench.check(&mut index, &[page], "template deleted").changed);
+    let page = bench.write("app/page.vue", "<p></p>\n");
+    bench.check(&mut index, &[page], "template added again");
+
     fs::remove_file(&later).unwrap();
     let report = bench.check(&mut index, &[later], "file deleted");
     assert_eq!(report.removed, 1);
@@ -4689,7 +4699,7 @@ const PLANTED_TS: &[(&str, &str)] = &[("package.json", r#"{ "workspaces": ["*"] 
 
 fn typescript(name: &'static str) -> Flavor {
     let define = |name: &str| format!("export function {name}() {{}}\n");
-    Flavor { name, ext: "ts", content, tinker, config: config_ts, other: |_| "data.json".to_string(), returns: "): ", define, head: "", stems: STEMS, planted: PLANTED_TS, by_package: false, retyped: RETYPED }
+    Flavor { name, ext: "ts", content, tinker, config: config_ts, other: |dice| ["data.json", "data.vue"][dice.roll(2)].to_string(), returns: "): ", define, head: "", stems: STEMS, planted: PLANTED_TS, by_package: false, retyped: RETYPED }
 }
 
 fn python(name: &'static str) -> Flavor {

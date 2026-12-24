@@ -803,6 +803,33 @@ impl<'a> Rules<'a> {
         }
     }
 
+    /// Whether calling the variable `name` of `file` runs what `file` calls `given`: its value is another name of it, or what a call makes of it (`memo(F)`, `connect(a)(F)`). Without `given`, whether a call makes it of a function written there.
+    pub(crate) fn stands_for(&mut self, file: i64, name: &str, given: Option<&str>) -> rusqlite::Result<bool> {
+        let (name, given) = (self.name(name), given.map(|given| self.name(given)));
+        let decl = match self.decl(file, name) {
+            Ok(Some(decl)) => decl,
+            Err(Stop::Sql(error)) => return Err(error),
+            Ok(None) | Err(Stop::Cycle | Stop::Deep) => return Ok(false),
+        };
+        let values: Vec<ValueId> = self.decls[decl as usize].parts.iter().filter_map(|part| if let Kind::Variable { value, .. } = part.kind { value } else { None }).collect();
+        Ok(values.into_iter().any(|value| self.made_of(value, given, true)))
+    }
+
+    /// Whether a value is what a call, or a call of what that gives, makes of `given`, or is that itself where that counts.
+    fn made_of(&mut self, value: ValueId, given: Option<Name>, itself: bool) -> bool {
+        match self.values[value as usize].clone() {
+            Value::Piece(n) => {
+                let piece = self.piece(self.value_block[value as usize], n);
+                self.made_of(piece, given, itself)
+            }
+            Value::Name(name) => itself && given == Some(name),
+            Value::Func(_) => itself && given.is_none(),
+            Value::Prop(_, of) => self.made_of(of, given, false),
+            Value::Call(call) if !call.new => self.made_of(call.callee, given, false) || call.given.iter().any(|&(_, of)| self.made_of(of, given, true)),
+            _ => false,
+        }
+    }
+
     fn link_read(&mut self, file: i64, name: &str, expr: &str) -> Read<Option<Vec<i64>>> {
         let Some(block) = self.body(file)? else { return Ok(None) };
         let property = expr.starts_with('=');

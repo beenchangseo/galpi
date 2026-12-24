@@ -13,6 +13,8 @@ use crate::{
     query::{
         Found, IMPORTED, IMPORTED_ONLY, MEMBER_TYPE, MEMBER_TYPE_ONLY, Of, STATIC_IMPORTED_ONLY, STATIC_IMPORTED_UNIQUE, THROUGH_HOLDER, THROUGH_MODULE, THROUGH_MODULE_ONLY, through_holder_only,
     },
+    ts_types::Rules,
+    uses::passed_on,
 };
 
 /// Longest `calls:` line of an answer about something else. Every answer pays for it, so what does not fit is only counted.
@@ -165,12 +167,69 @@ pub(crate) struct Callers<'a> {
     /// What it sorted out itself: calls by the file, name and holder they reach, and (name, file) of those that stay unconfirmed.
     sorted: HashMap<(i64, String, String), Vec<i64>>,
     loose: Vec<(String, i64)>,
+    /// Reads what values are made of. Made when first needed.
+    rules: Option<Rules<'a>>,
+}
+
+/// A variable that stands for a definition: what a call makes of it (`export default observer(F)`, `const A = connect(a)(F)`), or another name of it. Who calls the variable runs the definition.
+pub(crate) struct Wrapper {
+    pub symbol: i64,
+    /// The definition, or the variable that stands for it in turn.
+    pub of: i64,
+    pub file: i64,
+    pub name: String,
+    pub line: usize,
+    /// Where the definition is named in what makes the variable.
+    pub at: usize,
 }
 
 impl<'a> Callers<'a> {
     pub fn new(db: &'a Connection) -> rusqlite::Result<Self> {
         let waiting = waiting(db)?;
-        Ok(Self { db, unmet: waiting.clone(), waiting, unsorted: BTreeSet::new(), sorted: HashMap::new(), loose: Vec::new() })
+        Ok(Self { db, unmet: waiting.clone(), waiting, unsorted: BTreeSet::new(), sorted: HashMap::new(), loose: Vec::new(), rules: None })
+    }
+
+    /// The variables that stand for the definitions `symbols`, which are of one language, and those that stand for these. Only for TypeScript the index keeps what values variables have.
+    pub fn wrappers(&mut self, resolver: Option<Resolver>, symbols: &[i64]) -> rusqlite::Result<Vec<Wrapper>> {
+        let mut found: Vec<Wrapper> = Vec::new();
+        let mut next = if resolver == Some(Resolver::Oxc) { symbols.to_vec() } else { Vec::new() };
+        // Only variables whose value names the definition are read: a file may use a definition in many places, and hubs are used in thousands of files.
+        let mut naming = self.db.prepare_cached("SELECT name FROM typing WHERE file = ?1 AND name > '' AND instr(text, 'N' || ?2 || ';') > 0 AND (substr(text, 1, 2) = 'V=' OR instr(text, char(13) || 'V=') > 0)")?;
+        let mut variable = self.db.prepare_cached("SELECT id, line, end_line FROM symbol WHERE file = ?1 AND name = ?2 AND kind = 'variable' AND binding = 'module'")?;
+        // A function written where it is wrapped has no name to look for: `export default memo(function F() {})`. It takes the lines of the variable.
+        let mut written = self.db.prepare_cached(
+            "SELECT w.id, w.file, w.name, w.line FROM symbol s CROSS JOIN symbol w ON w.file = s.file AND w.name = s.container AND w.kind = 'variable' AND w.binding = 'module' AND w.line = s.line AND w.end_line = s.end_line
+              WHERE s.id = ?1 AND s.kind = 'function' AND s.binding = 'local'",
+        )?;
+        for of in next.clone() {
+            for row in written.query_map([of], |row| Ok(Wrapper { symbol: row.get(0)?, of, file: row.get(1)?, name: row.get(2)?, line: row.get(3)?, at: row.get(3)? }))? {
+                let row = row?;
+                if !symbols.contains(&row.symbol) && self.rules.get_or_insert_with(|| Rules::new(self.db)).stands_for(row.file, &row.name, None)? {
+                    next.push(row.symbol);
+                    found.push(row);
+                }
+            }
+        }
+        while !next.is_empty() {
+            let known = found.len();
+            for (of, file, given, lines) in passed_on(self.db, &next)? {
+                let names = naming.query_map(params![file, given], |row| row.get(0))?.collect::<Result<Vec<String>, _>>()?;
+                for name in names {
+                    if !self.rules.get_or_insert_with(|| Rules::new(self.db)).stands_for(file, &name, Some(&given))? {
+                        continue;
+                    }
+                    for row in variable.query_map(params![file, name], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, usize>(1)?, row.get::<_, usize>(2)?)))? {
+                        let (symbol, line, end_line) = row?;
+                        if !symbols.contains(&symbol) && found.iter().all(|at| at.symbol != symbol) {
+                            let at = lines.iter().copied().find(|at| (line..=end_line).contains(at)).unwrap_or(line);
+                            found.push(Wrapper { symbol, of, file, name: name.clone(), line, at });
+                        }
+                    }
+                }
+            }
+            next = found[known..].iter().map(|at| at.symbol).collect();
+        }
+        Ok(found)
     }
 
     /// Every confirmed call of the definitions, which are of one language. A call of several that share name and holder may be given for one of them only.

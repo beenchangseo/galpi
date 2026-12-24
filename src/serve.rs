@@ -17,7 +17,7 @@ use notify::{
 use rmcp::{
     ErrorData, RoleServer, ServerHandler, ServiceExt,
     model::{
-        CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, Implementation, JsonObject, ListToolsResult,
+        CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, Implementation, JsonObject, ListToolsResult, MetaObject,
         PaginatedRequestParams, ServerCapabilities, ServerConfig, Tool, ToolAnnotations,
     },
     service::RequestContext,
@@ -193,7 +193,9 @@ impl ServerHandler for Server {
              Skip for literal strings, env vars, or non-code files. Unknown names return similar names.",
             Arc::new(schema),
         )
-        .with_annotations(ToolAnnotations::new().read_only(true));
+        .with_annotations(ToolAnnotations::new().read_only(true))
+        // Claude Code shows an agent only the names of MCP tools until it searches for one. This one is to be thought of before grep, which is always in sight. `"alwaysLoad": false` in the user's config still hides it.
+        .with_meta(MetaObject(rmcp::object!({ "anthropic/alwaysLoad": true })));
         Ok(ListToolsResult::with_all_items(vec![tool]))
     }
 
