@@ -16,12 +16,14 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
 
 use crate::{
-    cycles, diff,
+    cycles,
+    diff::{self, some},
     extract::{EITHER, MADE, NESTED, SUPERCLASS, fits},
     index::{View, fingerprint, view},
     go_types, java_types, lang,
     links::{self, Callers, Wrapper},
-    overview, python_types, rust_types, several, ts_types,
+    list::{Item, List},
+    overview, properties, python_types, rust_types, several, ts_types,
     unread,
     uses::{self, Uses},
     walk, words,
@@ -40,6 +42,8 @@ const FIRST_USES: usize = 5;
 const SNIPPET: usize = 160;
 /// One source line of a definition is cut at this many characters.
 const SOURCE_LINE: usize = 400;
+/// Fewest and most lines of code given for one call when an answer has lines left.
+const AROUND: Range<usize> = 5..40;
 /// Number of refreshing files named in a text answer.
 const REFRESHING: usize = 3;
 /// A section with no more lines than this leaves out the line of what the definition calls.
@@ -1640,7 +1644,7 @@ impl Show {
     pub const ALL: [(&'static str, Show); 6] = [("callers", Show::Callers), ("calls", Show::Calls), ("impact", Show::Impact), ("tests", Show::Tests), ("uses", Show::Uses), ("cycles", Show::Cycles)];
 }
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub struct Request {
     /// The name to find. May be written as `Owner.name`. If absent, gives the definition list of `file`.
     pub name: Option<String>,
@@ -1727,7 +1731,7 @@ pub(crate) fn clip(line: &str) -> String {
 }
 
 /// One source line of a definition. Indentation is kept, and a long line records how many characters were cut. A line limit alone cannot bound the answer for a file with lines tens of thousands of characters long.
-fn cut(line: &str) -> String {
+pub(crate) fn cut(line: &str) -> String {
     match line.char_indices().nth(SOURCE_LINE) {
         Some((cut, _)) => format!("{}…[+{} chars]", &line[..cut], line[cut..].chars().count()),
         None => line.to_string(),
@@ -1755,7 +1759,7 @@ pub(crate) fn query_key(request: &Request, file: Option<&str>) -> u64 {
 /// The limit minus the common headers and the headers and cursor room (reserved) the list or sections will use.
 /// An answer that is a part of another has its lines set (`room`) and no first line of its own.
 pub(crate) fn reply_room(answer: &Value, limit: usize, reserved: usize) -> usize {
-    answer["room"].as_u64().map_or(limit.max(MIN_REPLY_LINES) - 1, |room| room as usize) - usize::from(answer.get("refreshing").is_some()) - usize::from(answer.get("build_profile").is_some()) - reserved
+    answer["room"].as_u64().map_or(limit.max(MIN_REPLY_LINES) - 1, |room| room as usize) - usize::from(answer.get("refreshing").is_some()) - usize::from(answer.get("build_profile").is_some()) - usize::from(answer.get("also").is_some()) - reserved
 }
 
 /// Answers a query. `between` is called after the snapshot is checked and before the page is read. Tests use it to slip in a refresh in between.
@@ -1788,6 +1792,7 @@ pub fn find(db: &Connection, root: &Path, request: &Request, pending: &Pending, 
         return Ok(not_ready(answer));
     }
 
+    let request = &by_file(&tx, request)?;
     let (mut offset, mut source, mut snippets) = (0, request.source, request.snippets);
     if let Some(cursor) = &request.cursor {
         // The cursor is "position:what was given:query.snapshot". What to give follows what the first page decided.
@@ -1830,10 +1835,72 @@ pub fn find(db: &Connection, root: &Path, request: &Request, pending: &Pending, 
     if let Some(asked) = &request.diff {
         return diff::answer(&tx, root, request, asked, offset, (source, snippets), &now, answer);
     }
-    if let Some(name) = request.name.as_deref().filter(|name| name.contains(',') || name.contains("->")) {
-        return several::answer(&tx, root, request, name, offset, (source, snippets), &now, answer);
+    let mut answer = match request.name.as_deref().filter(|name| name.contains(',') || name.contains("->")) {
+        Some(name) => several::answer(&tx, root, request, name, offset, (source, snippets), &now, answer)?,
+        None => one_name(&tx, root, request, offset, (source, snippets), &now, answer)?,
+    };
+    if snippets && offset == 0 {
+        widen(&tx, root, request.limit, &mut answer)?;
     }
-    one_name(&tx, root, request, offset, (source, snippets), &now, answer)
+    Ok(answer)
+}
+
+/// Lines of `limit` that `answer` leaves free. None if there is more to the answer than what is on this page.
+pub(crate) fn spare(answer: &Value, limit: usize) -> Option<usize> {
+    fn whole(answer: &Value) -> bool {
+        answer.get("cursor").is_none() && answer.get("left_out").is_none() && ["answers", "parts"].into_iter().filter_map(|key| answer[key].as_array()).flatten().all(whole)
+    }
+    whole(answer).then(|| limit.clamp(MIN_REPLY_LINES, MAX_LIMIT).saturating_sub(render(answer).lines().count()))
+}
+
+/// Uses the lines the answer leaves free for the code around each call, so that the calling files need not be opened for it.
+fn widen(db: &Connection, root: &Path, limit: usize, answer: &mut Value) -> rusqlite::Result<()> {
+    fn callers<'a>(answer: &'a mut Value, seen: &mut HashSet<(String, usize)>, sites: &mut Vec<&'a mut Value>) {
+        // Lines of the definitions are here already.
+        let file = answer["symbol"]["file"].as_str().unwrap_or_default().to_string();
+        for chunk in answer["source"].as_array().into_iter().flatten() {
+            let from = chunk["from_line"].as_u64().unwrap_or(0) as usize;
+            seen.extend(chunk["text"].as_str().into_iter().flat_map(str::lines).enumerate().map(|(at, _)| (file.clone(), from + at)));
+        }
+        for (key, value) in answer.as_object_mut().into_iter().flatten() {
+            match (key.as_str(), value) {
+                ("callers", Value::Array(found)) => sites.extend(found),
+                ("answers" | "parts", Value::Array(parts)) => parts.iter_mut().for_each(|part| callers(part, seen, sites)),
+                _ => {}
+            }
+        }
+    }
+    let Some(spare) = spare(answer, limit) else { return Ok(()) };
+    let (mut seen, mut sites) = (HashSet::new(), Vec::new());
+    callers(answer, &mut seen, &mut sites);
+    let share = (spare / sites.len().max(1)).min(AROUND.end);
+    if share < AROUND.start {
+        return Ok(());
+    }
+    let mut hash_of = db.prepare_cached("SELECT hash FROM file WHERE path = ?1")?;
+    let mut around = db.prepare_cached(
+        "SELECT s.line, s.end_line FROM symbol s JOIN file f ON f.id = s.file WHERE f.path = ?1 AND s.name = ?3 AND s.line <= ?2 AND s.end_line >= ?2 ORDER BY s.end_line - s.line LIMIT 1",
+    )?;
+    let mut texts: HashMap<String, Option<String>> = HashMap::new();
+    for site in sites {
+        let (Some(path), Some(line)) = (site["file"].as_str(), site["line"].as_u64()) else { continue };
+        let (path, line) = (path.to_string(), line as usize);
+        if !texts.contains_key(&path) {
+            texts.insert(path.clone(), unchanged(root, &path, hash_of.query_row([&path], |row| row.get(0))?));
+        }
+        let Some(lines) = texts[&path].as_ref().map(|text| text.lines().collect::<Vec<_>>()) else { continue };
+        let within = site["in"].as_str().map(|within| split_owner(within).1);
+        let (first, last) = around.query_row(params![path, line, within], |row| Ok((row.get(0)?, row.get(1)?))).optional()?.unwrap_or((1, lines.len()));
+        // The whole function if it is short enough, or else more of what follows the call than of what is before it.
+        let last = last.min((line.saturating_sub(share / 3)).max(first) + share - 1).min(lines.len());
+        let first = first.max((last + 1).saturating_sub(share));
+        // Lines that an earlier call in the same place has brought are not repeated.
+        let new: Vec<String> = (first..=last).filter(|&at| seen.insert((path.clone(), at))).map(|at| format!("{at}| {}", cut(lines[at - 1]))).collect();
+        if new.len() > 1 {
+            site["around"] = json!(new);
+        }
+    }
+    Ok(())
 }
 
 /// Given up to position `shown` of the list. If anything is left, say it was omitted and give a cursor. `key` is what was asked.
@@ -1871,10 +1938,40 @@ pub(crate) fn definitions(db: &Connection, asked: &str, file: Option<&str>) -> r
     Ok(named(db, name, file)?.into_iter().filter(|row| owned(owner, row.4.as_deref())).collect())
 }
 
+/// The indexed files whose path or name, with or without its ending, is `asked`.
+fn files_called(db: &Connection, asked: &str) -> rusqlite::Result<Vec<String>> {
+    if !asked.contains(['.', '/']) {
+        return Ok(Vec::new());
+    }
+    let asked = asked.trim_start_matches("./");
+    let is = |path: &str| path.strip_suffix(asked).is_some_and(|before| before.is_empty() || before.ends_with('/'));
+    let mut paths = db.prepare_cached("SELECT path FROM file ORDER BY path")?.query_map([], |row| row.get::<_, String>(0))?.collect::<Result<Vec<_>, _>>()?;
+    paths.retain(|path| is(path) || path.rsplit_once('.').is_some_and(|(stem, _)| is(stem)));
+    Ok(paths)
+}
+
+/// A question whose `name` is that of one file and of no definition is about that file.
+pub(crate) fn by_file(db: &Connection, request: &Request) -> rusqlite::Result<Request> {
+    let mut asked = request.clone();
+    if let (Some(name), None, None) = (&request.name, &request.file, &request.diff)
+        && definitions(db, name, None)?.is_empty()
+        && let [path] = &files_called(db, name)?[..]
+    {
+        (asked.name, asked.file) = (None, Some(path.clone()));
+    }
+    Ok(asked)
+}
+
 /// Answers about one name, or about a file if none is given. `now` is the snapshot cursors are bound to.
 pub(crate) fn one_name(tx: &Connection, root: &Path, request: &Request, offset: usize, (source, snippets): (bool, bool), now: &str, mut answer: Value) -> rusqlite::Result<Value> {
     let limit = request.limit.clamp(1, MAX_LIMIT);
     let rest = |answer: &mut Value, shown: usize, total: usize, file: Option<&str>| rest(answer, shown, total, query_key(request, file), (source, snippets), now);
+    let listed = |list: List, limit: usize, mut answer: Value| {
+        let window = Window { source: false, snippets, offset, limit, lines: reply_room(&answer, limit, 0), skip_unconfirmed: false };
+        let end = list.write(tx, root, &window, &mut answer)?;
+        rest(&mut answer, end.at, end.total, request.file.as_deref());
+        Ok(answer)
+    };
 
     let Some(asked) = &request.name else {
         // Asked without a name, the answer is that file's definition list.
@@ -1890,10 +1987,7 @@ pub(crate) fn one_name(tx: &Connection, root: &Path, request: &Request, offset: 
             Some((id, _)) => Some(overview::file(tx, id, path, request.show)?),
         };
         if let Some(list) = list {
-            let window = Window { source: false, snippets, offset, limit, lines: reply_room(&answer, limit, 0), skip_unconfirmed: false };
-            let end = list.write(tx, root, &window, &mut answer)?;
-            rest(&mut answer, end.at, end.total, request.file.as_deref());
-            return Ok(answer);
+            return listed(list, limit, answer);
         }
         let total = file.map(|file| file.1);
         if let Some((id, _)) = file {
@@ -1944,14 +2038,22 @@ pub(crate) fn one_name(tx: &Connection, root: &Path, request: &Request, offset: 
     if files.is_empty() {
         let limit = limit.min(reply_room(&answer, limit, 3));
         // No name has a space in it: these are words.
-        let (total, page) = if asked.contains(char::is_whitespace) { (0, Vec::new()) } else { similar(tx, name, limit, offset)? };
+        let phrase = asked.contains(char::is_whitespace);
+        if !phrase {
+            let within = request.file.as_deref();
+            let list = match files_called(tx, asked)? {
+                paths if paths.is_empty() => [uses::imported(tx, owner, name, asked, within)?, properties::listing(tx, root, owner, name, within)?.map(|found| found.0)].into_iter().flatten().reduce(List::and),
+                paths => Some(List { summary: format!("{} files are called {asked}; pass `file` to choose one", paths.len()), note: None, groups: vec![(String::new(), paths.into_iter().map(|text| Item { text, quote: None }).collect())] }),
+            };
+            if let Some(list) = list {
+                return listed(list, limit, answer);
+            }
+        }
+        let (total, page) = if phrase { (0, Vec::new()) } else { similar(tx, name, limit, offset)? };
         if total == 0 && let Some(list) = words::find(tx, asked, request.file.as_deref())? {
             // Best first, so far down the list there is little worth its tokens unless more was asked for.
             let limit = if request.limit == DEFAULT_LIMIT { words::FIRST } else { limit };
-            let window = Window { source: false, snippets, offset, limit, lines: reply_room(&answer, limit, 0), skip_unconfirmed: false };
-            let end = list.write(tx, root, &window, &mut answer)?;
-            rest(&mut answer, end.at, end.total, request.file.as_deref());
-            return Ok(answer);
+            return listed(list, limit, answer);
         }
         answer["name"] = json!(asked);
         // Asked with a file chosen, the answer is that it is not in that file. Similar names are looked up in other files too.
@@ -1970,6 +2072,22 @@ pub(crate) fn one_name(tx: &Connection, root: &Path, request: &Request, offset: 
         rest(&mut answer, offset + page.len(), total, request.file.as_deref());
         return Ok(answer);
     }
+    // A property can have the name of a definition. A function in an object literal is one, and what only the function around it can name is as likely not what was meant.
+    let scripts = owner.is_none() && request.file.is_none() && found.iter().all(|row| lang::of(&row.2).is_some_and(|lang| lang.resolver == lang::Resolver::Oxc));
+    let local = found.iter().all(|row| matches!(row.5.as_deref(), None | Some("local")) && matches!(row.3.as_str(), "function" | "method" | "variable"));
+    if scripts
+        && (request.show == Show::Uses || request.show == Show::Callers && local)
+        && let Some((mut list, 1..)) = properties::listing(tx, root, None, name, None)?
+    {
+        if request.show == Show::Uses {
+            if files.len() == 1 && found.iter().all(|row| row.5.as_deref() == Some("module")) {
+                list = uses::listing(tx, root, name, &found, &Window { source: false, snippets, offset, limit, lines: 0, skip_unconfirmed: false })?.and(list);
+            }
+            list.also(Some(format!("defined in {}; pass `file` for the uses of one definition alone", some(&files.iter().map(|file| file.to_string()).collect::<Vec<_>>(), 3))));
+            return listed(list, limit, answer);
+        }
+        answer["also"] = json!(format!("also a {}; `show: \"uses\"` lists its places", list.summary));
+    }
     // A part per file needs four lines.
     if files.len() > SEVERAL || files.len() > 1 && reply_room(&answer, limit, 1) < 4 * files.len() {
         // The same name is in many files. Give only the definition list and let the caller choose.
@@ -1978,6 +2096,7 @@ pub(crate) fn one_name(tx: &Connection, root: &Path, request: &Request, offset: 
         answer["name"] = json!(asked);
         answer["message"] = json!("Several files define this name. Call again with `file` set to one of them.");
         answer["matches"] = json!(page);
+        answer["or"] = json!(if scripts && answer.get("also").is_none() { "; for a field or property of that name, ask as `Owner.name` or with `show: \"uses\"`" } else { "" });
         answer["total"] = json!({ "definitions": found.len(), "files": files.len() });
         rest(&mut answer, offset + page.len(), found.len(), request.file.as_deref());
         return Ok(answer);
@@ -2032,7 +2151,7 @@ fn section(tx: &Connection, root: &Path, show: Show, name: &str, named: &[Found]
         Show::Calls => links::listing(tx, found)?,
         Show::Impact => walk::callers(tx, found, &HashSet::new())?.impact(walk::importing(tx, found, name)?),
         Show::Tests => walk::callers(tx, found, &HashSet::new())?.tests(walk::importing(tx, found, name)?, &BTreeSet::new()),
-        Show::Uses => uses::listing(tx, name, found, &window)?,
+        Show::Uses => uses::listing(tx, root, name, found, &window)?,
     };
     if matches!(show, Show::Impact | Show::Tests | Show::Uses) {
         list.also(unread::note(tx, root, name, found, window.limit)?);
@@ -2221,6 +2340,11 @@ fn one_file(tx: &Connection, root: &Path, name: &str, named: &[Found], found: &[
         }
     }
     let callers_known = confirmed.seal(|file| read(file, true))?;
+    // A member nothing calls may still be passed on or read.
+    let uses = match uses {
+        None if callers_known == 0 => uses::of_member(tx, root, name, found)?.map(|known| known.0),
+        uses => uses,
+    };
     let callers_through: usize = confirmed.0.iter().filter(|(place, _)| place.0 > 0).map(|(_, group)| group.count).sum();
     let callers_confirmed = callers_known - callers_through;
     let callers_unconfirmed = match kept {
@@ -2480,6 +2604,9 @@ pub fn render(answer: &Value) -> String {
     if let Some(profile) = answer["build_profile"].as_str() {
         line!("analysis: {profile}");
     }
+    if let Some(also) = answer["also"].as_str() {
+        line!("{also}");
+    }
 
     // What to send along with a cursor of this answer when it is a part of another.
     let ask = answer["ask"].as_str().map(|ask| format!("{ask} ")).unwrap_or_default();
@@ -2511,7 +2638,7 @@ pub fn render(answer: &Value) -> String {
             line!("{} {} {}:{}{}", text(&row["name"]), text(&row["kind"]), text(&row["file"]), row["line"], within(&row["in"]));
         }
     } else if let Some(matches) = answer["matches"].as_array() {
-        line!("\"{}\" is defined in {} files; pass `file` to choose one", text(&answer["name"]), answer["total"]["files"]);
+        line!("\"{}\" is defined in {} files; pass `file` to choose one{}", text(&answer["name"]), answer["total"]["files"], text(&answer["or"]));
         for row in matches {
             line!("{}:{}-{} {}{}", text(&row["file"]), row["line"], row["end_line"], text(&row["kind"]), within(&row["in"]));
         }
@@ -2590,7 +2717,10 @@ pub fn render(answer: &Value) -> String {
                         line!("  candidate {}:{} {}{}", text(&row["file"]), row["line"], text(&row["kind"]), within(&row["in"]));
                     }
                 }
-                let snippet = site["text"].as_str().map(|snippet| format!(" | {snippet}")).unwrap_or_default();
+                let around = list(&site["around"]);
+                // The code around the call has its line too, unless that is given further up.
+                let own = format!("{}| ", site["line"]);
+                let snippet = site["text"].as_str().filter(|_| !around.iter().any(|line| text(line).starts_with(&own))).map(|snippet| format!(" | {snippet}")).unwrap_or_default();
                 let changed = if changed.iter().any(|path| path == file) { " (changed since indexed)" } else { "" };
                 let within = site["in"].as_str().unwrap_or("-");
                 if site["inline"] == true {
@@ -2600,6 +2730,9 @@ pub fn render(answer: &Value) -> String {
                         line!("{file}{changed}");
                     }
                     line!("  {} {within}{snippet}", site["line"]);
+                }
+                for code in around {
+                    line!("    {}", text(code));
                 }
                 run = Some((file, certainty));
             }

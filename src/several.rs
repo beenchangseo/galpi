@@ -5,7 +5,7 @@ use rusqlite::Connection;
 use serde_json::{Value, json};
 
 use crate::{
-    query::{Request, Window, definitions, one_name, query_key, render, reply_room, rest},
+    query::{Request, Window, by_file, definitions, one_name, query_key, render, reply_room, rest},
     walk,
 };
 
@@ -57,7 +57,7 @@ pub(crate) fn answer(tx: &Connection, root: &Path, request: &Request, asked: &st
     for (done, (_, at)) in sizes.iter().enumerate() {
         let share = room / (names.len() - done);
         let part = json!({ "room": share, "ask": format!("name {}", names[*at]) });
-        let mut part = one_name(tx, root, &Request { limit: share, ..one(names[*at]) }, 0, shown, now, part)?;
+        let mut part = one_name(tx, root, &by_file(tx, &Request { limit: share, ..one(names[*at]) })?, 0, shown, now, part)?;
         // Said once for all parts. The line was in the share of the first that has it.
         if let Some(profile) = part.as_object_mut().and_then(|part| part.remove("build_profile")) {
             room -= usize::from(answer.get("build_profile").is_none());

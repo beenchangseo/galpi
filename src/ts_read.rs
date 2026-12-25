@@ -55,6 +55,15 @@ pub(crate) struct Written {
     pub through: BTreeSet<(String, String)>,
     /// Members read of a module imported where it is used: (module, member).
     pub placed: BTreeSet<(String, String)>,
+    /// Where the property asked for (`read`) is written, by where its name starts, and what it is a property of: `=` and a value, `:` and what the object literal around it is written for, `<` and the component it is an attribute of.
+    pub places: Vec<(usize, String)>,
+}
+
+/// What a property is written on.
+enum Of {
+    Value(Id),
+    Literal(Wanted),
+    Component(Id),
 }
 
 enum Value {
@@ -321,6 +330,9 @@ struct Reader<'a, 't> {
     named_roots: Vec<(usize, Bound)>,
     /// The properties object patterns take names of the file from.
     parts: HashMap<String, Id>,
+    /// The property asked for, and where it is written.
+    property: Option<&'a str>,
+    places: BTreeMap<usize, Of>,
     out: Written,
     depth: usize,
 }
@@ -554,7 +566,8 @@ fn flat<'t>(node: Node<'t>, kind: &str, out: &mut Vec<Node<'t>>) {
 }
 
 /// `names` are the definitions' names in order; `symbol_at` and `call_index` give a definition and a call by where its name starts.
-pub(crate) fn read<'t>(root: Node<'t>, text: &'t str, names: &[&str], symbol_at: &HashMap<usize, usize>, call_index: &HashMap<usize, usize>, asked: &dyn Fn(usize) -> bool) -> Written {
+/// With `property` the definitions are the declarations of the property of that name (`properties.rs`), and the rows number them.
+pub(crate) fn read<'t>(root: Node<'t>, text: &'t str, names: &[&str], symbol_at: &HashMap<usize, usize>, call_index: &HashMap<usize, usize>, asked: &dyn Fn(usize) -> bool, property: Option<&str>) -> Written {
     let mut counts: HashMap<&str, usize> = HashMap::new();
     let mut nth = Vec::with_capacity(names.len());
     for name in names {
@@ -598,6 +611,8 @@ pub(crate) fn read<'t>(root: Node<'t>, text: &'t str, names: &[&str], symbol_at:
         roots: Vec::new(),
         named_roots: Vec::new(),
         parts: HashMap::new(),
+        property,
+        places: BTreeMap::new(),
         out: Written::default(),
         depth: 0,
     };
@@ -652,6 +667,13 @@ impl<'t> Reader<'_, 't> {
 
     fn definition(&self, name: Node<'t>) -> Option<usize> {
         self.symbol_at.get(&name.start_byte()).map(|&index| self.nth[index])
+    }
+
+    /// Notes where the property asked for is written.
+    fn property_at(&mut self, name: Node<'t>, of: impl FnOnce() -> Of) {
+        if self.property.is_some_and(|property| self.key(name).as_deref() == Some(property)) {
+            self.places.insert(name.start_byte(), of());
+        }
     }
 
     // --- names ---
@@ -820,6 +842,7 @@ impl<'t> Reader<'_, 't> {
                     match one.kind() {
                         "shorthand_property_identifier_pattern" => {
                             let name = self.text(one).to_string();
+                            self.property_at(one, || Of::Value(from));
                             taken.push(name.clone());
                             let part = self.prop(from, name);
                             self.part_of(one, part);
@@ -828,6 +851,7 @@ impl<'t> Reader<'_, 't> {
                         "object_assignment_pattern" => {
                             let (Some(left), Some(right)) = (one.child_by_field_name("left"), one.child_by_field_name("right")) else { continue };
                             let name = self.text(left).to_string();
+                            self.property_at(left, || Of::Value(from));
                             taken.push(name.clone());
                             let part = self.prop(from, name);
                             self.part_of(left, part);
@@ -837,6 +861,7 @@ impl<'t> Reader<'_, 't> {
                         }
                         "pair_pattern" => {
                             let (Some(key), Some(value)) = (one.child_by_field_name("key"), one.child_by_field_name("value")) else { continue };
+                            self.property_at(key, || Of::Value(from));
                             let part = match self.key(key) {
                                 Some(name) => {
                                     taken.push(name.clone());
@@ -917,6 +942,9 @@ impl<'t> Reader<'_, 't> {
                         "shorthand_property_identifier_pattern" => (Some(one), Some(one)),
                         _ => (None, None),
                     };
+                    if let Some(key) = key {
+                        self.property_at(key, || Of::Value(from));
+                    }
                     if let (Some(name), Some(value)) = (key.and_then(|key| self.key(key)), value) {
                         let part = self.prop(from, name);
                         self.take_assigned(value, part);
@@ -1250,10 +1278,12 @@ impl<'t> Reader<'_, 't> {
         for one in children(node) {
             let named = one.child_by_field_name("name");
             let name = named.and_then(|name| self.key(name));
+            let property = named.filter(|_| self.property.is_some()).and_then(|name| self.definition(name));
             match (one.kind(), name) {
                 ("property_signature", Some(name)) => {
                     write!(out, "{}{name};:", if marks(one).optional { "-" } else { "" }).expect("a String");
                     self.write_first(one.child_by_field_name("type"), out);
+                    property.iter().for_each(|nth| write!(out, "#{nth};").expect("a String"));
                 }
                 ("method_signature", Some(name)) => {
                     let marks = marks(one);
@@ -1264,6 +1294,7 @@ impl<'t> Reader<'_, 't> {
                     if marks.get {
                         out.push(':');
                         self.write_first(one.child_by_field_name("return_type"), out);
+                        property.iter().for_each(|nth| write!(out, "#{nth};").expect("a String"));
                     } else {
                         let sig = self.sig(one);
                         self.write_sig(&sig, &mut |_, out| out.push('_'), out);
@@ -1694,7 +1725,9 @@ impl<'t> Reader<'_, 't> {
                     if let Some(value) = one.child_by_field_name("value") {
                         self.expr(value, Wanted::Nothing);
                     }
-                    members.extend(self.key(one.child_by_field_name("name").unwrap_or(one)));
+                    let name = one.child_by_field_name("name").unwrap_or(one);
+                    let nth = self.property.and_then(|_| self.definition(name)).map(|nth| format!("#{nth}")).unwrap_or_default();
+                    members.extend(self.key(name).map(|name| name + &nth));
                 }
                 self.add(self.row_of(self.text(name)), Part::Enum(members));
             }
@@ -2233,14 +2266,14 @@ impl<'t> Reader<'_, 't> {
                         _ if members.iter().any(|known| same(&known) && matches!(known.what, What::Method(Sig { returns: Returns::Written(_) | Returns::Unknown | Returns::Narrows(..), .. }))) => What::Body,
                         _ => What::Method(sig),
                     };
-                    let definition = definition.filter(|_| !get && !set);
+                    let definition = definition.filter(|_| self.property.is_some() || !get && !set);
                     members.push(Member { fixed, optional, name, what, definition });
                 }
                 "method_signature" | "abstract_method_signature" => {
                     let sig = self.sig(one);
                     let Some(name) = name.filter(|_| !set) else { continue };
                     let what = if get { What::Get(sig) } else { What::Method(sig) };
-                    members.push(Member { fixed, optional, name, what, definition: definition.filter(|_| !get) });
+                    members.push(Member { fixed, optional, name, what, definition: definition.filter(|_| self.property.is_some() || !get) });
                 }
                 "public_field_definition" | "field_definition" => {
                     for decorator in children(one).into_iter().filter(|one| one.kind() == "decorator") {
@@ -2253,7 +2286,7 @@ impl<'t> Reader<'_, 't> {
                     self.inside.pop();
                     self.this.pop();
                     let Some(name) = name else { continue };
-                    let definition = definition.filter(|_| self.held(value).is_some());
+                    let definition = definition.filter(|_| self.property.is_some() || self.held(value).is_some());
                     let what = match (ty, value) {
                         (Some(ty), _) => What::Typed(ty),
                         (None, Some(value)) => What::Value(value),
@@ -2331,7 +2364,7 @@ impl<'t> Reader<'_, 't> {
                 (None, Some(value)) => What::Value(value),
                 (None, None) => What::Typed(ANY.to_string()),
             };
-            found.push(Member { fixed: false, optional: one.kind() == "optional_parameter", name: self.text(name).to_string(), what, definition: None });
+            found.push(Member { fixed: false, optional: one.kind() == "optional_parameter", name: self.text(name).to_string(), what, definition: self.definition(name).filter(|_| self.property.is_some()) });
         }
         found
     }
@@ -2440,6 +2473,7 @@ impl<'t> Reader<'_, 't> {
             "member_expression" => {
                 let (Some(object), Some(name)) = (field("object"), field("property")) else { return UNREAD };
                 let of = self.expr(object, Wanted::Nothing);
+                self.property_at(name, || Of::Value(of));
                 let id = self.prop(of, self.text(name).to_string());
                 self.checked(id)
             }
@@ -2449,6 +2483,7 @@ impl<'t> Reader<'_, 't> {
                 if index.kind() == "string"
                     && let Some(name) = self.key(index)
                 {
+                    self.property_at(index, || Of::Value(of));
                     let id = self.prop(of, name);
                     return self.checked(id);
                 }
@@ -2670,12 +2705,14 @@ impl<'t> Reader<'_, 't> {
                         "function_expression" | "generator_function" => self.func(value, inner(&name), this),
                         _ => self.expr(value, inner(&name)),
                     };
-                    let definition = self.definition(key).filter(|_| self.held(Some(held)).is_some());
+                    self.property_at(key, || Of::Literal(wanted.clone()));
+                    let definition = self.definition(key).filter(|_| self.property.is_some() || self.held(Some(held)).is_some());
                     members.extend(name.map(|name| Held { how: '=', name, value: held, definition }));
                 }
                 "shorthand_property_identifier" => {
                     let value = self.expr(one, Wanted::Nothing);
-                    members.push(Held { how: '~', name: self.text(one).to_string(), value, definition: None });
+                    self.property_at(one, || Of::Literal(wanted.clone()));
+                    members.push(Held { how: '~', name: self.text(one).to_string(), value, definition: self.definition(one) });
                 }
                 "method_definition" => {
                     let Some(key) = one.child_by_field_name("name") else { continue };
@@ -2683,9 +2720,10 @@ impl<'t> Reader<'_, 't> {
                     if key.kind() == "computed_property_name" {
                         self.visit(key);
                     }
+                    self.property_at(key, || Of::Literal(wanted.clone()));
                     let value = self.func(one, inner(&name), this);
                     if !marks.set {
-                        let definition = self.definition(key).filter(|_| !marks.get);
+                        let definition = self.definition(key).filter(|_| self.property.is_some() || !marks.get);
                         members.extend(name.map(|name| Held { how: if marks.get { '&' } else { '=' }, name, value, definition }));
                     }
                 }
@@ -2748,6 +2786,7 @@ impl<'t> Reader<'_, 't> {
                 if let Some(&call) = self.call_index.get(&at.start_byte()).filter(|call| (self.asked)(**call)) {
                     self.roots.push((call, of));
                 }
+                self.property_at(name, || Of::Value(of));
                 let member = self.prop(of, self.text(name).to_string());
                 self.checked(member)
             }
@@ -2792,6 +2831,9 @@ impl<'t> Reader<'_, 't> {
                 match one.kind() {
                     "jsx_attribute" => {
                         let parts = children(one);
+                        if let Some(name) = parts.first() {
+                            self.property_at(*name, || Of::Component(component));
+                        }
                         let (Some(name), Some(&value)) = (parts.first(), parts.get(1)) else { continue };
                         let value = if value.kind() == "jsx_expression" { first(value) } else { Some(value) };
                         if let Some(value) = value {
@@ -3079,6 +3121,24 @@ impl<'t> Reader<'_, 't> {
                 self.write(part, &mut body, &mut text);
                 out.calls.push((*call, text));
             }
+        }
+        for (at, of) in &self.places {
+            let mut text = String::new();
+            match of {
+                Of::Value(of) => {
+                    text.push('=');
+                    self.write(*of, &mut body, &mut text);
+                }
+                Of::Literal(wanted) => {
+                    text.push(':');
+                    self.write_wanted(wanted, &mut body, &mut text);
+                }
+                Of::Component(of) => {
+                    text.push('<');
+                    self.write(*of, &mut body, &mut text);
+                }
+            }
+            out.places.push((*at, text));
         }
         self.finish_block(&mut body);
         // The type parameters the body names. A bound may name more of them.
@@ -3484,7 +3544,7 @@ impl<'t> Reader<'_, 't> {
                     }
                     // `{ f }` gives the function f too, which may be declared further down.
                     let named = match &self.values[self.bare(held.value)] {
-                        Value::Local(local) if held.how == '~' => self.locals[*local].definition,
+                        Value::Local(local) if held.how == '~' && self.property.is_none() => self.locals[*local].definition,
                         _ => held.definition,
                     };
                     if let Some(nth) = named {

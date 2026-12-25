@@ -82,15 +82,15 @@ pub fn tool_schema(fixed: Option<usize>) -> Value {
     json!({
         "type": "object",
         "properties": {
-            "name": { "type": "string", "description": "Name of a function, method, class, interface, type, enum or constant. May be qualified: `Class.method`. Several share the limit: `A, B`. How one reaches another through calls: `A -> B`. Name not known: words of it in any order, `date parse`." },
+            "name": { "type": "string", "description": "Name of a function, method, class, interface, type, enum or constant; of a field or property (TS/JS); of a library or something imported from one; or of a file. May be qualified: `Class.method`. Several share the limit: `A, B`. How one reaches another through calls: `A -> B`. Name not known: words of it in any order, `date parse`." },
             "file": { "type": "string", "description": file },
             "show": { "type": "string", "enum": Show::ALL.map(|(name, _)| name), "description": "What to tell about `name`, or about a `file` alone. `callers` (default): source and callers. `calls`: where everything it calls is defined, with signatures. `impact`: callers of callers, before changing it. `tests`: test files that reach it. `uses`: where it is named without a call: types, reads, writes, imports. `cycles`: import cycles, of everything or through a `file`." },
-            "diff": { "type": "string", "description": "Instead of `name`: a commit or branch (`HEAD`, `main`). Tells which definitions differ from it on disk, with their callers; with `show`, what that reaches and which tests to run." },
+            "diff": { "type": "string", "description": "Instead of `name`: a commit or branch (`HEAD`, `main`). Tells which definitions differ from it on disk, with their callers and changed code; with `show`, what that reaches and which tests to run." },
             "root": { "type": "string", "description": "Ask about another git worktree or indexed repository: its absolute path." },
             "limit": { "type": "integer", "minimum": 1, "description": limit },
             "cursor": { "type": "string", "description": "Continue the previous answer using the same arguments. A cursor printed after `name <name>` or `file <path>` goes back with those." },
-            "source": { "type": "boolean", "description": "False skips the definition's source. Default true." },
-            "snippets": { "type": "boolean", "description": "False lists call sites without their source line. Default true." },
+            "source": { "type": "boolean", "description": "False skips the source of definitions and of what changed. Default true." },
+            "snippets": { "type": "boolean", "description": "False lists call sites without their source. Default true: the calling line, and the code around it where lines are left." },
         },
     })
 }
@@ -171,11 +171,14 @@ impl ServerHandler for Server {
     fn get_info(&self) -> ServerConfig {
         let about = match &self.bound {
             Some(bound) => format!(
-                "Use `find_symbol` before grep/rg for TypeScript, JavaScript, Python, Go, Java, and Rust symbol definitions, callers, other uses (types, constants, imports), refactoring impact, and file outlines in worktree: {}. \
+                "Use `find_symbol` before grep/rg for TypeScript, JavaScript, Python, Go, Java, and Rust symbol definitions, callers, other uses (types, constants, imports), where a field or property is written and read (TypeScript and JavaScript), who imports a library's name, refactoring impact, and file outlines in worktree: {}. \
+                 In a shell, or from an agent without this tool, `{} find <name>` answers the same. \
                  Use grep/read instead for literal strings, env vars, config files, or other languages. \
                  Every answer starts with the worktree and graph revision; `unconfirmed:` sites may call another same-named definition; `refreshing:` means edits are not indexed yet; cursors are tied to their revision. \
                  If you work in another worktree, pass it as `root`.",
-                bound.root.display()
+                bound.root.display(),
+                // Its folder need not be on the PATH.
+                std::env::current_exe().map_or_else(|_| env!("CARGO_PKG_NAME").to_string(), |own| own.display().to_string())
             ),
             None => "This server was started outside a project. Name one with `root` in every question, or start the server inside a git worktree or with `--root <dir>`.".to_string(),
         };

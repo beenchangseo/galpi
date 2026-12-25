@@ -216,8 +216,14 @@ fn sites(answer: &str) -> Vec<(String, Option<String>)> {
                 let location = if inline.is_some() { place.to_string() } else { format!("{file}:{place}") };
                 found.push((location, snippet));
             }
-            // A candidate line of an unconfirmed link.
-            Some(_) => {}
+            // The code around a call, with its own line, or a candidate line of an unconfirmed link.
+            Some(code) => {
+                if let (Some((at, text)), Some((place, snippet @ None))) = (code.trim_start().split_once("| "), found.last_mut())
+                    && place.ends_with(&format!(":{at}"))
+                {
+                    *snippet = Some(text.trim().to_string());
+                }
+            }
             None if line.starts_with("unconfirmed: ") || line.starts_with("more: ") => {}
             None => file = line.strip_suffix(" (changed since indexed)").unwrap_or(line),
         }
@@ -974,11 +980,11 @@ fn a_name_with_an_owner_finds_only_that_owners_definitions() {
     let mut client = Client::handshake(&dir, &[]);
     // Asked without the owner, definitions in both files are answered per file.
     let both = client.find_settled(json!({ "name": "run" }));
-    let part = |path: &str, owner: &str, returned: usize, line: usize, call: &str| {
+    let part = |path: &str, owner: &str, returned: usize, calls: &[&str]| {
         let source = ["2|   run() {".to_string(), format!("3|     return {returned};"), "4|   }".to_string()];
-        [vec![format!("{path}:2-4 method {owner}.run")], source.to_vec(), vec!["callers: 1 confirmed, 0 unconfirmed".to_string(), "src/use.ts".to_string(), format!("  {line} go | {call}")]].concat()
+        [vec![format!("{path}:2-4 method {owner}.run")], source.to_vec(), vec!["callers: 1 confirmed, 0 unconfirmed".to_string(), "src/use.ts".to_string()], calls.iter().map(|line| line.to_string()).collect()].concat()
     };
-    assert_eq!(body(&both), [vec!["\"run\" is defined in 2 files".to_string()], part("src/a.ts", "Alpha", 1, 4, "a.run();"), part("src/b.ts", "Beta", 2, 5, "b.run();")].concat());
+    assert_eq!(body(&both), [vec!["\"run\" is defined in 2 files".to_string()], part("src/a.ts", "Alpha", 1, &["  4 go", "    3| export function go(a: Alpha, b: Beta) {", "    4|   a.run();", "    5|   b.run();", "    6| }"]), part("src/b.ts", "Beta", 2, &["  5 go | b.run();"])].concat());
 
     let (_, alpha) = client.find(json!({ "name": "Alpha.run" }));
     assert_eq!(body(&alpha)[0], "src/a.ts:2-4 method Alpha.run");
@@ -1842,17 +1848,20 @@ fn callers_of_what_a_wrapper_makes_are_given_apart_with_the_line_that_makes_it()
         "  5 row | export const row = () => <Small />;",
         "through default: src/Avatar.tsx:7 | export default observer(Small);",
         "src/page.tsx",
-        "  3 Page | return <Avatar />;",
+        "  3 Page",
+        "    2| export function Page() {",
+        "    3|   return <Avatar />;",
+        "    4| }",
         "other uses (1 of 2 lines; `show: \"uses\"` lists all):",
         "src/Avatar.tsx",
         "  6 value Small | export const Small = memo(Avatar);",
     ];
     assert_eq!(body(&avatar), want);
     let (_, page) = client.find(json!({ "name": "Page", "source": false }));
-    assert!(page.contains("; 1 through a wrapper; ") && page.contains("\nthrough default: src/linked.tsx:3 | export default connect( … )(Page);\nsrc/linked.test.tsx\n  2 - | "), "{page}");
+    assert!(page.contains("; 1 through a wrapper; ") && page.contains("\nthrough default: src/linked.tsx:3 | export default connect( … )(Page);\nsrc/linked.test.tsx\n  2 -\n    1| "), "{page}");
 
     let (_, inline) = client.find(json!({ "name": "Inline", "source": false }));
-    let want = ["callers: 0 confirmed, 0 unconfirmed; 1 through a wrapper; other uses: 0", "through default: src/inline.tsx:2 | export default memo(function Inline() {", "src/arrow.tsx", "  5 Arrow | return <Inline />;"];
+    let want = ["callers: 0 confirmed, 0 unconfirmed; 1 through a wrapper; other uses: 0", "through default: src/inline.tsx:2 | export default memo(function Inline() {", "src/arrow.tsx", "  5 Arrow", "    3| export const Arrow = memo(() => {", "    4|   function inside() {}", "    5|   return <Inline />;", "    6| });"];
     assert_eq!(body(&inline)[1..], want);
     for inside in ["within", "inside"] {
         let (_, answer) = client.find(json!({ "name": inside, "source": false }));
@@ -2292,8 +2301,33 @@ fn a_change_since_a_commit_is_told_by_definition_with_what_calls_it() {
             "  7-8 method Shop.open: no caller found",
             "  10-12 new function fresh: no caller found",
             "  taken out: function gone; 1 call of that name finds no definition: src/cart.ts:4; still imported by src/alias.ts",
+            "code of what changed:",
+            "src/extra.ts",
+            "  2| export function extra() {",
+            "  3|   return price(2);",
+            "  4| }",
+            "  5| export function sent() {",
+            "  6|   return 2;",
+            "  7| }",
+            "src/inner.ts",
+            "  1| export function inner() {",
+            "  2| }",
+            "src/price.ts",
+            "  2| export function price(x: number) {",
+            "  3|   return x * RATE + 1;",
+            "  4| }",
+            "  7|   open() {",
+            "  8|   }",
+            "  10| export function fresh() {",
+            "  11|   return 3;",
+            "  12| }",
         ]
     );
+    // Without the source, and where lines are short, the code is left out and the list is whole.
+    let bare = ask(json!({ "diff": "HEAD", "source": false }));
+    assert_eq!(body(&bare)[..], body(&changed)[..15], "{bare}");
+    let short = ask(json!({ "diff": "HEAD", "limit": 26 }));
+    assert_eq!(body(&short)[15..], ["code of what changed:", "src/inner.ts", "  1| export function inner() {", "  2| }", "src/price.ts", "  2| export function price(x: number) {", "  3|   return x * RATE + 1;", "  4| }", "no room for the code of 4 more definitions; ask with `file`"], "{short}");
     // The same change, followed to indirect callers and to the tests to run.
     let impact = ask(json!({ "diff": "HEAD", "show": "impact" }));
     assert_eq!(body(&impact)[0], format!("{since}: definitions 3 changed, 3 new, 3 taken out, in 4 files; impact: 1 direct and 0 indirect callers in 1 file, and 1 test file"));
@@ -2301,7 +2335,7 @@ fn a_change_since_a_commit_is_told_by_definition_with_what_calls_it() {
     let tests = ask(json!({ "diff": "HEAD", "show": "tests" }));
     assert_eq!(body(&tests)[2..], ["2 calls away", "  src/cart.test.ts 3 > total"]);
     let inside = ask(json!({ "diff": "HEAD", "file": "src/extra.ts" }));
-    assert_eq!(body(&inside).len(), 4, "{inside}");
+    assert_eq!(body(&inside).len(), 4 + 8, "{inside}");
 
     // Compared with a branch, what that branch got since is not part of the change.
     git(&dir, &["checkout", "-q", "-b", "work"]);
@@ -2336,5 +2370,84 @@ fn a_change_since_a_commit_is_told_by_definition_with_what_calls_it() {
     assert_eq!(error(&missing), Some("bad_diff"), "{missing}");
     let refused = client.request("tools/call", json!({ "name": "find_symbol", "arguments": { "diff": "HEAD", "name": "price" } }));
     assert!(refused["error"]["message"].as_str().is_some_and(|message| message.contains("`diff` goes with")), "{refused}");
+    let _ = fs::remove_dir_all(dir);
+}
+
+/// What is asked for by name need not be a definition: a property, a name from a library and a file are answered too.
+#[test]
+fn names_of_properties_libraries_and_files_are_answered() {
+    let dir = scratch("other-names");
+    committed(
+        &dir,
+        &[
+            ("src/order.ts", "export interface Order { status: string; done: boolean }\nexport class Cart {\n  total = 0;\n  onPaid?: () => void;\n  get size() { return this.total; }\n  pay() { this.total += 1; this.onPaid?.(); }\n}\nexport interface Task { status: number }\n"),
+            (
+                "src/use.ts",
+                "import { debounce as later, merge } from 'lodash';\nimport get from 'lodash/get';\nimport { Cart, type Order, type Task } from './order';\nexport function use(order: Order, task: Task, cart: Cart, any: any) {\n  order.status = 'paid';\n  const { status } = order;\n  task.status++;\n  any.status = 1;\n  const made: Order = { status, done: true };\n  cart.onPaid = () => {};\n  return [later(cart.size), get(made, 'a')];\n}\n",
+            ),
+            ("src/view.tsx", "type Props = { label: string };\nexport function View(props: Props) { return <b>{props.label}</b>; }\nexport const page = () => <View label=\"a\" />;\n"),
+            ("src/deep/order.test.ts", "import _ from 'lodash';\n_.merge({}, {});\n"),
+            ("web/order.test.ts", "import { use } from '../src/use';\ntype Held = { use: number };\nexport const held: Held = { use: use.length };\n"),
+            ("app/main.py", "import numpy as np\nfrom rich.console import Console\n\ndef run():\n    return np.zeros(3), Console()\n"),
+        ],
+    );
+    let mut client = Client::handshake(&dir, &[]);
+    let mut ask = |arguments: Value| client.find_settled(arguments);
+    // Each declaration has its own places, whether they write, read or call it, and what is not known is counted apart.
+    let status = ask(json!({ "name": "status" }));
+    assert_eq!(
+        body(&status),
+        [
+            "property status; declared in 2 places; 3 writes, 1 read; 1 write of a type that is not known",
+            "  Order.status src/order.ts:1: 2 writes, 1 read | export interface Order { status: string; done: boolean }",
+            "src/use.ts",
+            "  5 write use | order.status = 'paid';",
+            "  6 read use | const { status } = order;",
+            "  9 write use | const made: Order = { status, done: true };",
+            "  Task.status src/order.ts:8: 1 write | export interface Task { status: number }",
+            "src/use.ts",
+            "  7 write use | task.status++;",
+            "src/use.ts (of a type that is not known)",
+            "  8 write use | any.status = 1;",
+        ],
+        "{status}"
+    );
+    let one = ask(json!({ "name": "Task.status" }));
+    assert!(body(&one)[0].starts_with("property Task.status; declared in 1 place; 1 write"), "{one}");
+    // A function set as a property is a definition that only its own function can name, so the property is told too.
+    let paid = ask(json!({ "name": "onPaid" }));
+    assert!(body(&paid)[0].starts_with("also a property onPaid; declared in 1 place; 1 write, 1 call; ") && body(&paid)[1].starts_with("src/use.ts:10-10 function "), "{paid}");
+    let paid = ask(json!({ "name": "onPaid", "show": "uses" }));
+    assert!(body(&paid)[1].starts_with("defined in src/use.ts; "), "{paid}");
+    assert!(paid.contains("\n  6 call Cart.pay | ") && paid.contains("\n  10 write use.onPaid | cart.onPaid"), "{paid}");
+    let label = ask(json!({ "name": "Props.label" }));
+    assert!(label.contains("  2 read View | ") && label.contains("  3 write page | "), "{label}");
+    // An accessor is a definition nothing calls. What reads it is told with its callers.
+    let size = ask(json!({ "name": "Cart.size" }));
+    assert!(size.contains("callers: 0 confirmed, 0 unconfirmed; other uses: 1 read") && size.contains("\n  11 read use | "), "{size}");
+    assert!(body(&ask(json!({ "name": "Cart.size", "show": "uses" })))[1].starts_with("other uses: 1 read"));
+
+    // One name can be a definition and a property: its uses are those of both.
+    let both = ask(json!({ "name": "use", "show": "uses" }));
+    assert!(body(&both)[0].starts_with("other uses: 1 value, 1 import; in 1 file; property use; declared in 1 place; 1 write"), "{both}");
+
+    let merge = ask(json!({ "name": "merge" }));
+    assert_eq!(body(&merge), ["\"merge\" is imported from outside the index (lodash) in 1 file; property merge; not declared by a type here; 1 call on library types", "from \"lodash\":", "  src/use.ts: import 1", "src/deep/order.test.ts (on library types)", "  2 call - | _.merge({}, {});"], "{merge}");
+    let debounce = ask(json!({ "name": "debounce" }));
+    assert!(debounce.contains("  src/use.ts: debounce as later: call 11; import 1"), "{debounce}");
+    let lodash = ask(json!({ "name": "lodash" }));
+    assert!(body(&lodash)[0].ends_with("(lodash, lodash/get) in 2 files") && lodash.contains("  src/deep/order.test.ts: _: "), "{lodash}");
+    assert!(ask(json!({ "name": "numpy" })).contains("  app/main.py: np: "));
+    assert!(ask(json!({ "name": "Console" })).contains("from \"rich.console\":\n  app/main.py: call 5; import 2"));
+
+    // A file goes by its name, with or without its ending. One is answered as if it was asked for by `file`.
+    assert_eq!(body(&ask(json!({ "name": "view.tsx" }))), body(&ask(json!({ "file": "src/view.tsx" }))));
+    assert_eq!(body(&ask(json!({ "name": "deep/order.test" }))), body(&ask(json!({ "file": "src/deep/order.test.ts" }))));
+    assert_eq!(body(&ask(json!({ "name": "order.test.ts" }))), ["2 files are called order.test.ts; pass `file` to choose one", "  src/deep/order.test.ts", "  web/order.test.ts"]);
+    // Asked for next to another, each is answered as it is alone.
+    let both = ask(json!({ "name": "Task.status, view.tsx" }));
+    assert!(both.contains("\nproperty Task.status; ") && both.contains("\nsrc/view.tsx: 3 definitions"), "{both}");
+    // What is none of these still gets the similar names.
+    assert!(ask(json!({ "name": "statuses" })).contains("no definition named \"statuses\""));
     let _ = fs::remove_dir_all(dir);
 }

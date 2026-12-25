@@ -961,7 +961,7 @@ impl Extractor {
         }
         let written = {
             let names: Vec<&str> = symbols.iter().map(|symbol| symbol.name.as_str()).collect();
-            crate::ts_read::read(tree.root_node(), source, &names, &named_at.0, &named_at.1, &|call| calls[call].target.is_none())
+            crate::ts_read::read(tree.root_node(), source, &names, &named_at.0, &named_at.1, &|call| calls[call].target.is_none(), None)
         };
         for (call, of) in written.calls {
             let call = &mut calls[call];

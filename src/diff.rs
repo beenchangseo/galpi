@@ -16,13 +16,15 @@ use crate::{
     links::{Callers, full, reached_by},
     list::{Item, List},
     overview,
-    query::{Found, Request, Show, Window, query_key, reply_room, rest, unchanged},
+    query::{Found, Request, Show, Window, cut, query_key, reply_room, rest, spare, unchanged},
     unread::{self, Asked},
     walk::{self, Importing},
 };
 
 /// Files named in one line.
 const FILES: usize = 3;
+/// Lines of code given above and below a changed one.
+const NEAR: usize = 3;
 /// Calls by one name that are looked at for a definition that was taken out.
 const CALLS: usize = 200;
 /// What a call is made on, as its file names it. For Python only the call's expression has it: `translation.activate;'de'`, with `&` and the module before it where a function imports it, with `$` for the class around.
@@ -366,7 +368,43 @@ pub(crate) fn answer(tx: &Connection, root: &Path, request: &Request, asked: &st
     let window = Window { source: false, snippets: shown.1, offset, limit: request.limit, lines: reply_room(&answer, request.limit, 0), skip_unconfirmed: false };
     let end = list.write(tx, root, &window, &mut answer)?;
     rest(&mut answer, end.at, end.total, query_key(request, request.file.as_deref()), shown, now);
+    if shown.0 && offset == 0 && request.show == Show::Callers && let Some(spare) = spare(&answer, request.limit) {
+        let code = code(root, &groups, &changes, spare);
+        answer["lines"].as_array_mut().into_iter().for_each(|lines| lines.extend(code.iter().map(|line| json!(line))));
+    }
     Ok(answer)
+}
+
+/// The changed lines of the definitions that are still here, with those around them, as far as `room` lines go: first of what was changed, then of what is new.
+fn code(root: &Path, groups: &[(String, Vec<Touched>)], changes: &[Change], room: usize) -> Vec<String> {
+    let (mut files, mut left, mut used): (BTreeMap<&str, BTreeMap<usize, String>>, usize, usize) = Default::default();
+    // One line for the heading and one for what is left out.
+    let room = room.saturating_sub(2);
+    let is = |fresh: bool| groups.iter().flat_map(|group| &group.1).filter_map(move |row| if let Touched::Is { found, new, .. } = row { (*new == fresh).then_some(found) } else { None });
+    for found in is(false).chain(is(true)) {
+        let (Some(change), Some(text)) = (changes.iter().find(|change| change.path == found.2), unchanged(root, &found.2, found.8)) else { continue };
+        let lines: Vec<&str> = text.lines().collect();
+        let near = |at: &usize| change.ranges.iter().any(|&(first, end, _)| first.saturating_sub(NEAR) <= *at && *at <= end.saturating_add(NEAR));
+        let known = files.get(found.2.as_str());
+        let new: Vec<(usize, String)> = (found.6..=found.7.min(lines.len())).filter(near).filter(|at| known.is_none_or(|known| !known.contains_key(at))).map(|at| (at, cut(lines[at - 1]))).collect();
+        let needed = new.len() + usize::from(known.is_none());
+        if used + needed > room {
+            left += 1;
+        } else if !new.is_empty() {
+            used += needed;
+            files.entry(&found.2).or_default().extend(new);
+        }
+    }
+    if files.is_empty() {
+        return Vec::new();
+    }
+    let mut lines = vec!["code of what changed:".to_string()];
+    for (path, code) in files {
+        lines.push(path.to_string());
+        lines.extend(code.into_iter().map(|(at, text)| format!("  {at}| {text}")));
+    }
+    lines.extend((left > 0).then(|| format!("no room for the code of {}; ask with `file`", count(left, "more definition"))));
+    lines
 }
 
 /// One line for each definition: who calls it, or what still calls one that was taken out. Lines outside of `page` stay empty: they are only counted.

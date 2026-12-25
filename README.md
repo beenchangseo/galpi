@@ -49,7 +49,7 @@ codex "Use Galpi to show a function definition, its confirmed callers, and affec
 An agent may still search files first. To have it ask Galpi first, add this line to your instructions for it, such as `CLAUDE.md` or `AGENTS.md`. The installer does not edit those files.
 
 ```text
-Before you search or read code files, use galpi's `find_symbol` tool to find the relevant definitions and their callers.
+Before you search or read code files, use galpi's `find_symbol` tool, or `galpi find <name>` in a shell, to find the relevant definitions and their callers.
 ```
 
 ## What you can ask

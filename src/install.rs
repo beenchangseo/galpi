@@ -969,7 +969,7 @@ fn lasting(exe: PathBuf) -> PathBuf {
 }
 
 /// A line for the user's own instructions to agents. The READMEs have it too.
-const ADVICE: &str = "Before you search or read code files, use galpi's `find_symbol` tool to find the relevant definitions and their callers.";
+const ADVICE: &str = "Before you search or read code files, use galpi's `find_symbol` tool, or `galpi find <name>` in a shell, to find the relevant definitions and their callers.";
 
 /// `galpi install` and `galpi uninstall`. `project` is the git worktree containing the current folder. `only` is a comma-separated list of agent names.
 pub fn run(install: bool, project: Option<&Path>, only: Option<&str>) -> Result<(), Error> {

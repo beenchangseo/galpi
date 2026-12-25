@@ -199,7 +199,7 @@ struct Member {
     name: Name,
     optional: bool,
     what: What,
-    nth: Option<u32>,
+    def: Option<Def>,
 }
 
 #[derive(Clone, Copy)]
@@ -648,6 +648,8 @@ pub(crate) struct Rules<'a> {
     symbols: HashMap<Def, Option<i64>>,
     /// Names every file has from outside.
     outside: HashSet<&'static str>,
+    /// Rows read again for a property (`properties.rs`), in the place of those the index has.
+    again: HashMap<i64, HashMap<String, String>>,
     depth: u32,
     cost: u32,
     height: u32,
@@ -667,25 +669,63 @@ pub(crate) fn own_globals(db: &Connection) -> rusqlite::Result<String> {
 
 /// What the calls these rules decide refer to: definitions, or none when it is something outside the repository. `calls` are (call, its file, its name, what it is made on).
 pub(crate) fn links(db: &Connection, calls: &[(i64, i64, String, String)]) -> rusqlite::Result<Vec<(i64, Vec<i64>)>> {
-    struct Lent<'a>(&'a Connection);
-    // SAFETY: the thread that lends the connection waits until the other is done, so one uses it at a time.
-    unsafe impl Send for Lent<'_> {}
     if calls.is_empty() {
         return Ok(Vec::new());
     }
+    on_a_large_stack(db, |db| {
+        let mut rules = Rules::new(db);
+        let mut out = Vec::new();
+        for (call, file, name, expr) in calls {
+            out.extend(rules.link(*file, name, expr)?.map(|found| (*call, found)));
+        }
+        Ok(out)
+    })
+}
+
+/// `HIGHEST` steps need more stack than a thread has by default. Only what is used is taken from memory.
+fn on_a_large_stack<T: Send>(db: &Connection, work: impl FnOnce(&Connection) -> T + Send) -> T {
+    struct Lent<'a>(&'a Connection);
+    // SAFETY: the thread that lends the connection waits until the other is done, so one uses it at a time.
+    unsafe impl Send for Lent<'_> {}
     let lent = Lent(db);
     std::thread::scope(|scope| {
         let work = move || {
             let lent = lent;
-            let mut rules = Rules::new(lent.0);
-            let mut out = Vec::new();
-            for (call, file, name, expr) in calls {
-                out.extend(rules.link(*file, name, expr)?.map(|found| (*call, found)));
-            }
-            Ok(out)
+            work(lent.0)
         };
-        // `HIGHEST` steps need more stack than a thread has by default. Only what is used is taken from memory.
         std::thread::Builder::new().stack_size(STACK).spawn_scoped(scope, work).expect("a thread can start").join().expect("no step panics")
+    })
+}
+
+/// A file read again for a property (`ts_read::read`): its number, its rows and where the property is written.
+pub(crate) struct Again {
+    pub file: i64,
+    pub rows: Vec<(String, String)>,
+    pub places: Vec<(usize, String)>,
+}
+
+/// Which property is written at a place.
+#[derive(Clone, PartialEq, Debug)]
+pub(crate) enum Property {
+    /// One of these declarations: (file, which of the file's declarations of that name).
+    Of(Vec<(i64, u32)>),
+    /// Of an object literal that is written for no type: the literal declares it.
+    Own,
+    /// Of something outside the repository.
+    Outside,
+    Unknown,
+}
+
+/// Which declarations of the property `name` the places of these files are of, in the order given. Every file that has the name must be among them: only they number its declarations.
+pub(crate) fn properties(db: &Connection, name: &str, files: Vec<Again>) -> rusqlite::Result<Vec<Vec<Property>>> {
+    on_a_large_stack(db, move |db| {
+        let mut rules = Rules::new(db);
+        let mut places = Vec::with_capacity(files.len());
+        for file in files {
+            rules.again.insert(file.file, file.rows.into_iter().collect());
+            places.push((file.file, file.places));
+        }
+        places.into_iter().map(|(file, places)| places.into_iter().map(|(_, of)| rules.property(file, name, &of)).collect()).collect()
     })
 }
 
@@ -696,7 +736,7 @@ fn library() -> &'static HashMap<String, String> {
         let mut parser = tree_sitter::Parser::new();
         parser.set_language(&tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into()).expect("the grammar's version");
         let tree = parser.parse(LIBRARY, None).expect("a language is set");
-        crate::ts_read::read(tree.root_node(), LIBRARY, &[], &HashMap::new(), &HashMap::new(), &|_| false).rows.into_iter().collect()
+        crate::ts_read::read(tree.root_node(), LIBRARY, &[], &HashMap::new(), &HashMap::new(), &|_| false, None).rows.into_iter().collect()
     })
 }
 
@@ -787,6 +827,7 @@ impl<'a> Rules<'a> {
             kept: HashMap::new(),
             symbols: HashMap::new(),
             outside: names_from_outside().collect(),
+            again: HashMap::new(),
             depth: 0,
             cost: 0,
             height: 0,
@@ -827,6 +868,87 @@ impl<'a> Rules<'a> {
             Err(Stop::Sql(error)) => Err(error),
             Err(Stop::Cycle | Stop::Deep) => Ok(None),
         }
+    }
+
+    /// The declarations of the property `name` written at a place of `file` (`Written::places`).
+    fn property(&mut self, file: i64, name: &str, of: &str) -> rusqlite::Result<Property> {
+        if self.types.len() + self.kept.len() > KEPT {
+            let again = std::mem::take(&mut self.again);
+            *self = Rules::new(self.db);
+            self.again = again;
+        }
+        (self.depth, self.cost, self.height) = (0, 0, 0);
+        Ok(settled(self.property_read(file, name, of))?.unwrap_or(Property::Unknown))
+    }
+
+    fn property_read(&mut self, file: i64, name: &str, of: &str) -> Read<Property> {
+        let Some(block) = self.body(file)? else { return Ok(Property::Unknown) };
+        let name = self.name(name);
+        let mut at = Cursor { text: of, at: 1 };
+        let ty = match of.as_bytes().first() {
+            None => return Ok(Property::Unknown),
+            Some(b'=') => {
+                let value = self.read_value(block, &mut at);
+                let found = self.taken(value, name)?;
+                if found.there == Some(true) && !found.defs.is_empty() {
+                    return Ok(Self::declared_as(name, &found.defs));
+                }
+                self.value(value)?
+            }
+            Some(b':') => {
+                let wanted = self.read_wanted(block, &mut at);
+                match self.wanted(block, &wanted)? {
+                    Some(ty) => ty,
+                    None => return Ok(Property::Own),
+                }
+            }
+            _ => {
+                let component = self.read_value(block, &mut at);
+                match self.props(component)? {
+                    Some(ty) => ty,
+                    None => {
+                        let of = self.value(component)?;
+                        let shown = self.shown(of)?;
+                        return Ok(if self.is_away(shown) { Property::Outside } else { Property::Unknown });
+                    }
+                }
+            }
+        };
+        // A literal is written for what of a union has the property.
+        let shown = self.shown(ty)?;
+        let mut defs = Vec::new();
+        for one in self.members_of(shown) {
+            let found = self.find(one, name)?;
+            defs.extend(found.defs.iter().filter(|_| found.there == Some(true)).copied());
+        }
+        if !defs.is_empty() {
+            return Ok(Self::declared_as(name, &defs));
+        }
+        Ok(match shown {
+            // An object literal given to a type parameter, or to any, is written for nothing.
+            ANY | UNKNOWN | OBJECT if of.starts_with(':') => Property::Own,
+            _ if self.foreign(shown, name)? => Property::Outside,
+            _ => Property::Unknown,
+        })
+    }
+
+    fn declared_as(name: Name, defs: &[Def]) -> Property {
+        let mut of: Vec<(i64, u32)> = defs.iter().filter(|def| def.1 == name).map(|def| (def.0, def.2)).collect();
+        of.sort_unstable();
+        of.dedup();
+        if of.is_empty() { Property::Unknown } else { Property::Of(of) }
+    }
+
+    /// What a component takes its attributes as.
+    fn props(&mut self, component: ValueId) -> Read<Option<Ty>> {
+        let of = self.value(component)?;
+        if let Some(forms) = self.forms(of, false)?
+            && let [form] = &forms[..]
+            && let Some(sig) = form.sig
+        {
+            return self.param(sig, form.env, 0);
+        }
+        Ok(None)
     }
 
     /// Whether calling the variable `name` of `file` runs what `file` calls `given`: its value is another name of it, or what a call makes of it (`memo(F)`, `connect(a)(F)`).
@@ -1088,6 +1210,9 @@ impl<'a> Rules<'a> {
     fn row(&self, file: i64, name: &str) -> Read<Option<Rc<str>>> {
         if file == GLOBAL {
             return Ok(library().get(name).map(|text| Rc::from(text.as_str())));
+        }
+        if let Some(rows) = self.again.get(&file) {
+            return Ok(rows.get(name).map(|text| Rc::from(text.as_str())));
         }
         Ok(self.db.prepare_cached("SELECT text FROM typing WHERE file = ?1 AND name = ?2")?.query_row(params![file, name], |row| row.get::<_, String>(0)).optional()?.map(Rc::from))
     }
@@ -1381,6 +1506,7 @@ impl<'a> Rules<'a> {
 
     fn read_object(&mut self, block: BlockId, at: &mut Cursor) -> Rc<[Member]> {
         at.next();
+        let file = self.blocks[block as usize].file;
         let mut members = Vec::new();
         while !at.done() && !at.eat(b'}') {
             let optional = at.eat(b'-');
@@ -1392,7 +1518,8 @@ impl<'a> Rules<'a> {
                 }
             }
             let what = if at.eat(b':') { What::Typed(self.read_node(block, at)) } else { What::Method(self.read_method(block, at)) };
-            members.push(Member { name, optional, what, nth: Self::nth(at) });
+            let def = Self::nth(at).filter(|_| file != GLOBAL).map(|nth| (file, name, nth));
+            members.push(Member { name, optional, what, def });
             at.eat(b',');
         }
         Rc::from(members)
@@ -1744,7 +1871,19 @@ impl<'a> Rules<'a> {
                 at.eat(b'=');
                 Kind::Alias(self.read_node(block, &mut at))
             }
-            b'E' => Kind::Enum(at.text[1..].split_terminator(';').map(|name| self.name(name)).collect()),
+            b'E' => Kind::Enum(
+                at.text[1..]
+                    .split_terminator(';')
+                    .map(|name| match name.split_once('#') {
+                        // The property asked for (`Rules::asked`): its place among the declarations of that name.
+                        Some((name, place)) => {
+                            nth = place.parse().ok();
+                            self.name(name)
+                        }
+                        None => self.name(name),
+                    })
+                    .collect(),
+            ),
             b'F' => {
                 let sig = (!at.done() && at.peek() != b'#').then(|| self.read_sig(block, &mut at, Wanted::Nothing));
                 nth = Self::nth(&mut at);
@@ -1794,7 +1933,9 @@ impl<'a> Rules<'a> {
             b'(' | b'<' => What::Method(self.read_method(block, &mut at)),
             _ => What::Body,
         };
-        let member = Member { name, optional, what, nth: Self::nth(&mut at) };
+        let file = self.decls[decl as usize].file;
+        let def = Self::nth(&mut at).filter(|_| file != GLOBAL).map(|nth| (file, name, nth));
+        let member = Member { name, optional, what, def };
         self.lines[line].read = Some(member.clone());
         member
     }
@@ -2870,9 +3011,11 @@ impl<'a> Rules<'a> {
             }
             Type::Side(decl) => self.keep(Key::Side(decl, name), |rules| rules.side(decl, name)),
             Type::EnumSide(decl) => {
-                if self.decls[decl as usize].parts.iter().any(|part| matches!(&part.kind, Kind::Enum(names) if names.contains(&name))) {
-                    let case = self.ty(Type::Case(decl, name));
-                    return Ok(Self::there(case));
+                let of = &self.decls[decl as usize];
+                if let Some(part) = of.parts.iter().find(|part| matches!(&part.kind, Kind::Enum(names) if names.contains(&name))) {
+                    let defs = part.nth.map(|nth| (of.file, name, nth)).into_iter().collect();
+                    let ty = self.ty(Type::Case(decl, name));
+                    return Ok(Rc::new(Found { there: Some(true), ty, defs, optional: false, by: By::Name }));
                 }
                 self.in_space(decl, name)
             }
@@ -2886,9 +3029,9 @@ impl<'a> Rules<'a> {
             },
             Type::Shape(node, env) => {
                 let Node::Object(members) = self.nodes[node as usize].clone() else { return Ok(Given::dark()) };
-                let (file, named) = (self.node_file(&members), self.named(&members, name, env));
+                let named = self.named(&members, name, env);
                 if !named.is_empty() {
-                    return self.gathered(file, &named);
+                    return self.gathered(&named);
                 }
                 if let Some(found) = self.indexed(&members, name, env)? {
                     return Ok(found);
@@ -3034,16 +3177,6 @@ impl<'a> Rules<'a> {
         Ok(if found.there == Some(true) { Self::there_by(By::All, found.ty) } else { Self::absent() })
     }
 
-    fn node_file(&self, members: &[Member]) -> i64 {
-        members
-            .iter()
-            .find_map(|member| match member.what {
-                What::Method(sig) | What::Get(sig) => Some(self.blocks[self.sigs[sig as usize].block as usize].file),
-                _ => None,
-            })
-            .unwrap_or(GLOBAL)
-    }
-
     fn named(&self, members: &[Member], name: Name, env: Env) -> Vec<(Member, Env)> {
         members.iter().filter(|member| member.name == name).map(|member| (member.clone(), env)).collect()
     }
@@ -3077,12 +3210,10 @@ impl<'a> Rules<'a> {
     }
 
     /// Declarations of one member together: its overloads, or its type.
-    fn gathered(&mut self, file: i64, members: &[(Member, Env)]) -> Read<Rc<Found>> {
+    fn gathered(&mut self, members: &[(Member, Env)]) -> Read<Rc<Found>> {
         let (mut sigs, mut pairs, mut ty, mut defs) = (Vec::new(), Vec::new(), None, Vec::new());
         for (member, env) in members {
-            if let Some(nth) = member.nth.filter(|_| file != GLOBAL) {
-                defs.push((file, member.name, nth));
-            }
+            defs.extend(member.def);
             match member.what {
                 What::Method(sig) => {
                     sigs.push(sig);
@@ -3123,7 +3254,7 @@ impl<'a> Rules<'a> {
 
     fn raw_read(&mut self, of: Ty, name: Name) -> Read<Rc<Found>> {
         let Type::Instance(decl, args) = self.types[of as usize].clone() else { return self.find(of, name) };
-        let (file, parts) = (self.decls[decl as usize].file, self.decls[decl as usize].parts.clone());
+        let parts = self.decls[decl as usize].parts.clone();
         let mut own: Vec<(Member, Env)> = Vec::new();
         for (at, part) in parts.iter().enumerate() {
             match &part.kind {
@@ -3144,7 +3275,7 @@ impl<'a> Rules<'a> {
             }
         }
         if !own.is_empty() {
-            return self.gathered(file, &own);
+            return self.gathered(&own);
         }
         let (mut dark, mut inherited) = (false, None);
         for (at, part) in parts.iter().enumerate() {
@@ -3195,7 +3326,7 @@ impl<'a> Rules<'a> {
                 Kind::Class { lines, .. } => match self.indexes(name).iter().find_map(|index| lines.get(&(false, *index))) {
                     Some(lines) => {
                         let (env, line) = (self.part_env(decl, at, &args), self.line(lines[0]));
-                        let found = self.gathered(GLOBAL, &[(line, env)])?;
+                        let found = self.gathered(&[(line, env)])?;
                         Some(Self::there_by(By::Index, found.ty))
                     }
                     None => None,
@@ -3259,7 +3390,7 @@ impl<'a> Rules<'a> {
 
     /// A static member of a class.
     fn side(&mut self, decl: DeclId, name: Name) -> Read<Rc<Found>> {
-        let (file, parts) = (self.decls[decl as usize].file, self.decls[decl as usize].parts.clone());
+        let parts = self.decls[decl as usize].parts.clone();
         if name == self.common.prototype {
             let of = self.applied(decl, Vec::new());
             return Ok(Self::there(of));
@@ -3268,7 +3399,7 @@ impl<'a> Rules<'a> {
             let Kind::Class { lines, base, .. } = &part.kind else { continue };
             if let Some(lines) = lines.get(&(true, name)) {
                 let own: Vec<(Member, Env)> = lines.iter().map(|line| (self.line(*line), 0)).collect();
-                return self.gathered(file, &own);
+                return self.gathered(&own);
             }
             let found = self.in_space(decl, name)?;
             if found.there == Some(true) {
@@ -4223,15 +4354,7 @@ impl<'a> Rules<'a> {
             Wanted::Type(ty) => Some(self.closed(*ty, 0)?),
             Wanted::Like(value) => Some(self.value(*value)?),
             Wanted::Attribute(name, component) => {
-                let of = self.value(*component)?;
-                let mut props = None;
-                if let Some(forms) = self.forms(of, false)?
-                    && let [form] = &forms[..]
-                    && let Some(sig) = form.sig
-                {
-                    props = self.param(sig, form.env, 0)?;
-                }
-                match props {
+                match self.props(*component)? {
                     Some(props) => {
                         let found = self.find(props, *name)?;
                         if found.there == Some(true) { Some(found.ty) } else { Some(DARK) }

@@ -49,7 +49,7 @@ codex "Galpi를 사용해 함수 하나의 정의, 확정 호출 위치, 닿는 
 등록한 뒤에도 에이전트가 파일부터 검색할 수 있습니다. Galpi에 먼저 묻게 하려면 `CLAUDE.md`나 `AGENTS.md`처럼 에이전트에게 주는 지침 파일에 아래 한 줄을 넣습니다. 설치 프로그램은 그 파일들을 고치지 않습니다.
 
 ```text
-Before you search or read code files, use galpi's `find_symbol` tool to find the relevant definitions and their callers.
+Before you search or read code files, use galpi's `find_symbol` tool, or `galpi find <name>` in a shell, to find the relevant definitions and their callers.
 ```
 
 ## 물어볼 수 있는 것

@@ -8,7 +8,7 @@ use std::{
 
 use galpi::{
     index::{self, Error, Index, Scan, default_db},
-    install,
+    install, properties,
     query::{self, Pending},
     serve, upgrade, uses,
 };
@@ -99,7 +99,7 @@ fn run() -> Result<(), Error> {
         }
         return upgrade::run(check);
     }
-    if !matches!(command.as_str(), "index" | "find" | "edges" | "calls" | "uses") {
+    if !matches!(command.as_str(), "index" | "find" | "edges" | "calls" | "uses" | "properties") {
         return Err(usage());
     }
     // If the folder to bind to is unknown, do not guess.
@@ -158,7 +158,27 @@ fn run() -> Result<(), Error> {
         "edges" if args.is_empty() => print_edges(&index)?,
         "calls" if args.is_empty() => print_calls(&index)?,
         "uses" if args.is_empty() => print_uses(&index)?,
+        "properties" => print_properties(&index, &args)?,
         _ => return Err(usage()),
+    }
+    Ok(())
+}
+
+/// One line per property name: how long it took to find, and each place with the declarations it is of. Used by measurements against compiler answers.
+fn print_properties(index: &Index, names: &[String]) -> Result<(), Error> {
+    for name in names {
+        let began = Instant::now();
+        let found = properties::find(index.db(), index.root(), name)?;
+        let ms = began.elapsed().as_millis() as u64;
+        let places: Vec<serde_json::Value> = found
+            .places
+            .iter()
+            .map(|place| {
+                let of = place.of.as_ref().map(|of| of.iter().map(|&at| (&found.declared[at].path, found.declared[at].line)).collect::<Vec<_>>());
+                serde_json::json!({ "file": place.path, "line": place.line, "how": format!("{:?}", place.how), "of": of, "outside": place.outside })
+            })
+            .collect();
+        println!("{}", serde_json::json!({ "name": name, "ms": ms, "declared": found.declared.len(), "unread": found.unread, "places": places }));
     }
     Ok(())
 }
