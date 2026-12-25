@@ -145,6 +145,7 @@ New in 0.3.0. The answers were compared with the same compiler links, for defini
 | `diff`: what an edit touched | 215 edits in outline | every edited definition is named, and no other |
 | `diff`: what still calls a removed definition | 180 functions and 180 methods removed in each of five repositories | every removed definition is named, and no other. Of the calls left behind 1,844 of 1,854 are listed for functions and 1,330 of 1,352 for methods |
 | `not read:`: `.vue` and `.svelte` files that import a definition | every definition of immich, directus and elk (0.3.1) | all 3,269 are named, and one that imports another definition of the same name |
+| A field or property (`Order.status`): where it is written, read and called | 150 property names in each of six repositories (0.3.2) | in five, 0.5–1.7% of the compiler's places are missed and 0–0.5% of those listed are of another declaration. In vue-core 13.6% are missed and none is wrong |
 | `show: "cycles"`: files that import each other | seven repositories | the same groups as the compiler or parser finds, but for one extra file in sqlalchemy |
 
 - Of the callers `impact` lists beyond the compiler's, two contradict it (both in django). For the others the compiler resolved nothing at the call.
@@ -153,6 +154,24 @@ New in 0.3.0. The answers were compared with the same compiler links, for defini
 - outline wraps most of its components (`export default observer(Avatar)`). 0.3.0 did not follow that: it listed 68.4% of the compiler's callers there and found a way for 80 of the 100 pairs. Of the 603 callers 0.3.1 lists beyond the compiler's, 599 are reached through components made with `styled(ListItem)` and the like. Such a component draws the one it is given, but the compiler does not connect the two. The other four go through a component with a cast (`observer(TableViewInner) as typeof TableViewInner`).
 - Asked directly for the 221 functions of outline that are called through a wrapper, 0.3.1 names 528 of the 542 files that call them, and 0.3.0 named 108.
 - The files behind `not read:` were compared with a script that resolves their imports, not with a compiler. In elk, where Nuxt imports by itself, the answers name 472 more for calls and tags without an import. Of 45 of them picked at random all were right.
+
+### Fields and properties
+
+Measured on 2026-12-25 with 0.3.2. [properties-truth.mjs](properties-truth.mjs) asks the TypeScript compiler for the declarations of every property at every place, [properties-compare.mjs](properties-compare.mjs) picks 150 names by hash and compares. A place counts as missed if galpi does not say which declaration it belongs to, and it then lists the place as one of a type that is not known. None of the places was left out of the answers.
+
+| Repository | Places the compiler decides | Missed | galpi's own | Wrong | Middle / slowest answer |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| immich | 6,678 | 0.48% | 6,769 | 0.37% | 42 / 584 ms |
+| nest | 2,463 | 0.65% | 3,236 | 0.53% | 24 / 283 ms |
+| typeorm | 5,541 | 1.14% | 5,862 | 0.12% | 42 / 461 ms |
+| outline | 5,943 | 1.45% | 5,945 | 0.52% | 35 / 815 ms |
+| shadcn-admin | 803 | 1.74% | 1,055 | 0.00% | 3 / 45 ms |
+| vue-core | 1,519 | 13.63% | 1,779 | 0.00% | 22 / 177 ms |
+
+- typeorm and vue-core were added after the rules were written. One rule was changed after looking at them: a literal passed where its own type is inferred declares its properties itself.
+- Not counted: places the compiler gives no declaration for, and keys of object literals written for no type, which declare the property themselves. A key of a literal in a list counts as right if galpi names that key and the compiler the same key of the literal before it.
+- Of the 207 places missed in vue-core, 93 are `h(Teleport, { to: … })`, where the overload decides what the literal is written for, 36 are declared under a computed name (`[LifecycleHooks.BEFORE_UNMOUNT]`), and 24 are read from `this` in a component's options.
+- In vscode (17,044 files) `name` takes 2.1 s, `dispose` 2.6 s and `lineNumber` 0.6 s, because every file with the name is read again. More than 3,000 files are not read for one question, and the answer says so.
 
 ## Uses that are not calls
 
@@ -221,6 +240,7 @@ Measured on 2026-12-23 with [perf.sh](perf.sh) on an Apple M4 with 24 GB of memo
 - The other three rows are callers of a symbol. CodeGraph's middle query is faster in flask, outline and netty, by up to 0.9 ms. SpannerCG's slowest is faster in flask (0.5 against 0.6 ms). Over all repositories measured, the slowest query takes galpi 1.4 ms, SpannerCG 10.2, Gortex 17.4 and CodeGraph 129.6.
 - Gortex found no callers of one symbol in flask, and SpannerCG none of one in ripgrep. Those cells cover the other two symbols. Gortex was not run on tokio and rust-analyzer, to keep the measurement short.
 - One more first index of each repository of the accuracy tables, in turns and without Gortex: galpi is the fastest in 27 of 29 (nest counts with and without its packages linked). It takes 1.07 times as long as the fastest in tokio and 1.06 times in rust-analyzer. Over all of them CodeGraph takes 1.78 and SpannerCG 1.61 times as long as galpi (medians).
+- 0.3.2 was compared with 0.3.1 on 2026-12-25. The index of 14 repositories in all five languages has the same size and the same links. Of 200 symbols in each of nine repositories the middle answer takes as long as before (0.2 to 0.5 ms, 2.3 ms in immich). The slowest twentieth goes from 0.6 to 11 ms in nest and from 1.1 to 2.2 ms in outline, because a member that nothing calls is looked for as a property. The mean answer has 6 (flask) to 40% (vue-core) more characters, for the code around the calls.
 - 0.3.1 was compared with 0.3.0 in outline, immich, gin, flask, gson and fd on 2026-12-24. The first index and both times after an edit are level. The index is 1 to 4% larger, and indexing takes at most 2 MB more memory. Answers about TypeScript and JavaScript take longer, because they also look for wrappers and for files that are not read: callers of a symbol take 1.1 / 1.4 ms instead of 0.8 / 1.1 in outline, and 2.6 ms more in immich, which has 415 `.svelte` files. It shows most for a name used in thousands of files: `URI` in vscode takes 58 ms instead of 25.
 - A new session gets its first right answer after 8 to 10 ms from galpi, 425 to 703 ms from CodeGraph and 263 to 427 ms from SpannerCG (outline, netty and rust-analyzer, index present).
 
@@ -280,6 +300,7 @@ Every turn in an MCP session pays the server's `initialize.instructions` and `to
 | Gortex v0.64.14 | 21 | 398 / 149 | 14,783 / 4,714 | 15,181 / 4,863 | 97,260 | 4.06x |
 
 - 0.3.0 answers more questions with the same single tool. It costs 3,067 bytes (1,197 tokens) per turn, up from 2,100 bytes (797 tokens) in 0.2.1, and is now about as large as CodeGraph's. With the 21 tools Gortex shows by default it is four times that.
+- 0.3.2 costs 3,538 bytes (1,390 tokens) per turn, for the questions it adds and the command to use in a shell.
 
 ### Stratified 100-symbol response efficiency
 
@@ -317,6 +338,7 @@ Run from the Galpi repository root. [fetch-corpus.sh](fetch-corpus.sh) downloads
 - [quality.sh](quality.sh) compares import resolution. Its header lists the language flags and compiler dependencies.
 - [calls.sh](calls.sh) builds the tool and compares call links with the compiler or language server. Its header covers `PYTHON=1`, `GO=1`, `JAVA=1`, `RUST=1` and `TRUTH=keep`.
 - [others.sh](others.sh) compares links from the other tools against the same oracle. Run `calls.sh` for the same language first.
+- [properties-truth.mjs](properties-truth.mjs) and [properties-compare.mjs](properties-compare.mjs) compare fields and properties with the TypeScript compiler. Their headers have the usage.
 - [perf.sh](perf.sh) measures indexing, query latency, size, and edit reflection on macOS and Linux. It writes Markdown and JSON results.
 - [class-edit.py](class-edit.py) adds a member to a much-used class and measures how long each tool works afterwards and how fast it answers meanwhile. Its header has the usage.
 - [gate.sh](gate.sh) runs an interleaved A/B performance and row-level index-parity (`same-index.py`) regression gate comparing a candidate binary (`GALPI`) against a baseline (`GALPI_BASE`). It powers `.github/workflows/perf-gate.yml`.

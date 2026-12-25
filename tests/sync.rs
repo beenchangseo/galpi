@@ -620,6 +620,20 @@ fn in_python_the_files_whose_calls_write_the_name_of_what_changed_are_judged_aga
     assert_eq!(bench.marked, [], "body only");
 }
 
+/// Switching to a branch far away changes hundreds of files at once. SQLite takes at most 500 parts in one compound SELECT.
+#[test]
+fn python_files_edited_by_the_hundreds_at_once_are_applied() {
+    let mut bench = Bench::new("many-py");
+    let text = |n: usize, class: &str| format!("class A{n}:\n    def run(self): ...\nclass B{n}:\n    def run(self): ...\ndef make{n}(): return {class}{n}()\n");
+    let paths: Vec<PathBuf> = (0..501).map(|n| bench.write(&format!("m{n}.py"), &text(n, "A"))).collect();
+    bench.write("user.py", "from m500 import make500\nmake500().run()\n");
+    let mut index = bench.open();
+    for (n, path) in paths.iter().enumerate() {
+        fs::write(path, text(n, "B")).unwrap();
+    }
+    bench.check(&mut index, &paths, "every module changed");
+}
+
 /// pytest gives a test the fixture of its parameter's name, from a conftest.py no import row leads to.
 #[test]
 fn python_tests_are_judged_again_when_a_fixture_they_ask_for_changes() {
@@ -6400,7 +6414,7 @@ fn a_name_in_a_few_files_is_answered_per_file_and_in_many_files_asks_to_pick() {
     assert_eq!(four.lines().filter(|line| line.starts_with("callers: ")).count(), 4, "{four}");
     assert_eq!(
         render(&query("skip", None, None)).lines().skip(1).collect::<Vec<_>>(),
-        ["\"skip\" is defined in 5 files; pass `file` to choose one", "many/1.ts:2-2 function", "many/2.ts:2-2 function", "many/3.ts:2-2 function", "many/4.ts:2-2 function", "many/5.ts:1-1 function"]
+        ["\"skip\" is defined in 5 files; pass `file` to choose one; for a field or property of that name, ask as `Owner.name` or with `show: \"uses\"`", "many/1.ts:2-2 function", "many/2.ts:2-2 function", "many/3.ts:2-2 function", "many/4.ts:2-2 function", "many/5.ts:1-1 function"]
     );
 
     // run in a.ts: a site imported and called bare is confirmed, and a site called through a receiver of unknown type (loose.run()) is unconfirmed because which run is unknown.
@@ -6462,7 +6476,7 @@ fn lines_of_files_changed_after_indexing_are_not_listed_in_call_sites() {
     assert_eq!(texts(&answer), [("edited.ts:2".to_string(), None), ("kept.ts:3".to_string(), Some("return target();".to_string())), ("long.ts:2".to_string(), Some(cut.clone()))]);
     assert_eq!(
         render(&answer).lines().skip(2).collect::<Vec<_>>(),
-        ["callers: 3 confirmed, 0 unconfirmed; other uses: 3 import", "edited.ts (changed since indexed)", "  2 edited", "kept.ts", "  3 kept | return target();", "long.ts", &format!("  2 long | {cut}")]
+        ["callers: 3 confirmed, 0 unconfirmed; other uses: 3 import", "edited.ts (changed since indexed)", "  2 edited", "kept.ts", "  3 kept", "    2| export function kept() {", "    3|     return target();  ", "    4| }", "long.ts", &format!("  2 long | {cut}")]
     );
 
     // Without line source, the calling file is not read. Whether it changed is not stated either.

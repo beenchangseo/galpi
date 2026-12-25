@@ -49,7 +49,7 @@ codex "Use Galpi to show a function definition, its confirmed callers, and affec
 An agent may still search files first. To have it ask Galpi first, add this line to your instructions for it, such as `CLAUDE.md` or `AGENTS.md`. The installer does not edit those files.
 
 ```text
-Before you search or read code files, use galpi's `find_symbol` tool to find the relevant definitions and their callers.
+Before you search or read code files, use galpi's `find_symbol` tool, or `galpi find <name>` in a shell, to find the relevant definitions and their callers.
 ```
 
 ## What you can ask
@@ -63,6 +63,8 @@ Agents ask through one tool, `find_symbol`. The same questions work in the termi
 | Which test files reach it | `galpi find Greeter.greet --show tests` |
 | What it calls, and where that is defined | `galpi find greetUser --show calls` |
 | How one symbol reaches another | `galpi find "greetUser -> Greeter.greet"` |
+| Where a field or property is written and read (TypeScript and JavaScript) | `galpi find Order.status` |
+| Which files use a library, or a name from it | `galpi find lodash` |
 | What your changes since `main` touch | `galpi find --diff main` |
 
 The [reference](docs/reference.md#questions) lists all questions and what galpi does not find.
@@ -128,12 +130,18 @@ src/greeter.ts:2-4 method Greeter.greet
 4|   }
 callers: 1 confirmed, 1 unconfirmed
 src/main.ts
-  4 greetUser | return greeter.greet();
+  4 greetUser
+    3| export function greetUser(greeter: Greeter) {
+    4|   return greeter.greet();
+    5| }
 unconfirmed: the receiver's type is unknown; 2 definitions are named greet
   candidate src/greeter.ts:2 method in Greeter
   candidate src/greeter.ts:8 method in Logger
 src/main.ts
-  8 greetUnknown | return greeter.greet();
+  8 greetUnknown
+    7| export function greetUnknown(greeter: any) {
+    8|   return greeter.greet();
+    9| }
 ```
 
 </details>

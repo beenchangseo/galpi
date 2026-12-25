@@ -53,6 +53,14 @@ impl List {
         self.note = Some(self.note.take().into_iter().chain(note).collect::<Vec<_>>().join("; ")).filter(|note| !note.is_empty());
     }
 
+    /// Both lists as one.
+    pub fn and(mut self, other: List) -> List {
+        self.summary = format!("{}; {}", self.summary, other.summary);
+        self.also(other.note);
+        self.groups.extend(other.groups);
+        self
+    }
+
     /// Writes the summary and the items that fit into `answer`. `window.lines` is what is left for them and the cursor.
     pub fn write(&self, db: &Connection, root: &Path, window: &Window, answer: &mut Value) -> rusqlite::Result<PageEnd> {
         let total = self.groups.iter().map(|group| group.1.len()).sum();

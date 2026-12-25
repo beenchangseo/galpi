@@ -13,6 +13,7 @@ mod list;
 mod node_packages;
 mod others;
 mod overview;
+pub mod properties;
 mod python_read;
 mod python_refresh;
 mod python_types;

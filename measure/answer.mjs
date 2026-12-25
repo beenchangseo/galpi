@@ -4,7 +4,7 @@ export const readAnswer = (text) => {
     const head = /^worktree .* @ (\S+)$/.exec(lines[0] ?? '');
     const busy = Boolean(lines[1]?.startsWith('refreshing: '));
     const at = busy ? 2 : 1;
-    const body = lines.slice(lines[at]?.startsWith('analysis: ') ? at + 1 : at);
+    const body = lines.slice(at).filter((line, index) => index > 1 || !/^(?:analysis: |also a property )/.test(line));
     // If the same name is in only a few files, the answer has one section per file. Each section has definition lines, source, count lines and call sites. A one-file answer has the shape of one such section
     const parts = +(/^".*" is defined in (\d+) files$/.exec(body[0] ?? '')?.[1] ?? 0);
     const totals = [...text.matchAll(/^callers: (\d+) confirmed, (\d+) unconfirmed(?:; (\d+) through a wrapper)?(?:; .+)?$/gm)];
