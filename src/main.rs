@@ -168,7 +168,7 @@ fn run() -> Result<(), Error> {
 fn print_properties(index: &Index, names: &[String]) -> Result<(), Error> {
     for name in names {
         let began = Instant::now();
-        let found = properties::find(index.db(), index.root(), name)?;
+        let found = properties::find(index.db(), index.root(), name, None)?;
         let ms = began.elapsed().as_millis() as u64;
         let places: Vec<serde_json::Value> = found
             .places

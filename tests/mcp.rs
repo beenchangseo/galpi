@@ -2438,7 +2438,7 @@ fn names_of_properties_libraries_and_files_are_answered() {
     assert!(body(&both)[0].starts_with("other uses: 1 value, 1 import; in 1 file; property use; declared in 1 place; 1 write"), "{both}");
 
     let merge = ask(json!({ "name": "merge" }));
-    assert_eq!(body(&merge), ["\"merge\" is imported from outside the index (lodash) in 1 file; property merge; not declared by a type here; 1 call on library types", "from \"lodash\":", "  src/use.ts: import 1", "src/deep/order.test.ts (on library types)", "  2 call - | _.merge({}, {});"], "{merge}");
+    assert_eq!(body(&merge), ["\"merge\" is imported from outside the index (lodash) in 1 file; property merge; not declared by a type here; 1 call on library types", "`require(…)` and `import(…)` are not looked at", "from \"lodash\":", "  src/use.ts: import 1", "src/deep/order.test.ts (on library types)", "  2 call - | _.merge({}, {});"], "{merge}");
     let debounce = ask(json!({ "name": "debounce" }));
     assert!(debounce.contains("  src/use.ts: debounce as later: call 11; import 1"), "{debounce}");
     let lodash = ask(json!({ "name": "lodash" }));
@@ -2455,5 +2455,65 @@ fn names_of_properties_libraries_and_files_are_answered() {
     assert!(both.contains("\nproperty Task.status; ") && both.contains("\nsrc/view.tsx: 3 definitions"), "{both}");
     // What is none of these still gets the similar names.
     assert!(ask(json!({ "name": "statuses" })).contains("no definition named \"statuses\""));
+    let _ = fs::remove_dir_all(dir);
+}
+
+/// What an answer about a property or a library leaves out is said, and what it counts is what the code does.
+#[test]
+fn answers_about_properties_and_libraries_count_what_is_there_and_say_what_is_not() {
+    let dir = scratch("other-names-edges");
+    committed(
+        &dir,
+        &[
+            ("src/order.ts", "export interface Order { items: { name: string }[]; total: number; uniq: string; both: string }\nexport class Meter {\n  get plain() { return 1; }\n  constructor(private owner: string) {}\n  tell() { return this.owner; }\n}\nexport const helper = { go() { return 1; } };\n"),
+            (
+                "src/use.ts",
+                "import { type Order, helper } from './order';\nexport function use(o: Order, list: number[], pair: { a?: number }, any: any) {\n  const [x = o.total] = list;\n  const { a: z = o.total } = pair;\n  [o.total] = list;\n  const kept = helper.go;\n  return [x, z, kept, any.plain, o.items[0].name];\n}\nexport type Uniq = Order['uniq'];\nexport type Two = Pick<Order, 'both' | 'total'>;\n",
+            ),
+            ("src/again.ts", "export * from 'rxjs';\nexport { debounce as later } from 'lodash';\n"),
+            ("src/page.svelte", "<script>import { debounce } from 'lodash';</script>\n"),
+            ("src/both.ts", "export interface Task { status: string }\nexport const done = (task: Task) => task.status;\n"),
+            ("app/both.py", "def status():\n    return 1\n"),
+            ("x/index.ts", "export const one = 1;\n"),
+            ("y/index.ts", "export const two = 2;\n"),
+            ("y/only.ts", "export const three = 3;\n"),
+        ],
+    );
+    let mut client = Client::handshake(&dir, &[]);
+    let mut ask = |arguments: Value| client.find_settled(arguments);
+    // A default value is read. What stands before it is written.
+    let total = ask(json!({ "name": "Order.total" }));
+    assert!(total.contains("\n  3 read use | ") && total.contains("\n  4 read use | ") && total.contains("\n  5 write use | "), "{total}");
+    // A type names a property without a place for its value.
+    let uniq = ask(json!({ "name": "uniq" }));
+    assert!(body(&uniq)[0].ends_with("; not used; 1 read of a type that is not known") && uniq.contains("\n  9 read "), "{uniq}");
+    assert!(ask(json!({ "name": "both" })).contains("\n  10 read "));
+    // The owner is what has the property itself, not something further out. The constructor is no owner.
+    assert!(ask(json!({ "name": "Order.name" })).contains("no definition named \"Order.name\""));
+    assert!(ask(json!({ "name": "Order.items.name" })).contains("declared in 1 place; 1 read"));
+    assert!(ask(json!({ "name": "Meter.owner" })).contains("declared in 1 place; 1 read"));
+    // Where a member is defined it is not used, and a read whose type is not known is not left out of its answer.
+    let go = ask(json!({ "name": "helper.go" }));
+    assert!(go.contains("callers: 0 confirmed, 0 unconfirmed; other uses: 1 read\n"), "{go}");
+    let plain = ask(json!({ "name": "Meter.plain" }));
+    assert!(plain.contains("other uses: 0\n1 more read of `plain` on a type that is not known"), "{plain}");
+    // A definition in another language does not hide a property.
+    let status = ask(json!({ "name": "status", "show": "uses" }));
+    assert!(status.contains("property status; declared in 1 place; 1 read") && status.contains("defined in app/both.py; "), "{status}");
+
+    // What a file passes on from a library counts, and so does what is not read.
+    assert!(ask(json!({ "name": "rxjs" })).contains("  src/again.ts: exports * again"));
+    let debounce = ask(json!({ "name": "debounce" }));
+    assert!(debounce.contains("not read: 1 .svelte file names debounce: src/page.svelte; ") && debounce.contains("  src/again.ts: exports debounce again"), "{debounce}");
+
+    // `file` chooses among the files of one name as well.
+    assert_eq!(body(&ask(json!({ "name": "index.ts", "file": "x/index.ts" }))), body(&ask(json!({ "file": "x/index.ts" }))));
+    assert!(ask(json!({ "name": "index.ts", "file": "y" })).contains("\ny/index.ts: 1 definitions"));
+    assert!(ask(json!({ "name": "only.ts", "file": "x" })).contains("no definition named \"only.ts\""));
+
+    // The cursor of a name that ends a way before it starts goes back with that name.
+    let way = ask(json!({ "name": "status -> total", "limit": 2 }));
+    let (_, cursor) = way.lines().find_map(|line| line.strip_prefix("more: ")?.split_once("; name total cursor ")).unwrap_or_else(|| panic!("{way}"));
+    assert_eq!(error(&ask(json!({ "name": "total", "limit": 2, "cursor": cursor }))), None);
     let _ = fs::remove_dir_all(dir);
 }

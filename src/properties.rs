@@ -12,7 +12,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use tree_sitter::{Node, Parser};
 
 use crate::{
-    diff::count,
+    diff::{count, some},
     lang::{self, Resolver},
     links::full,
     list::{Item, List},
@@ -67,7 +67,7 @@ pub struct Place {
     pub of: Option<Vec<usize>>,
     pub outside: bool,
     /// Which of `Found::declared` it is itself: a key of an object literal.
-    own: Option<usize>,
+    pub(crate) own: Option<usize>,
 }
 
 #[derive(Default)]
@@ -121,7 +121,9 @@ fn used(mut node: Node) -> How {
             "update_expression" => How::Write,
             "unary_expression" if parent.child(0).is_some_and(|operator| operator.kind() == "delete") => How::Write,
             // `[x.name] = pair`, `({ a: x.name } = pair)`
-            "array_pattern" | "pair_pattern" | "rest_pattern" | "assignment_pattern" => How::Write,
+            "array_pattern" | "pair_pattern" | "rest_pattern" => How::Write,
+            // What is right of the `=` is a default value.
+            "assignment_pattern" if is("left") => How::Write,
             "call_expression" if is("function") => How::Call,
             _ => How::Read,
         };
@@ -129,7 +131,7 @@ fn used(mut node: Node) -> How {
 }
 
 /// What the name at `node` is to the property, and the node that `ts_read.rs` knows it by.
-fn role(node: Node) -> Option<(Node, Is)> {
+fn role<'a>(node: Node<'a>, text: &str) -> Option<(Node<'a>, Is)> {
     // The text of a string is a node of its own.
     let node = if node.kind() == "string_fragment" { node.parent()? } else { node };
     let parent = node.parent()?;
@@ -151,10 +153,25 @@ fn role(node: Node) -> Option<(Node, Is)> {
         "object_pattern" if node.kind() == "shorthand_property_identifier_pattern" => Is::Used(How::Read),
         "object_assignment_pattern" if is("left") => Is::Used(How::Read),
         "pair_pattern" if is("key") => Is::Used(How::Read),
+        // `Order["status"]`, `Pick<Order, "status">`: a type names it.
+        "literal_type" if named_by_type(parent, text) => Is::Used(How::Read),
         "jsx_attribute" if parent.named_child(0) == Some(node) => Is::Used(How::Write),
         _ => return None,
     };
     Some((node, is))
+}
+
+/// Whether the string of the literal type `node` is the name of a property: `Order["status"]`, `Pick<Order, "status" | "id">`.
+fn named_by_type(mut node: Node, text: &str) -> bool {
+    while let Some(around) = node.parent() {
+        match around.kind() {
+            "union_type" | "parenthesized_type" => node = around,
+            "lookup_type" => return around.named_child(1) == Some(node),
+            "type_arguments" => return around.named_child(1) == Some(node) && around.parent().and_then(|generic| generic.child_by_field_name("name")).is_some_and(|name| matches!(&text[name.byte_range()], "Pick" | "Omit")),
+            _ => return false,
+        }
+    }
+    false
 }
 
 /// What has the property declared at `node`: the names of the declarations around it, from the outermost type, variable or function on.
@@ -188,7 +205,7 @@ fn read(parsers: &mut HashMap<*const lang::Grammar, Parser>, file: i64, path: &s
     let root = tree.root_node();
     let (mut declared, mut at, mut uses): (Vec<Declared>, HashMap<usize, usize>, HashMap<usize, (usize, How, Option<usize>)>) = Default::default();
     for word in words(text, name) {
-        let Some((node, is)) = root.descendant_for_byte_range(word, word + name.len()).filter(|node| node.byte_range() == (word..word + name.len())).and_then(role) else { continue };
+        let Some((node, is)) = root.descendant_for_byte_range(word, word + name.len()).filter(|node| node.byte_range() == (word..word + name.len())).and_then(|node| role(node, text)) else { continue };
         let line = node.start_position().row + 1;
         let own = if let Is::Declared(literal) = is {
             at.insert(node.start_byte(), declared.len());
@@ -222,8 +239,15 @@ fn read(parsers: &mut HashMap<*const lang::Grammar, Parser>, file: i64, path: &s
     Some(Read { again: Again { file, rows: written.rows, places: kept }, path: path.to_string(), declared, places })
 }
 
-/// Every declaration and use of the property `name`.
-pub fn find(db: &Connection, root: &Path, name: &str) -> rusqlite::Result<Found> {
+/// Whether a question that does not ask for properties can look for them too: every file is searched for the name.
+// shortcut: in larger repositories (vscode has 17,000 files) that takes seconds, so there only a question for them does it. Lift this once the places are stored.
+pub(crate) fn cheap(db: &Connection) -> rusqlite::Result<bool> {
+    let files: usize = db.prepare_cached(&format!("SELECT COUNT(*) FROM file WHERE {}", lang::sql_like("path", Resolver::Oxc)))?.query_row([], |row| row.get(0))?;
+    Ok((1..=5000).contains(&files))
+}
+
+/// Every declaration and use of the property `name`. If there are too many files with it, those that have the name `owner` too are read first.
+pub fn find(db: &Connection, root: &Path, name: &str, owner: Option<&str>) -> rusqlite::Result<Found> {
     let mut found = Found::default();
     let files: Vec<(i64, String, i64)> = db
         .prepare_cached(&format!("SELECT id, path, hash FROM file WHERE {} ORDER BY path", lang::sql_like("path", Resolver::Oxc)))?
@@ -249,6 +273,10 @@ pub fn find(db: &Connection, root: &Path, name: &str) -> rusqlite::Result<Found>
     found.changed = texts.iter().filter(|(_, text)| text.is_none()).map(|(at, _)| files[*at].1.clone()).collect();
     texts.retain(|(_, text)| text.is_some());
     found.unread = texts.len().saturating_sub(MOST);
+    if let Some(owner) = owner.filter(|_| found.unread > 0) {
+        let owner = owner.rsplit('.').next().unwrap_or(owner);
+        texts.sort_by_cached_key(|(_, text)| !text.as_deref().is_some_and(|text| has(text, owner)));
+    }
     texts.truncate(MOST);
     let next = AtomicUsize::new(0);
     let mut reads: Vec<(usize, Read)> = std::thread::scope(|scope| {
@@ -290,6 +318,15 @@ pub fn find(db: &Connection, root: &Path, name: &str) -> rusqlite::Result<Found>
     Ok(found)
 }
 
+impl Found {
+    /// What of the files with the name was not looked at.
+    pub(crate) fn missing(&self) -> Option<String> {
+        let changed = (!self.changed.is_empty()).then(|| format!("changed since indexed and not read: {}", some(&self.changed, 3)));
+        let unread = (self.unread > 0).then(|| format!("{} more files have this name and were not read", self.unread));
+        Some(changed.into_iter().chain(unread).collect::<Vec<_>>().join("; ")).filter(|missing| !missing.is_empty())
+    }
+}
+
 /// `2 writes, 5 reads, 1 call` of these places.
 fn counted<'a>(places: impl Iterator<Item = &'a Place>) -> String {
     let mut counts: BTreeMap<How, usize> = BTreeMap::new();
@@ -300,7 +337,7 @@ fn counted<'a>(places: impl Iterator<Item = &'a Place>) -> String {
 
 /// The answer about the property `name`, of `owner` if one is given, declared in the file or folder `file` if one is given, and in how many places it is declared. None if there is no such property.
 pub(crate) fn listing(db: &Connection, root: &Path, owner: Option<&str>, name: &str, file: Option<&str>) -> rusqlite::Result<Option<(List, usize)>> {
-    let found = find(db, root, name)?;
+    let found = find(db, root, name, owner)?;
     let within = |path: &str| file.is_none_or(|file| path == file || path.strip_prefix(file.trim_end_matches('/')).is_some_and(|rest| rest.starts_with('/')));
     let mut of: Vec<Vec<&Place>> = vec![Vec::new(); found.declared.len()];
     for place in &found.places {
@@ -311,14 +348,21 @@ pub(crate) fn listing(db: &Connection, root: &Path, owner: Option<&str>, name: &
             }
         }
     }
-    let asked = |at: usize| within(&found.declared[at].path) && owner.is_none_or(|owner| format!(".{}.", found.declared[at].owner).contains(&format!(".{owner}.")));
+    let asked = |at: usize| within(&found.declared[at].path) && owner.is_none_or(|owner| {
+        // A parameter that declares a property is written in the constructor.
+        let of = found.declared[at].owner.as_str();
+        format!(".{}", of.strip_suffix(".constructor").unwrap_or(of)).ends_with(&format!(".{owner}"))
+    });
     let mut declared: Vec<usize> = (0..found.declared.len()).filter(|&at| asked(at) && (!found.declared[at].literal || !of[at].is_empty())).collect();
     // Object literals written for no type, whose property nothing is known to read.
     let loose = (0..found.declared.len()).filter(|&at| asked(at) && found.declared[at].literal && of[at].is_empty() && found.places.iter().any(|place| place.own == Some(at) && place.of.as_ref().is_some_and(|of| of.contains(&at)))).count();
     let unknown: Vec<&Place> = found.places.iter().filter(|place| place.of.is_none() && !place.outside).collect();
     let outside: Vec<&Place> = found.places.iter().filter(|place| place.outside).collect();
-    if declared.is_empty() && (owner.is_some() || file.is_some() || found.places.is_empty()) {
-        return Ok(None);
+    let missing = found.missing();
+    let sought = owner.is_some() || file.is_some();
+    if declared.is_empty() && (sought || found.places.is_empty()) {
+        let summary = format!("property {}: no declaration in the files that were read", full(owner, name));
+        return Ok(missing.map(|missing| (List { summary, note: Some(missing), ..List::default() }, 0)));
     }
 
     let mut parts = vec![format!("property {}", full(owner, name))];
@@ -332,9 +376,8 @@ pub(crate) fn listing(db: &Connection, root: &Path, owner: Option<&str>, name: &
     also(&outside, "on library types");
     parts.extend((loose > 0).then(|| format!("{} of object literals written for no type", count(loose, "key"))));
     let mut list = List { summary: parts.join("; "), ..List::default() };
-    list.also((!found.changed.is_empty()).then(|| format!("changed since indexed and not read: {}", found.changed.join(", "))));
     list.also(unread::of_name(db, root, name)?);
-    list.also((found.unread > 0).then(|| format!("{} more files have this name and were not read", found.unread)));
+    list.also(missing);
 
     let mut around = db.prepare_cached(
         "SELECT s.container, s.name FROM symbol s JOIN file f ON f.id = s.file WHERE f.path = ?1 AND s.line <= ?2 AND s.end_line >= ?2 ORDER BY s.line DESC, s.end_line, s.id DESC LIMIT 1",

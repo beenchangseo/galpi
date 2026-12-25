@@ -1895,9 +1895,10 @@ fn widen(db: &Connection, root: &Path, limit: usize, answer: &mut Value) -> rusq
         let last = last.min((line.saturating_sub(share / 3)).max(first) + share - 1).min(lines.len());
         let first = first.max((last + 1).saturating_sub(share));
         // Lines that an earlier call in the same place has brought are not repeated.
-        let new: Vec<String> = (first..=last).filter(|&at| seen.insert((path.clone(), at))).map(|at| format!("{at}| {}", cut(lines[at - 1]))).collect();
+        let new: Vec<usize> = (first..=last).filter(|&at| !seen.contains(&(path.clone(), at))).collect();
         if new.len() > 1 {
-            site["around"] = json!(new);
+            site["around"] = json!(new.iter().map(|&at| format!("{at}| {}", cut(lines[at - 1]))).collect::<Vec<_>>());
+            seen.extend(new.into_iter().map(|at| (path.clone(), at)));
         }
     }
     Ok(())
@@ -1938,14 +1939,15 @@ pub(crate) fn definitions(db: &Connection, asked: &str, file: Option<&str>) -> r
     Ok(named(db, name, file)?.into_iter().filter(|row| owned(owner, row.4.as_deref())).collect())
 }
 
-/// The indexed files whose path or name, with or without its ending, is `asked`.
-fn files_called(db: &Connection, asked: &str) -> rusqlite::Result<Vec<String>> {
+/// The indexed files whose path or name, with or without its ending, is `asked`, in the folder `within` if one is given.
+fn files_called(db: &Connection, asked: &str, within: Option<&str>) -> rusqlite::Result<Vec<String>> {
     if !asked.contains(['.', '/']) {
         return Ok(Vec::new());
     }
     let asked = asked.trim_start_matches("./");
     let is = |path: &str| path.strip_suffix(asked).is_some_and(|before| before.is_empty() || before.ends_with('/'));
     let mut paths = db.prepare_cached("SELECT path FROM file ORDER BY path")?.query_map([], |row| row.get::<_, String>(0))?.collect::<Result<Vec<_>, _>>()?;
+    paths.retain(|path| within.is_none_or(|within| within == path || path.strip_prefix(within.trim_end_matches('/')).is_some_and(|rest| rest.starts_with('/'))));
     paths.retain(|path| is(path) || path.rsplit_once('.').is_some_and(|(stem, _)| is(stem)));
     Ok(paths)
 }
@@ -1953,9 +1955,9 @@ fn files_called(db: &Connection, asked: &str) -> rusqlite::Result<Vec<String>> {
 /// A question whose `name` is that of one file and of no definition is about that file.
 pub(crate) fn by_file(db: &Connection, request: &Request) -> rusqlite::Result<Request> {
     let mut asked = request.clone();
-    if let (Some(name), None, None) = (&request.name, &request.file, &request.diff)
-        && definitions(db, name, None)?.is_empty()
-        && let [path] = &files_called(db, name)?[..]
+    if let (Some(name), None) = (&request.name, &request.diff)
+        && definitions(db, name, request.file.as_deref())?.is_empty()
+        && let [path] = &files_called(db, name, request.file.as_deref())?[..]
     {
         (asked.name, asked.file) = (None, Some(path.clone()));
     }
@@ -2041,8 +2043,8 @@ pub(crate) fn one_name(tx: &Connection, root: &Path, request: &Request, offset: 
         let phrase = asked.contains(char::is_whitespace);
         if !phrase {
             let within = request.file.as_deref();
-            let list = match files_called(tx, asked)? {
-                paths if paths.is_empty() => [uses::imported(tx, owner, name, asked, within)?, properties::listing(tx, root, owner, name, within)?.map(|found| found.0)].into_iter().flatten().reduce(List::and),
+            let list = match files_called(tx, asked, within)? {
+                paths if paths.is_empty() => [uses::imported(tx, root, owner, name, asked, within)?, properties::listing(tx, root, owner, name, within)?.map(|found| found.0)].into_iter().flatten().reduce(List::and),
                 paths => Some(List { summary: format!("{} files are called {asked}; pass `file` to choose one", paths.len()), note: None, groups: vec![(String::new(), paths.into_iter().map(|text| Item { text, quote: None }).collect())] }),
             };
             if let Some(list) = list {
@@ -2073,10 +2075,10 @@ pub(crate) fn one_name(tx: &Connection, root: &Path, request: &Request, offset: 
         return Ok(answer);
     }
     // A property can have the name of a definition. A function in an object literal is one, and what only the function around it can name is as likely not what was meant.
-    let scripts = owner.is_none() && request.file.is_none() && found.iter().all(|row| lang::of(&row.2).is_some_and(|lang| lang.resolver == lang::Resolver::Oxc));
+    let bare = owner.is_none() && request.file.is_none();
     let local = found.iter().all(|row| matches!(row.5.as_deref(), None | Some("local")) && matches!(row.3.as_str(), "function" | "method" | "variable"));
-    if scripts
-        && (request.show == Show::Uses || request.show == Show::Callers && local)
+    if bare
+        && (request.show == Show::Uses || request.show == Show::Callers && local && offset == 0 && properties::cheap(tx)?)
         && let Some((mut list, 1..)) = properties::listing(tx, root, None, name, None)?
     {
         if request.show == Show::Uses {
@@ -2096,7 +2098,7 @@ pub(crate) fn one_name(tx: &Connection, root: &Path, request: &Request, offset: 
         answer["name"] = json!(asked);
         answer["message"] = json!("Several files define this name. Call again with `file` set to one of them.");
         answer["matches"] = json!(page);
-        answer["or"] = json!(if scripts && answer.get("also").is_none() { "; for a field or property of that name, ask as `Owner.name` or with `show: \"uses\"`" } else { "" });
+        answer["or"] = json!(if bare && answer.get("also").is_none() && found.iter().any(|row| lang::of(&row.2).is_some_and(|lang| lang.resolver == lang::Resolver::Oxc)) { "; for a field or property of that name, ask as `Owner.name` or with `show: \"uses\"`" } else { "" });
         answer["total"] = json!({ "definitions": found.len(), "files": files.len() });
         rest(&mut answer, offset + page.len(), found.len(), request.file.as_deref());
         return Ok(answer);
@@ -2341,9 +2343,10 @@ fn one_file(tx: &Connection, root: &Path, name: &str, named: &[Found], found: &[
     }
     let callers_known = confirmed.seal(|file| read(file, true))?;
     // A member nothing calls may still be passed on or read.
-    let uses = match uses {
-        None if callers_known == 0 => uses::of_member(tx, root, name, found)?.map(|known| known.0),
-        uses => uses,
+    let (uses, unknown) = match uses {
+        // Sections of several files would each look through all files.
+        None if callers_known == 0 && !skip_unconfirmed && properties::cheap(tx)? => uses::of_member(tx, root, name, found)?.map_or((None, None), |(uses, note)| (Some(uses), note)),
+        uses => (uses, None),
     };
     let callers_through: usize = confirmed.0.iter().filter(|(place, _)| place.0 > 0).map(|(_, group)| group.count).sum();
     let callers_confirmed = callers_known - callers_through;
@@ -2366,7 +2369,7 @@ fn one_file(tx: &Connection, root: &Path, name: &str, named: &[Found], found: &[
     // So do the nearest tests, if the callers do not show one. A definition with very many callers is left alone: following them takes long.
     let tests = if source && offset == 0 && line_limit > ROOM_FOR_CALLS && (1..walk::FEW).contains(&callers_known) { walk::nearest_tests(tx, found)? } else { None };
     // The files that are not read may call it too. Said even where that leaves no room for a call.
-    let unread = if offset == 0 { unread::note(tx, root, name, found, limit)? } else { None };
+    let unread = if offset == 0 { unread::note(tx, root, name, found, limit)?.into_iter().chain(unknown).reduce(|unread, unknown| format!("{unread}; {unknown}")) } else { None };
     // One line each for the definition's location (or the definition list summary), the call count and the cursor.
     let mut pagination = Page { skip: start, limit, lines: line_limit - 3 - [&calls, &tests, &unread].into_iter().flatten().count(), shown: 0, full: false };
     let priority = usize::from(callers_known > 0);

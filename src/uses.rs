@@ -26,6 +26,7 @@ use crate::{
     list::{Item, List},
     properties::{self, How},
     query::{Found, Window, exported_as},
+    unread,
 };
 
 /// What the place of a name says of the use. The number is what the index stores.
@@ -557,11 +558,11 @@ pub(crate) fn of_member(db: &Connection, root: &Path, name: &str, found: &[&Foun
     if lang::of(&found[0].2).is_none_or(|lang| lang.resolver != Resolver::Oxc) {
         return Ok(None);
     }
-    let all = properties::find(db, root, name)?;
+    let all = properties::find(db, root, name, found[0].4.as_deref())?;
     // The first of that name from where the member begins: what is inside it may have the name too.
     let asked: BTreeSet<usize> = found.iter().filter_map(|row| (0..all.declared.len()).filter(|&at| all.declared[at].path == row.2 && (row.6..=row.7).contains(&all.declared[at].line)).min_by_key(|&at| all.declared[at].line)).collect();
     let mut places: BTreeMap<String, BTreeMap<usize, u8>> = BTreeMap::new();
-    for place in all.places.iter().filter(|place| place.of.iter().flatten().any(|at| asked.contains(at))) {
+    for place in all.places.iter().filter(|place| place.of.iter().flatten().any(|at| asked.contains(at)) && place.own.is_none_or(|own| !asked.contains(&own))) {
         let kind = match place.how {
             How::Write => Kind::Write,
             How::Read => Kind::Value,
@@ -570,7 +571,9 @@ pub(crate) fn of_member(db: &Connection, root: &Path, name: &str, found: &[&Foun
         *places.entry(place.path.clone()).or_default().entry(place.line).or_default() |= 1 << kind as u8;
     }
     let unknown = all.places.iter().filter(|place| place.of.is_none() && !place.outside && place.how == How::Read).count();
-    Ok(Some((Uses { places, variable: true }, (unknown > 0).then(|| format!("{} of `{name}` on a type that is not known", count(unknown, "more read"))))))
+    let unknown = (unknown > 0).then(|| format!("{} of `{name}` on a type that is not known", count(unknown, "more read")));
+    let note = [unknown, all.missing()].into_iter().flatten().collect::<Vec<_>>().join("; ");
+    Ok(Some((Uses { places, variable: true }, Some(note).filter(|note| !note.is_empty()))))
 }
 
 impl Uses {
@@ -631,17 +634,22 @@ impl Uses {
 const LINES: usize = 8;
 
 /// The files that import something called `asked` from outside the repository, or the package `asked`, and where they use it. None if there are none.
-pub(crate) fn imported(db: &Connection, owner: Option<&str>, name: &str, asked: &str, file: Option<&str>) -> rusqlite::Result<Option<List>> {
+pub(crate) fn imported(db: &Connection, root: &Path, owner: Option<&str>, name: &str, asked: &str, file: Option<&str>) -> rusqlite::Result<Option<List>> {
     // A row without a module is a name nothing in the file binds, which need not be of a library. A path from here that leads to no file is none either.
-    let mut rows = db.prepare_cached(
+    let within = "AND (?4 IS NULL OR f.path = ?4 OR substr(f.path, 1, length(rtrim(?4, '/')) + 1) = rtrim(?4, '/') || '/')";
+    let library = |spec: &str| format!("{spec} NOT LIKE '.%' AND {spec} NOT LIKE '/%' AND {spec} NOT LIKE 'crate::%' AND {spec} NOT LIKE 'super::%' AND {spec} NOT LIKE 'self::%'");
+    let package = |spec: &str| format!("(instr('/' || {spec} || '/', '/' || ?3 || '/') > 0 OR substr({spec}, 1, length(?3) + 1) IN (?3 || '.', ?3 || ':'))");
+    // What a file only passes on (`export { debounce } from 'lodash'`) has no name there. Python files pass on all they import.
+    let mut rows = db.prepare_cached(&format!(
         "SELECT DISTINCT i.spec, f.path, i.file, i.local, i.name FROM import i JOIN file f ON f.id = i.file
-          WHERE i.target IS NULL AND i.other IS NULL AND i.def_file IS NULL AND i.spec <> '' AND i.spec NOT LIKE '.%' AND i.spec NOT LIKE '/%'
-            AND i.spec NOT LIKE 'crate::%' AND i.spec NOT LIKE 'super::%' AND i.spec NOT LIKE 'self::%'
-            AND ((i.name = ?1 OR i.local = ?1) AND (?2 IS NULL OR i.local = ?3)
-              OR instr(i.local, '.') = 0 AND (instr('/' || i.spec || '/', '/' || ?3 || '/') > 0 OR substr(i.spec, 1, length(?3) + 1) IN (?3 || '.', ?3 || ':')))
-            AND (?4 IS NULL OR f.path = ?4 OR substr(f.path, 1, length(rtrim(?4, '/')) + 1) = rtrim(?4, '/') || '/')
-          ORDER BY i.spec, f.path, i.local",
-    )?;
+          WHERE i.target IS NULL AND i.other IS NULL AND i.def_file IS NULL AND i.spec <> '' AND {}
+            AND ((i.name = ?1 OR i.local = ?1) AND (?2 IS NULL OR i.local = ?3) OR instr(i.local, '.') = 0 AND {}) {within}
+          UNION SELECT e.from_spec, f.path, e.file, '', COALESCE(e.from_name, '*') FROM export e JOIN file f ON f.id = e.file
+          WHERE e.from_spec IS NOT NULL AND e.from_file IS NULL AND e.from_other IS NULL AND NOT EXISTS (SELECT 1 FROM import i WHERE i.file = e.file AND i.spec = e.from_spec) AND {}
+            AND (e.from_name = ?1 AND ?2 IS NULL OR {}) {within}
+          ORDER BY 1, 2, 4, 5",
+        library("i.spec"), package("i.spec"), library("e.from_spec"), package("e.from_spec")
+    ))?;
     let mut used = db.prepare_cached("SELECT at FROM use WHERE file = ?1 AND name = ?2 AND def = 0")?;
     let mut called = db.prepare_cached("SELECT DISTINCT line FROM call WHERE file = ?1 AND (name = ?2 AND lexical = 1 AND target IS NULL OR receiver = ?2) ORDER BY line")?;
     let mut groups: BTreeMap<String, BTreeMap<String, Vec<String>>> = BTreeMap::new();
@@ -654,20 +662,28 @@ pub(crate) fn imported(db: &Connection, owner: Option<&str>, name: &str, asked: 
         }
         lines.extend(Some(("call", called.query_map(params![file, local], |row| row.get(0))?.collect::<Result<Vec<usize>, _>>()?)).filter(|(_, lines)| !lines.is_empty()));
         let lines: Vec<String> = lines.into_iter().map(|(word, at)| format!("{word} {}", some(&at.iter().map(usize::to_string).collect::<Vec<_>>(), LINES))).collect();
+        if local.is_empty() {
+            groups.entry(spec).or_default().entry(path).or_default().push(format!("exports {taken} again"));
+            continue;
+        }
         // The name it goes by there, where that is another.
         let named = if local == name && taken == name { String::new() } else if matches!(taken.as_str(), "*" | "default") || taken == local { local } else { format!("{taken} as {local}") };
         let text = [named, lines.join("; ")].into_iter().filter(|part| !part.is_empty()).collect::<Vec<_>>().join(": ");
         groups.entry(spec).or_default().entry(path).or_default().push(text);
     }
+    let unread = unread::importing(db, root, asked)?;
     if groups.is_empty() {
-        return Ok(None);
+        return Ok(unread.map(|unread| List { summary: format!("\"{asked}\" is imported only by files that are not read"), note: Some(unread), ..List::default() }));
     }
     let specs: Vec<String> = groups.keys().cloned().collect();
     let files: BTreeSet<&String> = groups.values().flat_map(BTreeMap::keys).collect();
     let summary = format!("\"{asked}\" is imported from outside the index ({}) in {}", some(&specs, 3), count(files.len(), "file"));
+    let scripts = files.iter().any(|path| lang::of(path).is_some_and(|lang| lang.resolver == Resolver::Oxc));
     let item = |(path, texts): (String, Vec<String>)| Item { text: format!("{path}: {}", texts.join(", ")), quote: None };
     let groups = groups.into_iter().map(|(spec, files)| (format!("from \"{spec}\":"), files.into_iter().map(item).collect())).collect();
-    Ok(Some(List { summary, note: None, groups }))
+    let mut list = List { summary, note: unread, groups };
+    list.also(scripts.then(|| "`require(…)` and `import(…)` are not looked at".to_string()));
+    Ok(Some(list))
 }
 
 /// Every use of the definitions `found`, all of one file and named `name`.

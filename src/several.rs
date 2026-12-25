@@ -24,6 +24,8 @@ pub(crate) fn answer(tx: &Connection, root: &Path, request: &Request, asked: &st
                 found = definitions(tx, name, None)?;
             }
             if found.is_empty() {
+                // A cursor goes back with this name alone.
+                answer["ask"] = json!(format!("name {name}"));
                 return one_name(tx, root, &Request { file: None, ..one(name) }, 0, shown, now, answer);
             }
             ends.push(found);
