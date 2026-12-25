@@ -3499,7 +3499,25 @@ pub(crate) fn mentions(path: &str, names: &HashSet<String>) -> bool {
 }
 
 /// Steps one path lookup took, as hashes, with what each found. A step still under way found nothing yet, which ends star imports that lead back to themselves.
-type Steps = HashMap<u64, Option<(i64, Option<String>)>>;
+type Steps = HashMap<u64, Option<Place>>;
+
+/// Where a path leads.
+#[derive(Debug, Clone, PartialEq)]
+struct Place {
+    file: String,
+    /// The item, or the inline module or enum, in that file.
+    inside: Option<String>,
+    /// The path names an item. Otherwise it names a module, or is one that a star follows.
+    item: bool,
+}
+
+/// A star import of a module.
+struct Star {
+    spec: String,
+    private: bool,
+    /// The module or enum it brings the names of. None if it is outside the repository.
+    to: Option<Place>,
+}
 
 /// Resolves Rust `mod` declarations, `use`/`pub use` paths, and empty-spec scope lookups across Cargo workspaces.
 #[derive(Default)]
@@ -3525,6 +3543,8 @@ pub(crate) struct RustWorkspace {
     outside: RefCell<Option<(String, bool)>>,
     /// Modules looked up through the star imports of a file (`star_module`), by file and name.
     from_stars: RefCell<HashMap<String, HashMap<String, Option<String>>>>,
+    /// The star imports of each file by the inline module they are written in (`""` for top-level), those that export first.
+    stars: HashMap<String, HashMap<String, Vec<Star>>>,
 }
 
 impl RustWorkspace {
@@ -3876,7 +3896,48 @@ impl RustWorkspace {
                 }
             }
         }
+        ws.settle_stars();
         ws
+    }
+
+    /// Finds the module each star import leads to, before any name is looked up through one. The path of a star import can itself go through another,
+    /// so those not found yet are looked up again with what the last round found.
+    /// Looking up the whole path for every name instead takes the paths of all star imports on the way in every order: modules that star each other never got done.
+    fn settle_stars(&mut self) {
+        for (file, exports) in &self.exports {
+            for (private, globs) in [(false, &exports.globs), (true, &exports.private_globs)] {
+                for (inline, specs) in globs {
+                    let stars = specs.iter().map(|spec| Star { spec: spec.clone(), private, to: None });
+                    self.stars.entry(file.clone()).or_default().entry(inline.clone()).or_default().extend(stars);
+                }
+            }
+        }
+        let mut open: Vec<(String, String, usize)> = self.stars.iter().flat_map(|(file, inside)| inside.iter().flat_map(move |(inline, stars)| (0..stars.len()).map(move |at| (file.clone(), inline.clone(), at)))).collect();
+        loop {
+            let found: Vec<Option<Place>> = open.iter().map(|(file, inline, at)| self.starred_module(file, &self.stars[file][inline][*at].spec, &[], Some(inline).filter(|inline| !inline.is_empty()).map(String::as_str))).collect();
+            if found.iter().all(Option::is_none) {
+                break;
+            }
+            let mut left = Vec::new();
+            for ((file, inline, at), place) in open.into_iter().zip(found) {
+                match place {
+                    Some(place) => self.stars.get_mut(&file).and_then(|inside| inside.get_mut(&inline)).expect("listed above")[at].to = Some(place),
+                    None => left.push((file, inline, at)),
+                }
+            }
+            open = left;
+        }
+        self.outside.take();
+    }
+
+    /// The module or enum whose names the star import `spec` of `from` brings in.
+    fn starred_module(&self, from: &str, spec: &str, from_uses: &[(String, String, String)], origin: Option<&str>) -> Option<Place> {
+        let left = self.outside.take();
+        let path = spec.strip_suffix("::*").unwrap_or(spec);
+        let segs = segments(path);
+        let found = self.start_file(from, "", &segs, from_uses, origin).and_then(|(file, idx, inside)| self.walk(from, Place { file, inside, item: false }, &segs[idx..], true, true, 0, &mut Steps::new()));
+        *self.outside.borrow_mut() = left;
+        found
     }
 
     fn walk_module_tree(&mut self, crate_root: &str, file: &str, parent: Option<&str>, parent_inline: Option<&str>) {
@@ -3953,7 +4014,7 @@ impl RustWorkspace {
 
     pub(crate) fn resolve_full(&self, from: &str, spec: &str) -> Option<(i64, Option<String>)> {
         self.outside.take();
-        self.resolve_inner_opt(from, spec, &[], None, false, 0, &mut Steps::new())
+        self.resolve_inner_opt(from, spec, &[], 0, &mut Steps::new())
     }
 
     /// The columns `def_file` and `def_name` of an import: a definition of the repository, or only the path that a name re-exported here has outside.
@@ -3979,23 +4040,44 @@ impl RustWorkspace {
     }
 
     fn resolve_inner(&self, from: &str, spec: &str, from_uses: &[(String, String, String)], visited: &mut Steps) -> Option<(i64, Option<String>)> {
-        self.resolve_inner_opt(from, spec, from_uses, None, false, 0, visited)
+        self.resolve_inner_opt(from, spec, from_uses, 0, visited)
     }
 
+    fn resolve_inner_opt(&self, from: &str, spec: &str, from_uses: &[(String, String, String)], depth: usize, visited: &mut Steps) -> Option<(i64, Option<String>)> {
+        self.resolve_place(from, spec, from_uses, depth, visited).and_then(|place| self.answer(place))
+    }
+
+    /// A place as the index keeps it: the file, and the item in it or `*` for a module.
+    fn answer(&self, place: Place) -> Option<(i64, Option<String>)> {
+        Some((*self.path_to_id.get(&place.file)?, place.inside.filter(|_| place.item).or_else(|| Some("*".to_string()))))
+    }
+
+    fn resolve_place(&self, from: &str, spec: &str, from_uses: &[(String, String, String)], depth: usize, visited: &mut Steps) -> Option<Place> {
+        if let Some(mod_name) = spec.strip_prefix("mod ") {
+            let node = self.files.get(from)?;
+            let child = node.children.get(mod_name).or_else(|| {
+                // Also support `mod foo;` inside an inline module `bar { mod foo; }` stored under `bar::foo`.
+                node.children.iter().filter(|(k, _)| k.strip_suffix(mod_name).is_some_and(|within| within.ends_with("::"))).min().map(|(_, v)| v)
+            })?;
+            return Some(Place { file: child.clone(), inside: None, item: false });
+        }
+        let cleaned = spec.strip_prefix("::").unwrap_or(spec);
+        let (path_str, is_glob) = match cleaned.strip_suffix("::*") {
+            Some(rest) => (rest, true),
+            None => (cleaned, false),
+        };
+        let segs = segments(path_str);
+        // Determine starting file, segment index, and any initial inline/enum prefix.
+        let (file, idx, inside) = self.start_file(from, spec, &segs, from_uses, None)?;
+        self.walk(from, Place { file, inside, item: false }, &segs[idx..], is_glob, false, depth, visited)
+    }
+
+    /// Follows the rest `segs` of a path written in `from` that has led to `at`. With `is_glob` a star follows the path, so it names a module or an enum.
     #[allow(clippy::too_many_arguments)]
-    fn resolve_inner_opt(
-        &self,
-        from: &str,
-        spec: &str,
-        from_uses: &[(String, String, String)],
-        origin_override: Option<&str>,
-        allow_parent_private: bool,
-        depth: usize,
-        visited: &mut Steps,
-    ) -> Option<(i64, Option<String>)> {
+    fn walk(&self, from: &str, at: Place, segs: &[&str], is_glob: bool, allow_parent_private: bool, depth: usize, visited: &mut Steps) -> Option<Place> {
         // Star imports lead through thousands of steps in a large crate, so a step is kept as its hash, not as its paths.
         let mut step = DefaultHasher::new();
-        (from, spec, origin_override, allow_parent_private).hash(&mut step);
+        (from, &at.file, &at.inside, segs, is_glob, allow_parent_private).hash(&mut step);
         let step = step.finish();
         if depth > 12 {
             return None;
@@ -4004,7 +4086,7 @@ impl RustWorkspace {
             return known.clone();
         }
         visited.insert(step, None);
-        let found = self.resolve_step(from, spec, from_uses, origin_override, allow_parent_private, depth, visited);
+        let found = self.walk_on(from, at, segs, is_glob, allow_parent_private, depth, visited);
         if found.is_some() {
             visited.insert(step, found.clone());
         }
@@ -4012,36 +4094,9 @@ impl RustWorkspace {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn resolve_step(
-        &self,
-        from: &str,
-        spec: &str,
-        from_uses: &[(String, String, String)],
-        origin_override: Option<&str>,
-        allow_parent_private: bool,
-        depth: usize,
-        visited: &mut Steps,
-    ) -> Option<(i64, Option<String>)> {
-        if let Some(mod_name) = spec.strip_prefix("mod ") {
-            let node = self.files.get(from)?;
-            let child = node.children.get(mod_name).or_else(|| {
-                // Also support `mod foo;` inside an inline module `bar { mod foo; }` stored under `bar::foo`.
-                node.children.iter().filter(|(k, _)| k.strip_suffix(mod_name).is_some_and(|within| within.ends_with("::"))).min().map(|(_, v)| v)
-            })?;
-            return Some((*self.path_to_id.get(child)?, Some("*".to_string())));
-        }
-        let cleaned = spec.strip_prefix("::").unwrap_or(spec);
-        let (path_str, is_glob) = match cleaned.strip_suffix("::*") {
-            Some(rest) => (rest, true),
-            None => (cleaned, false),
-        };
-        let segs: Vec<&str> = path_str.split("::").filter(|s| !s.is_empty()).collect();
-        if segs.is_empty() {
-            return None;
-        }
-
-        // Determine starting file, segment index, and any initial inline/enum prefix.
-        let (mut cur_file, mut idx, mut inline_prefix) = self.start_file(from, spec, &segs, from_uses, origin_override)?;
+    fn walk_on(&self, from: &str, at: Place, segs: &[&str], is_glob: bool, allow_parent_private: bool, depth: usize, visited: &mut Steps) -> Option<Place> {
+        let Place { file: mut cur_file, inside: mut inline_prefix, .. } = at;
+        let mut idx = 0;
 
         while idx < segs.len() {
             let seg = segs[idx];
@@ -4069,8 +4124,7 @@ impl RustWorkspace {
             if is_last && !is_glob {
                 if let Some(exps) = exports {
                     if exps.direct.contains_key(&mod_key) && !exps.reexports.contains_key(&mod_key) {
-                        let id = *self.path_to_id.get(&cur_file)?;
-                        return Some((id, Some(mod_key)));
+                        return Some(Place { file: cur_file, inside: Some(mod_key), item: true });
                     }
                 }
             }
@@ -4093,13 +4147,12 @@ impl RustWorkspace {
             if !re_specs.is_empty() {
                 let left = self.outside.borrow().is_some();
                 // Of `#[cfg]` alternatives, one the repository defines comes first.
-                if let Some((target_id, target_exp)) = re_specs.iter().rev().find_map(|re_spec| self.resolve_inner_opt(&cur_file, re_spec, &[], None, false, depth + 1, visited)) {
+                if let Some(target) = re_specs.iter().rev().find_map(|re_spec| self.resolve_place(&cur_file, re_spec, &[], depth + 1, visited)) {
                     if is_last && !is_glob {
-                        return Some((target_id, target_exp));
+                        return Some(target);
                     }
-                    let target_path = self.id_to_path(target_id)?;
-                    cur_file = target_path.to_string();
-                    inline_prefix = target_exp.filter(|e| e != "*");
+                    cur_file = target.file;
+                    inline_prefix = target.inside.filter(|_| target.item);
                     idx += 1;
                     continue;
                 }
@@ -4119,18 +4172,11 @@ impl RustWorkspace {
             // 5. Check direct items (functions, structs, enums, traits, inline mods, enum variants, macro-generated types) in `cur_file`.
             if let Some(exps) = exports {
                 // A type known only by its `impl` is one a macro makes, unless a star import of the module brings it in (`use leaf_types::*; impl Leaf { .. }`).
-                let is_made = || {
-                    let gkey = inline_prefix.as_deref().unwrap_or("");
-                    let mut globs = [exps.globs.get(gkey), exps.private_globs.get(gkey)].into_iter().flatten().flatten();
-                    !globs.any(|star| {
-                        let candidate = format!("{}::{seg}", star.strip_suffix("::*").unwrap_or(star));
-                        self.starred(|| self.resolve_inner_opt(&cur_file, &candidate, &[], inline_prefix.as_deref(), true, depth + 1, &mut visited.clone())).is_some()
-                    })
-                };
+                let stars = self.stars.get(&cur_file).and_then(|inside| inside.get(inline_prefix.as_deref().unwrap_or(""))).map_or(&[][..], Vec::as_slice);
+                let mut is_made = || !stars.iter().filter_map(|star| star.to.clone()).any(|to| self.starred(|| self.walk(&cur_file, to, &segs[idx..=idx], false, true, depth + 1, visited)).is_some());
                 if exps.direct.contains_key(&mod_key) || exps.impl_types.contains(&mod_key) && is_made() {
                     if is_last {
-                        let id = *self.path_to_id.get(&cur_file)?;
-                        return Some((id, Some(if is_glob { "*".to_string() } else { mod_key })));
+                        return Some(Place { file: cur_file, inside: Some(mod_key), item: !is_glob });
                     }
                     inline_prefix = Some(mod_key);
                     idx += 1;
@@ -4141,42 +4187,23 @@ impl RustWorkspace {
                     return None;
                 }
                 // 6. Check glob re-exports (`pub use sub::*;`) and (when visible) private globs (`use sub::*;`) in `cur_file`.
-                let gkey = inline_prefix.as_deref().unwrap_or("");
-                if let Some(globs) = exps.globs.get(gkey) {
-                    for g_spec in globs {
-                        let g_prefix = g_spec.strip_suffix("::*").unwrap_or(g_spec);
-                        let rest = segs[idx..].join("::");
-                        let candidate = if is_glob { format!("{g_prefix}::{rest}::*") } else { format!("{g_prefix}::{rest}") };
-                        if let Some(found) = self.starred(|| self.resolve_inner_opt(&cur_file, &candidate, &[], inline_prefix.as_deref(), false, depth + 1, visited)) {
-                            return Some(found);
-                        }
-                    }
-                }
-                if can_see_private {
-                    if let Some(pglobs) = exps.private_globs.get(gkey) {
-                        for g_spec in pglobs {
-                            let g_prefix = g_spec.strip_suffix("::*").unwrap_or(g_spec);
-                            let rest = segs[idx..].join("::");
-                            let candidate = if is_glob { format!("{g_prefix}::{rest}::*") } else { format!("{g_prefix}::{rest}") };
-                            if let Some(found) = self.starred(|| self.resolve_inner_opt(&cur_file, &candidate, &[], inline_prefix.as_deref(), true, depth + 1, visited)) {
-                                return Some(found);
-                            }
-                        }
+                for star in stars.iter().filter(|star| can_see_private || !star.private) {
+                    let Some(to) = star.to.clone() else { continue };
+                    if let Some(found) = self.starred(|| self.walk(&cur_file, to, &segs[idx..], is_glob, star.private, depth + 1, visited)) {
+                        return Some(found);
                     }
                 }
             }
             // 7. Check `#[macro_export]` macros exported at the crate root.
             if is_last && !is_glob && inline_prefix.is_none() {
                 if let Some(mac_file) = self.crate_macros.get(&cur_file).and_then(|m| m.get(&mod_key)) {
-                    let id = *self.path_to_id.get(mac_file)?;
-                    return Some((id, Some(mod_key)));
+                    return Some(Place { file: mac_file.clone(), inside: Some(mod_key), item: true });
                 }
             }
             return None;
         }
         // Ended on a module file (e.g. `use shape::solid;` or `use shape::solid::*;` or `mod tests { use super::*; }`).
-        let id = *self.path_to_id.get(&cur_file)?;
-        Some((id, Some("*".to_string())))
+        Some(Place { file: cur_file, inside: inline_prefix, item: false })
     }
 
     /// All names that can lead elsewhere once the rows of `names` changed: a path is looked up by its parts alone, so also the names a `use` gives to a path with one of them in it.
@@ -4260,10 +4287,8 @@ impl RustWorkspace {
                 }
                 // 6. Check if `head` was imported by another `use` in `from` (e.g. `use shape::solid; solid::Cube::new()`).
                 if let Some((u_spec, _, _)) = from_uses.iter().find(|(_, _, local)| local == head) {
-                    if let Some((target_id, target_exp)) = self.resolve_inner_opt(from, u_spec, &[], None, false, 0, &mut Steps::new()) {
-                        if let Some(target_path) = self.id_to_path(target_id) {
-                            return Some((target_path.to_string(), 1, target_exp.filter(|e| e != "*")));
-                        }
+                    if let Some(target) = self.resolve_place(from, u_spec, &[], 0, &mut Steps::new()) {
+                        return Some((target.file, 1, target.inside.filter(|_| target.item)));
                     }
                 }
                 // 7. A module a star import brings in, private ones of a parent too (`use super::*; paths::parse()`).
@@ -4283,16 +4308,14 @@ impl RustWorkspace {
 
     /// The one module file of that name the star imports of `from` bring in.
     fn star_module(&self, from: &str, name: &str, from_uses: &[(String, String, String)]) -> Option<String> {
-        let mut found: Vec<&str> = Vec::new();
+        let mut found: Vec<String> = Vec::new();
         for (glob, _, _) in from_uses.iter().filter(|(_, name, local)| name == "*" && !local.is_empty()) {
             let origin = self.exports.get(from).and_then(|e| e.inline_uses.get(glob)).map(String::as_str);
-            let path = format!("{}::{name}", glob.strip_suffix("::*").unwrap_or(glob));
             // Without the `use`s: a star import's own path does not start at a star import.
-            if let Some((id, Some(all))) = self.resolve_inner_opt(from, &path, &[], origin, true, 0, &mut Steps::new()) {
-                found.extend(self.id_to_path(id).filter(|file| all == "*" && !found.contains(file)));
-            }
+            let place = self.starred_module(from, glob, &[], origin).and_then(|to| self.walk(from, to, &[name], false, true, 0, &mut Steps::new()));
+            found.extend(place.filter(|place| !place.item && !found.contains(&place.file)).map(|place| place.file));
         }
-        if let [only] = found[..] { Some(only.to_string()) } else { None }
+        if found.len() == 1 { found.pop() } else { None }
     }
 
     fn id_to_path(&self, id: i64) -> Option<&str> {
@@ -4336,11 +4359,9 @@ impl RustWorkspace {
         let mut found: Vec<(i64, String)> = Vec::new();
         for (g_spec, g_name, local) in from_uses {
             if g_name == "*" && !local.is_empty() {
-                let prefix = g_spec.strip_suffix("::*").unwrap_or(g_spec);
-                let candidate = format!("{prefix}::{name}");
                 let origin = self.exports.get(from).and_then(|e| e.inline_uses.get(g_spec)).map(String::as_str);
-                let mut visited = Steps::new();
-                if let Some((file_id, Some(exp))) = self.starred(|| self.resolve_inner_opt(from, &candidate, from_uses, origin, true, 0, &mut visited)) {
+                let Some(to) = self.starred_module(from, g_spec, from_uses, origin) else { continue };
+                if let Some((file_id, Some(exp))) = self.starred(|| self.walk(from, to, &[name], false, true, 0, &mut Steps::new())).and_then(|place| self.answer(place)) {
                     if exp != "*" && !found.contains(&(file_id, exp.clone())) {
                         found.push((file_id, exp));
                     }
@@ -4382,6 +4403,10 @@ fn read_dep_entry(key: &str, val: &Item) -> Option<(String, Option<String>)> {
         return Some((pkg, path));
     }
     None
+}
+
+fn segments(path: &str) -> Vec<&str> {
+    path.split("::").filter(|seg| !seg.is_empty()).collect()
 }
 
 fn parent_dir(path: &str) -> &str {
@@ -4775,6 +4800,24 @@ pub fn run() {
         assert_eq!(by_value("send"), [step("0", "channel")]);
         // `?`, `.unwrap()` and `_` keep the positions.
         assert_eq!(by_value("recv"), [step("1", "channel"), step("1", "split"), step("0", "pair")]);
+    }
+
+    /// Forty modules that star the crate root and are starred by it, each with star imports that lead nowhere. Following the whole paths takes them in every order and never ends.
+    #[test]
+    fn modules_that_star_each_other_are_looked_up_once() {
+        let names: Vec<String> = (0..40).map(|at| format!("m{at}")).collect();
+        let mut sources = vec![("src/lib.rs".to_string(), names.iter().map(|name| format!("mod {name};\npub use {name}::*;\n")).collect::<String>())];
+        sources.extend(names.iter().map(|name| (format!("src/{name}.rs"), format!("use crate::*;\nuse crate::made_by_build::*;\nuse crate::Missing{name}::*;\nmake_ids!(Made, Loc);\npub fn in_{name}() {{}}\n"))));
+        let (mut rs_files, mut raw_exports, mut ex) = (HashMap::new(), HashMap::new(), Extractor::default());
+        for (id, (path, source)) in (1..).zip(&sources) {
+            rs_files.insert(path.clone(), id);
+            let rows = ex.extract(Path::new(path), source).exports.into_iter().map(|e| (e.name, e.local, e.from.as_ref().map(|(spec, _)| spec.clone()), e.from.map(|(_, name)| name))).collect();
+            raw_exports.insert(path.clone(), rows);
+        }
+        let ws = RustWorkspace::build(&[("Cargo.toml".to_string(), "[package]\nname = \"app\"\n".to_string())], &rs_files, &raw_exports);
+        let uses = vec![("crate::*".to_string(), "*".to_string(), "*".to_string())];
+        assert_eq!(ws.resolve_scope("src/m0.rs", "in_m39", "in_m39", &uses), Some((rs_files["src/m39.rs"], "in_m39".to_string())));
+        assert_eq!(ws.resolve_scope("src/m0.rs", "nowhere", "nowhere", &uses), None);
     }
 
     #[test]
