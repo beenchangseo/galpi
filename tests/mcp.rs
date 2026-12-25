@@ -2517,3 +2517,34 @@ fn answers_about_properties_and_libraries_count_what_is_there_and_say_what_is_no
     assert_eq!(error(&ask(json!({ "name": "total", "limit": 2, "cursor": cursor }))), None);
     let _ = fs::remove_dir_all(dir);
 }
+
+/// The code around calls that stand close together leaves out no line between them.
+#[test]
+fn code_around_calls_close_together_has_no_gap() {
+    let dir = scratch("around-gap");
+    let body: String = (3..=120).map(|at| if [60, 61, 62, 70].contains(&at) { format!("  leaf({at});\n") } else { format!("  const v{at} = {at};\n") }).collect();
+    committed(&dir, &[("src/leaf.ts", "export function leaf(at: number) { return at; }\n"), ("src/long.ts", &format!("import {{ leaf }} from './leaf';\nexport function long() {{\n{body}}}\n"))]);
+    let mut client = Client::handshake(&dir, &[]);
+    let answer = client.find_settled(json!({ "name": "leaf" }));
+    let shown: Vec<usize> = answer.lines().filter_map(|line| line.strip_prefix("    ")?.split_once("| ")?.0.parse().ok()).collect();
+    assert!(shown.contains(&60) && shown.contains(&70), "{answer}");
+    let whole: Vec<usize> = (shown[0]..=shown[shown.len() - 1]).collect();
+    assert_eq!(shown, whole, "{answer}");
+    let _ = fs::remove_dir_all(dir);
+}
+
+/// More files have the name than one question reads. The answer says so instead of "not defined" or "not used".
+#[test]
+fn a_property_in_too_many_files_says_what_was_not_read() {
+    let dir = scratch("many-files");
+    let mut files = vec![("src/zone.ts".to_string(), "export class Zone { get ident() { return 1; } }\nexport const seen = (zone: Zone) => zone.ident;\n".to_string())];
+    files.extend((0..3001).map(|at| (format!("src/f{at}.ts"), format!("export const f{at} = (any: any) => any.ident;\n"))));
+    let files: Vec<(&str, &str)> = files.iter().map(|(path, text)| (path.as_str(), text.as_str())).collect();
+    committed(&dir, &files);
+    let mut client = Client::handshake(&dir, &[]);
+    let known = client.find_settled(json!({ "name": "Zone.ident" }));
+    assert!(known.contains("other uses: 1 read") && known.contains("2 more files have this name and were not read"), "{known}");
+    let unknown = client.find_settled(json!({ "name": "Other.ident" }));
+    assert!(unknown.contains("property Other.ident: no declaration in the files that were read") && unknown.contains("2 more files have this name and were not read"), "{unknown}");
+    let _ = fs::remove_dir_all(dir);
+}
