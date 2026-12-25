@@ -19,6 +19,7 @@ use crate::{
     query::unchanged,
     ts_read,
     ts_types::{self, Again, Property},
+    unread,
 };
 
 /// More declarations than this are listed with their counts alone. One of them is asked for as `Owner.name`.
@@ -316,7 +317,7 @@ pub(crate) fn listing(db: &Connection, root: &Path, owner: Option<&str>, name: &
     let loose = (0..found.declared.len()).filter(|&at| asked(at) && found.declared[at].literal && of[at].is_empty() && found.places.iter().any(|place| place.own == Some(at) && place.of.as_ref().is_some_and(|of| of.contains(&at)))).count();
     let unknown: Vec<&Place> = found.places.iter().filter(|place| place.of.is_none() && !place.outside).collect();
     let outside: Vec<&Place> = found.places.iter().filter(|place| place.outside).collect();
-    if declared.is_empty() && (owner.is_some() || file.is_some() || loose + outside.len() == 0) {
+    if declared.is_empty() && (owner.is_some() || file.is_some() || found.places.is_empty()) {
         return Ok(None);
     }
 
@@ -332,6 +333,7 @@ pub(crate) fn listing(db: &Connection, root: &Path, owner: Option<&str>, name: &
     parts.extend((loose > 0).then(|| format!("{} of object literals written for no type", count(loose, "key"))));
     let mut list = List { summary: parts.join("; "), ..List::default() };
     list.also((!found.changed.is_empty()).then(|| format!("changed since indexed and not read: {}", found.changed.join(", "))));
+    list.also(unread::of_name(db, root, name)?);
     list.also((found.unread > 0).then(|| format!("{} more files have this name and were not read", found.unread)));
 
     let mut around = db.prepare_cached(

@@ -65,9 +65,11 @@ Every question goes to `galpi find` or to the MCP tool `find_symbol`. The middle
 | Callers of its callers, before changing it | `dispatch_request --show impact` | `show: "impact"` |
 | Which test files reach it | `dispatch_request --show tests` | `show: "tests"` |
 | Where it is named without a call | `Flask --show uses` | `show: "uses"` |
+| Where a field or property is written, read and called (TypeScript and JavaScript) | `Order.status`, or `status` for those of every type | `name: "Order.status"` |
+| Which files import a library, or a name from it, and where they use it | `lodash`, `debounce` | `name: "lodash"` |
 | How one symbol reaches another | `"wsgi_app -> dispatch_request"` | `name: "wsgi_app -> dispatch_request"` |
 | A symbol whose name you do not know | `"request dispatch"` | `name: "request dispatch"` |
-| What a file defines | `--file src/flask/ctx.py` | `file: "src/flask/ctx.py"` |
+| What a file defines | `--file src/flask/ctx.py`, or `ctx.py` | `file: "src/flask/ctx.py"` |
 | What a folder holds, most used first | `--file src/flask` | `file: "src/flask"`, or `"."` for the top |
 | Import cycles | `--show cycles` | `show: "cycles"`, with a `file` those through it |
 | What changed since a commit, and who calls it | `--diff main` | `diff: "main"` |
@@ -75,9 +77,11 @@ Every question goes to `galpi find` or to the MCP tool `find_symbol`. The middle
 | The same in another worktree | `--root <dir>` | `root: "<dir>"` |
 
 - `impact`, `tests` and `->` follow confirmed calls and calls through a wrapper, such as `memo(Avatar)`. `->` lists the line that makes the wrapper and does not count it as a call. Unconfirmed calls they had to leave out are counted in a `not followed:` line.
-- `uses` covers types, `extends` and `implements`, values passed or read, and imports. It answers for definitions that a file can name directly, not for members of a class.
+- `uses` covers types, `extends` and `implements`, values passed or read, and imports. It answers for definitions that a file can name directly, and in TypeScript and JavaScript for members too. If a property has the name that was asked for, its places follow.
+- A property is found by the type of what stands before the dot, like a method call. Places whose type is not known are listed apart (`of a type that is not known`), those on types of a library are counted. More than four declarations of a name are listed with their counts, and one is asked for as `Owner.name`. Nothing is stored for this: the files that have the name are read when it is asked for, which takes longer than other questions ([numbers](../measure/README.md#questions-beyond-callers)). In other languages fields are not found.
+- A name nothing in the index defines is looked for among the files, then among what files import from outside the index, then among properties. If it is none of these, similar names are listed.
 - `cycles` counts an import only if it loads the other file when this one loads. Type-only imports and imports inside functions are named in a note.
-- `diff` compares the files on disk with the commit. It goes with `file` and with `show` set to `callers`, `impact` or `tests`.
+- `diff` compares the files on disk with the commit. It goes with `file` and with `show` set to `callers`, `impact` or `tests`. With `callers` the changed code follows the list, as far as the line budget goes.
 - Test files are told by their path or module, as listed in [`rules/tests.txt`](../rules/tests.txt).
 
 ## MCP tool
@@ -86,15 +90,15 @@ Every question goes to `galpi find` or to the MCP tool `find_symbol`. The middle
 
 | Argument | Type | Purpose |
 | --- | --- | --- |
-| `name` | string | Symbol name, optionally qualified as `Owner.name`. `A, B` asks for several, `A -> B` for the calls between two, and words in any order for names made of them. |
+| `name` | string | Name of a symbol, a property, a library or a file, optionally qualified as `Owner.name`. `A, B` asks for several, `A -> B` for the calls between two, and words in any order for names made of them. |
 | `file` | string | Path relative to the worktree. Selects one file when paired with a name. On its own, lists the definitions of that file or the files of that folder. |
 | `show` | string | `callers` (default), `calls`, `impact`, `tests`, `uses` or `cycles`. See [questions](#questions). |
 | `diff` | string | A commit or branch to compare the files on disk with. Takes the place of `name`. |
 | `root` | string | Absolute path of another worktree of the same repository, or of any repository that already has an index. |
 | `limit` | integer | Response line budget, default 60. Values below 20 cap content items within a 20-line reply. |
 | `cursor` | string | Continue the previous reply at the same graph revision. |
-| `source` | boolean | Include the definition's source. Defaults to `true`. |
-| `snippets` | boolean | Include the calling lines. Defaults to `true`. |
+| `source` | boolean | Include the source of definitions, and with `diff` the changed code. Defaults to `true`. |
+| `snippets` | boolean | Include the calling lines, and the code around them where the line budget has room. Defaults to `true`. |
 
 When a name occurs in two to four files, the response has a section per file. When it occurs in more than four files, choose a definition from the list and query with its path. An absent name can return similar names.
 
@@ -114,6 +118,11 @@ Continue a paginated reply with its `cursor` and the same `name` and `file`. For
 | `callers: …` | Total confirmed and unconfirmed call sites. `N more on library types` counts calls of the same name that are known to be on a type from outside the repository (TypeScript and JavaScript). They are not listed. `N through a wrapper` counts calls of what another function makes of the definition, as in `export default observer(Avatar)` (TypeScript and JavaScript). `other uses` counts the uses that are no calls. |
 | `not read: …` | Files of a kind Galpi does not read (`.vue`, `.svelte`, `.astro`) that use the definition. Search them for the calls. Listed are those that import it, also by another name or through a file that exports it again. What is reached through something else, such as a method, counts where the file names it and imports from its file. In `.vue` files a call or a tag also counts without an import, because Nuxt and others import by themselves. Where only a member's name fits, more than five files are counted without being listed. |
 | A file path followed by numbered lines | Call sites in that file. A file that changed since indexing is marked as such. |
+| `number\| …` below a call site | The code around the call: its whole function if that is short, up to 40 lines. It is there when the answer is complete and leaves lines free. |
+| `property name; declared in …` | Where a property is declared, and how often it is written, read and called. The places follow, files that write it first. |
+| `also a property …` | A property has the name of the definition that is shown. |
+| `"name" is imported from outside the index …` | The files that import a library or a name from it, with the lines that use it. |
+| `code of what changed:` | In an answer to `diff`: the changed lines of the definitions listed, with three lines around them. |
 | `through name: path:line …` | The line where a wrapper takes the definition. The calls below it call `name`, not the definition itself. |
 | `unconfirmed: …` and `candidate …` | Calls whose target could not be established. The answer shows up to 10 possible definitions, subject to the line budget. |
 | `calls: …` | After the source, what the definition calls and where that is. `show: "calls"` lists all with their signatures. |

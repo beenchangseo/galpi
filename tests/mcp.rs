@@ -2388,6 +2388,8 @@ fn names_of_properties_libraries_and_files_are_answered() {
             ("src/view.tsx", "type Props = { label: string };\nexport function View(props: Props) { return <b>{props.label}</b>; }\nexport const page = () => <View label=\"a\" />;\n"),
             ("src/deep/order.test.ts", "import _ from 'lodash';\n_.merge({}, {});\n"),
             ("web/order.test.ts", "import { use } from '../src/use';\ntype Held = { use: number };\nexport const held: Held = { use: use.length };\n"),
+            ("src/loose.js", "export const far = (it) => it.nowhere;\n"),
+            ("web/state.vue", "<template>{{ order.status }}</template>\n<style>.status { color: red }</style>\n"),
             ("app/main.py", "import numpy as np\nfrom rich.console import Console\n\ndef run():\n    return np.zeros(3), Console()\n"),
         ],
     );
@@ -2399,6 +2401,7 @@ fn names_of_properties_libraries_and_files_are_answered() {
         body(&status),
         [
             "property status; declared in 2 places; 3 writes, 1 read; 1 write of a type that is not known",
+            "not read: 1 .vue file names status: web/state.vue",
             "  Order.status src/order.ts:1: 2 writes, 1 read | export interface Order { status: string; done: boolean }",
             "src/use.ts",
             "  5 write use | order.status = 'paid';",
@@ -2422,6 +2425,9 @@ fn names_of_properties_libraries_and_files_are_answered() {
     assert!(paid.contains("\n  6 call Cart.pay | ") && paid.contains("\n  10 write use.onPaid | cart.onPaid"), "{paid}");
     let label = ask(json!({ "name": "Props.label" }));
     assert!(label.contains("  2 read View | ") && label.contains("  3 write page | "), "{label}");
+    // Without a declaration, the places are all there is to say.
+    let loose = ask(json!({ "name": "nowhere" }));
+    assert_eq!(body(&loose), ["property nowhere; not declared by a type here; 1 read of a type that is not known", "src/loose.js (of a type that is not known)", "  1 read far | export const far = (it) => it.nowhere;"], "{loose}");
     // An accessor is a definition nothing calls. What reads it is told with its callers.
     let size = ask(json!({ "name": "Cart.size" }));
     assert!(size.contains("callers: 0 confirmed, 0 unconfirmed; other uses: 1 read") && size.contains("\n  11 read use | "), "{size}");

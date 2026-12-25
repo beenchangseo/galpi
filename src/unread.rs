@@ -373,6 +373,12 @@ impl Naming {
     }
 }
 
+/// The same of a property, whose name is all that is looked for.
+pub(crate) fn of_name(db: &Connection, root: &Path, name: &str) -> rusqlite::Result<Option<String>> {
+    let has = |path: &String| places(&unstyled(&String::from_utf8_lossy(&fs::read(root.join(path)).unwrap_or_default())), name).next().is_some();
+    Ok(Naming { paths: listed(db)?.into_iter().filter(has).collect(), sure: 0 }.told(name, FEW))
+}
+
 /// What to say of the definitions `found`, with at most `most` files.
 pub(crate) fn note(db: &Connection, root: &Path, name: &str, found: &[&Found], most: usize) -> rusqlite::Result<Option<String>> {
     if !used_there(db, &found[0].2)? {

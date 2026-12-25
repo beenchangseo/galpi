@@ -63,6 +63,8 @@ Before you search or read code files, use galpi's `find_symbol` tool, or `galpi 
 | 어느 테스트 파일이 여기에 닿는지 | `galpi find Greeter.greet --show tests` |
 | 무엇을 호출하고, 그 정의가 어디 있는지 | `galpi find greetUser --show calls` |
 | 한 심볼에서 다른 심볼로 어떻게 이어지는지 | `galpi find "greetUser -> Greeter.greet"` |
+| 필드나 속성을 어디서 쓰고 어디서 읽는지(TypeScript, JavaScript) | `galpi find Order.status` |
+| 어느 파일이 라이브러리나 그 안의 이름을 쓰는지 | `galpi find lodash` |
 | `main` 이후 바꾼 코드가 어디에 닿는지 | `galpi find --diff main` |
 
 모든 질문과 찾지 못하는 것은 [참고 문서(영문)](docs/reference.md#questions)에 있습니다.
@@ -128,12 +130,18 @@ src/greeter.ts:2-4 method Greeter.greet
 4|   }
 callers: 1 confirmed, 1 unconfirmed
 src/main.ts
-  4 greetUser | return greeter.greet();
+  4 greetUser
+    3| export function greetUser(greeter: Greeter) {
+    4|   return greeter.greet();
+    5| }
 unconfirmed: the receiver's type is unknown; 2 definitions are named greet
   candidate src/greeter.ts:2 method in Greeter
   candidate src/greeter.ts:8 method in Logger
 src/main.ts
-  8 greetUnknown | return greeter.greet();
+  8 greetUnknown
+    7| export function greetUnknown(greeter: any) {
+    8|   return greeter.greet();
+    9| }
 ```
 
 </details>

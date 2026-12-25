@@ -6414,7 +6414,7 @@ fn a_name_in_a_few_files_is_answered_per_file_and_in_many_files_asks_to_pick() {
     assert_eq!(four.lines().filter(|line| line.starts_with("callers: ")).count(), 4, "{four}");
     assert_eq!(
         render(&query("skip", None, None)).lines().skip(1).collect::<Vec<_>>(),
-        ["\"skip\" is defined in 5 files; pass `file` to choose one", "many/1.ts:2-2 function", "many/2.ts:2-2 function", "many/3.ts:2-2 function", "many/4.ts:2-2 function", "many/5.ts:1-1 function"]
+        ["\"skip\" is defined in 5 files; pass `file` to choose one; for a field or property of that name, ask as `Owner.name` or with `show: \"uses\"`", "many/1.ts:2-2 function", "many/2.ts:2-2 function", "many/3.ts:2-2 function", "many/4.ts:2-2 function", "many/5.ts:1-1 function"]
     );
 
     // run in a.ts: a site imported and called bare is confirmed, and a site called through a receiver of unknown type (loose.run()) is unconfirmed because which run is unknown.
@@ -6476,7 +6476,7 @@ fn lines_of_files_changed_after_indexing_are_not_listed_in_call_sites() {
     assert_eq!(texts(&answer), [("edited.ts:2".to_string(), None), ("kept.ts:3".to_string(), Some("return target();".to_string())), ("long.ts:2".to_string(), Some(cut.clone()))]);
     assert_eq!(
         render(&answer).lines().skip(2).collect::<Vec<_>>(),
-        ["callers: 3 confirmed, 0 unconfirmed; other uses: 3 import", "edited.ts (changed since indexed)", "  2 edited", "kept.ts", "  3 kept | return target();", "long.ts", &format!("  2 long | {cut}")]
+        ["callers: 3 confirmed, 0 unconfirmed; other uses: 3 import", "edited.ts (changed since indexed)", "  2 edited", "kept.ts", "  3 kept", "    2| export function kept() {", "    3|     return target();  ", "    4| }", "long.ts", &format!("  2 long | {cut}")]
     );
 
     // Without line source, the calling file is not read. Whether it changed is not stated either.

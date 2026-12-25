@@ -2,6 +2,20 @@
 
 Notable changes per release. An index written by an older storage format is rebuilt on first open, so no release needs a manual migration.
 
+## 0.3.2
+
+Two defects that kept an index from being finished or refreshed are fixed, and `find_symbol` answers more of what an agent would otherwise search for. The storage format stays 36, so an index of 0.3.1 is used as it is.
+
+- Fixed: indexing a Rust crate whose modules star-import each other (`pub use button::*` in the root, `use super::*` in the modules) did not end. [Ray-lea/Argus](https://github.com/Ray-lea/Argus) did not finish in 21 minutes and 9.6 GB, and now takes `11 s` and `145 MB`. [anomalyco/rune](https://github.com/anomalyco/rune), 11,472 files, takes `116 s` and `430 MB`. The links in eight other Rust repositories are the same as before.
+- Fixed: an edit to more than 500 Python files at once, such as a branch switch, failed and left the index as it was.
+- A field or property of TypeScript and JavaScript can be asked for (`Order.status`, or `status` for all): where it is declared, written, read and called, told apart by the declaration it belongs to. Of the places the TypeScript compiler gives for names picked at random in six repositories, galpi misses `0.5` to `1.7%` in five and `13.6%` in vue-core, and `0` to `0.5%` of its own are wrong ([details](measure/README.md#questions-beyond-callers)). Nothing is stored for it: the files with the name are read when it is asked for, `35 ms` for the middle name in outline and up to `2.6 s` for the commonest names in vscode with its 17,044 files.
+- `show: "uses"` answers for members of TypeScript and JavaScript classes too, instead of "not known for a member". What reads a getter, or passes a method on, is also told when nothing calls it. In outline that takes the slowest twentieth of the answers from `1 ms` to `15 ms`. The middle one stays at `0.3 ms`.
+- A library, or a name imported from one (`lodash`, `debounce`), is answered with the files that import it and the lines that use it, in all five languages. A file can be asked for by its name.
+- When an answer is complete and leaves lines free, it gives the code around each call instead of the one line, up to the whole calling function. A `diff` answer gives the changed code of the definitions it lists. No answer gets longer than the 60 lines it could have before, but the mean answer is `6` to `36%` longer (seven repositories). `snippets: false` and `source: false` leave the code out.
+- The guidance of the server, and the line the installer prints for `CLAUDE.md` or `AGENTS.md`, name `galpi find` for shells and for agents without the tool. The tool and the guidance together take `1,390` tokens per session instead of `1,209`.
+
+None of this was tried with agents: whether it makes them open fewer files is not measured.
+
 ## 0.3.1
 
 Galpi no longer answers "no callers" for a component that is only used through a wrapper, and it says which template files it has not read. Confirmed links are the same as in 0.3.0. Storage format goes to 36, so an index written by an older version is rebuilt on first open.
