@@ -144,6 +144,7 @@ src/main.ts
     7| export function greetUnknown(greeter: any) {
     8|   return greeter.greet();
     9| }
+text search for the word greet, already done, finds besides these lines: 1 other definition
 ```
 
 </details>
