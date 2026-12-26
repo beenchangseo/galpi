@@ -34,18 +34,15 @@ use crate::{
 
 /// Raise this when the storage format changes. If it differs, the index is discarded and rebuilt.
 pub const FORMAT: &str = "37";
-/// Number of calls the server tries to sort out in one `settle`. It cuts at file boundaries, so one file with many calls can exceed it. A long run delays applying edits that arrive meanwhile.
-pub const SETTLE: usize = 4000;
-/// Number of calls one worker takes when sorting in parallel. Workers open new connections and drop what they read after each write, so with little work not splitting is faster.
-pub const SHARE: usize = 20_000;
+/// Number of calls sorted out in one `settle`. It cuts at file boundaries, so one file with many calls can exceed it. An edit that arrives meanwhile waits for it to end (vscode: about 0.15 seconds).
+pub const SETTLE: usize = 32_000;
+/// Number of calls one worker takes when sorting in parallel. A worker opens a connection and reads the types its calls lead to anew.
+pub const SHARE: usize = 6_400;
+/// An edit's own calls are sorted out while it is applied if they are no more than this.
+const AT_ONCE: usize = 4000;
 /// Number of SQL statements prepared per connection. Rewriting one file takes seventeen statements.
 /// With the library default (16) those statements push each other out and are prepared again for every file (the first index of outline was 4.5% longer).
 const STATEMENTS: usize = 64;
-/// Number of calls the index command sorts out in one `settle` on repositories with many calls. No edits are waiting, so it is large and split across cores.
-const SETTLE_LARGE: usize = 100_000;
-/// Repositories with more calls than this are sorted out in large, split batches. On small repositories splitting saves under a second and costs memory for the batch.
-/// Lowering from 150,000 to 60,000 brings medium Go and Java repositories (`java-junit` 78k, `java-commons-lang` 95k, `go-prometheus` 141k) onto multi-core settling.
-const LARGE: usize = 60_000;
 /// How long to wait for another worktree's writes to finish when copying its index. Past this, that worktree is skipped. The server waits on its way up.
 pub const DONOR_WAIT: Duration = Duration::from_secs(2);
 /// Copy temp files older than this are taken as left by a dead process and removed. A live copy takes seconds.
@@ -1305,7 +1302,7 @@ impl Index {
         // If there are files to widen to or earlier deferred work remains, leave it to `settle`. That work must not count toward the time to apply.
         let followed = follow(&tx, NEAR)?;
         let (waiting, widening): (usize, usize) = tx.query_row("SELECT COUNT(*), COALESCE(SUM(seed), 0) + EXISTS (SELECT 1 FROM renamed) FROM stale", [], |row| Ok((row.get(0)?, row.get(1)?)))?;
-        if followed && waiting > 0 && widening == 0 && waiting == rewritten.len() && rewritten.iter().map(|file| file.calls).sum::<usize>() <= SETTLE {
+        if followed && waiting > 0 && widening == 0 && waiting == rewritten.len() && rewritten.iter().map(|file| file.calls).sum::<usize>() <= AT_ONCE {
             settle_some(&tx, usize::MAX, usize::MAX)?;
         }
 
@@ -1335,9 +1332,7 @@ impl Index {
 
     /// Runs deferred call sorting to the end. Used by the index command.
     pub fn settle_all(&mut self) -> rusqlite::Result<()> {
-        let calls: usize = self.db.query_row("SELECT COUNT(*) FROM call", [], |row| row.get(0))?;
-        let chunk = if calls > LARGE { SETTLE_LARGE } else { SETTLE };
-        while !self.settle(chunk, SHARE)? {}
+        while !self.settle(SETTLE, SHARE)? {}
         Ok(())
     }
 
@@ -1940,11 +1935,8 @@ fn settle_some(tx: &Connection, calls: usize, share: usize) -> rusqlite::Result<
             picked += row.get::<_, usize>(1)?;
         }
     }
-    for file in &files {
-        forget(tx, *file)?;
-    }
     // Following types is most of the sorting time and can run per file. With much work, it is split up to the number of cores and run on read-only connections.
-    // This connection holds the write, so no other write can slip in meanwhile. The tables changed so far (stale, tied, loose, loose_file) are not read while sorting, so readers see the same graph as now.
+    // This connection holds the write, so no other write can slip in meanwhile. Of what this transaction changed so far only `stale` may differ for them, which sorting does not read.
     // A chunk of up to `share` calls stays on this connection. A larger one is split so no part takes more: the last, smaller chunk of a large first index
     // (java-netty: 26,046 of 226,046 calls) ran alone on this connection, without the workers' page cache, while every other core waited.
     let parts = picked.div_ceil(share).clamp(1, std::thread::available_parallelism().map_or(1, |cores| cores.get()));
@@ -1961,7 +1953,7 @@ fn settle_some(tx: &Connection, calls: usize, share: usize) -> rusqlite::Result<
     };
     let (path, files) = (&path, &files);
     let judged: Vec<rusqlite::Result<Vec<_>>> = match parts {
-        1 => vec![judge_some(tx, files.iter())],
+        1 => vec![judge_anew(tx, files.iter())],
         _ => std::thread::scope(|scope| {
             // The walk reads the same type, import and symbol pages over and over. SQLite's default page cache (2 MB) misses on most of them on a large Java index
             // (java-netty: about 40% of first-index time in page reads), so each worker gets a larger one. It lives only as long as this chunk.
@@ -1972,7 +1964,7 @@ fn settle_some(tx: &Connection, calls: usize, share: usize) -> rusqlite::Result<
                 }
                 Ok(db)
             };
-            let running: Vec<_> = (0..parts).map(|part| scope.spawn(move || judge_some(&worker(path)?, files.iter().skip(part).step_by(parts)))).collect();
+            let running: Vec<_> = (0..parts).map(|part| scope.spawn(move || judge_anew(&worker(path)?, files.iter().skip(part).step_by(parts)))).collect();
             running.into_iter().map(|worker| worker.join().expect("a sorting worker died")).collect()
         }),
     };
@@ -1981,7 +1973,11 @@ fn settle_some(tx: &Connection, calls: usize, share: usize) -> rusqlite::Result<
         let mut loosen = tx.prepare_cached("INSERT INTO loose (name, file, call) VALUES (?1, ?2, ?3)")?;
         let mut count = tx.prepare_cached("INSERT INTO loose_file (name, path, file, n, outside) SELECT ?1, path, id, ?3, ?4 FROM file WHERE id = ?2")?;
         let mut totals: BTreeMap<(String, i64), (usize, usize)> = BTreeMap::new();
-        for (name, file, call, of) in judged.into_iter().collect::<Result<Vec<_>, _>>()?.into_iter().flatten() {
+        let judged: Vec<(i64, Vec<Judged>)> = judged.into_iter().collect::<Result<Vec<_>, _>>()?.into_iter().flatten().collect();
+        for (file, _) in &judged {
+            forget(tx, *file)?;
+        }
+        for (name, file, call, of) in judged.into_iter().flat_map(|(_, rows)| rows) {
             match of {
                 Of::Here(def, again, holder) => drop(tie.execute(params![def, name, file, call, again, holder])?),
                 Of::Open => {
@@ -2431,6 +2427,39 @@ pub(crate) fn judge_some<'a>(db: &Connection, files: impl Iterator<Item = &'a i6
     in_chunks(db, files, judge)
 }
 
+/// Sorts out the calls of a few files and gives back those files whose sorted rows are to be written: most files sorted again come out as they were, and one connection writes.
+fn judge_anew<'a>(db: &Connection, files: impl Iterator<Item = &'a i64>) -> rusqlite::Result<Vec<(i64, Vec<Judged>)>> {
+    let mut by: BTreeMap<i64, Vec<Judged>> = files.map(|file| (*file, Vec::new())).collect();
+    let files: Vec<i64> = by.keys().copied().collect();
+    for row in judge_some(db, files.iter())? {
+        by.get_mut(&row.1).expect("a call of these files").push(row);
+    }
+    type Rows = (BTreeSet<(String, i64, i64, usize, String)>, BTreeSet<(String, i64)>, BTreeMap<String, usize>);
+    let mut tied = db.prepare_cached("SELECT name, call, def, again, holder FROM tied WHERE file = ?1")?;
+    let mut loose = db.prepare_cached(&format!("SELECT name, call FROM loose WHERE file = ?1 AND {CALLED}"))?;
+    let mut outside = db.prepare_cached(&format!("SELECT name, outside FROM loose_file WHERE path = (SELECT path FROM file WHERE id = ?1) AND outside > 0 AND {CALLED}"))?;
+    let mut anew = Vec::new();
+    for (file, rows) in by {
+        let before: Rows = (
+            tied.query_map([file], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)))?.collect::<Result<_, _>>()?,
+            loose.query_map([file], |row| Ok((row.get(0)?, row.get(1)?)))?.collect::<Result<_, _>>()?,
+            outside.query_map([file], |row| Ok((row.get(0)?, row.get(1)?)))?.collect::<Result<_, _>>()?,
+        );
+        let mut now = Rows::default();
+        for (name, _, call, of) in &rows {
+            match of {
+                Of::Here(def, again, holder) => drop(now.0.insert((name.clone(), *call, *def, *again, holder.clone()))),
+                Of::Open => drop(now.1.insert((name.clone(), *call))),
+                Of::Outside => *now.2.entry(name.clone()).or_default() += 1,
+            }
+        }
+        if now != before {
+            anew.push((file, rows));
+        }
+    }
+    Ok(anew)
+}
+
 /// Reads the calls of some files, with the files of one language at a time in the chunk table.
 fn in_chunks<'a, T>(db: &Connection, files: impl Iterator<Item = &'a i64>, read: impl Fn(&Connection) -> rusqlite::Result<Vec<T>>) -> rusqlite::Result<Vec<T>> {
     db.execute_batch(
@@ -2461,11 +2490,13 @@ fn in_chunks<'a, T>(db: &Connection, files: impl Iterator<Item = &'a i64>, read:
     Ok(judged)
 }
 
+/// Sorted rows are found by the names file ?1 calls.
+const CALLED: &str = "name IN (SELECT DISTINCT name FROM call WHERE file = ?1)";
+
 /// Deletes the sorted rows of one file's calls. Called before that file's calls are deleted. Rows recorded as unconfirmed are found by the names that file called.
 fn forget(tx: &Connection, file: i64) -> rusqlite::Result<()> {
-    const NAMES: &str = "name IN (SELECT DISTINCT name FROM call WHERE file = ?1)";
-    tx.prepare_cached(&format!("DELETE FROM loose WHERE file = ?1 AND {NAMES}"))?.execute([file])?;
-    tx.prepare_cached(&format!("DELETE FROM loose_file WHERE path = (SELECT path FROM file WHERE id = ?1) AND {NAMES}"))?.execute([file])?;
+    tx.prepare_cached(&format!("DELETE FROM loose WHERE file = ?1 AND {CALLED}"))?.execute([file])?;
+    tx.prepare_cached(&format!("DELETE FROM loose_file WHERE path = (SELECT path FROM file WHERE id = ?1) AND {CALLED}"))?.execute([file])?;
     tx.prepare_cached("DELETE FROM tied WHERE file = ?1")?.execute([file])?;
     Ok(())
 }

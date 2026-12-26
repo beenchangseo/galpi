@@ -582,17 +582,7 @@ fn through_type(db: &Connection, scope: Scope, outside: &mut HashSet<i64>) -> ru
         Scope::Chunk => ("", CHUNK, "", "", None),
     };
     const FIRST: &str = "CASE instr(w.field, '.') WHEN 0 THEN w.field ELSE substr(w.field, 1, instr(w.field, '.') - 1) END";
-    // ponytail: in an index without package rows, every call scans all exported names (2ms in vscode). If that hurts, read it once per connection.
-    // An index holding only those rows (`WHERE name = ''`) would avoid the scan, but with one the first index of outline was 1% longer.
-    let packaged: bool = db.prepare_cached("SELECT EXISTS (SELECT 1 FROM export WHERE name = '')")?.query_row([], |row| row.get(0))?;
-    // Check whether the index actually contains `passes = 1` (TypeScript generic pass-through) or `params` (Java overloads) before emitting those branches.
-    // On single-symbol queries (`Scope::Named`), skip whole-table scans when `!packaged`.
     let named_scope = matches!(scope, Scope::Named(_));
-    let (passes, java): (u8, bool) = match (packaged, named_scope) {
-        (true, _) => db.prepare_cached("SELECT COALESCE(max(passes), 0), COALESCE(max(params IS NOT NULL), 0) FROM symbol")?.query_row([], |row| Ok((row.get(0)?, row.get(1)?)))?,
-        (false, false) => (db.prepare_cached("SELECT COALESCE(max(passes), 0) FROM symbol")?.query_row([], |row| row.get(0))?, false),
-        (false, true) => (7, false),
-    };
     // A chunk of files none of which is Java judges as an index without Java. Its calls cannot reach a Java file, so the Java-only parts of the walk below find nothing for them
     // (no gated static method in a file with a package row, `free` is set on Java calls only, and the trail's extra steps are read for Java callers only),
     // and `java_typed` takes Java callers only. vscode's two Java fixture files made every chunk judge as Java.
@@ -632,10 +622,9 @@ fn through_type(db: &Connection, scope: Scope, outside: &mut HashSet<i64>) -> ru
     if !java_files {
         return Ok(by_types);
     }
-    let (go_files, ts_files) = (false, false);
-    let java = java && java_files;
-    let passing = passes > 0 && ts_files;
-    let cross_file = packaged && go_files;
+    // shortcut: the walk below still has the branches of the languages linked above, switched off here. Take them out when the walk is next changed.
+    let (cross_file, ts_files, passing, passes) = (false, false, false, 0);
+    let java: bool = db.prepare_cached("SELECT EXISTS (SELECT 1 FROM symbol WHERE params IS NOT NULL)")?.query_row([], |row| row.get(0))?;
     // With Java: a static method that a value came from (`X.f().g()`) passes the overload gate, as in THROUGH_HOLDER_ONLY.
     // Each step from a method's returned value is written into the trail (start, the call that made the value, the type the walk went on from), so `through_type` can check that the method Java chooses there returns that type.
     // The type is written because a field read on the value (`f().x.g()`) moves the walk to another type before the next step starts.
