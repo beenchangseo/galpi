@@ -11628,3 +11628,82 @@ fn rust_an_empty_vec_is_filled_by_what_is_pushed() {
     bench.check(&mut index, &[lib], "other values pushed");
     assert_eq!(found(&index), [(12, 5), (16, 3), (20, 7), (21, 8)]);
 }
+
+#[test]
+fn rust_a_function_given_by_its_path_returns_for_what_it_is_handed() {
+    let mut bench = Bench::new("rust-function-values");
+    bench.write("Cargo.toml", "[package]\nname = \"p\"\nversion = \"0.1.0\"\nedition = \"2021\"\n");
+    let lib = bench.write(
+        "src/lib.rs",
+        "use either::Either;\n\
+         pub struct Leaf;\n\
+         impl Leaf { pub fn show(&self) {} }\n\
+         pub struct Twig;\n\
+         impl Twig { pub fn show(&self) {} }\n\
+         pub struct Pair<T>(T, u32);\n\
+         impl<T> Pair<T> { pub fn first(self) -> T { self.0 } }\n\
+         pub enum Kind<T> { One(T), None }\n\
+         fn calls(leaf: Option<Leaf>, twig: Option<Twig>, pair: Option<Pair<Twig>>, other: Option<Leaf>) {\n\
+         \x20   match leaf.map(Either::Left).or_else(|| twig.map(Either::Right)).unwrap() {\n\
+         \x20       Either::Left(one) => one.show(),\n\
+         \x20       Either::Right(two) => two.show(),\n\
+         \x20   }\n\
+         \x20   pair.map(Pair::first).unwrap().show();\n\
+         \x20   if let Some(Kind::One(one)) = other.map(Kind::One) { one.show(); }\n\
+         \x20   other.map(elsewhere::made).unwrap().show();\n\
+         }\n",
+    );
+    let mut index = bench.open();
+    settle(&mut index);
+    // (line of the call, line of the definition)
+    let found = |index: &Index| -> Vec<(usize, usize)> {
+        let mut found: Vec<_> = confirmed(index.db()).unwrap().into_iter().filter(|(_, _, name, ..)| name == "show").filter_map(|(_, line, .., at)| Some((line, at?.0))).collect();
+        found.sort();
+        found
+    };
+    assert_eq!(found(&index), [(11, 3), (12, 5), (14, 5), (15, 3)]);
+    let text = fs::read_to_string(&lib).unwrap();
+    fs::write(&lib, text.replace("Option<Pair<Twig>>", "Option<Pair<Leaf>>").replace("other: Option<Leaf>", "other: Option<Twig>")).unwrap();
+    bench.check(&mut index, &[lib], "other types handed");
+    assert_eq!(found(&index), [(11, 3), (12, 5), (14, 3), (15, 5)]);
+}
+
+#[test]
+fn rust_an_iterator_of_the_repository_has_what_crates_add_to_all() {
+    let mut bench = Bench::new("rust-added-iterator-methods");
+    bench.write("Cargo.toml", "[package]\nname = \"p\"\nversion = \"0.1.0\"\nedition = \"2021\"\n");
+    bench.write(
+        "src/rows.rs",
+        "pub struct Leaf;\n\
+         impl Leaf { pub fn show(&self) {} }\n\
+         pub struct Twig;\n\
+         impl Twig { pub fn show(&self) {} }\n\
+         pub struct Rows;\n\
+         impl Iterator for Rows { type Item = Leaf; fn next(&mut self) -> Option<Leaf> { None } }\n\
+         pub trait Few { fn unique(&self) -> Twig { Twig } }\n\
+         impl Few for Rows {}\n",
+    );
+    let calls = "fn calls(rows: Rows, all: impl Iterator<Item = Leaf>) {\n\
+         \x20   for row in rows.sorted_by(|a, b| a.cmp(b)) { row.show(); }\n\
+         \x20   let (one, _) = rows.collect_tuple().unwrap();\n\
+         \x20   one.show();\n\
+         \x20   let [_, two] = all.collect_array().unwrap();\n\
+         \x20   two.show();\n\
+         \x20   rows.unique().next().unwrap().show();\n\
+         \x20   rows.unique().show();\n\
+         }\n";
+    let lib = bench.write("src/lib.rs", &format!("pub mod rows;\nuse rows::*;\n{calls}"));
+    let mut index = bench.open();
+    settle(&mut index);
+    // (line of the call, line of the definition)
+    let found = |index: &Index| -> Vec<(usize, usize)> {
+        let mut found: Vec<_> = confirmed(index.db()).unwrap().into_iter().filter(|(_, _, name, ..)| name == "show").filter_map(|(_, line, .., at)| Some((line, at?.0))).collect();
+        found.sort();
+        found
+    };
+    // The trait of the repository is in scope and comes first.
+    assert_eq!(found(&index), [(4, 2), (6, 2), (8, 2), (10, 4)]);
+    fs::write(&lib, format!("pub mod rows;\nuse rows::{{Leaf, Rows}};\n{calls}")).unwrap();
+    bench.check(&mut index, &[lib], "without the trait");
+    assert_eq!(found(&index), [(4, 2), (6, 2), (8, 2), (9, 2)]);
+}

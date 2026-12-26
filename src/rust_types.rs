@@ -396,8 +396,12 @@ fn has_param(of: &Ty) -> bool {
 }
 
 fn put(filled: &mut Filled, name: &Name, of: &Ty) {
-    if *of != Ty::Unknown && !filled.iter().any(|(known, _)| known == name) {
-        filled.push((name.clone(), of.clone()));
+    match filled.iter_mut().find(|(known, _)| known == name) {
+        // `left.map(Either::Left).or_else(|| right.map(Either::Right))`: each says one half.
+        Some((_, known)) if open(known) => *known = met(known, of),
+        Some(_) => {}
+        None if *of != Ty::Unknown => filled.push((name.clone(), of.clone())),
+        None => {}
     }
 }
 
@@ -1324,6 +1328,15 @@ impl<'a> Rules<'a> {
         Ok(Look::Found(Choice { id: None, signature, filled }))
     }
 
+    /// A method of a library trait, or for an iterator one that a trait of another crate adds.
+    fn of_iterator(&mut self, of: &'static str, item: Ty, this: &Ty, name: &str) -> Read<Look> {
+        let args = [item];
+        Ok(match self.of_library(of, &args, this, name)? {
+            Look::Missing if of == "Iterator" => self.of_library("+Iterator", &args, this, name)?,
+            found => found,
+        })
+    }
+
     /// Method `name` of a type itself, before anything it dereferences to.
     /// `from` is the call: a trait's method counts only where the trait is in scope. `pinned`: `of` is what a `Pin` holds.
     fn look(&mut self, of: &Ty, name: &str, from: &Row, pinned: bool, on: &str) -> Read<Look> {
@@ -1468,7 +1481,7 @@ impl<'a> Rules<'a> {
                     let Some(Trait { id: Id::Library(library_name), .. }) = &one.of else { continue };
                     let item = self.part(of, if *library_name == "Deref" { "Target" } else if library_name.ends_with("Future") { "Output" } else { "Item" }, None)?;
                     let base = if library_name.ends_with("Iterator") && *library_name != "IntoIterator" { "Iterator" } else { library_name };
-                    if let found @ Look::Found(_) = self.of_library(base, &[item], of, name)? {
+                    if let found @ Look::Found(_) = self.of_iterator(base, item, of, name)? {
                         return Ok(found);
                     }
                 }
@@ -1504,6 +1517,12 @@ impl<'a> Rules<'a> {
                 }
                 if let Some(found) = self.of_traits(of, name, &methods, from)? {
                     return Ok(found);
+                }
+                if let Some(one) = above.iter().find(|one| matches!(one.id, Id::Library(name) if name.ends_with("Iterator") && name != "IntoIterator")) {
+                    let item = one.parts.first().map(|(_, of)| of.clone()).unwrap_or(Ty::Unknown);
+                    if let found @ Look::Found(_) = self.of_library("+Iterator", &[item], of, name)? {
+                        return Ok(found);
+                    }
                 }
                 Ok(match name {
                     "clone" | "to_owned" => self.same(of),
@@ -1958,7 +1977,7 @@ impl<'a> Rules<'a> {
             return Ok(Ty::Unknown);
         }
         let of = match piece.strip_prefix("g(").and_then(|path| path.strip_suffix(')')) {
-            Some(path) => self.passed(path, row)?,
+            Some(path) => self.passed(path, row, &[])?,
             None => self.value(piece, row)?,
         };
         Ok(match of {
@@ -1981,7 +2000,10 @@ impl<'a> Rules<'a> {
                 continue;
             }
             let of = match (param, piece.strip_prefix("g(").and_then(|path| path.strip_suffix(')'))) {
-                (Ty::Fn(..), Some(path)) => self.passed(path, row)?,
+                (Ty::Fn(params, _), Some(path)) => {
+                    let handed = params.iter().map(|of| self.fill(of, filled)).collect::<Read<Vec<_>>>()?;
+                    self.passed(path, row, &handed)?
+                }
                 _ => self.value(piece, row)?,
             };
             // `extend(items)`
@@ -1991,23 +2013,37 @@ impl<'a> Rules<'a> {
         Ok(())
     }
 
-    /// A function given by its path (`.map(Point::new)`), and what it returns.
-    fn passed(&mut self, path: &str, row: &Row) -> Read<Ty> {
-        let returns = match self.function(row, path, &[])? {
-            Some(choice) => {
-                let mut filled = choice.filled.clone();
-                if !filled.iter().any(|(name, _)| **name == *"Self") {
-                    filled.push(("Self".into(), choice.signature.this.clone()));
-                }
-                self.fill(&choice.signature.returns, &filled)?
-            }
-            None => self.made(path, &[], row)?,
+    /// A function given by its path (`.map(Point::new)`), and what it returns for what it is `handed`.
+    fn passed(&mut self, path: &str, row: &Row, handed: &[Ty]) -> Read<Ty> {
+        let (signature, mut filled) = match self.function(row, path, &[])? {
+            Some(choice) => (choice.signature.clone(), choice.filled.clone()),
+            None => match self.maker(path, row)? {
+                Some(signature) => (signature, Vec::new()),
+                None => return Ok(Ty::Fn(Rc::new([]), Rc::new(Ty::Unknown))),
+            },
         };
-        Ok(Ty::Fn(Rc::new([]), Rc::new(returns)))
+        for (param, of) in signature.method.then_some(&signature.this).into_iter().chain(&signature.params).zip(handed) {
+            fit(param, of, &mut filled);
+        }
+        if !filled.iter().any(|(name, _)| **name == *"Self") {
+            filled.push(("Self".into(), self.fill(&signature.this, &filled)?));
+        }
+        Ok(Ty::Fn(Rc::new([]), Rc::new(self.fill(&signature.returns, &filled)?)))
     }
 
     /// `Some(x)`, `Point(x, y)`, `Shape::Circle(c)`.
     fn made(&mut self, path: &str, given: &[&str], row: &Row) -> Read<Ty> {
+        let Some(signature) = self.maker(path, row)? else { return Ok(Ty::Unknown) };
+        let mut filled = Vec::new();
+        // `dbg!(a, b)` gives both.
+        if given.len() == signature.params.len() || signature.params.len() == 1 && path != "dbg" {
+            self.infer(&signature, given, row, &mut filled, usize::MAX)?;
+        }
+        self.fill(&signature.returns, &filled)
+    }
+
+    /// A tuple struct or variant as the function that makes it.
+    fn maker(&mut self, path: &str, row: &Row) -> Read<Option<Rc<Signature>>> {
         let scope = self.scope(row)?;
         let listed = match path.rsplit_once("::") {
             Some((of, name)) if !of_std(path) => match self.parse(of, &scope)? {
@@ -2016,29 +2052,22 @@ impl<'a> Rules<'a> {
             },
             _ => self.listed("+prelude", last(path))?,
         };
-        if let Some(signature) = listed {
-            let mut filled = Vec::new();
-            // `dbg!(a, b)` gives both.
-            if given.len() == signature.params.len() || signature.params.len() == 1 && path != "dbg" {
-                self.infer(&signature, given, row, &mut filled, usize::MAX)?;
-            }
-            return self.fill(&signature.returns, &filled);
+        if listed.is_some() {
+            return Ok(listed);
         }
-        let Some((id, under)) = self.variant(path, &scope)? else { return Ok(Ty::Unknown) };
-        let Id::Repo(file, _) = id else { return Ok(Ty::Unknown) };
-        let Some(info) = self.info(&id)?.filter(|info| info.kind == 'S') else { return Ok(Ty::Unknown) };
-        let inner = Scope { file, vars: info.vars.iter().map(|(name, _)| (name.clone(), Ty::Param(name.clone()))).collect(), this: None };
-        let mut filled = Vec::new();
-        for (at, piece) in given.iter().enumerate().filter(|_| !info.vars.is_empty()) {
-            let key = format!("{under}{at}:");
-            if let Some(field) = split(&info.parts[0], ';').into_iter().find_map(|field| field.strip_prefix(&key)) {
-                let field = self.parse(field, &inner)?;
-                let of = self.value(piece, row)?;
-                fit(&field, &of, &mut filled);
-            }
+        let Some((id, under)) = self.variant(path, &scope)? else { return Ok(None) };
+        let Id::Repo(file, _) = id else { return Ok(None) };
+        let Some(info) = self.info(&id)?.filter(|info| info.kind == 'S') else { return Ok(None) };
+        let vars: Vec<Name> = info.vars.iter().map(|(name, _)| name.clone()).collect();
+        let inner = Scope { file, vars: vars.iter().map(|name| (name.clone(), Ty::Param(name.clone()))).collect(), this: None };
+        let mut params = Vec::new();
+        // The fields say nothing about a type without parameters.
+        let fields = if vars.is_empty() { Vec::new() } else { split(&info.parts[0], ';') };
+        while let Some(field) = fields.iter().find_map(|field| field.strip_prefix(&format!("{under}{}:", params.len()))) {
+            params.push(self.parse(field, &inner)?);
         }
-        let args = info.vars.iter().map(|(name, _)| filled.iter().find(|(of, _)| of == name).map_or(Ty::Unknown, |(_, of)| of.clone())).collect();
-        Ok(Ty::Named(id, args))
+        let returns = Ty::Named(id, vars.iter().map(|name| Ty::Param(name.clone())).collect());
+        Ok(Some(Rc::new(Signature { vars, params, method: false, pinned: false, returns, this: Ty::Unknown, of: None })))
     }
 
     /// The type a pattern's or constructor's path belongs to, and what its fields are written under (`Circle.`).
@@ -2285,13 +2314,13 @@ impl<'a> Rules<'a> {
         Ok(Ty::Unknown)
     }
 
-    /// A constant, a static or a unit struct or variant.
+    /// A constant, a static or a unit struct or variant. The reader names those of blocks and inline modules where they are known (`constants`).
     fn constant(&mut self, path: &str, row: &Row) -> Read<Ty> {
         let scope = self.scope(row)?;
         let local = path.rsplit_once("::").map(|(of, name)| format!("{of}.{name}"));
         let defined: Vec<(i64, String)> = self
             .db
-            .prepare_cached("SELECT DISTINCT def_file, def_name FROM import WHERE file = ?1 AND local IN (?2, ?3) AND def_file IS NOT NULL UNION SELECT DISTINCT file, name FROM symbol WHERE file = ?1 AND name = ?2 AND substr(written, 1, 1) = 'C'")?
+            .prepare_cached("SELECT DISTINCT def_file, def_name FROM import WHERE file = ?1 AND local IN (?2, ?3) AND def_file IS NOT NULL UNION SELECT DISTINCT file, name FROM symbol WHERE file = ?1 AND name = ?2 AND container IS NULL AND substr(written, 1, 1) = 'C'")?
             .query_map(params![row.file, path, local], |row| Ok((row.get(0)?, row.get(1)?)))?
             .collect::<Result<_, _>>()?;
         if let [(file, name)] = &defined[..] {

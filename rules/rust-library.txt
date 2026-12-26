@@ -370,6 +370,11 @@ with_position()->Iter<(_,T)>
 exactly_one()->Result<T,_>
 at_most_one()->Result<Option<T>,_>
 format_with(_,Fn(T,_)->_)->_
+collect_array next_array()->Option<[T]>
+array_windows()->Iter<[T]>
+multi_cartesian_product()->Iter<Vec<<T as IntoIterator>::Item>>
+positions(Fn(T)->bool)->Iter<_>
+zip_longest<U>(U)->Iter<itertools::EitherOrBoth<T,<U as IntoIterator>::Item>>
 #DoubleEndedIterator<T> item=T
 #ExactSizeIterator<T> item=T
 #IntoIterator<T> item=T
@@ -440,6 +445,13 @@ map_left<M>(Fn(L)->M)->either::Either<M,R>
 map_right<S>(Fn(R)->S)->either::Either<L,S>
 flip()->either::Either<R,L>
 is_left is_right()->bool
+#itertools::EitherOrBoth<A,B>
+Both<A,B>(A,B)->itertools::EitherOrBoth<A,B>
+Left(A)->itertools::EitherOrBoth<A,B>
+Right(B)->itertools::EitherOrBoth<A,B>
+left()->Option<A>
+right()->Option<B>
+both()->Option<(A,B)>
 #std::iter
 once<T>(T)->Iter<T>
 once_with repeat_with<T>(Fn()->T)->Iter<T>
