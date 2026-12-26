@@ -5056,6 +5056,66 @@ fn random_rust_line_edits_leave_a_graph_equal_to_the_reindexed_graph() {
     }
 }
 
+/// One line of a file of two crates that call each other's macros. The names are few, so most lines meet another of the same name.
+fn rust_macro_line(dice: &mut Dice) -> String {
+    let name = |dice: &mut Dice| format!("m{}", dice.roll(3));
+    let from = |dice: &mut Dice| *dice.pick(&["", "", "crate::", "round::", "shape::", "super::", "other::"]);
+    let module = *dice.pick(&["a", "b"]);
+    match dice.roll(12) {
+        0 | 1 => format!("{}macro_rules! {} {{ () => {{ $crate::f{}() }}; }}", dice.pick(&["#[macro_export] ", "#[macro_export] ", "", "#[cfg(windows)] "]), name(dice), dice.roll(2)),
+        2 => format!("#[macro_export] macro_rules! {} {{ () => {{ {}{}!() }}; }}", name(dice), dice.pick(&["$crate::", ""]), name(dice)),
+        3 => format!("{}macro_rules! {} {{ () => {{ pub fn made() -> $crate::T{} {{ $crate::f1() }} }}; }}", dice.pick(&["#[macro_export] ", ""]), name(dice), dice.roll(2)),
+        4 => format!("{}{}!();", from(dice), name(dice)),
+        5..=7 => format!("fn call{}() {{ let one = {}{}!(); one.go(); made().go(); }}", dice.roll(4), from(dice), name(dice)),
+        8 => format!("use {}::{}{};", dice.pick(&["crate", "round", "shape"]), name(dice), dice.pick(&["", " as m0", " as _"])),
+        9 => format!("{}use {} as {};", dice.pick(&["pub(crate) ", ""]), name(dice), name(dice)),
+        10 => format!("{} mod {module};", dice.pick(&["#[macro_use]", "#[macro_use]", "", "#[cfg(windows)] #[macro_use]"])),
+        _ => dice.pick(&["use round::*;", "#[macro_use] extern crate round;", "#[macro_use] extern crate shape;", "use shape::*;", "#[macro_use] mod inside { macro_rules! m1 { () => { crate::f0() }; } }"]).to_string(),
+    }
+}
+
+/// What a file holds hangs on macros of other files: which one a call means, and what that one calls.
+#[test]
+fn random_rust_macro_edits_leave_a_graph_equal_to_the_reindexed_graph() {
+    let (seed, steps) = seed_and_steps();
+    let mut dice = Dice(seed);
+    let mut bench = Bench::new("random-rust-macros");
+    bench.write("Cargo.toml", "[workspace]\nmembers = [\"shape\", \"app\"]\n");
+    bench.write("shape/Cargo.toml", "[package]\nname = \"shape\"\nversion = \"0.1.0\"\nedition = \"2021\"\n");
+    let manifest = |name: &str| format!("[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[dependencies]\n{name} = {{ package = \"shape\", path = \"../shape\" }}\n");
+    let app = bench.write("app/Cargo.toml", &manifest("round"));
+    let first = "pub struct T0; impl T0 { pub fn go(&self) {} }\npub struct T1; impl T1 { pub fn go(&self) {} }\npub fn f0() -> T0 { T0 }\npub fn f1() -> T1 { T1 }";
+    let mut files: Vec<(PathBuf, Vec<String>)> = Vec::new();
+    for path in ["shape/src/lib.rs", "shape/src/a.rs", "shape/src/b.rs", "app/src/lib.rs", "app/src/a.rs", "app/src/a/b.rs"] {
+        let mut lines: Vec<String> = (0..5).map(|_| rust_macro_line(&mut dice)).collect();
+        if path.ends_with("lib.rs") {
+            lines.splice(0..0, [first.to_string(), "#[macro_use] mod a;".to_string(), "mod b;".to_string()]);
+        }
+        files.push((bench.write(path, &lines.join("\n")), lines));
+    }
+    let mut index = bench.open();
+    for step in 0..steps {
+        let mut events = Vec::new();
+        for _ in 0..=dice.roll(2) {
+            let (path, lines) = &mut files[dice.roll(6)];
+            let (at, line) = (dice.roll(lines.len()), rust_macro_line(&mut dice));
+            match dice.roll(3) {
+                0 if lines.len() > 4 => drop(lines.remove(at)),
+                1 => lines[at] = line,
+                _ => lines.insert(at, line),
+            }
+            // A file goes for a step now and then.
+            if dice.roll(12) == 0 { fs::remove_file(&path).unwrap_or(()) } else { fs::write(&path, lines.join("\n")).unwrap() }
+            events.push(path.clone());
+        }
+        if dice.roll(10) == 0 {
+            fs::write(&app, manifest(dice.pick(&["round", "shape"]))).unwrap();
+            events.push(app.clone());
+        }
+        bench.check(&mut index, &events, &format!("seed {seed} step {step}"));
+    }
+}
+
 /// Checks what the Go index upholds. Returns the kinds of rows in that index.
 /// - The only imports linked to definitions are the empty-path lines. There is one per name of a bare call to a name not bound in this file, and one per receiver and name pair of a call through an unbound name.
 ///     Calls through names bound at this file's top level have no such line. Files the build the index reads excludes have none at all.
@@ -10250,10 +10310,11 @@ fn rust_macros_of_the_same_file_are_written_out() {
 fn rust_macros_written_out_keep_their_own_names() {
     let mut bench = Bench::new("rust-macros-own-names");
     bench.write("Cargo.toml", "[package]\nname = \"p\"\nversion = \"0.1.0\"\nedition = \"2021\"\n");
+    // Without `#[macro_use]` the module keeps its macro.
     bench.write("src/elsewhere.rs", "macro_rules! grown { ($name:ident) => { impl $name { pub fn grown(&self) {} } }; }\n");
     let lib = bench.write(
         "src/lib.rs",
-        "#[macro_use] mod elsewhere;\n\
+        "mod elsewhere;\n\
          struct Circle;\n\
          impl Circle { fn area(&self) {} fn edge(&self) {} }\n\
          struct Square;\n\
@@ -10299,6 +10360,110 @@ fn rust_macros_written_out_keep_their_own_names() {
     fs::write(&lib, text.replace("grown!(Circle);", "macro_rules! grown { ($name:ident) => { impl $name { fn grown(&self) {} } }; }\ngrown!(Circle);")).unwrap();
     bench.check(&mut index, &[lib], "the file has the macro itself");
     assert!(found(&index).contains(&link(29, "grown", 28)));
+}
+
+/// A macro of another file is read where the code says which one is meant: by path, by `use`, from a module above that takes them with `#[macro_use]`. What calls it is read again when it changes.
+#[test]
+fn rust_macros_of_other_files_are_written_out_and_refresh() {
+    let mut bench = Bench::new("rust-macros-of-other-files");
+    bench.write("Cargo.toml", "[workspace]\nmembers = [\"shape\", \"app\"]\n");
+    bench.write("shape/Cargo.toml", "[package]\nname = \"shape\"\nversion = \"0.1.0\"\nedition = \"2021\"\n");
+    let manifest = "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[dependencies]\nround = { package = \"shape\", path = \"../shape\" }\n";
+    let app = bench.write("app/Cargo.toml", manifest);
+    let shape = "#[macro_use] mod macros;\nmod inner;\n\
+         pub struct Circle;\nimpl Circle { pub fn area(&self) {} }\n\
+         pub struct Square;\nimpl Square { pub fn area(&self) {} }\n\
+         pub fn circle() -> Circle { Circle }\npub fn square() -> Square { Square }\n";
+    let lib = bench.write("shape/src/lib.rs", shape);
+    let rules = "#[macro_export] macro_rules! pick { () => { $crate::pick_one!() }; }\n\
+         #[macro_export] macro_rules! pick_one { () => { $crate::circle() }; }\n\
+         macro_rules! local { () => { crate::circle() }; }\n";
+    let macros = bench.write("shape/src/macros.rs", rules);
+    bench.write("shape/src/inner.rs", "fn above() { let one = local!(); one.area(); }\nfn by_path() { let one = crate::pick!(); one.area(); }\n");
+    bench.write(
+        "app/src/lib.rs",
+        "mod far;\nmod star;\nuse round::pick;\n\
+         fn by_use() { let one = pick!(); one.area(); }\n\
+         fn by_path() { let one = round::pick!(); one.area(); }\n\
+         fn another() { let one = other::pick!(); one.area(); }\n\
+         fn not_handed_out() { let one = local!(); one.area(); }\n",
+    );
+    // The `use` of the crate root gives this file nothing.
+    bench.write("app/src/far.rs", "fn far() { let one = pick!(); one.area(); }\n");
+    bench.write("app/src/star.rs", "use round::*;\nfn star() { let one = pick!(); one.area(); }\n");
+    let mut index = bench.open();
+    settle(&mut index);
+    // The callers of `area` of the circle and of the square.
+    let callers = |index: &Index| {
+        let of = |line: usize| -> Vec<String> {
+            let mut found: Vec<String> = confirmed(index.db()).unwrap().into_iter().filter(|(_, _, name, _, to, _, at)| name == "area" && to == "shape/src/lib.rs" && at.as_ref().is_some_and(|at| at.0 == line)).map(|(file, at, ..)| format!("{file}:{at}")).collect();
+            found.sort();
+            found
+        };
+        (of(4), of(6))
+    };
+    let in_app = ["app/src/lib.rs:4", "app/src/lib.rs:5", "app/src/star.rs:2"].map(String::from);
+    let in_shape = ["shape/src/inner.rs:1", "shape/src/inner.rs:2"].map(String::from);
+    let all = [&in_app[..], &in_shape[..]].concat();
+    assert_eq!(callers(&index), (all.clone(), vec![]));
+
+    fs::write(&macros, rules.replace("$crate::circle()", "$crate::square()")).unwrap();
+    bench.check(&mut index, &[macros.clone()], "a macro that the called one calls changes");
+    assert_eq!(callers(&index), (in_shape[..1].to_vec(), [&in_app[..], &in_shape[1..]].concat()));
+    fs::write(&macros, rules).unwrap();
+    bench.check(&mut index, &[macros.clone()], "and changes back");
+    assert_eq!(callers(&index), (all.clone(), vec![]));
+
+    fs::write(&lib, shape.replace("#[macro_use] ", "")).unwrap();
+    bench.check(&mut index, &[lib.clone()], "the module no longer hands its macros on");
+    assert_eq!(callers(&index).0, [&in_app[..], &in_shape[1..]].concat());
+    fs::write(&lib, shape).unwrap();
+    bench.check(&mut index, &[lib], "and does again");
+
+    fs::remove_file(&macros).unwrap();
+    bench.check(&mut index, &[macros.clone()], "the macros are gone");
+    assert_eq!(callers(&index), (vec![], vec![]));
+    fs::write(&macros, rules).unwrap();
+    bench.check(&mut index, &[macros], "and back");
+    assert_eq!(callers(&index), (all.clone(), vec![]));
+
+    fs::write(&app, manifest.replace("round =", "shape =")).unwrap();
+    bench.check(&mut index, &[app.clone()], "the crate has another name");
+    assert_eq!(callers(&index).0, in_shape);
+    fs::write(&app, manifest).unwrap();
+    bench.check(&mut index, &[app], "and its old one");
+
+    let twin = bench.write("shape/src/twin.rs", "#[macro_export] macro_rules! pick { () => { $crate::square() }; }\n");
+    bench.check(&mut index, &[twin.clone()], "two macros of one name");
+    assert_eq!(callers(&index), (in_shape[..1].to_vec(), vec![]));
+    fs::remove_file(&twin).unwrap();
+    bench.check(&mut index, &[twin], "one again");
+    assert_eq!(callers(&index), (all, vec![]));
+}
+
+/// On a reference, a trait's method that takes `&self` comes before the type's own that takes `self`, and what a trait of another crate has is not known.
+#[test]
+fn rust_methods_by_value_yield_to_unknown_traits_on_a_reference() {
+    let bench = Bench::new("rust-by-value-on-a-reference");
+    bench.write("Cargo.toml", "[package]\nname = \"p\"\nversion = \"0.1.0\"\nedition = \"2021\"\n");
+    bench.write(
+        "src/lib.rs",
+        "pub struct Arg;\n\
+         impl other::Arg for Arg {}\n\
+         impl Arg { pub fn take(self) {} pub fn see(&self) {} }\n\
+         pub struct Plain;\n\
+         impl std::ops::Neg for Plain {}\n\
+         impl Plain { pub fn take(self) {} }\n\
+         fn value(arg: Arg) { arg.take(); }\n\
+         fn reference(arg: &Arg) { arg.take(); }\n\
+         fn sees(arg: &Arg) { arg.see(); }\n\
+         fn listed(plain: &Plain) { plain.take(); }\n\
+         fn slice(args: &[Arg]) { if let [one, ..] = args { one.take(); } }\n",
+    );
+    let index = bench.open();
+    let mut found: Vec<(i64, usize)> = confirmed(index.db()).unwrap().into_iter().map(|(_, line, _, _, _, _, at)| (line as i64, at.unwrap().0)).collect();
+    found.sort();
+    assert_eq!(found, [(7, 3), (9, 3), (10, 6)]);
 }
 
 #[test]

@@ -1,7 +1,7 @@
 //! Rust: calls of macros the same file writes with `macro_rules!`, written out in place.
 //!
 //! What such a call makes stands in the file itself, so it is read as ordinary code: the items of `impl_ids!(A, B);`, the values its arguments are used as.
-//! Of a few well-known crates, `rules/rust-macros.txt` says what their macros make. Any other macro of another file stays closed. So does a call whose arguments fit no rule, or whose text does not parse where it stands.
+//! `rust_shared.rs` gives the macros of other files of the repository. Of a few well-known crates, `rules/rust-macros.txt` says what their macros make. Any other macro stays closed. So does a call whose arguments fit no rule, or whose text does not parse where it stands.
 //!
 //! The text written out has other lines than the file. `Grown` keeps where each part came from: what was given to the macro keeps its place, and what the macro's rule writes has the lines of the call.
 
@@ -9,6 +9,8 @@ use std::collections::{HashMap, HashSet};
 use std::sync::LazyLock;
 
 use tree_sitter::{InputEdit, Node, Parser, Point, Tree};
+
+use crate::rust_shared::Macros;
 
 const LISTED: &str = include_str!("../rules/rust-macros.txt");
 
@@ -110,6 +112,9 @@ fn line_at(starts: &[usize], at: usize) -> usize {
     starts.partition_point(|&start| start <= at)
 }
 
+/// The rules of the macros of other files, by the path they are called with.
+type Others<'t> = HashMap<&'t str, Option<Vec<Rule<'t>>>>;
+
 /// A macro `LISTED` describes.
 struct Listed {
     /// `bitflags::bitflags`
@@ -171,25 +176,27 @@ pub(crate) fn defined(text: &str) -> HashSet<&str> {
 }
 
 /// Writes out the calls of macros `text` defines. None if there are none. `tree` is its syntax tree; the returned tree is that of the new text.
-pub(crate) fn write_out(parser: &mut Parser, text: &str, tree: &Tree) -> Option<(Grown, Tree)> {
+/// `given` holds those of other files.
+pub(crate) fn write_out(parser: &mut Parser, text: &str, tree: &Tree, given: &Macros) -> Option<(Grown, Tree)> {
+    let given: Others = given.iter().map(|(path, of)| (path.as_str(), children(of.tree.root_node()).into_iter().find(|node| node.kind() == "macro_definition").and_then(|node| rules(node, &of.text)))).collect();
     let starts: Vec<usize> = std::iter::once(0).chain(text.match_indices('\n').map(|(at, _)| at + 1)).collect();
     let first = Grown { text: text.to_string(), parts: vec![(0, Origin::File(0))], ..Grown::default() };
-    let mut done = turn(parser, &first, tree, &starts)?;
+    let mut done = turn(parser, &first, tree, &starts, &given)?;
     for _ in 1..TURNS {
-        let Some(next) = turn(parser, &done.0, &done.1, &starts) else { break };
+        let Some(next) = turn(parser, &done.0, &done.1, &starts, &given) else { break };
         done = next;
     }
     Some((done.0.number(starts), done.1))
 }
 
 /// Writes out every call that stands open in `old`. None if there is none left.
-fn turn(parser: &mut Parser, old: &Grown, tree: &Tree, starts: &[usize]) -> Option<(Grown, Tree)> {
+fn turn(parser: &mut Parser, old: &Grown, tree: &Tree, starts: &[usize], given: &Others) -> Option<(Grown, Tree)> {
     let mut read = HashMap::new();
-    let mut made: Vec<Made> = calls(tree, &old.text)
+    let mut made: Vec<Made> = calls(tree, &old.text, given)
         .into_iter()
         .filter_map(|call| match call.rules {
             Ok(node) => call.made(read.entry(node.id()).or_insert_with(|| rules(node, &old.text)), old, starts),
-            Err(listed) => call.made(&listed.rules, old, starts),
+            Err(rules) => call.made(rules, old, starts),
         })
         .collect();
     // A text that does not parse can spoil what follows it, so this repeats until all that is left parses.
@@ -276,8 +283,8 @@ struct Call<'t> {
     /// Where the attributes and comments in front of it start.
     top: usize,
     given: Node<'t>,
-    /// The macro's definition in the file, or else in `LISTED`.
-    rules: Result<Node<'t>, &'static Listed>,
+    /// The macro's definition in the file, or else its rules.
+    rules: Result<Node<'t>, &'t Option<Vec<Rule<'t>>>>,
     /// It stands among items, or else in the code of a function.
     item: bool,
     /// It is part of an expression.
@@ -295,7 +302,7 @@ struct Made<'t> {
 }
 
 /// The calls whose macro is defined before them in the block or module around, or used there by a `use`, in order.
-fn calls<'t>(tree: &'t Tree, text: &'t str) -> Vec<Call<'t>> {
+fn calls<'t>(tree: &'t Tree, text: &'t str, others: &'t Others<'t>) -> Vec<Call<'t>> {
     struct Rules<'t> {
         name: &'t str,
         node: Node<'t>,
@@ -353,7 +360,7 @@ fn calls<'t>(tree: &'t Tree, text: &'t str) -> Vec<Call<'t>> {
         down = false;
     }
     let listed: Vec<&Listed> = listed(text).collect();
-    if rules.is_empty() && listed.is_empty() {
+    if rules.is_empty() && listed.is_empty() && others.is_empty() {
         return Vec::new();
     }
     let mut out = Vec::new();
@@ -373,8 +380,8 @@ fn calls<'t>(tree: &'t Tree, text: &'t str) -> Vec<Call<'t>> {
         let rules = match known[..] {
             [only] => Ok(only.node),
             [.., last] if last.holds == Some(true) => Ok(last.node),
-            [] => match listed.iter().find(|one| one.path == name || used.contains(&one.path.as_str()) || one.standard() && one.name == name) {
-                Some(one) => Err(*one),
+            [] => match others.get(name).or_else(|| listed.iter().find(|one| one.path == name || used.contains(&one.path.as_str()) || one.standard() && one.name == name).map(|one| &one.rules)) {
+                Some(rules) => Err(rules),
                 None => continue,
             },
             _ => continue,
@@ -409,7 +416,7 @@ fn top(node: Node, text: &str) -> usize {
 }
 
 /// The conditions of the `#[cfg]`s in front of an item.
-fn cfgs<'t>(node: Node<'t>, text: &'t str) -> Vec<&'t str> {
+pub(crate) fn cfgs<'t>(node: Node<'t>, text: &'t str) -> Vec<&'t str> {
     std::iter::successors(node.prev_sibling(), |before| before.prev_sibling())
         .take_while(|before| matches!(before.kind(), "attribute_item" | "line_comment" | "block_comment"))
         .filter_map(|before| before.utf8_text(text.as_bytes()).ok()?.strip_prefix("#[cfg(")?.trim_end().strip_suffix(")]"))
@@ -483,7 +490,7 @@ fn within(group: Node) -> Vec<Node> {
     all.get(1..all.len().saturating_sub(1)).unwrap_or_default().to_vec()
 }
 
-fn children(node: Node) -> Vec<Node> {
+pub(crate) fn children(node: Node) -> Vec<Node> {
     node.children(&mut node.walk()).collect()
 }
 
@@ -774,7 +781,7 @@ fn plain<'t>(nodes: &[Node<'t>], text: &'t str, out: &mut Vec<&'t str>) {
         let of = &text[node.byte_range()];
         if node.child_count() > 0 {
             plain(&children(*node), text, out);
-        } else if node.kind() == "identifier" && of.starts_with(|c: char| c.is_lowercase() || c == '_') && !matches!(near(at.checked_sub(1)), "." | "::" | "'") && !matches!(near(Some(at + 1)), "(" | "!" | "::") {
+        } else if node.kind() == "identifier" && of.starts_with(|c: char| c.is_lowercase() || c == '_') && !matches!(near(at.checked_sub(1)), "." | "::" | "'") && !matches!(near(Some(at + 1)), "(" | "!" | "::") && !BEFORE_VALUE.contains(&of) {
             out.push(of);
         }
     }

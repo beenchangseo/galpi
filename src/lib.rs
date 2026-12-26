@@ -22,6 +22,7 @@ pub mod query;
 pub(crate) mod rust;
 mod rust_macros;
 mod rust_read;
+mod rust_shared;
 mod rust_types;
 pub mod serve;
 pub mod upgrade;

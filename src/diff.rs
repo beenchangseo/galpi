@@ -16,6 +16,7 @@ use crate::{
     links::{Callers, full, reached_by},
     list::{Item, List},
     overview,
+    rust_shared::Shared,
     query::{Found, Request, Show, Window, cut, query_key, reply_room, rest, spare, unchanged},
     unread::{self, Asked},
     walk::{self, Importing},
@@ -206,7 +207,13 @@ static OLD: LazyLock<Mutex<Extractor>> = LazyLock::new(Mutex::default);
 /// The definitions of one changed file: those its changed lines are in, then those that were taken out. And whether some changed lines are in none. `text` is the file on disk.
 fn compare(db: &Connection, change: &Change, file: Option<i64>, definitions: &[(Found, String)], text: &str) -> rusqlite::Result<(Vec<Touched>, bool)> {
     let read = !change.before.is_empty() && may_lack(change, definitions, text);
-    let before = if read { OLD.lock().unwrap_or_else(PoisonError::into_inner).extract(Path::new(&change.old), &change.before) } else { Facts::default() };
+    let before = if read {
+        let mut old = OLD.lock().unwrap_or_else(PoisonError::into_inner);
+        old.given = if change.old.ends_with(".rs") { Shared::load(db)?.given(&change.old, &change.before).0 } else { Default::default() };
+        old.extract(Path::new(&change.old), &change.before)
+    } else {
+        Facts::default()
+    };
     let was: HashSet<(Option<&str>, &str)> = before.symbols.iter().map(|symbol| (symbol.container.as_deref(), symbol.name.as_str())).collect();
     let is: HashSet<(Option<&str>, &str)> = definitions.iter().map(|(row, name)| (row.4.as_deref(), name.as_str())).collect();
 

@@ -866,6 +866,8 @@ pub fn warm(grammars: impl IntoIterator<Item = &'static Grammar>) {
 pub struct Extractor {
     /// One per grammar read so far.
     parsers: Vec<(&'static Grammar, Parser)>,
+    /// The macros of other files that the next Rust file calls.
+    pub(crate) given: crate::rust_shared::Macros,
 }
 
 impl Extractor {
@@ -883,7 +885,7 @@ impl Extractor {
         let parser = &mut self.parsers[at].1;
         if let Imports::Rust = lang.imports {
             // Rust reads expression-position macro arguments as expressions (`rust::open_macros`).
-            let Some(opened) = crate::rust::open_macros(parser, source) else {
+            let Some(opened) = crate::rust::open_macros(parser, source, &self.given) else {
                 return Facts { unreadable: true, ..Facts::default() };
             };
             let mut read = structure(compiled(grammar), &opened.tree, &opened.text, lang.receiver_type, lang.implicit, false);

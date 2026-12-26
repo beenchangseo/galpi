@@ -13,6 +13,7 @@ use crate::{
     extract::{Binding, Call, Export, Facts, Import, Typed},
     lang::{RUST_BUILD, RUST_EXT, RUST_LIB, RUST_MAIN, RUST_MAIN_FILE, RUST_MOD},
     rust_macros::Grown,
+    rust_shared::Macros,
     uses::Kind,
 };
 
@@ -80,18 +81,19 @@ pub(crate) struct Opened {
 }
 
 /// The source with macro calls opened, so the rules read what they hold as ordinary code.
-/// - Calls of macros the file defines itself are written out (`rust_macros::write_out`). All else only replaces bytes with spaces, so lines and byte positions stay.
+/// - Calls of macros the file defines itself or another file gives are written out (`rust_macros::write_out`). All else only replaces bytes with spaces, so lines and byte positions stay.
 /// - Item-level macros whose braced body is items (`cfg_rt! { pub fn spawn() {} }`) open first (`open_item_macros`): their items are read where the macro stands.
 /// - Expression-position macros (`assert_eq!(a.f(), 1)` becomes `assert_eq (a.f(), 1)`, `vec![x.g()]` becomes `     [x.g()]`). Macros inside macro arguments (`assert!(matches!(..))`) open with the outer one.
 ///   `name! { x.f() }` becomes a block. A macro whose opened text does not parse as one call, array or block (a pattern, a DSL) is left as written, and `scan_token_tree` reads its arguments as before.
 /// None if the source does not parse.
-pub(crate) fn open_macros(parser: &mut Parser, source: &str) -> Option<Opened> {
-    let own = crate::rust_macros::defined(source);
+pub(crate) fn open_macros(parser: &mut Parser, source: &str, given: &Macros) -> Option<Opened> {
+    let mut own = crate::rust_macros::defined(source);
+    own.extend(given.keys().map(|path| path.rsplit("::").next().unwrap_or(path)));
     let tree = parser.parse(source, None)?;
     let (mut text, mut original) = open_item_macros(parser, source.to_string(), tree, &own);
     let mut grown = None;
     if !own.is_empty() {
-        if let Some((written, tree)) = crate::rust_macros::write_out(parser, &text, &original) {
+        if let Some((written, tree)) = crate::rust_macros::write_out(parser, &text, &original, given) {
             (text, original) = (written.text.clone(), tree);
             grown = Some(written);
         }
@@ -1820,7 +1822,7 @@ impl<'a> WalkCtx<'a> {
         self.record_use_leaves(leaves, leading_colons, is_pub);
     }
 
-    /// `use`s that `#[cfg]` leaves out of the build: they bind only the names no other `use` in the same module binds, and star imports only beside no other star under a `#[cfg]`.
+    /// `use`s that `#[cfg]` leaves out of the build: they bind only the names no other `use` in the same module binds (a `mod` may have the name of a function), and star imports only beside no other star under a `#[cfg]`.
     fn record_left_out_uses(&mut self) {
         for (leaves, leading_colons, is_pub, stack) in std::mem::take(&mut self.left_out_uses) {
             let scope = stack.join("::");
@@ -1829,7 +1831,7 @@ impl<'a> WalkCtx<'a> {
                 let local = alias.as_ref().or(segments.last()).cloned().unwrap_or_default();
                 let scoped = if scope.is_empty() { local.clone() } else { format!("{scope}::{local}") };
                 let private = format!("@use:{scoped}");
-                let bound = if glob { self.built_globs.contains(&scope) } else { self.exports.iter().any(|e| e.name == private || e.name == scoped && e.from.is_some()) };
+                let bound = if glob { self.built_globs.contains(&scope) } else { self.exports.iter().any(|e| e.name == private || e.name == scoped && e.from.as_ref().is_some_and(|(from, _)| !from.starts_with("mod "))) };
                 if !bound {
                     self.record_use_leaves(vec![(segments, alias, glob)], leading_colons, is_pub);
                 } else if let Some(last) = segments.last() {
@@ -3559,6 +3561,176 @@ impl RustWorkspace {
         rs_files: &HashMap<String, i64>,
         raw_exports: &HashMap<String, Vec<(String, Option<String>, Option<String>, Option<String>)>>,
     ) -> RustWorkspace {
+        let mut ws = RustWorkspace::of_manifests(configs, rs_files);
+        // 2. Organize per-file export/mod tables.
+        for (path, rows) in raw_exports {
+            let entry = ws.exports.entry(path.clone()).or_default();
+            for (name, local, from_spec, from_name) in rows {
+                if let Some(m) = name.strip_prefix("@path:") {
+                    if let Some(p) = local {
+                        entry.path_overrides.insert(m.to_string(), p.clone());
+                    }
+                } else if let Some(m) = name.strip_prefix("@other_path:") {
+                    entry.other_paths.extend(local.clone().map(|path| (m.to_string(), path)));
+                } else if let Some(m) = name.strip_prefix("@mod:") {
+                    if let Some(spec) = local {
+                        entry.mod_decls.push((m.to_string(), spec.clone()));
+                    }
+                } else if let Some(u) = name.strip_prefix("@use:") {
+                    if let Some(spec) = local {
+                        entry.private_uses.insert(u.to_string(), spec.clone());
+                    }
+                } else if let Some(local) = name.strip_prefix("@block_use:") {
+                    entry.block_uses.insert(local.to_string());
+                } else if let Some(g) = name.strip_prefix("@use_glob:") {
+                    if let Some(spec) = local {
+                        let prefix = g.strip_suffix("::*").unwrap_or("").to_string();
+                        entry.private_globs.entry(prefix).or_default().push(spec.clone());
+                    }
+                } else if let Some(spec) = name.strip_prefix("@inline_use:") {
+                    if let Some(prefix) = local {
+                        entry.inline_uses.insert(spec.to_string(), prefix.clone());
+                    }
+                } else if let Some(ty) = name.strip_prefix("@impl_type:") {
+                    entry.impl_types.insert(ty.to_string());
+                } else if let Some(ext_local) = name.strip_prefix("@pub_extern:") {
+                    if let Some(crate_name) = local {
+                        entry.reexports.entry(ext_local.to_string()).or_default().push(crate_name.clone());
+                    }
+                } else if let Some(mname) = name.strip_prefix("@macro_export:") {
+                    entry.macro_exports.push(mname.to_string());
+                } else if let Some(rest) = name.strip_prefix("@m_mod:") {
+                    if let (Some((mac, mname)), Some(val)) = (rest.split_once(':'), local) {
+                        entry.macro_mods.entry(mac.to_string()).or_default().push((mname.to_string(), val.starts_with("pub:")));
+                    }
+                } else if let Some(rest) = name.strip_prefix("@m_inline:") {
+                    if let Some((mac, mname)) = rest.split_once(':') {
+                        entry.macro_inlines.entry(mac.to_string()).or_default().push(mname.to_string());
+                    }
+                } else if let Some(rest) = name.strip_prefix("@m_re:") {
+                    if let (Some((mac, loc)), Some(spec)) = (rest.split_once(':'), local) {
+                        entry.macro_reexports.entry(mac.to_string()).or_default().push((loc.to_string(), spec.clone()));
+                    }
+                } else if let Some(mac) = name.strip_prefix("@m_call:") {
+                    entry.macro_calls.push(mac.to_string());
+                } else if let (Some(spec), Some(_)) = (from_spec, from_name) {
+                    if name == "*" || name.ends_with("::*") {
+                        let prefix = name.strip_suffix("::*").unwrap_or("").to_string();
+                        entry.globs.entry(prefix).or_default().push(spec.clone());
+                    } else {
+                        entry.reexports.entry(name.clone()).or_default().push(spec.clone());
+                    }
+                } else if let Some(loc) = local {
+                    entry.direct.insert(name.clone(), loc.clone());
+                }
+            }
+        }
+
+        // A macro-made type is a fallback: its own row does not make it a direct item.
+        for entry in ws.exports.values_mut() {
+            let FileExports { direct, impl_types, .. } = entry;
+            direct.retain(|name, _| !impl_types.contains(name));
+        }
+
+        // 2b. Expand local & cross-file zero-arg macro invocations (`#[macro_use] mod crate_root; crate_root!();`).
+        let caller_paths: Vec<(String, Vec<String>)> = ws
+            .exports
+            .iter()
+            .filter(|(_, e)| !e.macro_calls.is_empty())
+            .map(|(p, e)| (p.clone(), e.macro_calls.clone()))
+            .collect();
+        for (caller_path, calls) in caller_paths {
+            let is_root = ws.crates.contains_key(&caller_path) || caller_path.ends_with(&format!("/{RUST_MOD}")) || caller_path == RUST_MOD;
+            let (mod_decls, overrides) = ws
+                .exports
+                .get(&caller_path)
+                .map(|e| (e.mod_decls.clone(), e.path_overrides.clone()))
+                .unwrap_or_default();
+            let mut provider_files = vec![caller_path.clone()];
+            for (mkey, _) in &mod_decls {
+                if let Some(child) = resolve_mod_file(&caller_path, is_root, mkey, overrides.get(mkey).map(String::as_str), &ws.path_to_id) {
+                    provider_files.push(child);
+                }
+            }
+            let mut add_mods: Vec<(String, bool)> = Vec::new();
+            let mut add_inlines: Vec<String> = Vec::new();
+            let mut add_re: Vec<(String, String)> = Vec::new();
+            for mac in &calls {
+                for provider in &provider_files {
+                    if let Some(ce) = ws.exports.get(provider) {
+                        if let Some(ms) = ce.macro_mods.get(mac) {
+                            add_mods.extend(ms.iter().cloned());
+                        }
+                        if let Some(ins) = ce.macro_inlines.get(mac) {
+                            add_inlines.extend(ins.iter().cloned());
+                        }
+                        if let Some(rs) = ce.macro_reexports.get(mac) {
+                            add_re.extend(rs.iter().cloned());
+                        }
+                    }
+                }
+            }
+            if !add_mods.is_empty() || !add_inlines.is_empty() || !add_re.is_empty() {
+                let entry = ws.exports.entry(caller_path).or_default();
+                for (mname, is_pub) in add_mods {
+                    let spec = format!("mod {mname}");
+                    if !entry.mod_decls.iter().any(|(k, _)| k == &mname) {
+                        entry.mod_decls.push((mname.clone(), spec.clone()));
+                    }
+                    if is_pub {
+                        entry.reexports.entry(mname).or_insert_with(|| vec![spec]);
+                    }
+                }
+                for iname in add_inlines {
+                    entry.direct.entry(iname.clone()).or_insert(iname);
+                }
+                for (loc, spec) in add_re {
+                    if loc == "*" {
+                        let list = entry.globs.entry(String::new()).or_default();
+                        if !list.contains(&spec) {
+                            list.push(spec);
+                        }
+                    } else {
+                        entry.reexports.entry(loc).or_insert_with(|| vec![spec]);
+                    }
+                }
+            }
+        }
+
+        // 3. Walk module trees starting from every crate root (in deterministic path order).
+        let mut roots: Vec<String> = ws.crates.keys().cloned().collect();
+        roots.sort();
+        for crate_root in roots {
+            ws.walk_module_tree(&crate_root, &crate_root, None, None);
+        }
+        // Fallback for standalone `.rs` files without a Cargo.toml (e.g. unit tests / scratch repos).
+        let mut remaining: Vec<String> = rs_files.keys().filter(|p| !ws.files.contains_key(*p)).cloned().collect();
+        remaining.sort();
+        for path in remaining {
+            if !ws.files.contains_key(&path) {
+                ws.crates.entry(path.clone()).or_insert_with(|| CrateInfo { name: stem_of(&path).replace('-', "_"), deps: HashMap::new() });
+                ws.walk_module_tree(&path, &path, None, None);
+            }
+        }
+        // 4. Register every `#[macro_export]` macro at its crate's root module. Of several files with one name, the first by path has it in every process.
+        for (file, node) in ws.files.iter().collect::<BTreeMap<_, _>>() {
+            if let Some(exps) = ws.exports.get(file) {
+                for mac in &exps.macro_exports {
+                    ws.crate_macros.entry(node.crate_root.clone()).or_default().entry(mac.clone()).or_insert_with(|| file.clone());
+                }
+            }
+        }
+        ws.settle_stars();
+        ws
+    }
+
+    /// The crates by their root files: the name of each, and the root files of those it depends on by the names it gives them.
+    pub(crate) fn crates(configs: &[(String, String)], rs_files: &HashMap<String, i64>) -> BTreeMap<String, (String, BTreeMap<String, String>)> {
+        RustWorkspace::of_manifests(configs, rs_files).crates.into_iter().map(|(root, of)| (root, (of.name, of.deps.into_iter().collect()))).collect()
+    }
+
+    /// Only the crates the manifests name.
+    fn of_manifests(configs: &[(String, String)], rs_files: &HashMap<String, i64>) -> RustWorkspace {
         let mut ws = RustWorkspace { path_to_id: rs_files.clone(), id_to_path: rs_files.iter().map(|(path, id)| (*id, path.clone())).collect(), ..Default::default() };
 
         // 1. Parse every Cargo.toml in the repository.
@@ -3741,166 +3913,6 @@ impl RustWorkspace {
                 ws.crates.entry(troot).or_insert_with(|| CrateInfo { name: String::new(), deps: target_deps.clone() });
             }
         }
-
-        // 2. Organize per-file export/mod tables.
-        for (path, rows) in raw_exports {
-            let entry = ws.exports.entry(path.clone()).or_default();
-            for (name, local, from_spec, from_name) in rows {
-                if let Some(m) = name.strip_prefix("@path:") {
-                    if let Some(p) = local {
-                        entry.path_overrides.insert(m.to_string(), p.clone());
-                    }
-                } else if let Some(m) = name.strip_prefix("@other_path:") {
-                    entry.other_paths.extend(local.clone().map(|path| (m.to_string(), path)));
-                } else if let Some(m) = name.strip_prefix("@mod:") {
-                    if let Some(spec) = local {
-                        entry.mod_decls.push((m.to_string(), spec.clone()));
-                    }
-                } else if let Some(u) = name.strip_prefix("@use:") {
-                    if let Some(spec) = local {
-                        entry.private_uses.insert(u.to_string(), spec.clone());
-                    }
-                } else if let Some(local) = name.strip_prefix("@block_use:") {
-                    entry.block_uses.insert(local.to_string());
-                } else if let Some(g) = name.strip_prefix("@use_glob:") {
-                    if let Some(spec) = local {
-                        let prefix = g.strip_suffix("::*").unwrap_or("").to_string();
-                        entry.private_globs.entry(prefix).or_default().push(spec.clone());
-                    }
-                } else if let Some(spec) = name.strip_prefix("@inline_use:") {
-                    if let Some(prefix) = local {
-                        entry.inline_uses.insert(spec.to_string(), prefix.clone());
-                    }
-                } else if let Some(ty) = name.strip_prefix("@impl_type:") {
-                    entry.impl_types.insert(ty.to_string());
-                } else if let Some(ext_local) = name.strip_prefix("@pub_extern:") {
-                    if let Some(crate_name) = local {
-                        entry.reexports.entry(ext_local.to_string()).or_default().push(crate_name.clone());
-                    }
-                } else if let Some(mname) = name.strip_prefix("@macro_export:") {
-                    entry.macro_exports.push(mname.to_string());
-                } else if let Some(rest) = name.strip_prefix("@m_mod:") {
-                    if let (Some((mac, mname)), Some(val)) = (rest.split_once(':'), local) {
-                        entry.macro_mods.entry(mac.to_string()).or_default().push((mname.to_string(), val.starts_with("pub:")));
-                    }
-                } else if let Some(rest) = name.strip_prefix("@m_inline:") {
-                    if let Some((mac, mname)) = rest.split_once(':') {
-                        entry.macro_inlines.entry(mac.to_string()).or_default().push(mname.to_string());
-                    }
-                } else if let Some(rest) = name.strip_prefix("@m_re:") {
-                    if let (Some((mac, loc)), Some(spec)) = (rest.split_once(':'), local) {
-                        entry.macro_reexports.entry(mac.to_string()).or_default().push((loc.to_string(), spec.clone()));
-                    }
-                } else if let Some(mac) = name.strip_prefix("@m_call:") {
-                    entry.macro_calls.push(mac.to_string());
-                } else if let (Some(spec), Some(_)) = (from_spec, from_name) {
-                    if name == "*" || name.ends_with("::*") {
-                        let prefix = name.strip_suffix("::*").unwrap_or("").to_string();
-                        entry.globs.entry(prefix).or_default().push(spec.clone());
-                    } else {
-                        entry.reexports.entry(name.clone()).or_default().push(spec.clone());
-                    }
-                } else if let Some(loc) = local {
-                    entry.direct.insert(name.clone(), loc.clone());
-                }
-            }
-        }
-
-        // A macro-made type is a fallback: its own row does not make it a direct item.
-        for entry in ws.exports.values_mut() {
-            let FileExports { direct, impl_types, .. } = entry;
-            direct.retain(|name, _| !impl_types.contains(name));
-        }
-
-        // 2b. Expand local & cross-file zero-arg macro invocations (`#[macro_use] mod crate_root; crate_root!();`).
-        let caller_paths: Vec<(String, Vec<String>)> = ws
-            .exports
-            .iter()
-            .filter(|(_, e)| !e.macro_calls.is_empty())
-            .map(|(p, e)| (p.clone(), e.macro_calls.clone()))
-            .collect();
-        for (caller_path, calls) in caller_paths {
-            let is_root = ws.crates.contains_key(&caller_path) || caller_path.ends_with(&format!("/{RUST_MOD}")) || caller_path == RUST_MOD;
-            let (mod_decls, overrides) = ws
-                .exports
-                .get(&caller_path)
-                .map(|e| (e.mod_decls.clone(), e.path_overrides.clone()))
-                .unwrap_or_default();
-            let mut provider_files = vec![caller_path.clone()];
-            for (mkey, _) in &mod_decls {
-                if let Some(child) = resolve_mod_file(&caller_path, is_root, mkey, overrides.get(mkey).map(String::as_str), &ws.path_to_id) {
-                    provider_files.push(child);
-                }
-            }
-            let mut add_mods: Vec<(String, bool)> = Vec::new();
-            let mut add_inlines: Vec<String> = Vec::new();
-            let mut add_re: Vec<(String, String)> = Vec::new();
-            for mac in &calls {
-                for provider in &provider_files {
-                    if let Some(ce) = ws.exports.get(provider) {
-                        if let Some(ms) = ce.macro_mods.get(mac) {
-                            add_mods.extend(ms.iter().cloned());
-                        }
-                        if let Some(ins) = ce.macro_inlines.get(mac) {
-                            add_inlines.extend(ins.iter().cloned());
-                        }
-                        if let Some(rs) = ce.macro_reexports.get(mac) {
-                            add_re.extend(rs.iter().cloned());
-                        }
-                    }
-                }
-            }
-            if !add_mods.is_empty() || !add_inlines.is_empty() || !add_re.is_empty() {
-                let entry = ws.exports.entry(caller_path).or_default();
-                for (mname, is_pub) in add_mods {
-                    let spec = format!("mod {mname}");
-                    if !entry.mod_decls.iter().any(|(k, _)| k == &mname) {
-                        entry.mod_decls.push((mname.clone(), spec.clone()));
-                    }
-                    if is_pub {
-                        entry.reexports.entry(mname).or_insert_with(|| vec![spec]);
-                    }
-                }
-                for iname in add_inlines {
-                    entry.direct.entry(iname.clone()).or_insert(iname);
-                }
-                for (loc, spec) in add_re {
-                    if loc == "*" {
-                        let list = entry.globs.entry(String::new()).or_default();
-                        if !list.contains(&spec) {
-                            list.push(spec);
-                        }
-                    } else {
-                        entry.reexports.entry(loc).or_insert_with(|| vec![spec]);
-                    }
-                }
-            }
-        }
-
-        // 3. Walk module trees starting from every crate root (in deterministic path order).
-        let mut roots: Vec<String> = ws.crates.keys().cloned().collect();
-        roots.sort();
-        for crate_root in roots {
-            ws.walk_module_tree(&crate_root, &crate_root, None, None);
-        }
-        // Fallback for standalone `.rs` files without a Cargo.toml (e.g. unit tests / scratch repos).
-        let mut remaining: Vec<String> = rs_files.keys().filter(|p| !ws.files.contains_key(*p)).cloned().collect();
-        remaining.sort();
-        for path in remaining {
-            if !ws.files.contains_key(&path) {
-                ws.crates.entry(path.clone()).or_insert_with(|| CrateInfo { name: stem_of(&path).replace('-', "_"), deps: HashMap::new() });
-                ws.walk_module_tree(&path, &path, None, None);
-            }
-        }
-        // 4. Register every `#[macro_export]` macro at its crate's root module. Of several files with one name, the first by path has it in every process.
-        for (file, node) in ws.files.iter().collect::<BTreeMap<_, _>>() {
-            if let Some(exps) = ws.exports.get(file) {
-                for mac in &exps.macro_exports {
-                    ws.crate_macros.entry(node.crate_root.clone()).or_default().entry(mac.clone()).or_insert_with(|| file.clone());
-                }
-            }
-        }
-        ws.settle_stars();
         ws
     }
 

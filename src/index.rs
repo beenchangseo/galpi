@@ -25,13 +25,14 @@ use crate::{
     python_refresh,
     query::{Confirmed, Judged, Of, confirmed_with, judge, typed_links},
     rust_read::{IMPL, LET},
+    rust_shared::{self, Shared},
     rust::RustWorkspace,
     ts_types::{names_from_outside, own_globals},
     typescript::TypeScriptImports,
 };
 
 /// Raise this when the storage format changes. If it differs, the index is discarded and rebuilt.
-pub const FORMAT: &str = "36";
+pub const FORMAT: &str = "37";
 /// Number of calls the server tries to sort out in one `settle`. It cuts at file boundaries, so one file with many calls can exceed it. A long run delays applying edits that arrive meanwhile.
 pub const SETTLE: usize = 4000;
 /// Number of calls one worker takes when sorting in parallel. Workers open new connections and drop what they read after each write, so with little work not splitting is faster.
@@ -162,6 +163,9 @@ CREATE INDEX import_by_package ON import (def_file, def_name, file, local, name)
 -- Uses that are not calls (`uses.rs`): one row per file and name, at holds the lines and kinds packed. def is the definition of the same file the name means,
 -- 0 for a name linked at query time through this file's import row of that local name. '>X' is the name X that a re-export statement gives other files (the export row X).
 CREATE TABLE use (file INTEGER NOT NULL, name TEXT NOT NULL, def INTEGER NOT NULL, at BLOB NOT NULL, PRIMARY KEY (file, name, def)) WITHOUT ROWID;
+-- Rust macros (`rust_shared.rs`): what a file defines and what it says about where macros are seen, and in the row 'calls' the names of the macros its content hangs on.
+CREATE TABLE macro (file INTEGER NOT NULL, how TEXT NOT NULL, name TEXT NOT NULL, text TEXT NOT NULL);
+CREATE INDEX macro_by_file ON macro (file);
 -- Config read while resolving TypeScript and JavaScript imports and re-exports. Connections that receive notifications differently read the same config again.
 CREATE TABLE typescript_input (path TEXT PRIMARY KEY) WITHOUT ROWID;
 -- Calls through an object, sorted ahead by which way the query answers them. Call call of file file called name name.
@@ -888,6 +892,7 @@ impl Index {
         }
         // What names of Python files mean something else since this edit.
         let mut renamed: Vec<python_refresh::Moved> = Vec::new();
+        let mut macros_moved = rust_shared::Moved::default();
         for id in &removed {
             renamed.extend(python_refresh::member(&tx, *id)?);
             mark_below(&tx, *id)?;
@@ -902,7 +907,8 @@ impl Index {
             for table in ["stale", "moved", "renamed"] {
                 tx.execute(&format!("DELETE FROM {table} WHERE file = ?1"), [id])?;
             }
-            for table in ["symbol", "call", "typed", "typing", "export", "import", "use"] {
+            macros_moved.gone(&tx, *id)?;
+            for table in ["symbol", "call", "typed", "typing", "export", "import", "use", "macro"] {
                 tx.execute(&format!("DELETE FROM {table} WHERE file = ?1"), [id])?;
             }
             tx.execute("DELETE FROM file WHERE id = ?1", [id])?;
@@ -958,6 +964,18 @@ impl Index {
             rust_manifests: OnceCell::new(),
             rust: RefCell::default(),
         };
+        // What a Rust file holds hangs on the macros of others that it calls. Those definitions are read first, and a file is read again when one of them moved.
+        if self.rust_configs.is_some() && structural {
+            let crates = Some(work.rust_crates()?);
+            if meta(&tx, "rust_crates")? != crates {
+                tx.execute("INSERT OR REPLACE INTO meta (key, value) VALUES ('rust_crates', ?1)", [crates])?;
+                macros_moved.all = true;
+            }
+        }
+        let known = |path: &String| stored.get(path).filter(|_| !added.contains(path)).map(|(_, hash)| *hash);
+        let recalled = rust_shared::refresh(&tx, root, look.iter().filter(|path| rusted(path)).map(|path| (path, known(path))), macros_moved)?;
+        look.extend(recalled.iter().cloned());
+        let mut macros: Option<Shared> = None;
         let mut rewritten: Vec<Rewritten> = Vec::new();
         // The first index reads every file. Compile all the rules ahead of time.
         if stored.is_empty() && !look.is_empty() {
@@ -965,16 +983,21 @@ impl Index {
         }
         for rel in &look {
             let path = root.join(rel);
+            let mut called = BTreeSet::new();
             let (hash, facts) = match fs::read(&path) {
                 Ok(bytes) => {
-                    let mut hasher = DefaultHasher::new();
-                    bytes.hash(&mut hasher);
-                    let hash = hasher.finish() as i64;
-                    if !added.contains(rel) && stored.get(rel).is_some_and(|&(_, old)| old == hash) {
+                    let hash = rust_shared::hash(&bytes);
+                    if known(rel) == Some(hash) && !recalled.contains(rel) {
                         continue;
                     }
                     match String::from_utf8(bytes) {
-                        Ok(source) => (hash, self.extractor.extract(&path, &source)),
+                        Ok(source) => {
+                            if rusted(rel) {
+                                let shared = if let Some(shared) = &macros { shared } else { macros.insert(Shared::load(&tx)?) };
+                                (self.extractor.given, called) = shared.given(rel, &source);
+                            }
+                            (hash, self.extractor.extract(&path, &source))
+                        }
                         Err(_) => (hash, Facts { unreadable: true, ..Facts::default() }),
                     }
                 }
@@ -987,6 +1010,9 @@ impl Index {
             let told = if python_file(rel) && !added.contains(rel) { Some(python_refresh::told(&tx, id)?) } else { None };
             let read = if !added.contains(rel) && !typescript_file(rel) && !python_file(rel) { Some(read_rows(&tx, id)?) } else { None };
             let (exports_changed, kept, hosts, exports_before) = work.rewrite(id, &path, hash, &facts)?;
+            if rusted(rel) {
+                rust_shared::put_calls(&tx, id, &called)?;
+            }
             let types_after = if java_file(rel) { declared_types(&tx, id)? } else { Vec::new() };
             let types_moved = types_after != types_before;
             if java_file(rel) {
@@ -1370,6 +1396,7 @@ impl Index {
                LEFT JOIN symbol k ON k.id = c.caller"
                 .to_string(),
             "SELECT 'loose_file', l.name, l.path, l.n, l.outside, CASE WHEN f.path IS NOT l.path THEN '!broken' END FROM loose_file l LEFT JOIN file f ON f.id = l.file".to_string(),
+            "SELECT 'macro', f.path, m.how, m.name, m.text FROM macro m LEFT JOIN file f ON f.id = m.file".to_string(),
             "SELECT 'globals', value FROM meta WHERE key = 'globals' AND value <> ''".to_string(),
             "SELECT 'unread', value FROM meta WHERE key = 'unread' AND value <> '[]'".to_string(),
         ];
@@ -2698,6 +2725,13 @@ impl Work<'_> {
 
     fn rust_manifests(&self) -> &[(String, String)] {
         self.rust_manifests.get_or_init(|| self.rust_configs.iter().filter_map(|path| Some((path.clone(), fs::read_to_string(self.root.join(path)).ok()?))).collect())
+    }
+
+    /// The crates of the repository (`Shared`), which the manifests and the Rust files alone tell.
+    fn rust_crates(&self) -> rusqlite::Result<String> {
+        let mut files = self.tx.prepare(&format!("SELECT path, id FROM file WHERE {}", lang::sql_like("path", lang::Resolver::Rust)))?;
+        let files = files.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?.collect::<Result<_, _>>()?;
+        Ok(rust_shared::crates_text(&RustWorkspace::crates(self.rust_manifests(), &files)))
     }
 
     /// Workspace and module-tree resolver for Rust. Built once per sync from Cargo manifests and indexed `.rs` export rows.

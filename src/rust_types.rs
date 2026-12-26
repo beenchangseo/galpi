@@ -1280,6 +1280,10 @@ impl<'a> Rules<'a> {
 
     /// Whether a value is a reference, which types here do not say: the type it is written with does.
     fn referenced(&mut self, expr: &str, row: &Row) -> Read<Option<bool>> {
+        // What a slice pattern names is one when the slice is.
+        if let Some(of) = expr.strip_prefix("i(").map(|of| &of[..of.len() - 1]).filter(|of| split(of, ';').len() == 1) {
+            return self.referenced(of, row);
+        }
         let (inner, opened) = match expr.strip_prefix("q(") {
             Some(inner) => (&inner[..inner.len() - 1], true),
             None => (expr, false),
@@ -1410,6 +1414,14 @@ impl<'a> Rules<'a> {
                 // Only the crate of a type can give it methods of its own.
                 if matches!(id, Id::Other(_)) {
                     fits.retain(|(.., of_trait)| *of_trait);
+                }
+                // On a reference, a trait's method that takes `&self` comes before the type's own that takes `self`. What a trait of another crate has is not known.
+                let taking = |of_trait: bool| move |(method, _, of): &&(Rc<Method>, Filled, bool)| *of == of_trait && method.parts[6].starts_with("self") && method.parts[6].starts_with("self:own") != of_trait;
+                if fits.iter().find(taking(false)).is_some()
+                    && (fits.iter().find(taking(true)).is_some() || self.impls(id, false)?.iter().any(|one| matches!(&one.of, Some(Trait { id: Id::Other(of), .. }) if !of_std(of) && others().1.get(&**of).is_none_or(|of| of.methods.contains(&name)))))
+                    && self.referenced(on, from)? == Some(true)
+                {
+                    return Ok(Look::Unsure);
                 }
                 // A type's own method comes before a trait's where the call can reach it.
                 let own_ones = fits.iter().filter(|(.., of_trait)| !of_trait).map(|(method, ..)| self.reaches(method, from)).collect::<Read<Vec<_>>>()?;
