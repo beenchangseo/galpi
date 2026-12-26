@@ -2029,7 +2029,7 @@ pub(crate) fn rest(answer: &mut Value, shown: usize, total: usize, key: u64, (so
 }
 
 /// Splits `Owner.name`.
-fn split_owner(asked: &str) -> (Option<&str>, &str) {
+pub(crate) fn split_owner(asked: &str) -> (Option<&str>, &str) {
     asked.rsplit_once('.').map_or((None, asked), |(owner, name)| (Some(owner), name))
 }
 

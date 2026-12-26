@@ -2645,6 +2645,7 @@ fn several_names_share_an_answer_and_the_way_between_two_is_shown_call_by_call()
             ("src/store.ts", "import { write } from './write';\nexport class Store {\n  save() { return write('x'); }\n}\n"),
             ("src/write.ts", &long),
             ("src/many.ts", &format!("import {{ write }} from './write';\n{callers}")),
+            ("src/kin.ts", "export interface Shape { area(): number }\nexport class Disc implements Shape { area() { return 3; } }\nexport class Tile implements Shape { area() { return 4; } }\nexport const size = (shape: Shape) => shape.area();\n"),
         ],
     );
     let mut client = Client::handshake(&dir, &[]);
@@ -2676,6 +2677,10 @@ fn several_names_share_an_answer_and_the_way_between_two_is_shown_call_by_call()
     let (_, next) = client.find(json!({ "name": "write", "cursor": cursor }));
     let top_level = |answer: &str| answer.matches(" - | write('").count();
     assert_eq!((top_level(&answer) + top_level(&next), next.contains("\n42| }\n"), more(&next)), (30, true, None), "{answer}{next}");
+    // Two methods that override one have the same calls, and one word is searched for once.
+    let (_, both) = client.find(json!({ "name": "Disc.area, Tile.area" }));
+    assert!(both.contains("calls of Shape.area here:1, which may run this one:\n  src/kin.ts:4 size | ") && both.contains("\ncalls of Shape.area here:1: listed above\n"), "{both}");
+    assert_eq!((both.matches("size | ").count(), both.matches("text search for").count()), (1, 1), "{both}");
     let (_, few) = client.find(json!({ "name": "write, start, middle, Store, save, loose", "limit": 20 }));
     assert!(few.lines().count() <= 20 && few.ends_with("left out for lack of lines: Store, save, loose\n"), "{few}");
     let _ = fs::remove_dir_all(dir);
