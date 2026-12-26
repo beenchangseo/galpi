@@ -272,3 +272,32 @@ while [ "$cut" -lt "$size" ]; do
 done
 [ ! -e "$out/home/.local" ] && [ ! -e "$out/repo/.galpi" ] || fail "a cut-off script installed something"
 echo "- cut-off script: nothing installed at every length in 61-byte steps"
+
+# The one line on a terminal: the script is on stdin, so the question about the instructions is answered on the terminal itself.
+for answer in y n; do
+  fresh
+  python3 - "$out/home" "$out/repo" "http://127.0.0.1:$port" "$answer" << 'EOF' > "$out/terminal-$answer.out" || fail "on a terminal, answer $answer: $(cat "$out/terminal-$answer.out")"
+import os, pty, sys
+home, repo, base, answer = sys.argv[1:]
+pid, terminal = pty.fork()
+if pid == 0:
+    os.chdir(repo)
+    os.execvpe("sh", ["sh", "-c", f"curl -fsSL {base}/install.sh | sh"], {"HOME": home, "PATH": os.environ["PATH"], "GALPI_BASE_URL": base})
+said, asked = b"", False
+while True:
+    try:
+        part = os.read(terminal, 4096)
+    except OSError:
+        break
+    if not part:
+        break
+    said += part
+    if not asked and b"[Y/n]" in said:
+        asked = os.write(terminal, answer.encode() + b"\n") > 0
+status = os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1])
+print(said.decode(errors="replace"))
+written = [os.path.exists(os.path.join(home, path)) for path in (".claude/rules/galpi.md", ".codex/AGENTS.md")]
+sys.exit(not (status == 0 and asked and written == [answer == "y"] * 2))
+EOF
+done
+echo "- on a terminal: asks about the instructions, writes them after y and not after n"

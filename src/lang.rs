@@ -29,6 +29,8 @@ pub struct Lang {
     pub module_suffixes: &'static [&'static str],
     /// The word that, written as a return type, means the class that has the method.
     pub receiver_type: &'static str,
+    /// What starts a comment that takes the rest of its line. Languages with `//` have `/* */` too.
+    pub comment: &'static str,
     /// Methods a type has without writing them: (kind of type that has it, name, argument count). Kind "" means every type.
     /// Languages that look up bare method calls in the enclosing types (Java) count these as candidates; a call one of them fits is not linked to a repository definition.
     pub implicit: &'static [(&'static str, &'static str, i64)],
@@ -294,6 +296,7 @@ pub static LANGS: &[Lang] = &[
         package_init: &[],
         module_suffixes: &[],
         receiver_type: "this",
+        comment: "//",
         implicit: &[],
         build: None,
     },
@@ -311,6 +314,7 @@ pub static LANGS: &[Lang] = &[
         module_suffixes: &[".py", ".pyi"],
         // Python's Self is read by the rule file. This word is the value every language used before this table existed.
         receiver_type: "this",
+        comment: "#",
         implicit: &[],
         build: None,
     },
@@ -332,6 +336,7 @@ pub static LANGS: &[Lang] = &[
         module_suffixes: &[],
         // A value that cannot match. Go has no such word, and a written type name is never empty.
         receiver_type: "",
+        comment: "//",
         implicit: &[],
         // ponytail: there is one build, linux/amd64 with cgo off. It is the same for every repository and every user. Names defined by files for other operating systems are not linked, and neither are calls from those files to other files.
         //   If a repository needs a different build, take this value when the index is opened. The index then differs by host.
@@ -373,6 +378,7 @@ pub static LANGS: &[Lang] = &[
         module_suffixes: &[],
         // A value that cannot match. A written type name is never empty.
         receiver_type: "",
+        comment: "//",
         // Every type has java.lang.Object's methods (interfaces its public ones). An enum also has java.lang.Enum's methods and the compiler-made values() and valueOf(String).
         // Listing too many only links fewer calls; listing too few links wrongly. So methods that vary by JDK version (describeConstable) are listed too.
         implicit: &[
@@ -412,6 +418,7 @@ pub static LANGS: &[Lang] = &[
         package_init: &[],
         module_suffixes: &[],
         receiver_type: "Self",
+        comment: "//",
         implicit: &[],
         build: None,
     },

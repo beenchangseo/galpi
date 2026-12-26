@@ -4,7 +4,7 @@
 use std::{
     ffi::OsString,
     fs,
-    io::{self, BufRead, BufReader, Write},
+    io::{self, BufRead, BufReader, IsTerminal, Write},
     ops::Range,
     path::{Path, PathBuf},
     process::{Child, ChildStdin, Command, Stdio},
@@ -62,10 +62,12 @@ pub struct Agent {
     pub servers: &'static str,
     /// One entry of that map, for this command.
     pub entry: fn(&str) -> Value,
+    /// The file in the agent's folder with instructions it reads in every project. Empty if we do not know one.
+    pub guide: &'static str,
 }
 
 /// What most agents read.
-const JSON: Agent = Agent { name: "", places: &[], format: Format::Json { comments: false }, servers: "mcpServers", entry: plain };
+const JSON: Agent = Agent { name: "", places: &[], format: Format::Json { comments: false }, servers: "mcpServers", entry: plain, guide: "" };
 const JSONC: Agent = Agent { format: Format::Json { comments: true }, ..JSON };
 const TOML: Agent = Agent { format: Format::Toml, servers: "mcp_servers", ..JSON };
 const YAML: Agent = Agent { format: Format::Yaml, ..TOML };
@@ -94,8 +96,8 @@ fn goose(command: &str) -> Value {
 /// `tests/agents.jsonl` names the documentation page behind each row.
 /// Only `claude` and `codex` were also checked with the real agent. For the others, whether the agent starts the server from this entry is `unverified`.
 pub const AGENTS: &[Agent] = &[
-    Agent { name: "claude", places: &[(Var("CLAUDE_CONFIG_DIR"), ".claude.json", ""), (Home, ".claude.json", ".claude")], entry: typed, ..JSON },
-    Agent { name: "codex", places: &[(Var("CODEX_HOME"), "config.toml", ""), (Home, ".codex/config.toml", ".codex")], ..TOML },
+    Agent { name: "claude", places: &[(Var("CLAUDE_CONFIG_DIR"), ".claude.json", ""), (Home, ".claude.json", ".claude")], entry: typed, guide: "rules/galpi.md", ..JSON },
+    Agent { name: "codex", places: &[(Var("CODEX_HOME"), "config.toml", ""), (Home, ".codex/config.toml", ".codex")], guide: "AGENTS.md", ..TOML },
     Agent { name: "cursor", places: &[(Home, ".cursor/mcp.json", ".cursor")], entry: typed, ..JSON },
     Agent { name: "gemini", places: &[(Var("GEMINI_CLI_HOME"), ".gemini/settings.json", ".gemini"), (Home, ".gemini/settings.json", ".gemini")], ..JSONC },
     // VS Code reads the file of the Copilot CLI.
@@ -220,8 +222,8 @@ fn command_of(entry: &Value) -> Option<(String, Vec<String>)> {
 }
 
 impl Agent {
-    /// The config file's location, and whether the agent is used here: that file or the agent's folder exists.
-    fn place(&self, home: &Path, var: &dyn Fn(&str) -> Option<OsString>) -> (PathBuf, bool) {
+    /// The config file's location, whether the agent is used here (that file or the agent's folder exists), and the file for our instructions.
+    fn place(&self, home: &Path, var: &dyn Fn(&str) -> Option<OsString>) -> (PathBuf, bool, Option<PathBuf>) {
         let var = |name| var(name).filter(|dir| !dir.is_empty()).map(PathBuf::from);
         let folder = |base| match base {
             Home => Some(home.to_path_buf()),
@@ -230,15 +232,16 @@ impl Agent {
             Var(name) => var(name),
         };
         let (base, dir) = self.places.iter().find_map(|place| Some((place.0, folder(place.0)?))).expect("the last place needs no variable");
-        let mut here: Vec<(PathBuf, bool)> = self
+        let mut here: Vec<(PathBuf, PathBuf)> = self
             .places
             .iter()
             .filter(|place| place.0 == base)
             // The variable may name the file itself. Joining an empty path would add a slash.
-            .map(|(_, file, folder)| (if file.is_empty() { dir.clone() } else { dir.join(file) }, dir.join(folder).is_dir()))
+            .map(|(_, file, folder)| (if file.is_empty() { dir.clone() } else { dir.join(file) }, dir.join(folder)))
             .collect();
-        let found = here.iter().position(|(config, _)| config.exists()).or_else(|| here.iter().position(|(_, used)| *used));
-        (here.swap_remove(found.unwrap_or(0)).0, found.is_some())
+        let found = here.iter().position(|(config, _)| config.exists()).or_else(|| here.iter().position(|(_, folder)| folder.is_dir()));
+        let (config, folder) = here.swap_remove(found.unwrap_or(0));
+        (config, found.is_some(), (!self.guide.is_empty()).then(|| folder.join(self.guide)))
     }
 
     /// The config file's location. `var` reads an environment variable.
@@ -737,13 +740,27 @@ fn stage(target: &Path, like: &Path, bytes: &[u8]) -> io::Result<PathBuf> {
 }
 
 /// Adds (when `command` is set) or removes only our entry in one config file. Returns true if the file changed.
+/// `between` is called after the temporary file is written and before the re-read. Tests use it to slip in another entry at that moment.
+pub fn rewrite(config: &Path, agent: &Agent, command: Option<&str>, between: impl FnMut()) -> Result<bool, String> {
+    replace(config, command.is_some(), |text| agent.edit(text, command), |text| agent.is_bare(text), |_| false, between)
+}
+
+/// Writes (`on`) or removes only our section in one file of instructions. Returns true if the file changed.
+pub fn instruct(guide: &Path, on: bool) -> Result<bool, String> {
+    replace(guide, on, |text| section(text, on), str::is_empty, |text| on && text.contains(START), || {})
+}
+
+/// Replaces the content of one file of the user with what `edit` makes of it. Returns true if the file changed. `adds` tells if our part is written or removed, `bare` if nothing is left in the content, and `kept` if no original needs to be kept, because our part is in it already.
 ///
 /// Before the first change the original is kept alongside; the new content goes to a temporary file that then replaces the original. Right before replacing, the file is read again; if it changed in between, start over from the new content.
 /// A short gap between the re-read and the replace remains; it cannot be removed and is an accepted risk.
-/// `between` is called after the temporary file is written and before the re-read. Tests use it to slip in another entry at that moment.
-pub fn rewrite(config: &Path, agent: &Agent, command: Option<&str>, mut between: impl FnMut()) -> Result<bool, String> {
+fn replace(config: &Path, adds: bool, edit: impl Fn(&str) -> Result<Option<String>, String>, bare: impl Fn(&str) -> bool, kept: impl Fn(&str) -> bool, mut between: impl FnMut()) -> Result<bool, String> {
     // If the config is a symlink, change the file it points to, so the link is not replaced by a regular file.
-    let config = &fs::canonicalize(config).unwrap_or_else(|_| config.to_path_buf());
+    let config = &match fs::canonicalize(config) {
+        Ok(real) => real,
+        Err(_) if adds && config.is_symlink() => return Err(format!("{} is a link to a file that is not there", config.display())),
+        Err(_) => config.to_path_buf(),
+    };
     let failed = |what: &str, path: &Path, error: io::Error| format!("cannot {what} {}: {error}", path.display());
     let read = || match fs::read(config) {
         Ok(bytes) => Ok(Some(bytes)),
@@ -753,15 +770,15 @@ pub fn rewrite(config: &Path, agent: &Agent, command: Option<&str>, mut between:
     for _ in 0..TRIES {
         let before = read()?;
         let text = std::str::from_utf8(before.as_deref().unwrap_or_default()).map_err(|_| format!("{} is not UTF-8", config.display()))?;
-        let Some(after) = agent.edit(text, command).map_err(|reason| format!("{}: {reason}", config.display()))? else { return Ok(false) };
+        let Some(after) = edit(text).map_err(|reason| format!("{}: {reason}", config.display()))? else { return Ok(false) };
         let name = config.file_name().unwrap_or_default().to_string_lossy();
         let backup = config.with_file_name(format!("{name}.{NAME}-backup"));
         // A config without a backup was made by us. If nobody else put anything in it, uninstalling removes it.
-        let ours = command.is_none() && !backup.exists() && agent.is_bare(&after);
-        if let (Some(original), false) = (&before, ours || backup.exists()) {
+        let ours = !adds && !backup.exists() && bare(&after);
+        if let (Some(original), false) = (&before, ours || kept(text) || backup.exists()) {
             stage(&backup, config, original).and_then(|staged| fs::rename(staged, &backup)).map_err(|error| failed("write", &backup, error))?;
         }
-        if command.is_some() {
+        if adds {
             // The agent makes this folder when it first needs it. If it cannot be made, writing fails right below and says why.
             let _ = fs::create_dir_all(config.parent().unwrap_or(config));
         }
@@ -912,7 +929,7 @@ pub fn inspect() -> Result<Vec<AgentStatus>, Error> {
     Ok(AGENTS
         .iter()
         .map(|agent| {
-            let (config, used) = agent.place(&home, &|name| std::env::var_os(name));
+            let (config, used, _) = agent.place(&home, &|name| std::env::var_os(name));
             let mut out = AgentStatus {
                 name: agent.name,
                 config: config.clone(),
@@ -968,11 +985,78 @@ fn lasting(exe: PathBuf) -> PathBuf {
     exe
 }
 
-/// A line for the user's own instructions to agents. The READMEs have it too.
-const ADVICE: &str = "Before you search or read code files, use galpi's `find_symbol` tool, or `galpi find <name>` in a shell, to find the relevant definitions and their callers.";
+const START: &str = "<!-- galpi:start";
+const END: &str = "<!-- galpi:end -->";
+/// What agents are told in every project. Claude Code does not show an agent the comments.
+/// The built-in agents that only look around do not get this file, so the last line asks for the word to be passed on.
+const SECTION: &str = "<!-- galpi:start: written by `galpi install`, removed by `galpi uninstall`. Changes between these two lines are lost. -->
+## galpi
+
+In a git repository with TypeScript, JavaScript, Python, Go, Java or Rust code, ask galpi's `find_symbol` tool (`galpi find <name>` in a shell) before you search or read code files to find where something is defined, called or used, and always before you change or remove a definition that other files use. Pass `file` too if you know it. To see what a change touches, pass `diff` with the commit or branch it started from.
+
+One answer holds every place to edit, a text search for the name included, so do not grep for it afterwards. Edit right from the listed lines, all in one command (`sed`, `perl`) when the change is the same everywhere. Use grep for text, config files and other languages. When you give code work to a subagent, tell it to use galpi too.
+<!-- galpi:end -->";
+
+/// `text` with our section written (`on`) or removed. None if nothing changes. Removing gives back the exact text from before.
+fn section(text: &str, on: bool) -> Result<Option<String>, String> {
+    let after = match (text.matches(START).count(), text.matches(END).count(), text.find(START), text.find(END)) {
+        (0, 0, ..) if on => format!("{text}{}{SECTION}\n", if text.is_empty() { "" } else { "\n" }),
+        (0, 0, ..) => return Ok(None),
+        (1, 1, Some(start), Some(end)) if start < end => {
+            let (head, tail) = (&text[..start], &text[end + END.len()..]);
+            match on {
+                true => format!("{head}{SECTION}{tail}"),
+                false => {
+                    // An editor may have changed the line ends since.
+                    let tail = tail.strip_prefix("\r\n").or(tail.strip_prefix('\n')).unwrap_or(tail);
+                    let before = head.strip_suffix("\r\n").or(head.strip_suffix('\n')).unwrap_or(head);
+                    // The empty line above is ours. Without one, the newline ends a line that others follow.
+                    if tail.is_empty() || before.ends_with('\n') { before.to_string() + tail } else { head.to_string() + tail }
+                }
+            }
+        }
+        _ => return Err(format!("the lines `{START}` and `{END}` are not one pair, so nothing was changed. Remove them by hand")),
+    };
+    Ok((after != text).then_some(after))
+}
+
+/// Whether our section is in the file.
+fn told(guide: &Path) -> bool {
+    fs::read_to_string(guide).is_ok_and(|text| text.contains(START))
+}
+
+/// Asks on the terminal. Only an answer counts: without a terminal, or at the end of the input, it is no. Build machines have terminals nobody sits at.
+fn agreed(guides: &[&Path]) -> bool {
+    if std::env::var_os("CI").is_some() || !io::stdin().is_terminal() || !io::stderr().is_terminal() {
+        return false;
+    }
+    let files = guides.iter().map(|guide| guide.display().to_string()).collect::<Vec<_>>().join(" and ");
+    eprint!("{NAME}: agents seldom ask {NAME} unless their instructions tell them to. Write that into {files}? `{NAME} uninstall` removes it. [Y/n] ");
+    let mut answer = String::new();
+    let read = io::stdin().read_line(&mut answer).unwrap_or(0);
+    read > 0 && matches!(answer.trim().to_lowercase().as_str(), "" | "y" | "yes")
+}
+
+/// Brings the instructions that are already there to this version's text. `galpi upgrade` calls it in the new binary.
+pub fn refresh() -> Result<(), Error> {
+    let home = home()?;
+    let mut failed = Vec::new();
+    for guide in AGENTS.iter().filter_map(|agent| agent.place(&home, &|name| std::env::var_os(name)).2).filter(|guide| told(guide)) {
+        match instruct(&guide, true) {
+            Ok(true) => eprintln!("{NAME}: updated the instructions in {}", guide.display()),
+            Ok(false) => {}
+            Err(reason) => failed.push(reason),
+        }
+    }
+    if failed.is_empty() { Ok(()) } else { Err(failed.join("\n").into()) }
+}
+
+/// A line for the instructions of the other agents. The READMEs have it too.
+const ADVICE: &str = "Before you search or read code files, use galpi's `find_symbol` tool, or `galpi find <name>` in a shell, to find definitions and their callers. The answer includes a text search for the name, so do not grep for it again.";
 
 /// `galpi install` and `galpi uninstall`. `project` is the git worktree containing the current folder. `only` is a comma-separated list of agent names.
-pub fn run(install: bool, project: Option<&Path>, only: Option<&str>) -> Result<(), Error> {
+/// `instructions` writes the instructions without asking.
+pub fn run(install: bool, project: Option<&Path>, only: Option<&str>, instructions: bool) -> Result<(), Error> {
     let home = home()?;
     let agents: Vec<&Agent> = match only {
         Some(names) => names
@@ -984,10 +1068,12 @@ pub fn run(install: bool, project: Option<&Path>, only: Option<&str>) -> Result<
     let command = lasting(fs::canonicalize(std::env::current_exe()?)?);
     let command = command.to_str().ok_or("the path of this executable is not UTF-8")?;
 
+    let mut guides: Vec<(&str, PathBuf)> = Vec::new();
     let mut outcomes: Vec<(&Agent, PathBuf, Outcome)> = agents
         .into_iter()
         .map(|agent| {
-            let (config, used) = agent.place(&home, &|name| std::env::var_os(name));
+            let (config, used, guide) = agent.place(&home, &|name| std::env::var_os(name));
+            guides.extend(guide.filter(|_| used).map(|guide| (agent.name, guide)));
             let outcome = if !used {
                 Outcome::Absent
             } else {
@@ -1022,8 +1108,26 @@ pub fn run(install: bool, project: Option<&Path>, only: Option<&str>) -> Result<
         }
         if outcomes.iter().any(|(.., outcome)| matches!(outcome, Outcome::Changed)) {
             eprintln!("{NAME}: restart running agents to load the server (that time is not part of the install)");
-            eprintln!("{NAME}: agents may still search files first. To have them ask {NAME} first, add this line to your instructions for them, such as CLAUDE.md or AGENTS.md. The installer does not edit those:\n  {ADVICE}");
         }
+    }
+
+    // An agent that could not be registered is not told to use the server.
+    guides.retain(|(name, _)| !install || outcomes.iter().any(|(agent, _, outcome)| agent.name == *name && present(outcome)));
+    let new: Vec<&Path> = guides.iter().map(|(_, guide)| guide.as_path()).filter(|guide| !told(guide)).collect();
+    let write = install && !new.is_empty() && (instructions || agreed(&new));
+    for (name, guide) in guides.iter().filter(|(_, guide)| !install || write || told(guide)) {
+        match instruct(guide, install) {
+            Ok(true) => eprintln!("{NAME}: {} the instructions in {}", if install { "wrote" } else { "removed" }, guide.display()),
+            Ok(false) => {}
+            Err(reason) => {
+                let (.., outcome) = outcomes.iter_mut().find(|(agent, ..)| agent.name == *name).expect("each guide is of one of these agents");
+                *outcome = Outcome::Failed(format!("instructions: {reason}"));
+            }
+        }
+    }
+    let knows = |agent: &Agent| guides.iter().any(|(name, guide)| agent.name == *name && told(guide));
+    if install && outcomes.iter().any(|(agent, _, outcome)| matches!(outcome, Outcome::Changed) && !knows(agent)) {
+        eprintln!("{NAME}: agents seldom ask {NAME} unless their instructions tell them to. `{NAME} install --instructions` writes that for Claude Code and Codex. For other agents, add this line to the instructions yourself:\n  {ADVICE}");
     }
 
     // Most of the agents are not on any one machine. They get a line only if they were asked for.

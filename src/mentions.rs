@@ -1,0 +1,177 @@
+//! The lines of the worktree that have the asked name as a word and are not in the answer. Agents search for them before they change a definition, so the answer about its callers ends with them.
+//!
+//! Nobody searches again after this, so what is not sure to be of something else is written out.
+use std::{
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
+    fs,
+    path::Path,
+    thread,
+};
+
+use rusqlite::Connection;
+
+use crate::{
+    diff::{count, git, some},
+    index::{above, parent},
+    lang,
+    query::{Caller, Found, clip, followed, receiver_settled},
+};
+
+/// Lines written out.
+const SHOWN: usize = 10;
+/// Lines the note takes at most.
+pub(crate) const LINES: usize = SHOWN + 1;
+/// A word on more lines than this is a plain one (`of`). Its first lines say nothing.
+const PLAIN: usize = 40;
+/// Files named that are not read.
+const NAMED: usize = 3;
+
+type Lines = HashSet<(String, usize)>;
+
+/// Lines an answer has, and lines with a use that it only counts.
+#[derive(Default)]
+pub(crate) struct Given {
+    pub printed: Lines,
+    pub counted: Lines,
+}
+
+/// Whether `line`, the line `at` of the file at `path`, is nothing but a comment, which starts with `mark` in that language.
+fn comment(path: &Path, at: usize, line: &str, mark: &str) -> bool {
+    let line = line.trim_start();
+    // A line of a longer comment. `*` is an operator too.
+    let inside = || {
+        let text = fs::read_to_string(path).unwrap_or_default();
+        text.lines().take(at - 1).filter(|line| line.contains("/*") || line.contains("*/")).last().is_some_and(|line| line.trim_start().starts_with("/*") && !line.contains("*/"))
+    };
+    let ends = || line.find("*/").is_none_or(|end| line[end + 2..].trim().is_empty());
+    line.starts_with(mark) || mark == "//" && (line.starts_with("/*") || line.starts_with('*') && inside()) && ends()
+}
+
+/// The folders of the worktree that are git repositories: itself, and those inside it, which git does not search along with it.
+fn repositories(db: &Connection, root: &Path) -> rusqlite::Result<Vec<String>> {
+    let mut folders = BTreeSet::from([String::new()]);
+    let mut paths = db.prepare_cached("SELECT path FROM file")?;
+    let mut rows = paths.query([])?;
+    while let Some(row) = rows.next()? {
+        for folder in above(parent(row.get_ref(0)?.as_str()?)) {
+            if folders.contains(folder) {
+                break;
+            }
+            folders.insert(folder.to_string());
+        }
+    }
+    folders.retain(|folder| folder.is_empty() || root.join(folder).join(".git").exists());
+    Ok(folders.into_iter().collect())
+}
+
+/// A heading and the first lines, at most `room` in all, for the definitions `own`. None if git cannot search here.
+pub(crate) fn note(db: &Connection, root: &Path, name: &str, own: &[&Found], given: &Given, room: usize) -> rusqlite::Result<Option<Vec<String>>> {
+    if room == 0 {
+        return Ok(None);
+    }
+    let folders = repositories(db, root)?;
+    // Files with an attribute that keeps them out of diffs (generated code) are searched too.
+    let search = |folder: &String| git(&root.join(folder), &["-c", "grep.fullName=false", "-c", "submodule.recurse=false", "grep", "--untracked", "--no-color", "--no-column", "-nwFaz", "-e", name]);
+    let texts: Option<Vec<String>> = thread::scope(|scope| {
+        let running: Vec<_> = folders.iter().map(|folder| scope.spawn(move || search(folder))).collect();
+        running.into_iter().map(|search| search.join().ok().flatten()).collect()
+    });
+    let Some(texts) = texts else { return Ok(None) };
+    let mut found: BTreeMap<(String, usize), &str> = BTreeMap::new();
+    for (folder, text) in folders.iter().zip(&texts) {
+        for line in text.lines() {
+            let mut parts = line.splitn(3, '\0');
+            let (Some(path), Some(at), Some(text)) = (parts.next(), parts.next().and_then(|at| at.parse().ok()), parts.next()) else { continue };
+            found.insert((if folder.is_empty() { path.to_string() } else { format!("{folder}/{path}") }, at), text);
+        }
+    }
+
+    // A definition starts at what is written above its name (`@Override`).
+    let mut definitions: HashMap<String, Vec<(i64, usize, usize)>> = HashMap::new();
+    let mut rows = db.prepare_cached("SELECT f.path, s.id, s.line, min(s.end_line, s.line + 5) FROM symbol s JOIN file f ON f.id = s.file WHERE s.name = ?1")?;
+    for row in rows.query_map([name], |row| Ok((row.get(0)?, (row.get(1)?, row.get(2)?, row.get(3)?))))? {
+        let (path, definition) = row?;
+        definitions.entry(path).or_default().push(definition);
+    }
+    // Lines with calls, and whether all of them are known to be of something else. A bare call of a name the file binds to one with another name is.
+    let (followed, outside) = followed(db, name)?;
+    let mut calls: HashMap<(String, usize), bool> = HashMap::new();
+    let mut rows = db.prepare_cached(&format!(
+        "SELECT f.path, c.line, k.container, k.name, (c.target IS NOT NULL OR {} OR c.lexical = 1 AND (c.receiver NOT IN ('', c.name) OR c.via > '=' AND c.via < '>')) IS TRUE,
+                (SELECT i.def_file FROM import i WHERE c.lexical = 1 AND i.file = c.file AND i.local = c.name AND i.def_file IS NOT NULL)
+           FROM call c JOIN file f ON f.id = c.file LEFT JOIN symbol k ON k.id = c.caller WHERE c.name = ?1",
+        receiver_settled()
+    ))?;
+    for row in rows.query_map([name], |row| Ok(((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?), row.get(4)?, row.get(5)?)))? {
+        let (caller, linked, imported): (Caller, bool, Option<i64>) = row?;
+        let known = linked || followed.contains(&caller) || imported.is_some_and(|file| own.iter().all(|row| row.1 != file));
+        *calls.entry((caller.0, caller.1)).or_insert(true) &= known;
+    }
+
+    // A repository around this folder may ignore files that are indexed. Then git has not searched them, and nothing is said.
+    let searched: HashSet<&str> = found.keys().map(|(path, _)| path.as_str()).collect();
+    if definitions.keys().chain(calls.keys().map(|(path, _)| path)).any(|path| !searched.contains(path.as_str())) {
+        return Ok(None);
+    }
+
+    let (mut others, mut elsewhere, mut comments, mut uses, mut unread) = (0, 0, 0, 0, Vec::new());
+    let (mut unlinked, mut rest): (BTreeMap<&str, Vec<String>>, Vec<String>) = Default::default();
+    for (place, text) in &found {
+        let (path, at) = (place.0.as_str(), place.1);
+        // The first line with the name is the definition's own.
+        let mut here = Vec::new();
+        if let Some(definitions) = definitions.get_mut(path) {
+            here.extend(definitions.extract_if(.., |(_, first, last)| (*first..=*last).contains(&at)).map(|(id, ..)| id));
+        }
+        let shown = || format!("  {path}:{at} | {}", clip(text));
+        if given.printed.contains(place) {
+            continue;
+        }
+        match calls.get(place) {
+            Some(false) => unlinked.entry(path).or_default().push(shown()),
+            _ if !here.is_empty() => others += here.iter().filter(|id| own.iter().all(|row| row.0 != **id)).count(),
+            Some(true) => elsewhere += 1,
+            None if given.counted.contains(place) => uses += 1,
+            None => match lang::of(path) {
+                None => unread.push(path),
+                Some(lang) if comment(&root.join(path), at, text, lang.comment) => comments += 1,
+                Some(_) => rest.push(shown()),
+            },
+        }
+    }
+    // Calls on values of types from outside the repository are known by their number in each file.
+    unlinked.retain(|path, lines| {
+        let known = outside.get(*path).is_some_and(|&count| lines.len() <= count);
+        elsewhere += if known { lines.len() } else { 0 };
+        !known
+    });
+    let unlinked: Vec<String> = unlinked.into_values().flatten().collect();
+
+    let files: BTreeSet<&str> = unread.iter().copied().collect();
+    let files: Vec<String> = files.into_iter().map(str::to_string).collect();
+    let mut counts: Vec<String> = [
+        (others, count(others, "other definition")),
+        (elsewhere, format!("{} of something else", count(elsewhere, "call"))),
+        (comments, count(comments, "comment line")),
+        (uses, format!("{} (`show: \"uses\"`)", count(uses, "other use"))),
+        (unread.len(), format!("{} in files that are not indexed ({})", unread.len(), some(&files, NAMED))),
+    ]
+    .into_iter()
+    .filter_map(|(number, told)| (number > 0).then_some(told))
+    .collect();
+    let unlisted = |lines: &[String]| if lines.len() > PLAIN { " (not listed)" } else { "" };
+    if !unlinked.is_empty() {
+        counts.push(format!("{} not linked to a definition{}", count(unlinked.len(), "call"), unlisted(&unlinked)));
+    }
+    if !rest.is_empty() {
+        counts.push(format!("{} more{}", rest.len(), unlisted(&rest)));
+    }
+    if counts.is_empty() {
+        counts.push("nothing".to_string());
+    }
+    let mut lines: Vec<String> = [unlinked, rest].into_iter().filter(|lines| lines.len() <= PLAIN).flatten().collect();
+    let all = lines.len();
+    lines.truncate(SHOWN.min(room - 1));
+    let colon = if lines.is_empty() { String::new() } else if lines.len() < all { format!("; the first {}:", lines.len()) } else { ":".to_string() };
+    Ok(Some([vec![format!("text search for the word {name}, already done, finds besides these lines: {}{colon}", counts.join(", "))], lines].concat()))
+}

@@ -13,7 +13,7 @@ When a receiver type is unknown, Galpi lists candidates instead of guessing.
 
 <sub>**Single Rust binary** · 1 MCP tool (`find_symbol`) · 33 auto-detected agents · No cloud or API key</sub>
 
-**0.03% missed · 0.04% wrong** median across 28 repos &nbsp;·&nbsp; **6.1× smaller responses** vs `rg + Read` &nbsp;·&nbsp; **8–10 ms** cold start<br>
+**0.03% missed · 0.04% wrong** median across 28 repos &nbsp;·&nbsp; **6.1× smaller responses** vs `rg + Read` &nbsp;·&nbsp; callers in **15–130 ms**, text search included<br>
 <sub>Checked against 5 compilers ([accuracy](measure/README.md#call-links-across-tools)) · 1,153 vs 6,979 est. tokens, capped `rg + Read` ([tokens](measure/README.md#stratified-100-symbol-response-efficiency)) · 115–290 MB peak RAM ([speed](measure/README.md#speed-and-size))</sub>
 
 [Quick start](#quick-start) &nbsp;·&nbsp; [What you can ask](#what-you-can-ask) &nbsp;·&nbsp; [Benchmarks](measure/README.md) &nbsp;·&nbsp; [한국어](README.ko.md)
@@ -46,10 +46,10 @@ claude "Use Galpi to show a function definition, its confirmed callers, and affe
 codex "Use Galpi to show a function definition, its confirmed callers, and affected tests."
 ```
 
-An agent may still search files first. To have it ask Galpi first, add this line to your instructions for it, such as `CLAUDE.md` or `AGENTS.md`. The installer does not edit those files.
+An agent seldom asks Galpi unless its instructions tell it to. For Claude Code and Codex the installer [offers to write that](docs/installation.md#instructions-for-the-agent). For another agent, add this line to its instructions, such as `AGENTS.md`.
 
 ```text
-Before you search or read code files, use galpi's `find_symbol` tool, or `galpi find <name>` in a shell, to find the relevant definitions and their callers.
+Before you search or read code files, use galpi's `find_symbol` tool, or `galpi find <name>` in a shell, to find definitions and their callers. The answer includes a text search for the name, so do not grep for it again.
 ```
 
 ## What you can ask
@@ -79,7 +79,9 @@ The [reference](docs/reference.md#questions) lists all questions and what galpi 
 | Cold session first answer | **8–10 ms** | 425–703 ms | 263–427 ms | — |
 | Fixed MCP schema tax per turn (tools) | **1,197 tok (1)** | 1,224 tok (1) | — | 4,863 tok (21) |
 
-<sub>Measured 2026-12-23 on Apple M4 (24 GB) against compiler oracles (`tsc`, `pyright`, `go/types`, `javac`, `rust-analyzer`). Full 28-repo tables, 5 unseen holdout repos, and reproduction scripts: [measure/README.md](measure/README.md).</sub>
+<sub>Measured 2026-12-23 on Apple M4 (24 GB) against compiler oracles (`tsc`, `pyright`, `go/types`, `javac`, `rust-analyzer`). Full 28-repo tables, 5 unseen holdout repos, and reproduction scripts: [measure/README.md](measure/README.md). Since 0.3.3 an answer about callers also runs a text search, which adds 15 to 130 ms in repositories of 645 to 11,688 files.</sub>
+
+**In agent sessions.** Claude Code changed one definition and all its calls, in 46 tasks from eight public repositories. With Opus 5.6, galpi 0.3.3 made that 21% cheaper and 23% faster than Claude Code alone. With Haiku 5.5 it was 14% and 15%, which misses the 20% we had set as the bar. Every call was found with and without galpi. Other kinds of work were not measured. [Details and limits](measure/README.md#changing-a-definition-and-all-its-calls).
 
 ## Code graph tools
 
@@ -142,6 +144,7 @@ src/main.ts
     7| export function greetUnknown(greeter: any) {
     8|   return greeter.greet();
     9| }
+text search for the word greet, already done, finds besides these lines: 1 other definition
 ```
 
 </details>

@@ -18,7 +18,7 @@ The default binary path is `~/.local/bin/galpi`. The installer uses the absolute
 | `GALPI_BIN_DIR` | Binary directory | `$HOME/.local/bin` |
 | `GALPI_BASE_URL` | Release download URL, overriding the tag | GitHub release selected above |
 
-The script runs `galpi install`. That command looks for the [33 agents it knows](#agent-configuration) and updates only the `galpi` entry of each one it finds. When it registers at least one agent inside a Git worktree, it builds `.galpi/index.sqlite`. It starts the server through each registered command and tries a lookup when the index has a symbol to query. `registered` and `unchanged` indicate a working entry. Agents that are not on the machine are named in one `not found` line. A failed registration is reported next to that agent's name.
+The script runs `galpi install`. That command looks for the [33 agents it knows](#agent-configuration) and updates only the `galpi` entry of each one it finds. For Claude Code and Codex it then asks whether to write [instructions](#instructions-for-the-agent). When it registers at least one agent inside a Git worktree, it builds `.galpi/index.sqlite`. It starts the server through each registered command and tries a lookup when the index has a symbol to query. `registered` and `unchanged` indicate a working entry. Agents that are not on the machine are named in one `not found` line. A failed registration is reported next to that agent's name.
 
 Restart running agents in the project directory to load the server.
 
@@ -28,7 +28,7 @@ Restart running agents in the project directory to load the server.
 galpi upgrade
 ```
 
-This replaces the binary with the newest release and leaves the agents' configs alone. `galpi upgrade --check` only tells whether there is a newer one. Restart running agents afterwards: their servers stay at the old version until then. If the new version stores its index in another format, the index is rebuilt on first use.
+This replaces the binary with the newest release and leaves the agents' configs alone. [Instructions](#instructions-for-the-agent) that an install wrote are brought to the new version's text. `galpi upgrade --check` only tells whether there is a newer one. Restart running agents afterwards: their servers stay at the old version until then. If the new version stores its index in another format, the index is rebuilt on first use.
 
 `galpi upgrade` came with 0.3.0. From an older version, run the [release installer](#release-installer) once more.
 
@@ -87,17 +87,25 @@ The binary is at `target/release/galpi`. From the worktree to index, run that bi
 - Comments and trailing commas are kept in the configs of agents that read them. A config that holds nothing but the galpi entry the installer wrote is removed by `galpi uninstall`.
 - An agent that starts its servers outside a project gets `no_project` unless the question names a repository with `root`. Claude Desktop and LM Studio work this way. Run `galpi index` in that repository once before.
 
-### When an agent searches files first
+### Instructions for the agent
 
-An agent decides by itself whether it asks Galpi or searches with grep.
+An agent decides by itself whether it asks Galpi or searches with grep, and without instructions it mostly searches.
 
-- Add this line to your instructions for the agent, such as `CLAUDE.md` or `AGENTS.md`. The installer prints it and does not edit those files.
+- `galpi install` asks once whether to write them. Without a terminal to ask on, or with `CI` set, it writes nothing. `galpi install --instructions` writes them without asking.
+
+  | Agent | File |
+  | --- | --- |
+  | Claude Code | `~/.claude/rules/galpi.md`, a file of its own. Claude Code reads that folder in every project |
+  | Codex | `~/.codex/AGENTS.md`, between the lines `<!-- galpi:start` and `<!-- galpi:end -->` |
+
+  Your own text in those files is kept to the byte, and `galpi uninstall` takes the instructions out again. `CLAUDE_CONFIG_DIR` and `CODEX_HOME` move them along with the config. Codex does not read `AGENTS.md` while an `AGENTS.override.md` is next to it.
+- For another agent, add this line to its instructions yourself.
 
   ```text
-  Before you search or read code files, use galpi's `find_symbol` tool, or `galpi find <name>` in a shell, to find the relevant definitions and their callers.
+  Before you search or read code files, use galpi's `find_symbol` tool, or `galpi find <name>` in a shell, to find definitions and their callers. The answer includes a text search for the name, so do not grep for it again.
   ```
 
-- Claude Code shows an agent only the names of most MCP tools until it looks one up. Galpi asks for `find_symbol` to be [loaded from the start](https://code.claude.com/docs/en/mcp), so its description, about 1,050 tokens, is in every session. To have it looked up like the others, set `"alwaysLoad": false` in the `galpi` entry of your config (Claude Code 2.1.287 or later).
+- Claude Code shows an agent only the names of most MCP tools until it looks one up. Galpi asks for `find_symbol` to be [loaded from the start](https://code.claude.com/docs/en/mcp), so its description, about 850 tokens, is in every session. To have it looked up like the others, set `"alwaysLoad": false` in the `galpi` entry of your config (Claude Code 2.1.287 or later).
 
 ### Register with Codex only
 
@@ -163,7 +171,7 @@ Continue with the [Claude Code plugin quick start](../README.md#claude-code-plug
 
 ## Uninstall
 
-Use `galpi uninstall` to remove its MCP entries or `galpi uninstall --agent codex` to remove just one entry.
+Use `galpi uninstall` to remove its MCP entries and instructions, or `galpi uninstall --agent codex` to remove those of one agent.
 
 The installer keeps a copy of an existing agent config in `*.galpi-backup` on the first edit. Treat that file like the original config because it may contain tokens. The binary, project index, and config backups have their own paths and can be removed separately.
 

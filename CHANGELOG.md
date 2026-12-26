@@ -2,6 +2,20 @@
 
 Notable changes per release. An index written by an older storage format is rebuilt on first open, so no release needs a manual migration.
 
+## 0.3.3
+
+This release is about work on code, not only questions about it. When an agent changes a definition and all its calls, one answer now tells it every place. The storage format stays 36.
+
+- `galpi install` asks whether to write instructions for Claude Code (`~/.claude/rules/galpi.md`) and Codex (`~/.codex/AGENTS.md`), so that they ask galpi before they search files. `--instructions` writes them without asking, `galpi uninstall` removes them, and `galpi upgrade` keeps them up to date from this version on. [Details](docs/installation.md#instructions-for-the-agent).
+- An answer about callers is meant to hold every place to edit when the definition changes, so that nothing has to be searched again:
+  - Without a `limit`, it is given whole if that takes up to 200 lines, instead of in pages of 60.
+  - It ends with what a text search for the name finds besides its lines. Other definitions and their calls, comments and files that are not indexed are counted. Calls that could not be linked, and all other lines, are written out.
+  - It names the import and export statements of the definition, up to 20.
+  - A large `limit` no longer fills the answer with code around each call. That stops at 60 lines.
+- The tool description and the guidance of the server, which are in every session, take `1,088` tokens instead of `1,390`.
+- The text search is a `git grep` and makes these answers slower: `15` to `130 ms` instead of `1` to `2 ms` in repositories of 645 to 11,688 files, and about a second in one of 31,741.
+- Tried with agents before the release: Claude Code changed one definition and all its calls, in 46 tasks from eight public repositories (643 sessions). With Opus 5.6, galpi made that `21%` cheaper (95% range 13 to 27) and `23%` faster (18 to 28). With Haiku 5.5 it was `14%` and `15%`, short of the 20% set as the bar beforehand. No session missed a call, with or without galpi. [Details and limits](measure/README.md#changing-a-definition-and-all-its-calls).
+
 ## 0.3.2
 
 Two defects that kept an index from being finished or refreshed are fixed, and `find_symbol` answers more of what an agent would otherwise search for. The storage format stays 36, so an index of 0.3.1 is used as it is.
@@ -22,7 +36,7 @@ Galpi no longer answers "no callers" for a component that is only used through a
 
 - Calls that reach a TypeScript or JavaScript definition through what another function makes of it (`export default observer(Avatar)`, `memo(Avatar)`, `styled(Avatar)`) or through another name for it are listed after the confirmed callers, under the line that makes it, and counted apart (`32 through a wrapper`). `impact`, `tests`, `A -> B` and `diff` follow them too. In `outline`, the answers about 221 wrapped functions now name 528 of the 542 files that call them instead of 108, and `impact` lists `100%` of the callers the compiler reaches instead of `68.4%` ([details](measure/README.md#questions-beyond-callers)).
 - If `.vue`, `.svelte` or `.astro` files use a definition, the answer says how many and which: `not read: 13 .svelte files name getAssetBulkActions: …`. Galpi follows their imports for that. Their calls are still not read.
-- `find_symbol` asks Claude Code to load it from the start instead of showing only its name. Its description, about 950 tokens, is then in every session. [How to switch that off](docs/installation.md#when-an-agent-searches-files-first).
+- `find_symbol` asks Claude Code to load it from the start instead of showing only its name. Its description, about 950 tokens, is then in every session. [How to switch that off](docs/installation.md#instructions-for-the-agent).
 - `galpi install` ends with a line to add to `CLAUDE.md` or `AGENTS.md`, so that an agent asks galpi before it searches files. It does not edit those files.
 - Answers about TypeScript and JavaScript take longer: `1.1 ms` instead of `0.8 ms` for the middle query in `outline`, `3.0 ms` instead of `0.4 ms` in `immich` with its 415 `.svelte` files, and `58 ms` instead of `25 ms` for `URI` in `vscode`, which thousands of files use ([numbers](measure/README.md#speed-against-the-other-tools)).
 

@@ -23,6 +23,7 @@ use crate::{
     go_types, java_types, lang,
     links::{self, Callers, Wrapper},
     list::{Item, List},
+    mentions::{self, Given},
     overview, properties, python_types, rust_types, several, ts_types,
     unread,
     uses::{self, Uses},
@@ -32,11 +33,13 @@ use crate::{
 /// Default number of answer lines given at once.
 pub const DEFAULT_LIMIT: usize = 60;
 const MAX_LIMIT: usize = 1000;
+/// If nobody asked for a limit, callers are given up to this many lines when those are all of them. Whoever changes a definition needs all, and another question costs more than the lines.
+pub const WHOLE: usize = 200;
 /// Even a small limit must fit the headers of four sections, the call count and the cursor.
 pub const MIN_REPLY_LINES: usize = 20;
 /// Length of the candidate list attached to an unconfirmed link.
 const CANDIDATES: usize = 10;
-/// Lines of uses that are not calls in an answer that asks for callers.
+/// Lines of uses that are not calls in an answer of `DEFAULT_LIMIT` lines that asks for callers. A longer answer has more of them.
 const FIRST_USES: usize = 5;
 /// The source of a calling line is cut at this many characters.
 const SNIPPET: usize = 160;
@@ -142,7 +145,7 @@ pub(crate) const STATIC_IMPORTED_ONLY: &str = concat!(
 );
 const _: () = assert!(SUPERCLASS == 4294967293, "STATIC_IMPORTED_ONLY writes the rank as a number");
 /// A call whose object is an imported name that reaches a definition. Which definition it calls is settled, so it is not an unconfirmed call of another definition that only shares the name.
-fn receiver_settled() -> String {
+pub(crate) fn receiver_settled() -> String {
     let rust_like = lang::sql_like("rf.path", lang::Resolver::Rust);
     format!(
         "(c.receiver IS NOT NULL AND (EXISTS (SELECT 1 FROM import i WHERE i.file = c.file AND i.local = c.receiver || '.' || c.name AND i.def_file IS NOT NULL)
@@ -1507,7 +1510,44 @@ pub(crate) fn judge(db: &Connection) -> rusqlite::Result<Vec<Judged>> {
 }
 
 /// One call site: calling file, line, and (holder, name) of the enclosing definition.
-type Caller = (String, usize, Option<String>, Option<String>);
+pub(crate) type Caller = (String, usize, Option<String>, Option<String>);
+
+/// Where calls are linked to definitions called `name` by following types, and how many calls of that name in each file are on values of types from outside the repository.
+/// Sorted calls keep one row per line, enclosing definition and definition (`judge`), so nothing finer is told when they are sorted here.
+pub(crate) fn followed(db: &Connection, name: &str) -> rusqlite::Result<(HashSet<Caller>, HashMap<String, usize>)> {
+    let files: HashSet<i64> = db.prepare_cached("SELECT DISTINCT file FROM symbol WHERE name = ?1")?.query_map([name], |row| row.get(0))?.collect::<Result<_, _>>()?;
+    let (mut linked, mut outside) = (HashSet::new(), HashMap::new());
+    if db.prepare_cached("SELECT NOT EXISTS (SELECT 1 FROM stale)")?.query_row([], |row| row.get(0))? {
+        let mut tied = db.prepare_cached(
+            "SELECT f.path, c.line, k.container, k.name FROM tied t CROSS JOIN call c ON c.id = t.call JOIN file f ON f.id = c.file LEFT JOIN symbol k ON k.id = c.caller WHERE t.def = ?1 AND t.name = ?2",
+        )?;
+        for file in files {
+            for caller in tied.query_map(params![file, name], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)))? {
+                linked.insert(caller?);
+            }
+        }
+        let mut counts = db.prepare_cached("SELECT path, outside FROM loose_file WHERE name = ?1 AND outside > 0")?;
+        for count in counts.query_map([name], |row| Ok((row.get(0)?, row.get(1)?)))? {
+            let (path, count) = count?;
+            outside.insert(path, count);
+        }
+        return Ok((linked, outside));
+    }
+    let mut calls = HashSet::new();
+    for (_, _, container, within, (path, line, _, _, _, of, _), _, file) in through_type(db, Scope::Named(name), &mut calls)? {
+        if of == name && files.contains(&file) {
+            linked.insert((path, line, container, within));
+        }
+    }
+    let mut loose = db.prepare_cached(&format!("SELECT c.id, f.path FROM call c JOIN file f ON f.id = c.file WHERE c.name = ?1 AND {LOOSE} AND NOT {}", receiver_settled()))?;
+    let mut rows = loose.query([name])?;
+    while let Some(row) = rows.next()? {
+        if calls.contains(&row.get(0)?) {
+            *outside.entry(row.get(1)?).or_default() += 1;
+        }
+    }
+    Ok((linked, outside))
+}
 /// One call site within one file: line, and (holder, name) of the enclosing definition.
 type Spot = (usize, Option<String>, Option<String>);
 
@@ -1651,6 +1691,10 @@ pub struct Request {
     /// Repository-relative path that picks one file when the same name is in several. A section's cursor is sent along with it.
     pub file: Option<String>,
     pub limit: usize,
+    /// Nobody asked for that limit.
+    pub stretch: bool,
+    /// End an answer that has all callers with a text search for the name. It starts git.
+    pub search: bool,
     pub cursor: Option<String>,
     /// Give the definitions' source.
     pub source: bool,
@@ -1835,12 +1879,20 @@ pub fn find(db: &Connection, root: &Path, request: &Request, pending: &Pending, 
     if let Some(asked) = &request.diff {
         return diff::answer(&tx, root, request, asked, offset, (source, snippets), &now, answer);
     }
-    let mut answer = match request.name.as_deref().filter(|name| name.contains(',') || name.contains("->")) {
-        Some(name) => several::answer(&tx, root, request, name, offset, (source, snippets), &now, answer)?,
-        None => one_name(&tx, root, request, offset, (source, snippets), &now, answer)?,
+    let ask = |request: &Request| match request.name.as_deref().filter(|name| name.contains(',') || name.contains("->")) {
+        Some(name) => several::answer(&tx, root, request, name, offset, (source, snippets), &now, answer.clone()),
+        None => one_name(&tx, root, request, offset, (source, snippets), &now, answer.clone()),
     };
+    let mut answer = ask(request)?;
+    if request.stretch && offset == 0 && request.show == Show::Callers && ["callers", "parts", "answers"].iter().any(|key| answer[key].is_array()) && (spare(&answer, request.limit).is_none() || tight(&answer)) {
+        let all = ask(&Request { limit: WHOLE, stretch: false, ..request.clone() })?;
+        if spare(&all, WHOLE).is_some() {
+            answer = all;
+        }
+    }
     if snippets && offset == 0 {
-        widen(&tx, root, request.limit, &mut answer)?;
+        // Whoever asks for more lines wants all callers, not more code around each.
+        widen(&tx, root, request.limit.min(DEFAULT_LIMIT), &mut answer)?;
     }
     Ok(answer)
 }
@@ -1850,18 +1902,39 @@ pub(crate) fn spare(answer: &Value, limit: usize) -> Option<usize> {
     fn whole(answer: &Value) -> bool {
         answer.get("cursor").is_none() && answer.get("left_out").is_none() && ["answers", "parts"].into_iter().filter_map(|key| answer[key].as_array()).flatten().all(whole)
     }
-    whole(answer).then(|| limit.clamp(MIN_REPLY_LINES, MAX_LIMIT).saturating_sub(render(answer).lines().count()))
+    let limit = answer["room"].as_u64().map_or(limit.clamp(MIN_REPLY_LINES, MAX_LIMIT), |room| room as usize);
+    whole(answer).then(|| limit.saturating_sub(render(answer).lines().count()))
+}
+
+/// Whether the text search was put off in `answer` or a part of it, for want of lines.
+fn tight(answer: &Value) -> bool {
+    answer.get("tight").is_some() || ["answers", "parts"].into_iter().filter_map(|key| answer[key].as_array()).flatten().any(tight)
+}
+
+/// Ends an answer that has all callers with the text search. If its lines may not do and more can be had, that is left to the next try: git takes longer than the rest.
+fn search(tx: &Connection, root: &Path, request: &Request, name: &str, found: &[&Found], given: Option<&Given>, answer: &mut Value) -> rusqlite::Result<()> {
+    let Some(given) = given.filter(|_| request.search) else { return Ok(()) };
+    let room = spare(answer, request.limit).unwrap_or(0);
+    if request.stretch && room < mentions::LINES {
+        answer["tight"] = json!(true);
+    } else {
+        answer["mentions"] = json!(mentions::note(tx, root, name, found, given, room)?);
+    }
+    Ok(())
+}
+
+/// The lines of the definitions in `answer`.
+fn printed_lines(answer: &Value) -> Vec<(String, usize)> {
+    let file = answer["symbol"]["file"].as_str().unwrap_or_default();
+    let from = |chunk: &Value| chunk["from_line"].as_u64().unwrap_or(0) as usize;
+    answer["source"].as_array().into_iter().flatten().flat_map(|chunk| chunk["text"].as_str().into_iter().flat_map(str::lines).enumerate().map(move |(at, _)| (file.to_string(), from(chunk) + at))).collect()
 }
 
 /// Uses the lines the answer leaves free for the code around each call, so that the calling files need not be opened for it.
 fn widen(db: &Connection, root: &Path, limit: usize, answer: &mut Value) -> rusqlite::Result<()> {
     fn callers<'a>(answer: &'a mut Value, seen: &mut HashSet<(String, usize)>, sites: &mut Vec<&'a mut Value>) {
         // Lines of the definitions are here already.
-        let file = answer["symbol"]["file"].as_str().unwrap_or_default().to_string();
-        for chunk in answer["source"].as_array().into_iter().flatten() {
-            let from = chunk["from_line"].as_u64().unwrap_or(0) as usize;
-            seen.extend(chunk["text"].as_str().into_iter().flat_map(str::lines).enumerate().map(|(at, _)| (file.clone(), from + at)));
-        }
+        seen.extend(printed_lines(answer));
         for (key, value) in answer.as_object_mut().into_iter().flatten() {
             match (key.as_str(), value) {
                 ("callers", Value::Array(found)) => sites.extend(found),
@@ -2108,6 +2181,7 @@ pub(crate) fn one_name(tx: &Connection, root: &Path, request: &Request, offset: 
         let mut left = limit;
         let mut room = reply_room(&answer, limit, 1);
         let mut parts = Vec::new();
+        let mut given = Some(Given::default());
         for (at, file) in files.iter().enumerate() {
             let own: Vec<&Found> = found.iter().copied().filter(|row| row.2 == *file).collect();
             let remaining = files.len() - at;
@@ -2116,16 +2190,19 @@ pub(crate) fn one_name(tx: &Connection, root: &Path, request: &Request, offset: 
             let end = section(tx, root, request.show, name, &named, &own, window, &mut part)?;
             left -= end.at;
             room -= end.lines;
+            given = given.zip(end.given).map(|(given, more)| Given { printed: &given.printed | &more.printed, counted: &given.counted | &more.counted });
             // A section's cursor is the position in the answer asked with that file chosen. Sent along with `file`, it continues from there.
             rest(&mut part, end.at, end.total, Some(file));
             parts.push(part);
         }
         answer["name"] = json!(asked);
         answer["parts"] = json!(parts);
+        search(tx, root, request, name, &found, given.as_ref(), &mut answer)?;
         return Ok(answer);
     }
     let window = Window { source, snippets, offset, limit, lines: reply_room(&answer, limit, 0), skip_unconfirmed: false };
     let end = section(tx, root, request.show, name, &named, &found, window, &mut answer)?;
+    search(tx, root, request, name, &found, end.given.as_ref(), &mut answer)?;
     rest(&mut answer, end.at, end.total, request.file.as_deref());
     Ok(answer)
 }
@@ -2217,6 +2294,8 @@ pub(crate) struct PageEnd {
     pub total: usize,
     /// Upper bound of lines this section used. Used to give the remaining limit to the next section.
     pub lines: usize,
+    /// Set if these are all callers there are.
+    pub given: Option<Given>,
 }
 
 /// Writes the answer for the definitions in one file (`found`) into `answer`: definitions, source, call sites, counts. `named` is every definition of that name.
@@ -2406,11 +2485,13 @@ fn one_file(tx: &Connection, root: &Path, name: &str, named: &[Found], found: &[
     // On the page the confirmed calls end on, the first uses that are not calls. They are no part of the paged list,
     // so they leave room for an unconfirmed call (`unknown_page` below): a page without anything of the list would end in the cursor it began with.
     let remaining_unconfirmed = if skip_unconfirmed { 0 } else { callers_unconfirmed };
+    let mut used = Vec::new();
     if let Some(uses) = uses.as_ref().filter(|_| !pagination.full && start <= definitions + lead + callers_known) {
         let next = usize::from(remaining_unconfirmed > 0);
         // One line more than there is: this list needs none for a cursor.
-        let few = Window { source, snippets, offset: 0, limit: pagination.limit.saturating_sub(next).min(FIRST_USES), lines: (pagination.lines + 1).saturating_sub(4 * next), skip_unconfirmed };
-        let (lines, shown) = uses.first(tx, root, &few)?;
+        let few = Window { source, snippets, offset: 0, limit: pagination.limit.saturating_sub(next).min(FIRST_USES.max(FIRST_USES * line_limit / DEFAULT_LIMIT)), lines: (pagination.lines + 1).saturating_sub(4 * next), skip_unconfirmed };
+        let (lines, shown);
+        (lines, shown, used) = uses.first(tx, root, &few)?;
         pagination.limit -= shown;
         pagination.lines -= lines.len();
         answer["uses"] = json!({ "counts": uses.counted(), "lines": lines });
@@ -2548,11 +2629,16 @@ fn one_file(tx: &Connection, root: &Path, name: &str, named: &[Found], found: &[
     if left_out > 0 && found.iter().any(|row| row.4.is_some()) {
         answer["total"]["outside_calls"] = json!(left_out);
     }
+    let given = (offset == 0 && start + pagination.shown == total).then(|| {
+        let mut printed: HashSet<(String, usize)> = page.iter().map(|((_, path), (line, ..), _)| (path.clone(), *line)).chain(used).collect();
+        printed.extend(printed_lines(answer));
+        Given { printed, counted: uses.iter().flat_map(Uses::lines).map(|(path, line)| (path.clone(), line)).collect() }
+    });
     if callers_unconfirmed > 0 {
         // Candidate definitions an unconfirmed link may point to. Every definition of the same name.
         answer["unconfirmed_candidates"] = json!({ "count": candidate_count, "definitions": listed });
     }
-    Ok(PageEnd { at: start + pagination.shown, total, lines: line_limit - pagination.lines })
+    Ok(PageEnd { at: start + pagination.shown, total, lines: line_limit - pagination.lines, given })
 }
 
 /// Turns the answer into text for agents and people. This is the only place that knows the text format.
@@ -2745,6 +2831,7 @@ pub fn render(answer: &Value) -> String {
             }
         }
     }
+    list(&answer["mentions"]).iter().for_each(|mention| line!("{}", text(mention)));
     if let Some(cursor) = answer["cursor"].as_str() {
         line!("more: {} omitted; {ask}cursor {cursor}", answer["omitted"]);
     }

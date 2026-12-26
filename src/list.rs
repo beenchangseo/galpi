@@ -93,7 +93,7 @@ impl List {
         }
         let used = lines.len() + usize::from(start + shown < total);
         answer["lines"] = json!(lines);
-        Ok(PageEnd { at: start + shown, total, lines: used })
+        Ok(PageEnd { at: start + shown, total, lines: used, given: None })
     }
 }
 

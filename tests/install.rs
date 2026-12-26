@@ -694,7 +694,7 @@ fn a_missing_agent_is_not_a_failure_and_only_chosen_agents_are_handled() {
     }
     let run = galpi(&dir, &dir.join("plain"), &["install", "--agent", "codex,claude"]);
     assert!(run.ok && run.lines == ["codex: registered", "claude: registered"], "{:?}\n{}", run.lines, run.notes);
-    // Whoever has just registered an agent is told what to write into its instructions. It is the line of the READMEs.
+    // Whoever has just registered an agent is told what to write into its instructions. For the agents we do not write it for, it is the line of the READMEs.
     let advice = |run: &Run| run.notes.lines().find_map(|line| line.strip_prefix("  ").filter(|line| line.contains("`find_symbol`"))).map(str::to_string);
     let line = advice(&run).unwrap_or_else(|| panic!("{}", run.notes));
     for readme in ["README.md", "README.ko.md"] {
@@ -709,6 +709,163 @@ fn a_missing_agent_is_not_a_failure_and_only_chosen_agents_are_handled() {
     assert!(!unknown.ok && unknown.notes.contains(&known()), "{}", unknown.notes);
     assert!(galpi(&dir, &dir.join("plain"), &["--help"]).notes.contains(&known()), "the usage text names the agents");
     assert!(!galpi(&dir, &dir.join("plain"), &["install", "--root", "."]).ok, "takes no folder, because that would differ from how the agent starts the server");
+    let _ = fs::remove_dir_all(dir);
+}
+
+const GUIDES: [&str; 2] = [".claude/rules/galpi.md", ".codex/AGENTS.md"];
+
+/// A home where Claude Code and Codex are used, with this text in each file of instructions.
+fn guided(name: &str, text: Option<&str>) -> (PathBuf, [PathBuf; 2]) {
+    let dir = scratch(name);
+    let guides = GUIDES.map(|guide| dir.join("home").join(guide));
+    for guide in &guides {
+        fs::create_dir_all(guide.parent().unwrap()).unwrap();
+        if let Some(text) = text {
+            fs::write(guide, text).unwrap();
+        }
+    }
+    (dir, guides)
+}
+
+#[test]
+fn instructions_are_added_once_and_removed_to_the_last_byte() {
+    for (nth, text) in [None, Some(""), Some("\n"), Some("# Mine"), Some("# Mine\n"), Some("# Mine\r\n\r\nbe brief \u{e9}\r\n"), Some("a\n\n\n")].into_iter().enumerate() {
+        let (dir, guides) = guided(&format!("guide-{nth}"), text);
+        let read = || guides.each_ref().map(|guide| fs::read_to_string(guide).ok());
+        let run = galpi(&dir, &dir.join("plain"), &["install", "--instructions"]);
+        assert!(run.ok && guides.iter().all(|guide| run.notes.contains(&format!("wrote the instructions in {}", guide.display()))), "{}", run.notes);
+        let written = read();
+        for after in written.iter().flatten() {
+            assert!(inserted(text.unwrap_or_default(), after).is_some_and(|ours| ours.contains("`find_symbol`")), "{after}");
+        }
+        // With the instructions there, a later install needs no flag and changes nothing.
+        for args in [&["install"][..], &["install", "--instructions"]] {
+            let again = galpi(&dir, &dir.join("plain"), args);
+            assert!(again.ok && read() == written && !again.notes.contains("the instructions in"), "{}", again.notes);
+        }
+        let run = galpi(&dir, &dir.join("plain"), &["uninstall"]);
+        // An empty file is as good as none: both are gone afterwards, unless the user had a file there.
+        assert!(run.ok && read().map(Option::unwrap_or_default) == [text.unwrap_or_default(); 2], "{text:?}: {:?}\n{}", read(), run.notes);
+        assert_eq!(guides[0].exists(), text.is_some(), "a file we made is removed, a file of the user stays");
+        let _ = fs::remove_dir_all(dir);
+    }
+}
+
+#[test]
+fn what_is_written_around_the_instructions_stays() {
+    let (dir, guides) = guided("guide-around", Some("before\n"));
+    assert!(galpi(&dir, &dir.join("plain"), &["install", "--instructions"]).ok);
+    let text = fs::read_to_string(&guides[1]).unwrap();
+    fs::write(&guides[1], format!("first\n{text}after\n").replace("## galpi", "## an older text")).unwrap();
+    assert!(galpi(&dir, &dir.join("plain"), &["install"]).ok);
+    assert_eq!(fs::read_to_string(&guides[1]).unwrap(), format!("first\n{text}after\n"), "our part is renewed, the rest stays");
+    assert!(galpi(&dir, &dir.join("plain"), &["uninstall", "--agent", "codex"]).ok);
+    assert_eq!(fs::read_to_string(&guides[1]).unwrap(), "first\nbefore\nafter\n");
+    assert!(fs::read_to_string(&guides[0]).unwrap().contains("## galpi"), "only the chosen agent is handled");
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn lines_the_user_adds_around_the_instructions_are_not_joined() {
+    // The text before, and what the user writes above and below afterwards.
+    for (nth, (text, above, below, left)) in [(None, "# above\n", "# below\n", "# above\n# below\n"), (Some("be brief"), "", "be kind\n", "be brief\nbe kind\n"), (Some("be brief\n"), "", "\nbe kind\n", "be brief\n\nbe kind\n")].into_iter().enumerate() {
+        for ends in ["\n", "\r\n"] {
+            let (dir, guides) = guided(&format!("guide-lines-{nth}-{}", ends.len()), text);
+            assert!(galpi(&dir, &dir.join("plain"), &["install", "--instructions"]).ok);
+            let written = fs::read_to_string(&guides[1]).unwrap();
+            fs::write(&guides[1], format!("{above}{written}{below}").replace('\n', ends)).unwrap();
+            assert!(galpi(&dir, &dir.join("plain"), &["uninstall"]).ok);
+            assert_eq!(fs::read_to_string(&guides[1]).unwrap(), left.replace('\n', ends));
+            let _ = fs::remove_dir_all(dir);
+        }
+    }
+}
+
+#[test]
+fn a_link_that_leads_nowhere_is_not_replaced_by_a_file() {
+    let (dir, guides) = guided("guide-link", None);
+    std::os::unix::fs::symlink(dir.join("gone.md"), &guides[1]).unwrap();
+    let run = galpi(&dir, &dir.join("plain"), &["install", "--instructions"]);
+    assert!(!run.ok && run.lines.iter().any(|line| line.contains("is a link to a file that is not there")), "{:?}", run.lines);
+    assert!(guides[1].is_symlink() && guides[0].exists());
+    assert!(galpi(&dir, &dir.join("plain"), &["uninstall"]).ok && guides[1].is_symlink());
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn instructions_with_a_broken_pair_of_marks_are_not_touched() {
+    for (nth, text) in ["<!-- galpi:start -->\nmine\n", "mine\n<!-- galpi:end -->\n", "<!-- galpi:end -->\nmine\n<!-- galpi:start -->\n", "<!-- galpi:start -->\n<!-- galpi:start -->\nmine\n<!-- galpi:end -->\n"].iter().enumerate() {
+        let (dir, guides) = guided(&format!("guide-broken-{nth}"), Some(text));
+        for command in [&["install", "--instructions"][..], &["uninstall"]] {
+            let run = galpi(&dir, &dir.join("plain"), command);
+            assert!(!run.ok && run.lines.iter().filter(|line| line.contains("failed: instructions: ") && line.contains("not one pair")).count() == 2, "{command:?}: {:?}", run.lines);
+            assert_eq!(guides.each_ref().map(|guide| fs::read_to_string(guide).unwrap()), [*text; 2]);
+        }
+        let _ = fs::remove_dir_all(dir);
+    }
+}
+
+#[test]
+fn without_a_terminal_to_ask_on_no_instructions_are_written() {
+    let (dir, guides) = guided("guide-silent", None);
+    let run = galpi(&dir, &dir.join("plain"), &["install"]);
+    assert!(run.ok && run.notes.contains("galpi install --instructions") && !run.notes.contains("[Y/n]"), "{}", run.notes);
+    assert!(guides.iter().all(|guide| !guide.exists()));
+    // An agent that cannot be registered gets no instructions either.
+    fs::write(dir.join("home/.codex/config.toml"), "not = [toml").unwrap();
+    assert!(!galpi(&dir, &dir.join("plain"), &["install", "--instructions"]).ok);
+    assert!(guides[0].exists() && !guides[1].exists());
+    assert!(!galpi(&dir, &dir.join("plain"), &["uninstall", "--instructions"]).ok, "uninstall always removes them, so it takes no flag");
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn refresh_renews_the_instructions_that_are_there_and_nothing_else() {
+    let (dir, guides) = guided("guide-refresh", None);
+    fs::write(&guides[1], "mine\n\n<!-- galpi:start: of an older version -->\nold\n<!-- galpi:end -->\n").unwrap();
+    let run = galpi(&dir, &dir.join("plain"), &["install", "--refresh"]);
+    let text = fs::read_to_string(&guides[1]).unwrap();
+    assert!(run.ok && run.lines.is_empty() && text.starts_with("mine\n\n<!-- galpi:start") && text.contains("`find_symbol`") && !text.contains("old\n"), "{text}\n{}", run.notes);
+    assert!(!guides[0].exists() && !dir.join("home/.claude.json").exists() && !dir.join("home/.codex/config.toml").exists());
+    // One that cannot be renewed does not keep the other from it.
+    fs::write(&guides[0], "<!-- galpi:start -->\n").unwrap();
+    fs::write(&guides[1], text.replace("`find_symbol`", "old")).unwrap();
+    let run = galpi(&dir, &dir.join("plain"), &["install", "--refresh"]);
+    assert!(!run.ok && run.notes.contains("not one pair") && fs::read_to_string(&guides[1]).unwrap() == text, "{}", run.notes);
+    let _ = fs::remove_dir_all(dir);
+
+    // Files we made are gone after a renewal and a removal.
+    let (dir, guides) = guided("guide-renewed", None);
+    assert!(galpi(&dir, &dir.join("plain"), &["install", "--instructions"]).ok);
+    for guide in &guides {
+        fs::write(guide, fs::read_to_string(guide).unwrap().replace("`find_symbol`", "old")).unwrap();
+    }
+    assert!(galpi(&dir, &dir.join("plain"), &["install", "--refresh"]).ok && galpi(&dir, &dir.join("plain"), &["uninstall"]).ok);
+    for guide in &guides {
+        assert!(!guide.exists() && !backup_of(guide).exists(), "{}", guide.display());
+    }
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn instructions_follow_an_agent_folder_that_was_moved() {
+    let dir = scratch("guide-moved");
+    for (name, variable, file) in [("claude", "CLAUDE_CONFIG_DIR", "rules/galpi.md"), ("codex", "CODEX_HOME", "AGENTS.md")] {
+        let moved = dir.join(name);
+        fs::create_dir_all(&moved).unwrap();
+        let done = Command::new(env!("CARGO_BIN_EXE_galpi"))
+            .args(["install", "--instructions", "--agent", name])
+            .current_dir(dir.join("plain"))
+            .env_clear()
+            .env("HOME", dir.join("home"))
+            .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+            .env("GIT_CEILING_DIRECTORIES", &dir)
+            .env(variable, &moved)
+            .output()
+            .unwrap();
+        assert!(done.status.success() && moved.join(file).is_file(), "{}", String::from_utf8_lossy(&done.stderr));
+    }
+    assert!(names_in(&dir.join("home")).is_empty());
     let _ = fs::remove_dir_all(dir);
 }
 

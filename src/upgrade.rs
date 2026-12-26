@@ -45,6 +45,10 @@ pub fn run(check: bool) -> Result<(), Error> {
         if !done.success() {
             return Err(format!("{CURRENT} stays").into());
         }
+        // The new version may word the instructions differently. They are not worth failing an upgrade that is done.
+        if !Command::new(&exe).args(["install", "--refresh"]).stdin(Stdio::null()).status().is_ok_and(|status| status.success()) {
+            println!("galpi: the instructions for agents were not updated. `galpi install` does that.");
+        }
         println!("galpi: servers that are running stay at {CURRENT} until their agents are restarted");
     }
     Ok(())

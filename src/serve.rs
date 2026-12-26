@@ -29,7 +29,7 @@ use crate::{
     index::{Error, Index, SETTLE, SHARE, Scan, ignore_matcher, is_open, reader},
     lang,
     others::Others,
-    query::{self, DEFAULT_LIMIT, MIN_REPLY_LINES, Pending, Request, SEVERAL, Show},
+    query::{self, DEFAULT_LIMIT, MIN_REPLY_LINES, Pending, Request, Show, WHOLE},
 };
 
 /// When change notifications stay quiet this long, apply what has been collected.
@@ -72,25 +72,20 @@ const TOOL: &str = "find_symbol";
 pub fn tool_schema(fixed: Option<usize>) -> Value {
     let limit = match fixed {
         Some(lines) => format!("Ignored. This server uses a fixed limit of {lines} lines. Below {MIN_REPLY_LINES}, headers and cursors come on top."),
-        None => format!(
-            "Maximum response lines. Default {DEFAULT_LIMIT}, up to 1000. Below {MIN_REPLY_LINES} it caps the items; headers and cursors come on top."
-        ),
+        None => format!("Maximum lines, up to 1000. Default {DEFAULT_LIMIT}, or up to {WHOLE} if that holds all callers."),
     };
-    let file = format!(
-        "File or folder, from the worktree root. A name defined in up to {SEVERAL} files gets one part per file, sharing the line limit; `file` picks one file in full. Alone: a file's definitions, or what is in a folder, most used first (`.` for the top)."
-    );
     json!({
         "type": "object",
         "properties": {
-            "name": { "type": "string", "description": "Name of a function, method, class, interface, type, enum or constant; of a field or property (TS/JS); of a library or something imported from one; or of a file. May be qualified: `Class.method`. Several share the limit: `A, B`. How one reaches another through calls: `A -> B`. Name not known: words of it in any order, `date parse`." },
-            "file": { "type": "string", "description": file },
-            "show": { "type": "string", "enum": Show::ALL.map(|(name, _)| name), "description": "What to tell about `name`, or about a `file` alone. `callers` (default): source and callers. `calls`: where everything it calls is defined, with signatures. `impact`: callers of callers, before changing it. `tests`: test files that reach it. `uses`: where it is named without a call: types, reads, writes, imports. `cycles`: import cycles, of everything or through a `file`." },
-            "diff": { "type": "string", "description": "Instead of `name`: a commit or branch (`HEAD`, `main`). Tells which definitions differ from it on disk, with their callers and changed code; with `show`, what that reaches and which tests to run." },
-            "root": { "type": "string", "description": "Ask about another git worktree or indexed repository: its absolute path." },
+            "name": { "type": "string", "description": "Function, method, class, type, constant, field or property (TS/JS), library, or file. `Class.method` picks one of several. `A, B`: several in one answer. `A -> B`: how one reaches the other through calls. Name not known: words of it in any order, `date parse`." },
+            "file": { "type": "string", "description": "File or folder, from the worktree root. With `name`: only the definition in that file. Alone: what is defined there, most used first (`.` for the top)." },
+            "show": { "type": "string", "enum": Show::ALL.map(|(name, _)| name), "description": "`callers` (default): source, callers and the other places with the name. `calls`: what it calls and where that is defined. `impact`: callers of callers. `tests`: test files that reach it. `uses`: all types, reads, writes and imports, without the callers. `cycles`: import cycles, of everything or through a `file`." },
+            "diff": { "type": "string", "description": "Instead of `name`: a commit or branch (`HEAD`, `main`). Which definitions differ from it on disk, with their callers and changed code; with `show`, what that reaches and which tests to run." },
+            "root": { "type": "string", "description": "Another git worktree or indexed repository: its absolute path." },
             "limit": { "type": "integer", "minimum": 1, "description": limit },
             "cursor": { "type": "string", "description": "Continue the previous answer using the same arguments. A cursor printed after `name <name>` or `file <path>` goes back with those." },
-            "source": { "type": "boolean", "description": "False skips the source of definitions and of what changed. Default true." },
-            "snippets": { "type": "boolean", "description": "False lists call sites without their source. Default true: the calling line, and the code around it where lines are left." },
+            "source": { "type": "boolean", "description": "False leaves out the source of definitions and of what changed. Default true." },
+            "snippets": { "type": "boolean", "description": "False leaves out the code of call sites. Default true." },
         },
     })
 }
@@ -127,7 +122,8 @@ pub fn request(arguments: &JsonObject, fixed: Option<usize>) -> Result<Request, 
     if name.is_none() && show == Show::Uses {
         return Err("`show: \"uses\"` needs a `name`".to_string());
     }
-    Ok(Request { name, file, limit, cursor: text("cursor")?, source: flag("source")?, snippets: flag("snippets")?, show, diff })
+    let stretch = fixed.is_none() && arguments.get("limit").is_none_or(Value::is_null);
+    Ok(Request { name, file, limit, stretch, search: true, cursor: text("cursor")?, source: flag("source")?, snippets: flag("snippets")?, show, diff })
 }
 
 /// A worktree with its index, which a thread keeps fresh.
@@ -171,10 +167,9 @@ impl ServerHandler for Server {
     fn get_info(&self) -> ServerConfig {
         let about = match &self.bound {
             Some(bound) => format!(
-                "Use `find_symbol` before grep/rg for TypeScript, JavaScript, Python, Go, Java, and Rust symbol definitions, callers, other uses (types, constants, imports), where a field or property is written and read (TypeScript and JavaScript), who imports a library's name, refactoring impact, and file outlines in worktree: {}. \
+                "`find_symbol` answers from an index of the TypeScript, JavaScript, Python, Go, Java and Rust code in worktree: {}. Use it before grep/rg to find where something is defined, called or used. \
                  In a shell, or from an agent without this tool, `{} find <name>` answers the same. \
-                 Use grep/read instead for literal strings, env vars, config files, or other languages. \
-                 Every answer starts with the worktree and graph revision; `unconfirmed:` sites may call another same-named definition; `refreshing:` means edits are not indexed yet; cursors are tied to their revision. \
+                 `unconfirmed:` sites may call another definition of that name; `refreshing:` means edits are not indexed yet. \
                  If you work in another worktree, pass it as `root`.",
                 bound.root.display(),
                 // Its folder need not be on the PATH.
@@ -191,9 +186,8 @@ impl ServerHandler for Server {
         let Value::Object(schema) = tool_schema(self.limit) else { unreachable!("the tool argument schema is an object") };
         let tool = Tool::new(
             TOOL,
-            "Prefer this over grep/rg for TS/JS, Python, Go, Java, and Rust symbols: returns a symbol's definition source and its confirmed and unconfirmed callers in one call, or a file's definitions when given only `file`. \
-             Pass `source: false` (and `snippets: false`, higher `limit`) for caller sweeps or long definitions. \
-             Skip for literal strings, env vars, or non-code files. Unknown names return similar names.",
+            "Prefer this over grep/rg for TS/JS, Python, Go, Java and Rust symbols. One answer has the source of a definition, its callers, and what else a text search for the name finds: every place to edit when it changes. \
+             Not for literal strings, config files or other languages.",
             Arc::new(schema),
         )
         .with_annotations(ToolAnnotations::new().read_only(true))
