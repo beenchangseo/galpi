@@ -209,7 +209,7 @@ fn compare(db: &Connection, change: &Change, file: Option<i64>, definitions: &[(
     let read = !change.before.is_empty() && may_lack(change, definitions, text);
     let before = if read {
         let mut old = OLD.lock().unwrap_or_else(PoisonError::into_inner);
-        old.given = if change.old.ends_with(".rs") { Shared::load(db)?.given(&change.old, &change.before).0 } else { Default::default() };
+        old.given = if lang::of(&change.old).is_some_and(|lang| matches!(lang.resolver, Resolver::Rust)) { Shared::load(db)?.given(&change.old, &change.before).0 } else { Default::default() };
         old.extract(Path::new(&change.old), &change.before)
     } else {
         Facts::default()

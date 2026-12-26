@@ -7,12 +7,11 @@
 //! That a name is the only one in the repository says nothing: the call may mean a macro of another crate.
 
 use std::{
-    cell::RefCell,
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     fs,
     hash::{DefaultHasher, Hash, Hasher},
     path::Path,
-    sync::Arc,
+    sync::{Arc, Mutex, PoisonError},
 };
 
 use rusqlite::{params, Connection};
@@ -88,7 +87,7 @@ fn written(parser: &mut Parser, source: &str) -> Vec<Row> {
 }
 
 /// The paths of the macros called in a text. A path that starts with `$crate` is one a macro's rule writes.
-fn called(text: &str) -> impl Iterator<Item = &str> {
+pub(crate) fn called(text: &str) -> impl Iterator<Item = &str> {
     text.match_indices('!').filter_map(|(at, _)| {
         if !text[at + 1..].trim_start().starts_with(['(', '[', '{']) {
             return None;
@@ -176,14 +175,14 @@ pub(crate) struct Shared {
     /// Crates whose macros a crate root takes, by that root.
     taken: HashMap<String, Vec<String>>,
     /// Definitions parsed so far, by name, place among those of that name, and what `$crate` is.
-    parsed: RefCell<HashMap<(String, usize, String), Option<Arc<Definition>>>>,
+    parsed: Mutex<HashMap<(String, usize, String), Option<Arc<Definition>>>>,
 }
 
 impl Shared {
     pub(crate) fn load(db: &Connection) -> rusqlite::Result<Shared> {
         let crates: Option<String> = db.prepare_cached("SELECT max(value) FROM meta WHERE key = 'rust_crates'")?.query_row([], |row| row.get(0))?;
         let crates = crates.and_then(|text| serde_json::from_str(&text).ok()).unwrap_or_default();
-        let mut shared = Shared { crates, macros: HashMap::new(), open: Vec::new(), taken: HashMap::new(), parsed: RefCell::default() };
+        let mut shared = Shared { crates, macros: HashMap::new(), open: Vec::new(), taken: HashMap::new(), parsed: Mutex::default() };
         let mut statement = db.prepare_cached("SELECT f.path, m.how, m.name, m.text FROM macro m JOIN file f ON f.id = m.file WHERE m.how <> ?1 ORDER BY f.path, m.how, m.name")?;
         let rows: Vec<(String, String, String, String)> = statement.query_map([CALLS], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)))?.collect::<Result<_, _>>()?;
         for (path, how, name, text) in &rows {
@@ -212,7 +211,7 @@ impl Shared {
         }
         let around = self.crates.iter().filter(|(root, _)| path.starts_with(&folder(root)));
         let (root, _) = around.max_by_key(|(root, (name, _))| (folder(root).len(), !name.is_empty(), std::cmp::Reverse(root.as_str())))?;
-        let inside = path[folder(root).len()..].strip_suffix(".rs")?;
+        let (inside, _) = path[folder(root).len()..].rsplit_once('.')?;
         Some(Place { root: root.clone(), modules: inside.strip_suffix("/mod").unwrap_or(inside).split('/').map(str::to_string).collect() })
     }
 
@@ -290,7 +289,7 @@ impl Shared {
                     None => open.push((inner.to_string(), self.find(file, &from, inner, &uses))),
                 }
             }
-            let parsed = self.parsed.borrow_mut().entry((name, at, word)).or_insert_with_key(|(.., word)| parse(of.text.replace("$crate", word))).clone();
+            let parsed = self.parsed.lock().unwrap_or_else(PoisonError::into_inner).entry((name, at, word)).or_insert_with_key(|(.., word)| parse(of.text.replace("$crate", word))).clone();
             given.extend(parsed.map(|parsed| (path, parsed)));
         }
         (given, names)

@@ -10,6 +10,7 @@ use std::{
     path::{Path, PathBuf},
     process::Command,
     rc::Rc,
+    sync::atomic::{AtomicUsize, Ordering},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
@@ -220,7 +221,8 @@ pub struct Index {
     go_modules: Option<GoModules>,
     /// Repository-relative `Cargo.toml` paths when Rust files are indexed. Discarded and refreshed when the file set or config changes.
     rust_configs: Option<Vec<String>>,
-    extractor: Extractor,
+    /// One per thread that reads files.
+    extractors: Vec<Extractor>,
     /// Paths among non-indexed files whose existence is already reflected in the graph.
     /// So that files that keep changing, such as build output, do not make the folders be walked again every time.
     seen: HashSet<PathBuf>,
@@ -714,7 +716,7 @@ impl Index {
         // The first index grows the write log (WAL) as large as the index. After it is copied into the index, it is shrunk to this size.
         db.execute_batch("PRAGMA synchronous = NORMAL; PRAGMA journal_size_limit = 67108864;")?;
         let typescript = TypeScriptImports::new(&root);
-        Ok(Index { root, db, typescript, python: None, go_modules: None, rust_configs: None, extractor: Extractor::default(), seen: HashSet::new(), folders: HashSet::new() })
+        Ok(Index { root, db, typescript, python: None, go_modules: None, rust_configs: None, extractors: Vec::new(), seen: HashSet::new(), folders: HashSet::new() })
     }
 
     pub fn root(&self) -> &Path {
@@ -975,34 +977,32 @@ impl Index {
         let known = |path: &String| stored.get(path).filter(|_| !added.contains(path)).map(|(_, hash)| *hash);
         let recalled = rust_shared::refresh(&tx, root, look.iter().filter(|path| rusted(path)).map(|path| (path, known(path))), macros_moved)?;
         look.extend(recalled.iter().cloned());
-        let mut macros: Option<Shared> = None;
+        let macros = if look.iter().any(rusted) { Some(Shared::load(&tx)?) } else { None };
         let mut rewritten: Vec<Rewritten> = Vec::new();
         // The first index reads every file. Compile all the rules ahead of time.
         if stored.is_empty() && !look.is_empty() {
             extract::warm(look.iter().filter_map(|path| lang::of(path)?.grammar(path)));
         }
-        for rel in &look {
+        // None for a file whose content is the same.
+        let read = |extractor: &mut Extractor, rel: &String| -> Option<(i64, Facts, BTreeSet<String>)> {
+            let unreadable = || Facts { unreadable: true, ..Facts::default() };
             let path = root.join(rel);
+            let Ok(bytes) = fs::read(&path) else { return Some((0, unreadable(), BTreeSet::new())) };
+            let hash = rust_shared::hash(&bytes);
+            if known(rel) == Some(hash) && !recalled.contains(rel) {
+                return None;
+            }
+            let Ok(source) = String::from_utf8(bytes) else { return Some((hash, unreadable(), BTreeSet::new())) };
             let mut called = BTreeSet::new();
-            let (hash, facts) = match fs::read(&path) {
-                Ok(bytes) => {
-                    let hash = rust_shared::hash(&bytes);
-                    if known(rel) == Some(hash) && !recalled.contains(rel) {
-                        continue;
-                    }
-                    match String::from_utf8(bytes) {
-                        Ok(source) => {
-                            if rusted(rel) {
-                                let shared = if let Some(shared) = &macros { shared } else { macros.insert(Shared::load(&tx)?) };
-                                (self.extractor.given, called) = shared.given(rel, &source);
-                            }
-                            (hash, self.extractor.extract(&path, &source))
-                        }
-                        Err(_) => (hash, Facts { unreadable: true, ..Facts::default() }),
-                    }
-                }
-                Err(_) => (0, Facts { unreadable: true, ..Facts::default() }),
-            };
+            if let Some(macros) = macros.as_ref().filter(|_| rusted(rel)) {
+                (extractor.given, called) = macros.given(rel, &source);
+            }
+            Some((hash, extractor.extract(&path, &source), called))
+        };
+        let look: Vec<&String> = look.iter().collect();
+        let files = look.chunks(READ_AT_ONCE).flat_map(|some| some.iter().zip(read_all(&mut self.extractors, some, &read)));
+        for (rel, (hash, facts, called)) in files.filter_map(|(rel, read)| Some((*rel, read?))) {
+            let path = root.join(rel);
             let id = file_id(&tx, rel)?.expect("file whose row was created above");
             let (types_before, package_before) = if java_file(rel) { (declared_types(&tx, id)?, package_of(&tx, id)?) } else { Default::default() };
             // What other files read of a TypeScript file (`ts_types.rs`) and of a Python file (`python_types.rs`). On the first index every file is judged anyway.
@@ -2074,6 +2074,37 @@ pub(crate) fn submodule(db: &Connection, folder: &str, name: &str) -> rusqlite::
         }
     }
     Ok(None)
+}
+
+/// How many files are read before their rows are written, which bounds the memory.
+const READ_AT_ONCE: usize = 256;
+
+/// Reads the files on several threads, each with an extractor of its own, and returns what `read` says of each in their order.
+fn read_all<T: Send>(extractors: &mut Vec<Extractor>, files: &[&String], read: &(impl Fn(&mut Extractor, &String) -> T + Sync)) -> Vec<T> {
+    // A thread for fewer files than this costs more than it saves.
+    let threads = std::thread::available_parallelism().map_or(1, |cores| cores.get().min(8)).min(files.len().div_ceil(8)).max(1);
+    if extractors.len() < threads {
+        extractors.resize_with(threads, Extractor::default);
+    }
+    if threads == 1 {
+        return files.iter().map(|rel| read(&mut extractors[0], rel)).collect();
+    }
+    let next = AtomicUsize::new(0);
+    let work = |extractor: &mut Extractor| {
+        std::iter::from_fn(|| {
+            let at = next.fetch_add(1, Ordering::Relaxed);
+            files.get(at).map(|rel| (at, read(extractor, rel)))
+        })
+        .collect::<Vec<_>>()
+    };
+    let mut found: Vec<(usize, T)> = std::thread::scope(|scope| {
+        // Deeply nested code needs the stack a main thread has.
+        let start = |extractor| std::thread::Builder::new().stack_size(8 << 20).spawn_scoped(scope, || work(extractor)).expect("a thread to read files");
+        let threads: Vec<_> = extractors[..threads].iter_mut().map(start).collect();
+        threads.into_iter().flat_map(|thread| thread.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic))).collect()
+    });
+    found.sort_unstable_by_key(|(at, _)| *at);
+    found.into_iter().map(|(_, one)| one).collect()
 }
 
 pub(crate) fn file_id(db: &Connection, rel: &str) -> rusqlite::Result<Option<i64>> {
@@ -3438,6 +3469,14 @@ impl Work<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn files_read_on_several_threads_keep_their_order() {
+        let names: Vec<String> = (0..300).map(|at| at.to_string()).collect();
+        let files: Vec<&String> = names.iter().collect();
+        assert_eq!(read_all(&mut Vec::new(), &files, &|_, name| name.clone()), names);
+        assert_eq!(read_all(&mut Vec::new(), &files[..3], &|_, name| name.clone()), names[..3]);
+    }
 
     #[test]
     fn late_connection_reads_tables_made_earlier_and_does_not_wait_for_first_refresh() {

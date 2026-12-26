@@ -10,7 +10,7 @@ use std::sync::LazyLock;
 
 use tree_sitter::{InputEdit, Node, Parser, Point, Tree};
 
-use crate::rust_shared::Macros;
+use crate::rust_shared::{called, Macros};
 
 const LISTED: &str = include_str!("../rules/rust-macros.txt");
 
@@ -181,16 +181,18 @@ pub(crate) fn write_out(parser: &mut Parser, text: &str, tree: &Tree, given: &Ma
     let given: Others = given.iter().map(|(path, of)| (path.as_str(), children(of.tree.root_node()).into_iter().find(|node| node.kind() == "macro_definition").and_then(|node| rules(node, &of.text)))).collect();
     let starts: Vec<usize> = std::iter::once(0).chain(text.match_indices('\n').map(|(at, _)| at + 1)).collect();
     let first = Grown { text: text.to_string(), parts: vec![(0, Origin::File(0))], ..Grown::default() };
-    let mut done = turn(parser, &first, tree, &starts, &given)?;
+    let mut names = defined(text);
+    names.extend(given.keys().map(|path| path.rsplit("::").next().unwrap_or(path)));
+    let (mut done, mut more) = turn(parser, &first, tree, &starts, &given, &names)?;
     for _ in 1..TURNS {
-        let Some(next) = turn(parser, &done.0, &done.1, &starts, &given) else { break };
-        done = next;
+        let Some(next) = more.then(|| turn(parser, &done.0, &done.1, &starts, &given, &names)).flatten() else { break };
+        (done, more) = next;
     }
     Some((done.0.number(starts), done.1))
 }
 
-/// Writes out every call that stands open in `old`. None if there is none left.
-fn turn(parser: &mut Parser, old: &Grown, tree: &Tree, starts: &[usize], given: &Others) -> Option<(Grown, Tree)> {
+/// Writes out every call that stands open in `old`. None if there is none left. Says too whether what was written may hold others, of the macros `names`.
+fn turn(parser: &mut Parser, old: &Grown, tree: &Tree, starts: &[usize], given: &Others, names: &HashSet<&str>) -> Option<((Grown, Tree), bool)> {
     let mut read = HashMap::new();
     let mut made: Vec<Made> = calls(tree, &old.text, given)
         .into_iter()
@@ -238,7 +240,8 @@ fn turn(parser: &mut Parser, old: &Grown, tree: &Tree, starts: &[usize], given: 
         let before = made.len();
         made.retain(|one| errors.get(errors.partition_point(|(_, end)| *end < one.span.0)).is_none_or(|(start, _)| *start > one.span.1));
         if made.len() == before {
-            return Some((out, tree));
+            let more = made.iter().any(|one| one.grown.text.contains("macro_rules!") || called(&one.grown.text).any(|path| names.contains(path.rsplit("::").next().unwrap_or(path))));
+            return Some(((out, tree), more));
         }
     }
     None
@@ -371,8 +374,12 @@ fn calls<'t>(tree: &'t Tree, text: &'t str, others: &'t Others<'t>) -> Vec<Call<
         let seen = |name: &str| -> Vec<&Rules> { rules.iter().filter(|one| one.name == name && one.node.end_byte() <= start && start < one.until && one.holds != Some(false)).collect() };
         let name = of(path);
         let mut known = seen(name);
-        let module = std::iter::successors(node.parent(), |up| up.parent()).find(|up| up.kind() == "declaration_list" && up.parent().is_some_and(|up| up.kind() == "mod_item")).map_or(0, |module| module.start_byte());
-        let used: Vec<&str> = names.iter().filter(|(given, _, around)| *given == name && (module..=start).contains(&around.start_byte()) && start < around.end_byte()).map(|(_, path, _)| *path).collect();
+        let mut used: Vec<(&str, Node)> = names.iter().filter(|(given, _, around)| *given == name && (around.start_byte()..around.end_byte()).contains(&start)).map(|(_, path, around)| (*path, *around)).collect();
+        if !used.is_empty() {
+            let module = std::iter::successors(node.parent(), |up| up.parent()).find(|up| up.kind() == "declaration_list" && up.parent().is_some_and(|up| up.kind() == "mod_item")).map_or(0, |module| module.start_byte());
+            used.retain(|(_, around)| module <= around.start_byte());
+        }
+        let used: Vec<&str> = used.into_iter().map(|(path, _)| path).collect();
         if known.is_empty() {
             known = used.iter().flat_map(|path| rules.iter().filter(|one| one.name == *path && one.holds != Some(false))).collect();
         }
