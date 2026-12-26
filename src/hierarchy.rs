@@ -889,18 +889,21 @@ impl<'a> Kin<'a> {
 
     /// Those of `found` that override or implement none of the others: an answer about them has the others with it. All, if they are too many to look at.
     pub fn tops<'f>(&mut self, found: &'f [Found]) -> rusqlite::Result<Vec<&'f Found>> {
-        let mut tops: Vec<&Found> = found.iter().collect();
-        if found.len() <= FEW {
-            let ids: HashSet<i64> = found.iter().map(|row| row.0).collect();
-            let mut under = HashSet::new();
+        let under = self.among(&found.iter().map(|row| row.0).collect())?;
+        Ok(found.iter().filter(|row| !under.contains_key(&row.0)).collect())
+    }
+
+    /// Those of the definitions `ids` that override or implement another of them, and that one. None, if they are too many to look at.
+    pub fn among(&mut self, ids: &HashSet<i64>) -> rusqlite::Result<HashMap<i64, i64>> {
+        let mut under = HashMap::new();
+        if ids.len() <= FEW {
             for def in defs(self.db, "WHERE s.id IN (SELECT value FROM json_each(?1))", [json!(ids).to_string()])? {
-                if self.overridden(&def)?.0.iter().any(|(over, _)| ids.contains(&over.id)) {
-                    under.insert(def.id);
+                if let Some((over, _)) = self.overridden(&def)?.0.iter().find(|(over, _)| ids.contains(&over.id)) {
+                    under.insert(def.id, over.id);
                 }
             }
-            tops.retain(|row| !under.contains(&row.0));
         }
-        Ok(tops)
+        Ok(under)
     }
 
     /// The types file `file` means by the name `name`.

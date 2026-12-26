@@ -1483,12 +1483,13 @@ fn all_callers_come_at_once_and_a_text_search_tells_what_else_has_the_name() {
             ("src/other.ts", "export class Box {\n  load() { return 'load'; }\n}\nexport const own = (box: Box) => box.load();\nexport const names = ['load', 'store'];\nexport const reload = 1;\n"),
             ("src/wide.ts", &format!("import {{ wide }} from './api';\nexport function every() {{\n{}}}\n", "  wide();\n".repeat(300))),
             ("docs/api.md", "Call `load` with an id.\n"),
+            ("src/plain.ts", &format!("export function plain() {{}}\n{}export const q = 'plain()';\n", (0..45).map(|n| format!("export const p{n} = 'plain';\n")).collect::<String>())),
         ],
     );
     let mut client = Client::handshake(&dir, &[]);
     let answer = client.find_settled(json!({ "name": "load", "file": "src/api.ts" }));
     assert_eq!((totals(&answer), lines_of(&answer).len(), more(&answer)), ((80, 0), 80, None), "{answer}");
-    let found = "text search for the word load, already done, finds besides these lines: 1 other definition, 1 call of something else, 1 comment line, 1 in files that are not indexed (docs/api.md), 1 more:";
+    let found = "text search for the word load, already done, finds besides these lines: 1 other definition, 1 call of something else, 1 comment line, 1 in files that are not indexed (docs/api.md), none of them `load(` or `.load`, 1 more:";
     assert_eq!(searched(&answer).1, [found, "  src/other.ts:5 | export const names = ['load', 'store'];"], "{answer}");
     assert!(answer.contains("\nimport and export statements: src/use.ts:1\n"), "{answer}");
     // Files git does not know yet are searched as well. The two definitions are in two files here.
@@ -1498,6 +1499,9 @@ fn all_callers_come_at_once_and_a_text_search_tells_what_else_has_the_name() {
     // Asking for many lines is asking for all callers, not for more code around each.
     let (_, wide) = client.find(json!({ "name": "load", "file": "src/api.ts", "limit": 500 }));
     assert_eq!(after(&wide, "src/api.ts:2-2 "), after(&answer, "src/api.ts:2-2 "));
+    // Of a word on many lines only those that use it are listed.
+    let (_, plain) = client.find(json!({ "name": "plain" }));
+    assert_eq!(searched(&plain).1, ["text search for the word plain, already done, finds besides these lines: 46 more, 1 of them `plain(` or `.plain`:", "  src/plain.ts:47 | export const q = 'plain()';"], "{plain}");
     // What does not fit either way comes in pages as before, and a page says nothing of the rest.
     let (_, page) = client.find(json!({ "name": "wide" }));
     assert!(page.lines().count() <= 60 && more(&page).is_some() && searched(&page).1.is_empty(), "{page}");
@@ -1538,6 +1542,7 @@ fn a_text_search_shows_what_is_not_sure_to_be_something_else() {
             "  :8 | export const say = 'http://host/build';",
             "  src/gen.ts:1 | export const gen = 'build';",
             "  sub/lib/s.ts:1 | export const s = 'build';",
+            "  app/k.kt:1 | fun main() { build(1) }",
         ],
         "{answer}"
     );
@@ -2076,6 +2081,8 @@ fn a_name_whose_definitions_all_override_those_of_one_file_is_answered_at_once()
         assert!(began.elapsed() < WAIT, "the new file is read");
         std::thread::sleep(Duration::from_millis(20));
     }
+    let (_, list) = client.find(json!({ "name": "go" }));
+    assert!(list.contains("choose one, and its answer has what overrides it too\n") && list.contains("\napp/h0.py:4-7 method in H0, overrides the one in Run\n") && list.contains("\napp/other.py:2-2 method in Other\n"), "{list}");
     let _ = fs::remove_dir_all(dir);
 }
 

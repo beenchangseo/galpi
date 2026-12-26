@@ -72,20 +72,20 @@ const TOOL: &str = "find_symbol";
 pub fn tool_schema(fixed: Option<usize>) -> Value {
     let limit = match fixed {
         Some(lines) => format!("Ignored. This server uses a fixed limit of {lines} lines. Below {MIN_REPLY_LINES}, headers and cursors come on top."),
-        None => format!("Maximum lines, up to 1000. Default {DEFAULT_LIMIT}, or up to {WHOLE} if that holds all callers."),
+        None => format!("Maximum lines, up to 1000. Default {DEFAULT_LIMIT}, or up to {WHOLE} if that holds all."),
     };
     json!({
         "type": "object",
         "properties": {
-            "name": { "type": "string", "description": "Function, method, class, type, constant, field or property (TS/JS), library, or file. `Class.method` picks one of several. `A, B`: several in one answer. `A -> B`: how one reaches the other through calls. Name not known: words of it in any order, `date parse`." },
-            "file": { "type": "string", "description": "File or folder, from the worktree root. With `name`: only the definition in that file, `path:line` for one of several there. Alone: what is defined there, most used first (`.` for the top)." },
-            "show": { "type": "string", "enum": Show::ALL.map(|(name, _)| name), "description": "`callers` (default): source, callers and the other places with the name. `calls`: what it calls and where that is defined. `impact`: callers of callers. `tests`: test files that reach it. `uses`: all types, reads, writes and imports, without the callers. `hierarchy`: what it extends, implements and overrides, and what does so to it. `cycles`: import cycles, of everything or through a `file`." },
-            "diff": { "type": "string", "description": "Instead of `name`: a commit or branch (`HEAD`, `main`). Which definitions differ from it on disk, with their callers and changed code; with `show`, what that reaches and which tests to run." },
-            "root": { "type": "string", "description": "Another git worktree or indexed repository: its absolute path." },
+            "name": { "type": "string", "description": "Function, method, class, type, constant, field, library or file. `Class.method` picks one of several. `A, B`: several in one answer. `A -> B`: how one reaches the other through calls. Not known: words of it, `date parse`." },
+            "file": { "type": "string", "description": "File or folder, from the worktree root. With `name`: where the one you mean is defined (`path:line` for one of several there); callers in all files are listed. Alone: what is defined there, most used first (`.` for the top)." },
+            "show": { "type": "string", "enum": Show::ALL.map(|(name, _)| name), "description": "`callers` (default): source, callers, all that overrides or implements it with the callers of that, and the other places with the name. `hierarchy`: only what it extends, implements or overrides, and what does so to it. `calls`: what it calls. `impact`: callers of callers. `tests`: test files that reach it. `uses`: all types, reads, writes and imports. `cycles`: import cycles, of everything or through a `file`." },
+            "diff": { "type": "string", "description": "Instead of `name`: a commit or branch (`main`). Which definitions differ from it on disk, with their callers; with `show`, what that reaches and which tests to run." },
+            "root": { "type": "string", "description": "Absolute path of another git worktree or indexed repository." },
             "limit": { "type": "integer", "minimum": 1, "description": limit },
-            "cursor": { "type": "string", "description": "Continue the previous answer using the same arguments. A cursor printed after `name <name>` or `file <path>` goes back with those." },
-            "source": { "type": "boolean", "description": "False leaves out the source of definitions and of what changed. Default true." },
-            "snippets": { "type": "boolean", "description": "False leaves out the code of call sites. Default true." },
+            "cursor": { "type": "string", "description": "Continues the previous answer; same arguments." },
+            "source": { "type": "boolean", "description": "False leaves out the source of definitions." },
+            "snippets": { "type": "boolean", "description": "False leaves out the code of call sites." },
         },
     })
 }
@@ -167,8 +167,7 @@ impl ServerHandler for Server {
     fn get_info(&self) -> ServerConfig {
         let about = match &self.bound {
             Some(bound) => format!(
-                "`find_symbol` answers from an index of the TypeScript, JavaScript, Python, Go, Java and Rust code in worktree: {}. Use it before grep/rg to find where something is defined, called or used. \
-                 In a shell, or from an agent without this tool, `{} find <name>` answers the same. \
+                "`find_symbol` answers from an index of the TypeScript, JavaScript, Python, Go, Java and Rust code in worktree: {}. Use it before grep/rg. In a shell, `{} find <name>` answers the same. \
                  `unconfirmed:` sites may call another definition of that name; `refreshing:` means edits are not indexed yet. \
                  If you work in another worktree, pass it as `root`.",
                 bound.root.display(),
@@ -186,7 +185,7 @@ impl ServerHandler for Server {
         let Value::Object(schema) = tool_schema(self.limit) else { unreachable!("the tool argument schema is an object") };
         let tool = Tool::new(
             TOOL,
-            "Prefer this over grep/rg for TS/JS, Python, Go, Java and Rust symbols. One answer has the source of a definition, its callers, and what else a text search for the name finds: every place to edit when it changes. \
+            "Prefer this over grep/rg for TS/JS, Python, Go, Java and Rust symbols. One answer has the source of a definition, its callers, what overrides or implements it, and what else a text search for the name finds: every place to edit when it changes. \
              Not for literal strings, config files or other languages.",
             Arc::new(schema),
         )

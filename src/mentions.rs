@@ -20,7 +20,7 @@ use crate::{
 
 /// Lines the note asks for: with fewer it is put off to a longer answer. It takes more if they are free, as whoever gets a part of the lines searches for them all.
 pub(crate) const LINES: usize = 11;
-/// A word on more lines than this is a plain one (`of`). Its first lines say nothing.
+/// A word on more lines than this is a plain one (`of`). Only the lines that use it are listed, if those are not more.
 const PLAIN: usize = 40;
 /// Files named that are not read.
 const NAMED: usize = 3;
@@ -47,6 +47,15 @@ fn comment(path: &Path, at: usize, line: &str, mark: &str) -> bool {
     };
     let ends = || line.find("*/").is_none_or(|end| line[end + 2..].trim().is_empty());
     line.starts_with(mark) || mark == "//" && (line.starts_with("/*") || line.starts_with('*') && inside()) && ends()
+}
+
+/// Whether `name` is written like something called or reached through a value: `name(`, `.name`, `::name`.
+fn used(line: &str, name: &str) -> bool {
+    let word = |c: char| c.is_alphanumeric() || c == '_';
+    line.match_indices(name).any(|(at, _)| {
+        let (before, after) = (&line[..at], &line[at + name.len()..]);
+        !before.ends_with(word) && !after.starts_with(word) && (after.starts_with('(') || [".", "::", "->"].iter().any(|mark| before.ends_with(mark)))
+    })
 }
 
 /// The folders of the worktree that are git repositories: itself, and those inside it, which git does not search along with it.
@@ -117,7 +126,7 @@ pub(crate) fn note(db: &Connection, root: &Path, name: &str, own: &[&Found], giv
     }
 
     let (mut others, mut elsewhere, mut comments, mut uses, mut unread) = (0, 0, 0, 0, Vec::new());
-    let (mut unlinked, mut rest): (BTreeMap<&str, Vec<Line>>, Vec<Line>) = Default::default();
+    let (mut unlinked, mut rest, mut told): (BTreeMap<&str, Vec<Line>>, Vec<(Line, bool)>, Vec<Line>) = Default::default();
     for (place, text) in &found {
         let (path, at) = (place.0.as_str(), place.1);
         // The first line with the name is the definition's own.
@@ -135,9 +144,12 @@ pub(crate) fn note(db: &Connection, root: &Path, name: &str, own: &[&Found], giv
             Some(true) => elsewhere += 1,
             None if given.counted.contains(place) => uses += 1,
             None => match lang::of(path) {
-                None => unread.push(path),
+                None => {
+                    unread.push(path);
+                    told.extend(used(text, name).then(shown));
+                }
                 Some(lang) if comment(&root.join(path), at, text, lang.comment) => comments += 1,
-                Some(_) => rest.push(shown()),
+                Some(_) => rest.push((shown(), used(text, name))),
             },
         }
     }
@@ -148,34 +160,53 @@ pub(crate) fn note(db: &Connection, root: &Path, name: &str, own: &[&Found], giv
         !known
     });
     let unlinked: Vec<Line> = unlinked.into_values().flatten().collect();
+    // Of a plain word, or of one in a file that is not indexed, the lines that use it.
+    let (every, called) = (rest.len(), format!("`{name}(` or `.{name}`"));
+    let rest: Vec<Line> = rest.into_iter().filter(|(_, used)| every <= PLAIN || *used).map(|(line, _)| line).collect();
 
     let files: BTreeSet<&str> = unread.iter().copied().collect();
     let files: Vec<String> = files.into_iter().map(str::to_string).collect();
+    let unlisted = |lines: &[Line]| if lines.len() > PLAIN { " (not listed)" } else { "" };
+    let listed = |lines: &[Line], of: usize| if lines.len() == of { unlisted(lines).to_string() } else { format!(", {} of them {called}{}", if lines.is_empty() { "none".to_string() } else { lines.len().to_string() }, unlisted(lines)) };
     let mut counts: Vec<String> = [
         (others, count(others, "other definition")),
         (elsewhere, format!("{} of something else", count(elsewhere, "call"))),
         (comments, count(comments, "comment line")),
         (uses, format!("{} (`show: \"uses\"`)", count(uses, "other use"))),
-        (unread.len(), format!("{} in files that are not indexed ({})", unread.len(), some(&files, NAMED))),
+        (unread.len(), format!("{} in files that are not indexed ({}){}", unread.len(), some(&files, NAMED), listed(&told, unread.len()))),
     ]
     .into_iter()
     .filter_map(|(number, told)| (number > 0).then_some(told))
     .collect();
-    let unlisted = |lines: &[Line]| if lines.len() > PLAIN { " (not listed)" } else { "" };
     if !unlinked.is_empty() {
         counts.push(format!("{} not linked to a definition{}", count(unlinked.len(), "call"), unlisted(&unlinked)));
     }
-    if !rest.is_empty() {
-        counts.push(format!("{} more{}", rest.len(), unlisted(&rest)));
+    if every > 0 {
+        counts.push(format!("{every} more{}", listed(&rest, every)));
     }
     if counts.is_empty() {
         counts.push("nothing".to_string());
     }
-    let mut lines: Vec<Line> = [unlinked, rest].into_iter().filter(|lines| lines.len() <= PLAIN).flatten().collect();
+    let mut lines: Vec<Line> = [unlinked, rest, told].into_iter().filter(|lines| lines.len() <= PLAIN).flatten().collect();
     let all = lines.len();
     lines.truncate(room - 1);
     let colon = if lines.is_empty() { String::new() } else if lines.len() < all { format!("; the first {}:", lines.len()) } else { ":".to_string() };
     let (left, mut last) = (all - lines.len(), None);
     let lines = lines.iter().map(|(path, text)| format!("  {}", once(&mut last, path, text))).collect();
     Ok(Some(([vec![format!("text search for the word {name}, already done, finds besides these lines: {}{colon}", counts.join(", "))], lines].concat(), left)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::used;
+
+    #[test]
+    fn a_word_is_used_where_it_is_called_or_reached() {
+        for line in ["prepare()", "x = a.prepare", "`Tool.prepare`", "S::prepare", "p->prepare;", "prepared, then prepare(1)"] {
+            assert!(used(line, "prepare"), "{line}");
+        }
+        for line in ["prepare the food", "#prepare-tools", "a.prepare_tools()", "unprepare()", "\"prepare\": 1"] {
+            assert!(!used(line, "prepare"), "{line}");
+        }
+    }
 }

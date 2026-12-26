@@ -2259,7 +2259,13 @@ pub(crate) fn one_name(tx: &Connection, root: &Path, request: &Request, offset: 
     if files.len() > SEVERAL || files.len() > 1 && reply_room(&answer, limit, 1) < 4 * files.len() {
         // The same name is in many files. Give only the definition list and let the caller choose.
         let limit = limit.min(reply_room(&answer, limit, 2));
-        let page: Vec<Value> = found.iter().skip(offset).take(limit).map(|row| describe(row)).collect();
+        let under = hierarchy::Kin::new(tx).among(&found.iter().map(|row| row.0).collect())?;
+        let over = |row: &Found| under.get(&row.0).and_then(|over| found.iter().find(|row| row.0 == *over)?.4.as_deref());
+        let page: Vec<Value> = found.iter().skip(offset).take(limit).map(|row| {
+            let mut told = describe(row);
+            told["over"] = json!(over(row));
+            told
+        }).collect();
         answer["name"] = json!(asked);
         answer["message"] = json!("Several files define this name. Call again with `file` set to one of them.");
         answer["matches"] = json!(page);
@@ -2872,9 +2878,10 @@ pub fn render(answer: &Value) -> String {
             line!("{} {} {}:{}{}", text(&row["name"]), text(&row["kind"]), text(&row["file"]), row["line"], within(&row["in"]));
         }
     } else if let Some(matches) = answer["matches"].as_array() {
-        line!("\"{}\" is defined in {} files; pass `file` to choose one{}", text(&answer["name"]), answer["total"]["files"], text(&answer["or"]));
+        line!("\"{}\" is defined in {} files; pass `file` to choose one{}{}", text(&answer["name"]), answer["total"]["files"], if matches.iter().any(|row| row["over"].is_string()) { ", and its answer has what overrides it too" } else { "" }, text(&answer["or"]));
         for row in matches {
-            line!("{}:{}-{} {}{}", text(&row["file"]), row["line"], row["end_line"], text(&row["kind"]), within(&row["in"]));
+            let over = row["over"].as_str().map(|over| format!(", overrides the one in {over}")).unwrap_or_default();
+            line!("{}:{}-{} {}{}{over}", text(&row["file"]), row["line"], row["end_line"], text(&row["kind"]), within(&row["in"]));
         }
     } else {
         // In a per-file answer each section, otherwise the whole answer, is one file's answer.
