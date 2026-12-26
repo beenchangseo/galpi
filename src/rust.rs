@@ -3431,7 +3431,7 @@ fn flatten_use_bytes(node: Node, bytes: &[u8], mut prefix: Vec<String>, out: &mu
 // ============================================================================
 
 /// One Cargo crate target (lib, bin, test, bench, example, or build script).
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 struct CrateInfo {
     /// Normalized crate name (`-` replaced with `_`). Empty for a target no path can name: in `tests/task.rs`, `task::f()` is not the test itself.
     name: String,
@@ -3549,6 +3549,8 @@ pub(crate) struct RustWorkspace {
     crate_macros: HashMap<String, HashMap<String, String>>,
     /// All known crate lib roots by normalized package name.
     lib_by_name: HashMap<String, String>,
+    /// What the targets of a package other than its library can name, by the package's folder.
+    packages: HashMap<String, CrateInfo>,
     /// SQLite file id -> file path.
     id_to_path: HashMap<i64, String>,
     /// Names already looked up from a crate root (`resolve_scope`), by crate root and name. Most names no `use` brings in repeat across the files of a crate.
@@ -3712,12 +3714,14 @@ impl RustWorkspace {
         for crate_root in roots {
             ws.walk_module_tree(&crate_root, &crate_root, None, None);
         }
-        // Fallback for standalone `.rs` files without a Cargo.toml (e.g. unit tests / scratch repos).
+        // Files that no module names: without a Cargo.toml, or named by a macro that is not read (`automod::dir!`). They can name what their package can.
         let mut remaining: Vec<String> = rs_files.keys().filter(|p| !ws.files.contains_key(*p)).cloned().collect();
         remaining.sort();
         for path in remaining {
             if !ws.files.contains_key(&path) {
-                ws.crates.entry(path.clone()).or_insert_with(|| CrateInfo { name: stem_of(&path).replace('-', "_"), deps: HashMap::new(), others: HashSet::new() });
+                let mut of = ancestors(parent_dir(&path)).find_map(|dir| ws.packages.get(dir)).cloned().unwrap_or_default();
+                of.name = stem_of(&path).replace('-', "_");
+                ws.crates.entry(path.clone()).or_insert(of);
                 ws.walk_module_tree(&path, &path, None, None);
             }
         }
@@ -3923,9 +3927,11 @@ impl RustWorkspace {
             if let Some(build_rs) = join_rel(dir, RUST_BUILD).filter(|p| rs_files.contains_key(p)) {
                 target_roots.push(build_rs);
             }
+            let target = CrateInfo { name: String::new(), deps: target_deps, others };
             for troot in target_roots {
-                ws.crates.entry(troot).or_insert_with(|| CrateInfo { name: String::new(), deps: target_deps.clone(), others: others.clone() });
+                ws.crates.entry(troot).or_insert_with(|| target.clone());
             }
+            ws.packages.insert(dir.clone(), target);
         }
         ws
     }

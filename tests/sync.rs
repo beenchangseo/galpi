@@ -9075,6 +9075,23 @@ fn a_rust_path_through_a_module_name_bound_differently_in_a_function_links_by_it
     assert_eq!((callers_of(&index, "send", "src/lib.rs"), outside_calls(&index, "send", "src/lib.rs")), (vec![], 1));
 }
 
+/// A file that no `mod` names can still name what its package can: its library and its dependencies. `automod::dir!` names the files of a folder so.
+#[test]
+fn a_rust_file_no_module_names_links_through_its_packages_crates() {
+    let mut bench = Bench::new("rust-no-module");
+    let manifest = "[package]\nname = \"tool\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dev-dependencies]\nautomod = \"1\"\n";
+    bench.write("Cargo.toml", manifest);
+    bench.write("src/lib.rs", "pub struct Command;\nimpl Command {\n    pub fn new() -> Command { Command }\n    pub fn arg(self) -> Command { self }\n}\n");
+    bench.write("tests/builder/main.rs", "automod::dir!(\"tests/builder\");\n");
+    bench.write("tests/builder/help.rs", "use tool::Command;\nfn setup() {\n    Command::new().arg();\n}\n");
+    let mut index = bench.open();
+    assert_eq!(callers_of(&index, "new", "src/lib.rs"), ["tests/builder/help.rs:3 confirmed"]);
+    assert_eq!(callers_of(&index, "arg", "src/lib.rs"), ["tests/builder/help.rs:3 confirmed"]);
+    let manifest = bench.write("Cargo.toml", &manifest.replace("\"tool\"", "\"other\""));
+    bench.check(&mut index, &[manifest], "the library is called something else");
+    assert_eq!(callers_of(&index, "new", "src/lib.rs"), ["tests/builder/help.rs:3 unconfirmed"]);
+}
+
 /// A path whose first name a `use` binds (`use std::io; io::stderr()`) does not start at the crate's own module of that name.
 #[test]
 fn a_rust_path_through_a_used_name_does_not_fall_back_to_the_crates_module() {
