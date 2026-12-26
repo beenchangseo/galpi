@@ -11834,6 +11834,16 @@ fn rust_a_trait_beside_the_macro_that_derives_it() {
     let made = bench.write("made/src/lib.rs", "#[proc_macro_derive(Shown)]\npub fn derive_shown(input: TokenStream) -> TokenStream { input }\n");
     bench.check(&mut index, &[base, made], "the macro again, and the other method is built");
     assert_eq!(found(&index), [of(4, 2), of(5, 4)]);
+    // One crate gives both: `use all::Shown` brings the macro it names and the trait of its star.
+    bench.write("all/Cargo.toml", &package("all", "[dependencies]\nmade = { path = \"../made\" }\nbase = { path = \"../base\" }\n"));
+    let all = bench.write("all/src/lib.rs", "pub use base::*;\npub use made::{self, Shown};\n");
+    let app = bench.write("app/Cargo.toml", &package("app", "[dependencies]\nall = { path = \"../all\" }\n"));
+    let user = bench.write("app/src/lib.rs", "use all::Shown;\nstruct It;\nimpl Shown for It {}\nfn run<T: Shown>(it: &T) {\n    it.show();\n}\n");
+    bench.check(&mut index, &[all, app, user], "a crate that exports both again");
+    assert_eq!(found(&index), [of(5, 2)]);
+    let made = bench.write("made/src/lib.rs", "pub fn derive_shown(input: TokenStream) -> TokenStream { input }\npub struct Shown;\n");
+    bench.check(&mut index, &[made], "a struct has the name now, which hides the star's");
+    assert_eq!(found(&index), []);
 }
 
 #[test]

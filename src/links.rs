@@ -18,7 +18,7 @@ use crate::{
 };
 
 /// Longest `calls:` line of an answer about something else. Every answer pays for it, so what does not fit is only counted.
-const SUMMARY: usize = 160;
+pub(crate) const SUMMARY: usize = 160;
 
 /// One kind of link kept in tables other than `tied`.
 struct Kind {
@@ -461,13 +461,13 @@ pub(crate) fn summary(db: &Connection, found: &[&Found]) -> rusqlite::Result<Opt
     let calls = calls(db, found)?;
     let own = found[0].2.as_str();
     // What another file defines comes first: the source of this file is at hand.
-    let (line, shown) = in_a_line(own, calls.confirmed.iter().filter(|at| at.path != own).chain(calls.confirmed.iter().filter(|at| at.path == own)));
+    let (line, shown) = in_a_line(own, SUMMARY, calls.confirmed.iter().filter(|at| at.path != own).chain(calls.confirmed.iter().filter(|at| at.path == own)));
     let left: Vec<String> = [(calls.confirmed.len() - shown, "more"), (calls.unconfirmed.len(), "unconfirmed")].iter().filter(|(n, _)| *n > 0).map(|(n, what)| format!("{n} {what}")).collect();
     Ok(Some([line, left.join(", ")].iter().filter(|part| !part.is_empty()).cloned().collect::<Vec<_>>().join("; ")).filter(|line| !line.is_empty()))
 }
 
-/// Definitions in one line, by file, and how many of them it holds: the first always, others while they fit. `own` is the file asked about.
-pub(crate) fn in_a_line<'a>(own: &str, reached: impl Iterator<Item = &'a Reached>) -> (String, usize) {
+/// Definitions in one line, by file, and how many of them it holds: the first always, others while they fit in `most` characters. `own` is the file asked about.
+pub(crate) fn in_a_line<'a>(own: &str, most: usize, reached: impl Iterator<Item = &'a Reached>) -> (String, usize) {
     let (mut line, mut shown) = (String::new(), 0);
     'files: for (path, reached) in by_file(reached) {
         let mut last = None;
@@ -482,7 +482,7 @@ pub(crate) fn in_a_line<'a>(own: &str, reached: impl Iterator<Item = &'a Reached
                 holder => full(holder.as_deref(), &one.name),
             };
             let item = format!("{head} {name}:{}", one.line);
-            if shown > 0 && line.chars().count() + item.chars().count() > SUMMARY {
+            if shown > 0 && line.chars().count() + item.chars().count() > most {
                 break 'files;
             }
             line.push_str(&item);

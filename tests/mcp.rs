@@ -1767,7 +1767,7 @@ fn a_type_says_who_implements_it_and_a_method_whose_calls_may_run_it() {
         &[
             ("Shape", &["extended by: here Solid:2", "implemented by: circle.ts Circle:3"], "0 confirmed, 0 unconfirmed"),
             ("Circle", &["extends: shape.ts Base:3", "implements: shape.ts Shape:1", "extended by: here class extends Circle:10"], "0 confirmed, 0 unconfirmed"),
-            ("Shape.area", &["implemented by 3: circle.ts Circle.area:4, half.area:10, Ball.area:8"], "1 confirmed, 0 unconfirmed"),
+            ("Shape.area", &["implemented by 3: circle.ts Circle.area:4, half.area:10, Ball.area:8"], "1 confirmed, 0 unconfirmed; 1 of what implements it"),
             ("Circle.area", &["implements: shape.ts Shape.area:1", "overridden by: here half.area:10"], "0 confirmed, 0 unconfirmed; 1 through Shape.area"),
             ("half.area", &["overrides: here Circle.area:4", "implements: shape.ts Shape.area:1"], "0 confirmed, 0 unconfirmed; 1 through Shape.area"),
             ("Ball.area", &["implements: shape.ts Shape.area:1"], "1 confirmed, 0 unconfirmed; 1 through Shape.area"),
@@ -1815,7 +1815,7 @@ fn a_type_says_who_implements_it_and_a_method_whose_calls_may_run_it() {
         ],
         &[
             ("Shape", &["implemented by 2: p/Base.java Base:2; q/Circle.java new Shape:8"], "1 confirmed, 0 unconfirmed"),
-            ("Shape.area", &["implemented by 3: p/Base.java Base.area:4; q/Circle.java Circle.area:8, .area:5"], "1 confirmed, 0 unconfirmed"),
+            ("Shape.area", &["implemented by 3: p/Base.java Base.area:4; q/Circle.java Circle.area:8, .area:5"], "1 confirmed, 0 unconfirmed; 2 of what implements it"),
             ("Circle.area", &["overrides: p/Base.java Base.area:4", "implements: p/Shape.java Shape.area:3"], "1 confirmed, 0 unconfirmed; 1 through Shape.area"),
             // Another package does not see a method without an access word, and T is a String here.
             ("Circle.own", &[], "0 confirmed, 0 unconfirmed"),
@@ -1846,6 +1846,27 @@ fn a_type_says_who_implements_it_and_a_method_whose_calls_may_run_it() {
             ("Vec.area", &["implements: here Shape.area:2"], "0 confirmed, 0 unconfirmed; 1 through Shape.area"),
             ("Shape.make", &["implemented by 3: src/circle.rs Circle.make:5; here Vec.make:6, T.make:10"], "0 confirmed, 0 unconfirmed"),
         ],
+    );
+}
+
+/// Overloads of one method are named once, the methods of two types or two `impl`s each, though file and name are the same.
+#[test]
+fn what_overrides_a_method_is_named_once_for_each_type() {
+    related(
+        "kin-same-name",
+        &[(
+            "run.py",
+            "class Run:\n    def go(self): ...\n\ndef one():\n    class Own(Run):\n        def go(self): ...\n\ndef two():\n    class Own(Run):\n        def go(self): ...\n",
+        )],
+        &[("Run.go", &["overridden by 2: here Own.go:6, .go:10"], "0 confirmed, 0 unconfirmed")],
+    );
+    related(
+        "kin-same-type",
+        &[
+            ("Cargo.toml", "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n"),
+            ("src/lib.rs", "pub trait Go { fn go(&self); }\npub struct Of<T>(T);\nimpl Go for Of<u8> { fn go(&self) {} }\nimpl Go for Of<i8> { fn go(&self) {} }\n"),
+        ],
+        &[("Go.go", &["implemented by 2: here Of.go:3, .go:4"], "0 confirmed, 0 unconfirmed")],
     );
 }
 
@@ -1938,6 +1959,52 @@ fn a_go_type_implements_what_its_method_set_has_all_methods_of() {
     );
 }
 
+/// Whoever changes what a method takes changes those that override it and the calls of these, which name the type that overrides it.
+#[test]
+fn an_answer_about_a_method_has_the_calls_of_what_overrides_it() {
+    let dir = scratch("kin-beneath");
+    let calls = |count: usize| (0..count).map(|n| format!("export function f{n}(disk: Disk) {{ return disk.load('{n}'); }}\n")).collect::<String>();
+    committed(
+        &dir,
+        &[
+            ("src/store.ts", "export interface Store { load(id: string): string }\nexport class Disk implements Store { load(id: string) { return id; } }\nexport class Ram implements Store { load(id: string) { return id; } }\n"),
+            ("src/any.ts", "import { Store } from './store';\nexport function any(store: Store) { return store.load('a'); }\n"),
+            ("src/ram.ts", "import { Ram } from './store';\nexport function ram(ram: Ram) { return ram.load('b'); }\n"),
+            ("src/disk.ts", &format!("import {{ Disk }} from './store';\n{}", calls(2))),
+        ],
+    );
+    let mut client = Client::handshake(&dir, &[]);
+    let answer = client.find_settled(json!({ "name": "Store.load" }));
+    assert_eq!(counted(&answer), "callers: 1 confirmed, 0 unconfirmed; 3 of what implements it", "{answer}");
+    let all = "calls of Disk.load here:2, which implements this one:
+  src/disk.ts:2 f0 | export function f0(disk: Disk) { return disk.load('0'); }
+  src/disk.ts:3 f1 | export function f1(disk: Disk) { return disk.load('1'); }
+calls of Ram.load here:3, which implements this one:
+  src/ram.ts:2 ram | export function ram(ram: Ram) { return ram.load('b'); }
+";
+    assert!(answer.contains(all), "{answer}");
+    // The answer grows to hold them all, as it does for the callers, unless a limit was asked for.
+    let settled = |client: &mut Client, count: usize, ask: Value| {
+        fs::write(dir.join("src/disk.ts"), format!("import {{ Disk }} from './store';\n{}", calls(count))).unwrap();
+        let began = Instant::now();
+        loop {
+            let answer = client.find_settled(ask.clone());
+            if answer.contains(&format!("; {}{} of what implements it", (count + 1).min(300), if count < 300 { "" } else { "+" })) {
+                return answer;
+            }
+            assert!(began.elapsed() < Duration::from_secs(5), "{answer}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    };
+    let answer = settled(&mut client, 100, json!({ "name": "Store.load" }));
+    assert!(answer.contains("  src/disk.ts:101 f99 | ") && answer.contains("  src/ram.ts:2 ram | ") && !answer.contains("more calls of what"), "{answer}");
+    let answer = client.find(json!({ "name": "Store.load", "limit": 40 })).1;
+    assert!(answer.lines().count() <= 40 + 1 && answer.contains(" more calls of what implements this one (`show: \"hierarchy\"` names it all): "), "{answer}");
+    let answer = settled(&mut client, 400, json!({ "name": "Store.load" }));
+    assert!(answer.contains("+ more calls of what implements this one ") && answer.contains("\n  2 any | "), "{answer}");
+    let _ = fs::remove_dir_all(dir);
+}
+
 /// Code that holds an interface runs what implements it, so following a change goes through the interface. A call that says which method it runs does not count.
 #[test]
 fn calls_through_an_interface_are_listed_and_followed_unless_they_name_another_type() {
@@ -2019,7 +2086,7 @@ fn everything_below_and_above_a_type_is_listed_on_request_page_by_page() {
     assert_eq!(kin(&answer), ["extends: not in the index: Far", "implements: here Top:2", "extended by: src/app.ts C0:2"], "{answer}");
     let answer = client.find(json!({ "name": "Base.run" })).1;
     let [_, line] = kin(&answer)[..] else { panic!("{answer}") };
-    assert!(line.starts_with("overridden by 30: src/app.ts C0.run:2, C1.run:3, ") && line.ends_with(" more (`show: \"hierarchy\"`)"), "{answer}");
+    assert!(line.starts_with("overridden by 30: src/app.ts C0.run:2, C1.run:3, ") && line.ends_with(", C29.run:31"), "whoever changes it needs them all: {answer}");
 
     let whole = client.find(json!({ "name": "Base", "show": "hierarchy", "limit": 100 })).1;
     assert_eq!(body(&whole)[1..8], [
@@ -2055,6 +2122,8 @@ fn everything_below_and_above_a_type_is_listed_on_request_page_by_page() {
         std::thread::sleep(Duration::from_millis(20));
     };
     assert!(kin(&answer)[0].starts_with("implemented by 300+: here W000:2, W001:3, "), "{answer}");
+    let answer = client.find(json!({ "name": "Wide.go" })).1;
+    assert!(kin(&answer)[0].starts_with("implemented by 300+: here W000.go:2, ") && kin(&answer)[0].ends_with(" more (`show: \"hierarchy\"`)"), "{answer}");
     let (_, whole) = client.find(json!({ "name": "Wide", "show": "hierarchy" }));
     assert_eq!(body(&whole)[1], "hierarchy: implemented by 310", "{whole}");
     let _ = fs::remove_dir_all(dir);

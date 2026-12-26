@@ -1362,6 +1362,7 @@ impl<'a> WalkCtx<'a> {
                     let ident: String = inner.trim_start().chars().take_while(|c| c.is_alphanumeric() || *c == '_').collect();
                     if !ident.is_empty() {
                         let exp = if self.mod_stack.is_empty() { ident } else { format!("{}::{ident}", self.mod_stack.join("::")) };
+                        self.exports.push(Export { name: format!("@derive:{exp}"), local: None, from: None });
                         self.exports.push(Export { name: exp.clone(), local: Some(exp), from: None });
                     }
                 }
@@ -3461,6 +3462,8 @@ struct FileExports {
     direct: HashMap<String, String>,
     /// Macro-generated types inferred from top-level inherent `impl Type { ... }` blocks.
     impl_types: HashSet<String>,
+    /// Derive macros this file defines (`@derive:<name>`). A trait may have the same name.
+    derives: HashSet<String>,
     /// Re-exports (`pub use` / `pub mod` / `pub extern crate`): exported name -> from_spec. `#[cfg]` alternatives give a name several.
     reexports: HashMap<String, Vec<String>>,
     /// Non-pub `use` / `extern crate` bindings in this file (`@use:<local>` -> spec).
@@ -3502,7 +3505,7 @@ pub(crate) fn fingerprint(manifests: &[(String, String)]) -> String {
 pub(crate) fn named(row: &str) -> Option<&str> {
     let name = match row.strip_prefix('@').map(|row| row.split_once(':')) {
         None => row,
-        Some(Some(("use" | "block_use" | "impl_type" | "pub_extern" | "macro_export", name))) => name,
+        Some(Some(("use" | "block_use" | "impl_type" | "derive" | "pub_extern" | "macro_export", name))) => name,
         Some(_) => return None,
     };
     name.rsplit("::").next().filter(|name| *name != "*")
@@ -3604,6 +3607,8 @@ impl RustWorkspace {
                     }
                 } else if let Some(ty) = name.strip_prefix("@impl_type:") {
                     entry.impl_types.insert(ty.to_string());
+                } else if let Some(derive) = name.strip_prefix("@derive:") {
+                    entry.derives.insert(derive.to_string());
                 } else if let Some(ext_local) = name.strip_prefix("@pub_extern:") {
                     if let Some(crate_name) = local {
                         entry.reexports.entry(ext_local.to_string()).or_default().push(crate_name.clone());
@@ -4196,10 +4201,21 @@ impl RustWorkspace {
                 Some(specs) => specs,
                 None => e.private_uses.get(&mod_key).filter(|_| can_see_private).map_or(&[], std::slice::from_ref),
             });
+            // A derive macro leaves room for the trait of its name: `pub use clap_builder::*; pub use clap_derive::Parser;` brings both.
+            let mut derive = None;
             if !re_specs.is_empty() {
                 let left = self.outside.borrow().is_some();
                 // Of `#[cfg]` alternatives, one the repository defines comes first.
-                if let Some(target) = re_specs.iter().rev().find_map(|re_spec| self.resolve_place(&cur_file, re_spec, &[], depth + 1, visited)) {
+                let target = re_specs.iter().rev().find_map(|re_spec| {
+                    let target = self.resolve_place(&cur_file, re_spec, &[], depth + 1, visited)?;
+                    let is_derive = is_last && target.inside.as_ref().is_some_and(|name| self.exports.get(&target.file).is_some_and(|exports| exports.derives.contains(name)));
+                    if is_derive {
+                        derive = Some(target);
+                        return None;
+                    }
+                    Some(target)
+                });
+                if let Some(target) = target {
                     if is_last && !is_glob {
                         return Some(target);
                     }
@@ -4208,7 +4224,7 @@ impl RustWorkspace {
                     idx += 1;
                     continue;
                 }
-                if let ([re_spec], false, false) = (re_specs, left, is_glob) {
+                if let ([re_spec], None, false, false) = (re_specs, &derive, left, is_glob) {
                     let mut outside = self.outside.borrow_mut();
                     if outside.is_none() {
                         let re_spec = re_spec.trim_start_matches("::");
@@ -4235,7 +4251,7 @@ impl RustWorkspace {
                     continue;
                 }
                 // A name that a `use` writes comes through no star import. Following one all the same goes round where the star is of that name (`use outside::Kind; use Kind::*;`).
-                if !re_specs.is_empty() {
+                if !re_specs.is_empty() && derive.is_none() {
                     return None;
                 }
                 // 6. Check glob re-exports (`pub use sub::*;`) and (when visible) private globs (`use sub::*;`) in `cur_file`.
@@ -4252,7 +4268,7 @@ impl RustWorkspace {
                     return Some(Place { file: mac_file.clone(), inside: Some(mod_key), item: true });
                 }
             }
-            return None;
+            return derive;
         }
         // Ended on a module file (e.g. `use shape::solid;` or `use shape::solid::*;` or `mod tests { use super::*; }`).
         Some(Place { file: cur_file, inside: inline_prefix, item: false })

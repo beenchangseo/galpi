@@ -2467,6 +2467,7 @@ fn one_file(tx: &Connection, root: &Path, name: &str, named: &[Found], found: &[
     let mut relations = if offset == 0 && line_limit > ROOM_FOR_CALLS { kin.lines(found)? } else { Vec::new() };
     relations.truncate(line_limit.saturating_sub(ROOM_FOR_CALLS));
     let through = if offset == 0 { kin.through(found, hierarchy::FEW)? } else { hierarchy::Through::default() };
+    let beneath = if offset == 0 { Some(kin.beneath(found, hierarchy::FEW)?) } else { None };
     // So do the nearest tests, if the callers do not show one. A definition with very many callers is left alone: following them takes long.
     let tests = if source && offset == 0 && line_limit > ROOM_FOR_CALLS && (1..walk::FEW).contains(&(callers_known + through.count())) { walk::nearest_tests(tx, &mut kin, found)? } else { None };
     let unread = unknown.filter(|_| offset == 0);
@@ -2508,10 +2509,11 @@ fn one_file(tx: &Connection, root: &Path, name: &str, named: &[Found], found: &[
     let remaining_unconfirmed = if skip_unconfirmed { 0 } else { callers_unconfirmed };
     let there = !pagination.full && start <= definitions + lead + callers_known;
     let next = usize::from(remaining_unconfirmed > 0);
+    let first_few = FIRST_USES.max(FIRST_USES * line_limit / DEFAULT_LIMIT);
     let (mut beside, mut used): (Vec<Value>, _) = (Vec::new(), Vec::new());
     for part in [0, 1] {
         // One line more than there is: these lists need none for a cursor.
-        let few = Window { source, snippets, offset: 0, limit: pagination.limit.saturating_sub(next).min(FIRST_USES.max(FIRST_USES * line_limit / DEFAULT_LIMIT)), lines: (pagination.lines + 1).saturating_sub(4 * next), skip_unconfirmed };
+        let few = Window { source, snippets, offset: 0, limit: pagination.limit.saturating_sub(next).min(first_few), lines: (pagination.lines + 1).saturating_sub(4 * next), skip_unconfirmed };
         let (lines, shown) = match (part, &uses) {
             (0, _) if there => through.first(tx, root, &path, &few)?,
             (1, Some(uses)) if there => {
@@ -2525,8 +2527,21 @@ fn one_file(tx: &Connection, root: &Path, name: &str, named: &[Found], found: &[
         pagination.lines -= lines.len();
         beside.extend(lines);
     }
+    // Calls of what overrides it take the lines that are left, unless they cannot be all.
+    if let Some(beneath) = beneath.as_ref().filter(|beneath| there && beneath.counted().is_some()) {
+        // One line is kept for the count of those left out.
+        let few = Window { source, snippets, offset: 0, limit: pagination.limit.saturating_sub(next).min(if beneath.more { first_few } else { usize::MAX }), lines: pagination.lines.saturating_sub(4 * next), skip_unconfirmed };
+        let (lines, shown, short) = beneath.first(tx, root, &path, &few)?;
+        pagination.limit -= shown;
+        pagination.lines -= lines.len();
+        beside.extend(lines);
+        if short {
+            answer["tight"] = json!(true);
+        }
+    }
     // What the counts of callers leave out.
     let mut others = through.counted();
+    others.extend(beneath.and_then(|beneath| beneath.counted()));
     others.extend(uses.as_ref().map(|uses| format!("other uses: {}", uses.counted())));
     answer["others"] = json!(others);
     answer["beside"] = json!(beside);
