@@ -1736,7 +1736,7 @@ fn names_a_python_function_imports_for_itself_are_uses() {
 /// What an answer says of ancestors and overrides, one line each: those with a line of their own joined by `; `, without their code.
 fn kin(answer: &str) -> Vec<String> {
     let words = ["extends", "implements", "overrides", "extended by", "implemented by", "overridden by"];
-    let without = |line: &str| line.split(" | ").next().unwrap().to_string();
+    let without = |line: &str| line.split(" | ").next().unwrap().replace(" (calls in this answer too)", "");
     let mut lines = answer.lines().peekable();
     let mut found = Vec::new();
     while let Some(line) = lines.next() {
@@ -2047,7 +2047,7 @@ fn a_file_with_a_line_picks_one_of_several_definitions_there() {
     let both = client.find_settled(json!({ "name": "put", "file": "p/Store.java" }));
     assert!(both.contains("\ncallers: 300 confirmed, 0 unconfirmed; 1 of what implements it; of one definition alone: `file` with its line, `p/Store.java:3`\n"), "{both}");
     let (_, one) = client.find(json!({ "name": "put", "file": "p/Store.java:4" }));
-    assert!(body(&one)[0] == "p/Store.java:4-4 method Store.put" && one.contains("callers: 150 confirmed, 0 unconfirmed; 1 of what implements it") && one.contains("\nimplemented by: p/Mem.java:4 Mem.put | ") && more(&one).is_none(), "{one}");
+    assert!(body(&one)[0] == "p/Store.java:4-4 method Store.put" && one.contains("callers: 150 confirmed, 0 unconfirmed; 1 of what implements it") && one.contains("\nimplemented by (calls in this answer too): p/Mem.java:4 Mem.put | ") && more(&one).is_none(), "{one}");
     // A line of nothing says nothing.
     let (_, none) = client.find(json!({ "name": "put", "file": "p/Store.java:9" }));
     assert!(none.contains("callers: 300 confirmed"), "{none}");
@@ -2070,7 +2070,7 @@ fn a_name_whose_definitions_all_override_those_of_one_file_is_answered_at_once()
     assert_eq!(all[..2], ["app/base.py:2-222 method Run.go", "app/base.py:224-224 function go"], "{answer}");
     // The long source gives way to what has to change along with it.
     assert!(answer.contains("\n31|         self.n = 28…[+191 lines]\n224| def go(): ...\n"), "{answer}");
-    assert!(answer.contains("Run.go overridden by 5:\n  app/h0.py:4 H0.go | 5| def go( … 6| self, one):\n  app/h1.py:4 H1.go | "), "{answer}");
+    assert!(answer.contains("Run.go overridden by 5 (calls in this answer too):\n  app/h0.py:4 H0.go | 5| def go( … 6| self, one):\n  app/h1.py:4 H1.go | "), "{answer}");
     assert!(answer.contains("callers: 5 confirmed, 0 unconfirmed; 5 of what overrides it"), "{answer}");
     assert!(answer.contains("\n  7 H4.go | return super().go(one)\n") && answer.contains("\n  app/h4.py:10 use4 | return h.go( … 11| 4)\n"), "{answer}");
     assert!(answer.contains("finds besides these lines: nothing"), "{answer}");

@@ -851,16 +851,18 @@ impl<'a> Kin<'a> {
             let below = word.ends_with("by") && defs.iter().all(|(def, _)| def.is_method());
             methods.extend(defs.iter().filter(|(def, _)| def.is_method()).map(|(def, _)| def.id));
             let head = format!("{}{word}", if several { format!("{of} ") } else { String::new() });
+            // Without this some agents ask for the callers of each of them.
+            let told = if below && !stopped && !reached.is_empty() { " (calls in this answer too)" } else { "" };
             if let Some(room) = code.as_mut().filter(|_| below && !stopped && !reached.is_empty()) {
                 if reached.len() <= *room {
                     *room -= reached.len();
                     let item = |one: &Reached| Item { text: format!("{}:{} {}", one.path, one.line, full(one.holder.as_deref(), &one.name)), quote: Some((one.path.clone(), one.line, one.name.clone())) };
-                    let list = List { summary: format!("{head} {}:", reached.len()), note: None, groups: vec![(String::new(), reached.iter().map(item).collect())] };
+                    let list = List { summary: format!("{head} {}{told}:", reached.len()), note: None, groups: vec![(String::new(), reached.iter().map(item).collect())] };
                     let mut part = json!({});
                     list.write(self.db, root, &Window { source: 0, snippets: true, offset: 0, limit: usize::MAX, lines: usize::MAX, skip_unconfirmed: false }, &mut part)?;
                     let written = part["lines"].as_array().into_iter().flatten().filter_map(Value::as_str);
                     match reached.len() {
-                        1 => lines.extend(written.skip(1).map(|line| format!("{head}: {}", line.trim_start()))),
+                        1 => lines.extend(written.skip(1).map(|line| format!("{head}{told}: {}", line.trim_start()))),
                         _ => lines.extend(written.map(str::to_string)),
                     }
                     continue;
@@ -879,7 +881,7 @@ impl<'a> Kin<'a> {
                 let more = if outside.len() > some.len() { format!(", {} more", outside.len() - some.len()) } else { String::new() };
                 line.push_str(&format!("{}not in the index: {}{more}", if line.is_empty() { "" } else { "; " }, some.join(", ")));
             }
-            lines.push(format!("{head}{count}: {line}"));
+            lines.push(format!("{head}{count}{told}: {line}"));
         }
         if more {
             lines.push("what other definitions here implement or override: ask for `Owner.name`".to_string());
