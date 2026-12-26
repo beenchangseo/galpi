@@ -6769,6 +6769,106 @@ fn calls_on_what_is_from_outside_are_counted_and_not_listed() {
     at(&index, &["app/a.ts:2 unconfirmed", "app/b.ts:4 unconfirmed"], 1);
 }
 
+/// The same in Go, whose packages outside the repository are those of no module it has. What a type from outside gives back of a type argument may be of the repository.
+#[test]
+fn go_calls_on_what_is_from_outside_are_counted_and_not_listed() {
+    let mut bench = Bench::new("outside-go");
+    bench.write("go.mod", "module example.com/app\n\ngo 1.22\n");
+    bench.write("set.go", "package app\n\ntype Set struct{}\n\nfunc (s *Set) Add(n int) {}\n");
+    bench.write(
+        "use.go",
+        "package app\n\nimport (\n\t\"sync\"\n\n\t\"example.com/far\"\n)\n\ntype Group struct{ sync.WaitGroup }\n\n\
+         func use(w *sync.WaitGroup, s *Set, f far.Thing, g Group, p *far.Held[Set]) {\n\tw.Add(1)\n\ts.Add(2)\n\tf.Add(3)\n\tfar.Add(4)\n\tg.Add(5)\n\tp.Get().Add(6)\n}\n",
+    );
+    let mut index = bench.open();
+    let at = |index: &Index, wanted: &[&str], outside: u64| {
+        assert_eq!((callers_of(index, "Add", "set.go"), outside_calls(index, "Add", "set.go")), (wanted.iter().map(|line| line.to_string()).collect(), outside));
+    };
+    at(&index, &["use.go:13 confirmed", "use.go:17 unconfirmed"], 4);
+    let module = bench.write("far/go.mod", "module example.com/far\n");
+    let far = bench.write("far/far.go", "package far\n\ntype Thing struct{}\n");
+    bench.check(&mut index, &[module, far], "the repository has that module, which the build does not take from here");
+    at(&index, &["use.go:13 confirmed", "use.go:14 unconfirmed", "use.go:15 unconfirmed", "use.go:17 unconfirmed"], 2);
+}
+
+/// The same in Java, where a type of a package the repository does not have is from outside.
+#[test]
+fn java_calls_on_what_is_from_outside_are_counted_and_not_listed() {
+    let mut bench = Bench::new("outside-java");
+    bench.write("lib/Line.java", "package lib;\npublic class Line { public void add(int x) {} }\n");
+    bench.write(
+        "app/Use.java",
+        "package app;\nimport far.Box;\nimport java.util.List;\nimport lib.Line;\nclass Use extends Box {\n    void run(Line line, Box box, List<Integer> list, Use use) {\n        \
+         line.add(1);\n        box.add(2);\n        list.add(3);\n        use.add(4);\n        box.line().add(5);\n    }\n}\n",
+    );
+    let mut index = bench.open();
+    let at = |index: &Index, wanted: &[&str], outside: u64| {
+        assert_eq!((callers_of(index, "add", "lib/Line.java"), outside_calls(index, "add", "lib/Line.java")), (wanted.iter().map(|line| line.to_string()).collect(), outside));
+    };
+    at(&index, &["app/Use.java:7 confirmed", "app/Use.java:11 unconfirmed"], 3);
+    let far = bench.write("far/Box.java", "package far;\npublic class Box extends Missing { }\n");
+    bench.check(&mut index, &[far], "the repository has that type, below one that is not here");
+    at(&index, &["app/Use.java:7 confirmed", "app/Use.java:11 unconfirmed"], 3);
+}
+
+/// The same in Rust. Only what `Cargo.toml` says is another crate is from outside, and a trait of the repository may give its methods to any type.
+#[test]
+fn rust_calls_on_what_is_from_outside_are_counted_and_not_listed() {
+    let mut bench = Bench::new("outside-rust");
+    let manifest = "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\n";
+    bench.write("Cargo.toml", &format!("{manifest}bytes = \"1\"\n"));
+    bench.write("src/lib.rs", "mod line;\nmod run;\nmod more;\n");
+    bench.write("src/more.rs", "\n");
+    bench.write("src/line.rs", "pub struct Line;\nimpl Line {\n    pub fn push(&mut self, n: u8) {}\n    pub fn new() -> Line { Line }\n}\n");
+    bench.write(
+        "src/run.rs",
+        "use crate::line::Line;\nuse bytes::BytesMut;\nfn run(line: &mut Line, vec: &mut Vec<u8>, bytes: &mut BytesMut, held: &mut bytes::Held<Line>, other: &mut Other) {\n    \
+         line.push(1);\n    vec.push(2);\n    bytes.push(3);\n    held.get().push(4);\n    other.push(5);\n    let more = BytesMut::new();\n    let own = Line::new();\n}\n",
+    );
+    let mut index = bench.open();
+    let at = |index: &Index, wanted: &[&str], outside: u64| {
+        assert_eq!((callers_of(index, "push", "src/line.rs"), outside_calls(index, "push", "src/line.rs")), (wanted.iter().map(|line| line.to_string()).collect(), outside));
+    };
+    at(&index, &["src/run.rs:4 confirmed", "src/run.rs:7 unconfirmed", "src/run.rs:8 unconfirmed"], 2);
+    assert_eq!((callers_of(&index, "new", "src/line.rs"), outside_calls(&index, "new", "src/line.rs")), (vec!["src/run.rs:10 confirmed".to_string()], 1));
+    let more = bench.write("src/more.rs", "pub trait Pushes { fn push(&mut self, n: u8); }\n");
+    bench.check(&mut index, &[more.clone()], "a trait may give the method to a type of another crate");
+    at(&index, &["src/run.rs:4 confirmed", "src/run.rs:6 unconfirmed", "src/run.rs:7 unconfirmed", "src/run.rs:8 unconfirmed"], 1);
+    bench.write("src/more.rs", "\n");
+    bench.check(&mut index, &[more], "the trait is gone");
+    at(&index, &["src/run.rs:4 confirmed", "src/run.rs:7 unconfirmed", "src/run.rs:8 unconfirmed"], 2);
+    bench.write("Cargo.toml", manifest);
+    let manifest = bench.repo.join("Cargo.toml");
+    bench.check(&mut index, &[manifest], "no dependency says what the crate is");
+    at(&index, &["src/run.rs:4 confirmed", "src/run.rs:6 unconfirmed", "src/run.rs:7 unconfirmed", "src/run.rs:8 unconfirmed"], 1);
+}
+
+/// The same in Python: what `rules/python-library.txt` lists, and modules no file or folder here is named like.
+#[test]
+fn python_calls_on_what_is_from_outside_are_counted_and_not_listed() {
+    let mut bench = Bench::new("outside-python");
+    bench.write("lib/line.py", "class Line:\n    def append(self, x): ...\n");
+    bench.write(
+        "app/use.py",
+        "import far\nimport near.deep as near\nfrom far import sub\nfrom .gone import here\nfrom lib.line import Line\n\n\ndef run(line: Line, items: list, other, maybe: list | None):\n    \
+         line.append(1)\n    far.append(2)\n    sub.deep.append(3)\n    items.append(4)\n    other.append(5)\n    far.make().append(6)\n    here.append(7)\n    near.append(8)\n    maybe.append(9)\n",
+    );
+    bench.write("tools/near/other.py", "");
+    let mut index = bench.open();
+    let at = |index: &Index, wanted: &[&str], outside: u64| {
+        let mut all = vec!["app/use.py:9 confirmed".to_string()];
+        all.extend(wanted.iter().map(|line| format!("app/use.py:{line} unconfirmed")));
+        assert_eq!((callers_of(index, "append", "lib/line.py"), outside_calls(index, "append", "lib/line.py")), (all, outside));
+    };
+    at(&index, &["13", "14", "15", "16"], 4);
+    let far = bench.write("tools/scripts/far.py", "def other(): ...\n");
+    bench.check(&mut index, &[far.clone()], "a script here is named like the module");
+    at(&index, &["10", "11", "13", "14", "15", "16"], 2);
+    fs::remove_file(&far).unwrap();
+    bench.check(&mut index, &[far], "it is gone");
+    at(&index, &["13", "14", "15", "16"], 4);
+}
+
 /// The measurement (`measure/calls.sh`) extracts confirmed calls all at once and compares them with the compiler's answer. If the extract differs from the query's answer, the measurement measures the wrong thing.
 #[test]
 fn confirmed_calls_extracted_at_once_equal_the_confirmed_calls_the_query_answers() {
@@ -8970,8 +9070,9 @@ fn a_rust_path_through_a_module_name_bound_differently_in_a_function_links_by_it
          fn hold(tx: mpsc::Sender<u8>) {\n    tx.send(1).unwrap();\n}\n",
     );
     let index = bench.open();
-    assert_eq!(callers_of(&index, "channel", "src/lib.rs"), ["tests/t.rs:7 confirmed", "tests/t.rs:3 unconfirmed"]);
-    assert_eq!(callers_of(&index, "send", "src/lib.rs"), ["tests/t.rs:10 unconfirmed"]);
+    assert_eq!(callers_of(&index, "channel", "src/lib.rs"), ["tests/t.rs:7 confirmed"]);
+    assert_eq!(outside_calls(&index, "channel", "src/lib.rs"), 1);
+    assert_eq!((callers_of(&index, "send", "src/lib.rs"), outside_calls(&index, "send", "src/lib.rs")), (vec![], 1));
 }
 
 /// A path whose first name a `use` binds (`use std::io; io::stderr()`) does not start at the crate's own module of that name.
@@ -8983,7 +9084,7 @@ fn a_rust_path_through_a_used_name_does_not_fall_back_to_the_crates_module() {
     bench.write("src/io/mod.rs", "pub fn stderr() -> u8 {\n    1\n}\n");
     bench.write("src/out.rs", "use std::io;\npub fn print() {\n    let _ = io::stderr();\n}\n");
     let index = bench.open();
-    assert_eq!(callers_of(&index, "stderr", "src/io/mod.rs"), ["src/out.rs:3 unconfirmed"]);
+    assert_eq!(callers_of(&index, "stderr", "src/io/mod.rs"), Vec::<String>::new());
 }
 
 /// A path ending in a name a module re-exports from a child module of the same name (`mod canonicalize; pub use self::canonicalize::canonicalize;`) is the item.
@@ -9332,7 +9433,8 @@ fn rust_option_map_hands_the_value_to_its_closure() {
     );
     let index = bench.open();
     assert_eq!(callers_of(&index, "radius", "src/shape.rs"), ["src/lib.rs:5 confirmed"]);
-    assert_eq!(callers_of(&index, "side", "src/shape.rs"), ["src/lib.rs:4 unconfirmed"]);
+    // `own` is a u8.
+    assert_eq!((callers_of(&index, "side", "src/shape.rs"), outside_calls(&index, "side", "src/shape.rs")), (vec![], 1));
 }
 
 /// Names bound by variants with several or named fields, by a struct pattern and by a variant named alone have the written field types.
@@ -9488,7 +9590,8 @@ fn rust_elements_super_paths_and_aliases_link() {
     let index = bench.open();
     assert_eq!(callers_of(&index, "radius", "src/shape.rs"), ["src/lib.rs:7 confirmed"]);
     assert_eq!(callers_of(&index, "label", "src/shape.rs"), ["src/lib.rs:5 confirmed"]);
-    assert_eq!(callers_of(&index, "new", "src/shape.rs"), ["src/lib.rs:6 confirmed", "src/shape.rs:11 unconfirmed"]);
+    assert_eq!(callers_of(&index, "new", "src/shape.rs"), ["src/lib.rs:6 confirmed"]);
+    assert_eq!(outside_calls(&index, "new", "src/shape.rs"), 1);
     assert_eq!(callers_of(&index, "helper", "src/lib.rs"), ["src/lib.rs:11 confirmed"]);
 }
 

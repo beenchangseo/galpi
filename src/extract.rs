@@ -4133,10 +4133,14 @@ fn package_names(imports: &[Imported]) -> HashMap<String, String> {
         .map(|import| {
             let mut parts = import.module.rsplit('/');
             let last = parts.next().unwrap_or_default();
-            let version = last.len() > 1 && last.starts_with('v') && last[1..].bytes().all(|digit| digit.is_ascii_digit());
-            (import.alias.clone().unwrap_or_else(|| if version { parts.next().unwrap_or(last) } else { last }.to_string()), import.module.clone())
+            (import.alias.clone().unwrap_or_else(|| if is_version(last) { parts.next().unwrap_or(last) } else { last }.to_string()), import.module.clone())
         })
         .collect()
+}
+
+/// Whether the last segment of a Go import path is a version (v2), not a name.
+pub(crate) fn is_version(last: &str) -> bool {
+    last.len() > 1 && last.starts_with('v') && last[1..].bytes().all(|digit| digit.is_ascii_digit())
 }
 
 /// Turns what was read from one file of a language where one import brings in a whole package (Go) into the form that goes into the graph.

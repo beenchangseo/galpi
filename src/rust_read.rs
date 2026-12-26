@@ -580,9 +580,12 @@ impl<'t> Reader<'_, 't> {
                 let part = if asked.is_empty() { asked } else { format!("i({asked})") };
                 let of: Vec<String> = self.children(node).into_iter().map(|child| self.asking(child, part.clone())).collect();
                 let of = of.first().map_or(NONE, |first| first);
-                // Opened, `vec![x]` is `[x]`.
-                let is_vec = self.original[..node.start_byte()].trim_end().strip_suffix('!').and_then(|before| vec_word(before.trim_end()));
-                if let Some(vec) = is_vec { format!("k({vec};{of})") } else { format!("A({of})") }
+                // Opened, `vec![x]` is `[x]`. What another macro makes of it is not known.
+                match self.original[..node.start_byte()].trim_end().strip_suffix('!').map(|before| vec_word(before.trim_end())) {
+                    Some(Some(vec)) => format!("k({vec};{of})"),
+                    Some(None) => NONE.to_string(),
+                    None => format!("A({of})"),
+                }
             }
             "reference_expression" => {
                 let of = field(FIELDS.value).map_or(NONE.to_string(), |value| self.asking(value, asked));

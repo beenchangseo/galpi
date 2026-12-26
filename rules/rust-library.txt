@@ -5,6 +5,8 @@
 // `#+prelude`: macros and variants that need no path. `#+Name`: methods another crate's trait adds to Name.
 // `=path path path`: paths other crates give one name; it is known by the first.
 // `^path<path name name`: a trait of another crate, the trait it builds on, and the methods it has itself. Its crate gives it to a `Box` or `Pin` of what has it, too.
+// `!name name`: methods of the library's traits that take another type, so that a repository can write one for a type of the library (`impl From<Mine> for String`).
+// `?Name module::Name`: the library's traits. What `Name::f(x)` runs is of the type of x.
 =futures_core::Stream futures_core::stream::Stream futures::Stream futures::stream::Stream futures_util::Stream futures_util::stream::Stream
 =futures_core::FusedStream futures_core::stream::FusedStream futures::stream::FusedStream futures_util::stream::FusedStream
 =futures::stream futures_util::stream
@@ -19,6 +21,12 @@
 =proc_macro2::Ident syn::Ident
 ^futures_core::Stream< poll_next size_hint
 ^futures_core::FusedStream<futures_core::Stream is_terminated
+!from try_from from_iter extend eq ne partial_cmp lt le gt ge add sub mul div rem bitand bitor bitxor shl shr add_assign sub_assign mul_assign div_assign rem_assign as_ref as_mut borrow borrow_mut index index_mut sum product
+?Clone Default From Into TryFrom TryInto AsRef AsMut Borrow BorrowMut ToOwned ToString FromStr Any error::Error PartialEq Eq PartialOrd Ord Hash Hasher BuildHasher Drop Deref DerefMut Index IndexMut RangeBounds
+?Add Sub Mul Div Rem Neg Not BitAnd BitOr BitXor Shl Shr AddAssign SubAssign MulAssign DivAssign RemAssign BitAndAssign BitOrAssign BitXorAssign ShlAssign ShrAssign Fn FnMut FnOnce AsyncFn AsyncFnMut AsyncFnOnce
+?Display Debug LowerHex UpperHex Octal Binary Pointer LowerExp UpperExp Write Read BufRead Seek IsTerminal Termination Future IntoFuture Wake GlobalAlloc ToSocketAddrs Pattern SliceIndex Join Concat
+?Iterator IntoIterator DoubleEndedIterator ExactSizeIterator FusedIterator FromIterator Extend Sum Product Step
+?AsFd AsRawFd FromRawFd IntoRawFd AsHandle AsRawHandle FromRawHandle IntoRawHandle AsSocket AsRawSocket FromRawSocket IntoRawSocket OsStrExt OsStringExt PermissionsExt MetadataExt FileExt FileTypeExt DirEntryExt OpenOptionsExt DirBuilderExt CommandExt ChildExt ExitStatusExt SocketAddrExt
 #+prelude
 Some<T>(T)->Option<T>
 Ok<T>(T)->Result<T,_>

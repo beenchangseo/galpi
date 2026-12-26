@@ -3347,7 +3347,7 @@ impl<'a> WalkCtx<'a> {
     }
 }
 
-fn is_rust_primitive(s: &str) -> bool {
+pub(crate) fn is_rust_primitive(s: &str) -> bool {
     matches!(s, "bool" | "char" | "str" | "u8" | "u16" | "u32" | "u64" | "u128" | "usize" | "i8" | "i16" | "i32" | "i64" | "i128" | "isize" | "f32" | "f64")
 }
 
@@ -3437,6 +3437,8 @@ struct CrateInfo {
     name: String,
     /// Extern crate name (normalized) -> lib root path of the dependency crate inside the repository.
     deps: HashMap<String, String>,
+    /// Extern crate names of the dependencies that are not in the repository.
+    others: HashSet<String>,
 }
 
 /// Resolved module-tree metadata for one indexed `.rs` file.
@@ -3715,7 +3717,7 @@ impl RustWorkspace {
         remaining.sort();
         for path in remaining {
             if !ws.files.contains_key(&path) {
-                ws.crates.entry(path.clone()).or_insert_with(|| CrateInfo { name: stem_of(&path).replace('-', "_"), deps: HashMap::new() });
+                ws.crates.entry(path.clone()).or_insert_with(|| CrateInfo { name: stem_of(&path).replace('-', "_"), deps: HashMap::new(), others: HashSet::new() });
                 ws.walk_module_tree(&path, &path, None, None);
             }
         }
@@ -3806,9 +3808,14 @@ impl RustWorkspace {
             let enclosing_patch = ancestors(dir).find_map(|d| ws_patches.get(d));
 
             let mut deps: HashMap<String, String> = HashMap::new();
+            let mut others: HashSet<String> = HashSet::new();
             let mut collect_deps = |table: &dyn TableLike| {
                 for (dep_key, dep_val) in table.iter() {
                     let alias = dep_key.replace('-', "_");
+                    let real = |from: &dyn TableLike| from.get("package").and_then(Item::as_str).unwrap_or(dep_key).replace('-', "_");
+                    if !ws.lib_by_name.contains_key(&dep_val.as_table_like().map_or(alias.clone(), real)) {
+                        others.insert(alias.clone());
+                    }
                     // Code names a dependency by its library (`[lib] name`), or by the key if `package` renames it.
                     let named = |package: &str, lib: &String| if package == dep_key { lib.clone() } else { alias.clone() };
                     // Check `workspace = true`
@@ -3868,7 +3875,7 @@ impl RustWorkspace {
 
             // Register lib crate.
             if let Some(ref lr) = lib_root {
-                ws.crates.insert(lr.clone(), CrateInfo { name: lib_name.clone(), deps: deps.clone() });
+                ws.crates.insert(lr.clone(), CrateInfo { name: lib_name.clone(), deps: deps.clone(), others: others.clone() });
             }
 
             // Non-lib targets (bin, test, bench, example) can import their own package's lib crate.
@@ -3917,7 +3924,7 @@ impl RustWorkspace {
                 target_roots.push(build_rs);
             }
             for troot in target_roots {
-                ws.crates.entry(troot).or_insert_with(|| CrateInfo { name: String::new(), deps: target_deps.clone() });
+                ws.crates.entry(troot).or_insert_with(|| CrateInfo { name: String::new(), deps: target_deps.clone(), others: others.clone() });
             }
         }
         ws
@@ -4038,6 +4045,22 @@ impl RustWorkspace {
     pub(crate) fn resolve_full(&self, from: &str, spec: &str) -> Option<(i64, Option<String>)> {
         self.outside.take();
         self.resolve_inner_opt(from, spec, &[], 0, &mut Steps::new())
+    }
+
+    /// The path (`::tokio::time::sleep`) that `path`, written in `from`, has outside the repository: it starts at a crate of the standard library or at a dependency that is not here, maybe through a `use`.
+    pub(crate) fn beyond(&self, from: &str, path: &str, uses: &[(String, String, String)]) -> Option<String> {
+        let path = path.strip_prefix("::").unwrap_or(path);
+        let segs = segments(path);
+        let head = *segs.first()?;
+        if let Some((spec, ..)) = uses.iter().find(|(_, name, local)| local == head && name != "*") {
+            // `use tokio::time; use time::sleep;`: the second is read without the first being asked for itself.
+            let uses: Vec<_> = uses.iter().filter(|(.., local)| local != head).cloned().collect();
+            let whole = self.beyond(from, spec, &uses)?;
+            return Some(segs[1..].iter().fold(whole, |whole, seg| whole + "::" + seg));
+        }
+        let of = self.crates.get(&self.files.get(from)?.crate_root)?;
+        let known = matches!(head, "std" | "core" | "alloc" | "proc_macro") || of.others.contains(head);
+        (known && self.start_file(from, path, &segs, &[], None).is_none()).then(|| format!("::{path}"))
     }
 
     /// The columns `def_file` and `def_name` of an import: a definition of the repository, or only the path that a name re-exported here has outside.
@@ -4184,7 +4207,7 @@ impl RustWorkspace {
                     if outside.is_none() {
                         let re_spec = re_spec.trim_start_matches("::");
                         let starts_here = self.start_file(&cur_file, re_spec, &re_spec.split("::").collect::<Vec<_>>(), &[], None).is_some();
-                        *outside = (!starts_here).then(|| (re_spec.to_string(), true));
+                        *outside = (!starts_here).then(|| (self.beyond(&cur_file, re_spec, &[]).unwrap_or_else(|| re_spec.to_string()), true));
                     }
                     if let Some((path, itself)) = outside.as_mut() {
                         segs[idx + 1..].iter().for_each(|seg| path.extend(["::", seg]));

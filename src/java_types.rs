@@ -522,6 +522,33 @@ impl<'a> Rules<'a> {
         Ok(self.choose(call)?.and_then(|choice| choice.candidate.method.id))
     }
 
+    /// Whether call `call`, which `link` found nothing for, is of a method from outside the repository: the type it is made on has or may have the method there, and no type here that is on the way does.
+    pub(crate) fn outside(&mut self, call: i64) -> Read<bool> {
+        let before = std::mem::replace(&mut self.cut, false);
+        let found = self.outside_read(call)?;
+        Ok(!std::mem::replace(&mut self.cut, before) && found)
+    }
+
+    fn outside_read(&mut self, call: i64) -> Read<bool> {
+        if let Some(choice) = self.choose(call)? {
+            return Ok(matches!(choice.candidate.owner, Id::Library(_)));
+        }
+        let Some(row) = self.row(call)? else { return Ok(false) };
+        let expr = row.expr.clone().unwrap_or_default();
+        let on = split(&expr, '|')[0];
+        if matches!(opened(on).0, 'b' | 'k') {
+            return Ok(false);
+        }
+        let of = self.eval(&row, on, Reading::Alone)?.0;
+        let Some((id, args)) = self.instance(&of) else { return Ok(false) };
+        let lineage = self.lineage(&id)?;
+        if lineage.unread_here {
+            return Ok(false);
+        }
+        let candidates = self.members(&id, &args, &row.name, row.file)?.candidates;
+        Ok(candidates.iter().all(|one| matches!(one.owner, Id::Library(_))) && (!candidates.is_empty() || lineage.unread_class || lineage.unread_interface))
+    }
+
     /// What call `call` is made on.
     pub(crate) fn made_on(&mut self, call: i64) -> Read<On> {
         let Some(row) = self.row(call)? else { return Ok(On::Unknown) };

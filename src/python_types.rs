@@ -216,6 +216,8 @@ enum Place {
     Set(i64, Rc<[(u32, Name)]>),
     Module(i64),
     Space(Name),
+    /// Something of a module outside the repository that is not listed, or the module.
+    Outside,
 }
 
 struct Info {
@@ -580,18 +582,18 @@ impl<'a> Rules<'a> {
         }
     }
 
-    /// The definitions call `call` of `name` refers to.
-    pub(crate) fn link(&mut self, call: i64, name: &str) -> Read<Vec<i64>> {
+    /// The definitions call `call` of `name` refers to. With none, whether it is of something outside the repository.
+    pub(crate) fn link(&mut self, call: i64, name: &str) -> Read<(Vec<i64>, bool)> {
         let row: Option<(i64, Option<String>, Option<String>)> = self
             .db
             .prepare_cached("SELECT file, expr, CASE WHEN lexical THEN COALESCE(receiver, name) END FROM call WHERE id = ?1")?
             .query_row([call], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
             .optional()?;
-        let Some((file, Some(expr), refers)) = row else { return Ok(Vec::new()) };
+        let Some((file, Some(expr), refers)) = row else { return Ok(Default::default()) };
         let at = self.outside(file)?;
         self.steps = 0;
         let (of, _) = halves(&expr);
-        let mut out = Vec::new();
+        let (mut out, mut outside) = (Vec::new(), false);
         match of.strip_suffix(name).and_then(|rest| rest.strip_suffix('.')) {
             Some(of) => {
                 let value = self.value(of, &at)?;
@@ -601,12 +603,75 @@ impl<'a> Rules<'a> {
                         self.targets(&module, name, &mut out)?;
                     }
                 }
+                outside = out.is_empty() && (self.is_outside(&value, name)? || value == Ty::Unknown && self.names_outside(of, &at)?);
             }
             None => self.named_targets(refers.as_deref().filter(|refers| !refers.is_empty()).unwrap_or(of), name, &at, &mut out)?,
         }
         out.sort();
         out.dedup();
-        Ok(out)
+        Ok((out, outside))
+    }
+
+    /// Whether member `name` of a value is one a class or module of `LIBRARY` has, whatever the value may be.
+    fn is_outside(&mut self, of: &Ty, name: &str) -> Read<bool> {
+        let slot = match of {
+            Ty::Str(_) | Ty::Int(_) | Ty::Bool(_) => {
+                let of = self.wide(of)?;
+                return self.is_outside(&of, name);
+            }
+            Ty::Tuple(_) => {
+                let of = self.builtin("tuple", Vec::new())?;
+                return self.is_outside(&of, name);
+            }
+            Ty::Var(var) => {
+                let of = self.bound(var)?;
+                return self.is_outside(&of, name);
+            }
+            Ty::Union(parts) => {
+                let mut any = false;
+                for part in parts.iter().filter(|part| **part != Ty::None) {
+                    if !self.is_outside(part, name)? {
+                        return Ok(false);
+                    }
+                    any = true;
+                }
+                return Ok(any);
+            }
+            Ty::Module(file) => return Ok(*file < 0),
+            Ty::Inst(class, _) => self.slot(*class, name, None)?,
+            Ty::Super(class, after, _) => self.slot(*class, name, Some(*after))?,
+            Ty::Type(inner) => match &**inner {
+                Ty::Inst(class, _) => self.slot(*class, name, None)?,
+                _ => return Ok(false),
+            },
+            _ => return Ok(false),
+        };
+        Ok(matches!(slot, Slot::At { of, near, .. } if of.0 < 0 && near.as_ref().is_none_or(|(near, _)| near.0 < 0)))
+    }
+
+    /// Whether `text` names something of a module outside the repository that is not listed, or the module: `np.linalg` after `import numpy as np`.
+    fn names_outside(&mut self, text: &str, at: &At) -> Read<bool> {
+        let path = |rest: &str| rest.chars().all(|c| c == '.' || c == '_' || c.is_alphanumeric());
+        let place = match text.strip_prefix('&').and_then(|text| text.split_once(':')) {
+            Some((spec, rest)) => {
+                let end = if rest.starts_with('*') { 1 } else { word(rest) };
+                if !path(&rest[end..]) {
+                    return Ok(false);
+                }
+                self.local_import(at.file, spec, &rest[..end])?
+            }
+            None => {
+                let end = word(text);
+                if end == 0 || !path(&text[end..]) {
+                    return Ok(false);
+                }
+                match self.whole(at.file, &text[..end], &text[end..])? {
+                    Some((place, _)) => Some(place),
+                    None => self.place(at.file, &text[..end])?,
+                }
+            }
+        };
+        Ok(matches!(place, Some(Place::Outside)))
     }
 
     /// What call `call` of the method `name` is made on.
@@ -802,7 +867,7 @@ impl<'a> Rules<'a> {
         match row {
             Some((Some(local), ..)) => return self.own_place(file, &local),
             Some((None, Some(_), Some(from), _, Some(there))) if from == file && there == name => return self.beside(file, name),
-            Some((None, Some(spec), from, other, Some(there))) => return self.brought(&spec, from, other.as_deref(), &there),
+            Some((None, Some(spec), from, other, Some(there))) => return self.brought(file, &spec, from, other.as_deref(), &there),
             _ => {}
         }
         if let Some(own) = self.own_place(file, name)? {
@@ -816,7 +881,7 @@ impl<'a> Rules<'a> {
                     (None, Some(spec)) => self.outer(&spec, name)?,
                     _ => None,
                 };
-                if found.is_some() {
+                if found.as_ref().is_some_and(|found| !matches!(found, Place::Outside)) {
                     return Ok(found);
                 }
             }
@@ -838,16 +903,21 @@ impl<'a> Rules<'a> {
     }
 
     /// What `from spec import name` brings, `spec` leading to a file, a folder or outside the repository.
-    fn brought(&mut self, spec: &str, file: Option<i64>, folder: Option<&str>, name: &str) -> Read<Option<Place>> {
+    fn brought(&mut self, by: i64, spec: &str, file: Option<i64>, folder: Option<&str>, name: &str) -> Read<Option<Place>> {
+        const OUTSIDE: &str = "SELECT EXISTS (SELECT 1 FROM import WHERE file = ?1 AND +spec = ?2 AND target IS NULL AND def_file IS NULL AND def_name IS NOT NULL)";
         match (file, folder) {
             (Some(file), _) if name == "*" || name.is_empty() => Ok(Some(Place::Module(file))),
             (Some(file), _) => match self.place(file, name)? {
+                Some(Place::Outside) => Ok(self.beside(file, name)?.or(Some(Place::Outside))),
                 Some(found) => Ok(Some(found)),
                 None => self.beside(file, name),
             },
             (None, Some(folder)) if name == "*" || name.is_empty() => Ok(Some(Place::Space(folder.into()))),
             (None, Some(folder)) => self.below(folder, name),
-            (None, None) => self.outer(spec, name),
+            (None, None) => match self.outer(spec, name)? {
+                None if self.db.prepare_cached(OUTSIDE)?.query_row(params![by, spec], |row| row.get(0))? => Ok(Some(Place::Outside)),
+                found => Ok(found),
+            },
         }
     }
 
@@ -891,6 +961,7 @@ impl<'a> Rules<'a> {
             }
             Place::Module(file) => Ok(Ty::Module(*file)),
             Place::Space(folder) => Ok(Ty::Space(folder.clone())),
+            Place::Outside => Ok(Ty::Unknown),
         }
     }
 
@@ -1828,7 +1899,7 @@ impl Rules<'_> {
             },
             [first, ..] if first.is_ascii_alphabetic() || *first == b'_' => match self.place(at.file, of)? {
                 // An import of what is not here leaves what the file has for it.
-                None => Some(Place::Defs(at.file, self.inside(at.file, None, of)?.into())),
+                None | Some(Place::Outside) => Some(Place::Defs(at.file, self.inside(at.file, None, of)?.into())),
                 found => found,
             },
             _ => None,
@@ -1869,7 +1940,7 @@ impl Rules<'_> {
             // The `+` keeps SQLite from preparing this again for every value, to see whether the index of empty specs fits.
             self.db.prepare_cached("SELECT target, other FROM import WHERE file = ?1 AND +spec = ?2 AND name = ?3")?.query_row(params![file, spec, name], |row| Ok((row.get(0)?, row.get(1)?))).optional()?;
         match row {
-            Some((target, other)) => self.brought(spec, target, other.as_deref(), name),
+            Some((target, other)) => self.brought(file, spec, target, other.as_deref(), name),
             None => self.outer(spec, name),
         }
     }
@@ -2063,7 +2134,7 @@ impl Rules<'_> {
                 .query_map([file], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)))?
                 .collect::<Result<_, _>>()?;
             for (local, spec, target, other) in rows {
-                out.extend(self.brought(&spec, target, other.as_deref(), "*")?.map(|place| (local.into(), place)));
+                out.extend(self.brought(file, &spec, target, other.as_deref(), "*")?.map(|place| (local.into(), place)));
             }
         }
         let out: Rc<[(Name, Place)]> = out.into();
@@ -2565,6 +2636,7 @@ impl Rules<'_> {
             }
             Ty::Module(file) => {
                 let found = match self.place(*file, name)? {
+                    Some(Place::Outside) => self.beside(*file, name)?.or(Some(Place::Outside)),
                     Some(found) => Some(found),
                     None if *file > 0 => self.beside(*file, name)?,
                     None => {

@@ -127,6 +127,7 @@ CREATE INDEX export_by_local ON export (file, local);
 CREATE INDEX export_by_from ON export (from_file, file);
 CREATE INDEX export_by_other ON export (from_other) WHERE from_other IS NOT NULL;
 -- Imported names. target, other are the file the import string points to; def_file, def_name the definition at the end of the re-export chain.
+--   In Go, Python and Rust a def_name without a def_file is the path of the package, module or item outside the repository that the name is known to stand for.
 -- A member called through a whole-module import name (ns.f()) is one row too. name is f, local is 'ns.f'. In Python only names used without a call have such a row.
 -- What functions and classes of a Python file import has local 'module:name', after what is imported ('module:name.f' for a member used through it).
 -- A Go import points to a package folder, not a file. That folder goes in other. The repository folder is ''; NULL if unresolved.
@@ -878,7 +879,6 @@ impl Index {
         let mut rescope: BTreeSet<String> = BTreeSet::new();
         let java_file = |path: &str| lang::of(path).is_some_and(|lang| matches!(lang.resolver, lang::Resolver::Java));
         let typescript_file = |path: &str| lang::of(path).is_some_and(|lang| matches!(lang.resolver, lang::Resolver::Oxc));
-        let python_file = |path: &str| lang::of(path).is_some_and(|lang| matches!(lang.resolver, lang::Resolver::Python));
         let mut java_names_moved = stored.iter().any(|(path, &(id, _))| removed.contains(&id) && java_file(path));
         let scripts_gone = stored.iter().any(|(path, (id, _))| removed.contains(id) && typescript_file(path));
         // Type names of Java files declared or no longer declared, and packages with the files that joined them.
@@ -891,7 +891,10 @@ impl Index {
         // What names of Python files mean something else since this edit.
         let mut renamed: Vec<python_refresh::Moved> = Vec::new();
         let mut macros_moved = rust_shared::Moved::default();
+        // Names of methods that Rust traits of the repository got or lost.
+        let mut trait_methods: BTreeSet<String> = BTreeSet::new();
         for id in &removed {
+            trait_methods.extend(rust_trait_methods(&tx, *id)?);
             renamed.extend(python_refresh::member(&tx, *id)?);
             mark_below(&tx, *id)?;
             let packaged: Option<String> =
@@ -960,6 +963,7 @@ impl Index {
             names: RefCell::default(),
             java_types: RefCell::default(),
             rust_manifests: OnceCell::new(),
+            python_modules: OnceCell::new(),
             rust: RefCell::default(),
         };
         // What a Rust file holds hangs on the macros of others that it calls. Those definitions are read first, and a file is read again when one of them moved.
@@ -1007,9 +1011,13 @@ impl Index {
             let (types_before, package_before) = if java_file(rel) { (declared_types(&tx, id)?, package_of(&tx, id)?) } else { Default::default() };
             // What other files read of a TypeScript file (`ts_types.rs`) and of a Python file (`python_types.rs`). On the first index every file is judged anyway.
             let written = if typescript_file(rel) && !stored.is_empty() { Some(TypeScriptRows::of(&tx, id)?) } else { None };
-            let told = if python_file(rel) && !added.contains(rel) { Some(python_refresh::told(&tx, id)?) } else { None };
-            let read = if !added.contains(rel) && !typescript_file(rel) && !python_file(rel) { Some(read_rows(&tx, id)?) } else { None };
+            let told = if is_python(rel) && !added.contains(rel) { Some(python_refresh::told(&tx, id)?) } else { None };
+            let read = if !added.contains(rel) && !typescript_file(rel) && !is_python(rel) { Some(read_rows(&tx, id)?) } else { None };
+            let methods_before = if rusted(rel) && !stored.is_empty() { Some(rust_trait_methods(&tx, id)?) } else { None };
             let (exports_changed, kept, hosts, exports_before) = work.rewrite(id, &path, hash, &facts)?;
+            if let Some(before) = methods_before {
+                trait_methods.extend(before.symmetric_difference(&rust_trait_methods(&tx, id)?).cloned());
+            }
             if rusted(rel) {
                 rust_shared::put_calls(&tx, id, &called)?;
             }
@@ -1062,7 +1070,14 @@ impl Index {
         let java_moved = rewritten.iter().any(|file| file.exports_changed && java(&file.path));
         let moved = if structural || java_moved { work.resolve_again(structural)? } else { 0 };
         report.relinked += moved;
-        if moved > 0 || submodules_moved {
+        // Which package is outside the repository hangs on the modules it has (`GoModules::beyond`).
+        let mut modules_moved = false;
+        if structural && self.go_modules.is_some() {
+            let modules = Some(work.go_modules.told());
+            modules_moved = meta(&tx, "go_modules")? != modules && !stored.is_empty();
+            tx.execute("INSERT OR REPLACE INTO meta (key, value) VALUES ('go_modules', ?1)", [modules])?;
+        }
+        if moved > 0 || submodules_moved || modules_moved {
             // A file an import or re-export points to has changed. Drop the definitions found before and match every link again.
             memo.clear();
             report.relinked += work.relink_all(&mut memo)?;
@@ -1071,6 +1086,9 @@ impl Index {
             for file in rewritten.iter().filter(|file| file.exports_changed && !rust_path(&file.path)) {
                 report.relinked += work.relink_through(&mut memo, file.id)?;
             }
+        }
+        if structural && !stored.is_empty() {
+            report.relinked += work.mark_outside()?;
         }
         // Where a Rust path leads follows from the export rows, the set of Rust files and the manifests alone. If none of them changed since the links were last matched, in this process or another, no link did.
         if self.rust_configs.is_some() && structural {
@@ -1108,6 +1126,10 @@ impl Index {
         // Edits to bodies only are like that. Others widen to files that follow types through that file (seed 1).
         {
             let mut mark = tx.prepare_cached(MARK)?;
+            // A trait may give its methods to any type, so what no trait here declared may have been from outside (`outside` in rust_types.rs).
+            for name in &trait_methods {
+                tx.prepare_cached("INSERT OR IGNORE INTO stale (file, seed) SELECT DISTINCT file, 0 FROM call WHERE name = ?1")?.execute([name])?;
+            }
             let mut reshaped: Vec<i64> = Vec::new();
             let mut narrowed: Vec<(i64, bool, Narrowed)> = Vec::new();
             let mut moved: BTreeMap<i64, Moved> = BTreeMap::new();
@@ -1120,7 +1142,7 @@ impl Index {
                     continue;
                 }
                 // A Python file widens by the names of what changed in it. Of a new one that is its own name in its package: other names lead to it through imports (`touch`).
-                if file.path.to_str().is_some_and(python_file) {
+                if file.path.to_str().is_some_and(is_python) {
                     let names = match &file.told {
                         Some(before) => python_refresh::moved(before, &python_refresh::told(&tx, file.id)?),
                         None => {
@@ -1631,6 +1653,8 @@ struct GoModules {
     /// Importable modules are the own module, modules of a workspace that lists that module in `use`, and modules swapped in by relative path (`replace`).
     /// Another module in the same repository is not linked unless listed here. The build reads that module from outside the repository (the module cache).
     modules: HashMap<String, Vec<(String, String)>>,
+    /// Paths of all modules of the repository.
+    declared: Vec<String>,
     /// Folders that directly hold indexed files.
     packages: HashSet<String>,
 }
@@ -1674,7 +1698,8 @@ impl GoModules {
             modules.insert(own.to_string(), usable);
         }
         let packages = code.iter().filter(|path| lang.grammar(path).is_some()).map(|path| parent(path).to_string()).collect();
-        GoModules { modules, packages }
+        let declared = declared.into_values().filter_map(|(path, _)| path).collect();
+        GoModules { modules, declared, packages }
     }
 
     /// The folder that import path `spec` written by file `from` points to. None for the standard library, modules outside the repository, and files in no module.
@@ -1692,6 +1717,19 @@ impl GoModules {
         };
         // A package is a folder that directly holds files of the language. If that folder lies in a deeper module, it is a package of that other module.
         (self.packages.contains(&folder) && self.module_of(&folder) == Some(module)).then_some(folder)
+    }
+
+    /// What `beyond` reads.
+    fn told(&self) -> String {
+        let (mut folders, mut declared): (Vec<&String>, Vec<&String>) = (self.modules.keys().collect(), self.declared.iter().collect());
+        folders.sort();
+        declared.sort();
+        json!([folders, declared]).to_string()
+    }
+
+    /// Whether import path `spec`, which `folder` found nothing for, is of no module the repository has, even one that the build of `from` takes from elsewhere.
+    fn beyond(&self, from: &str, spec: &str) -> bool {
+        self.module_of(parent(from)).is_some() && !self.declared.iter().any(|path| spec.strip_prefix(path.as_str()).is_some_and(|rest| rest.is_empty() || rest.starts_with('/')))
     }
 
     /// The folder of the module a folder belongs to: the folder of the first module file met going up.
@@ -2015,6 +2053,16 @@ pub(crate) fn waiting(db: &Connection) -> rusqlite::Result<BTreeSet<i64>> {
     ))?
     .query_map([], |row| row.get(0))?
     .collect()
+}
+
+fn is_python(path: &str) -> bool {
+    lang::of(path).is_some_and(|lang| matches!(lang.resolver, lang::Resolver::Python))
+}
+
+/// The names of the methods that the traits of a Rust file declare.
+fn rust_trait_methods(tx: &Connection, file: i64) -> rusqlite::Result<BTreeSet<String>> {
+    let rust = lang::sql_like("f.path", lang::Resolver::Rust);
+    tx.prepare_cached(&format!("SELECT s.name FROM file f CROSS JOIN symbol s ON s.file = f.id AND substr(s.written, 1, 1) = 't' WHERE f.id = ?1 AND {rust}"))?.query_map([file], |row| row.get(0))?.collect()
 }
 
 /// A `conftest.py` comes or goes: the tests below it may be given other fixtures.
@@ -2689,6 +2737,8 @@ struct Work<'a> {
     java_types: RefCell<Option<Rc<JavaTypes>>>,
     /// The path and text of every readable `Cargo.toml`, read from disk when first needed.
     rust_manifests: OnceCell<Vec<(String, String)>>,
+    /// Names of all Python files and of the folders they are in.
+    python_modules: OnceCell<HashSet<String>>,
     /// Workspace & module-tree resolver for Rust. Built after every file has been rewritten.
     rust: RefCell<Option<Rc<RustWorkspace>>>,
 }
@@ -2837,12 +2887,16 @@ impl Work<'_> {
         let link = |import: &Import| {
             if import.spec.is_empty() {
                 let (file, name) = ws.columns(ws.resolve_scope(rel, &import.name, &import.local, &uses));
-                return (None, file, name);
+                let beyond = || ws.beyond(rel, &import.local.replace('.', "::"), &uses).filter(|_| import.local.contains([':', '.']));
+                return (None, file, if file.is_some() { name } else { beyond().or(name) });
             }
             match ws.resolve_full(rel, &import.spec) {
                 Some((file, _)) if clash.contains(&import.local) => (Some(file), None, None),
                 Some((file, name)) => (Some(file), name.is_some().then_some(file), name),
-                None => (None, None, ws.columns(None).1.filter(|_| !clash.contains(&import.local))),
+                None => {
+                    let again = ws.columns(None).1;
+                    (None, None, ws.beyond(rel, &import.spec, &uses).or(again).filter(|_| !clash.contains(&import.local)))
+                }
             }
         };
         Ok(imports.iter().map(link).collect())
@@ -3115,13 +3169,14 @@ impl Work<'_> {
     ///   Looked up only if there is exactly one such folder. If p names an import that could not be resolved, p is a package outside the repository.
     /// - In other folders, only names starting with an uppercase letter are looked up (`imported`).
     /// A file without a package row (another language's `import x from ""`) has no package, so None. The same answer `define` gave for such rows.
-    fn scope(&self, path: &str, file: i64, name: &str, local: &str) -> rusqlite::Result<Option<(i64, String)>> {
+    /// Without a file, the name is the import path of the package outside the repository that p is (`beyond`).
+    fn scope(&self, path: &str, file: i64, name: &str, local: &str) -> rusqlite::Result<(Option<i64>, Option<String>)> {
         if let Some(lang::Resolver::Java) = lang::of(path).map(|lang| &lang.resolver) {
-            return self.java_scope(path, file, name);
+            return Ok(self.java_scope(path, file, name)?.unzip());
         }
         let folder = parent(path);
         let package = self.package(folder)?;
-        let Some(clause) = package.clauses.get(&file) else { return Ok(None) };
+        let Some(clause) = package.clauses.get(&file) else { return Ok((None, None)) };
         let defined = match local.strip_suffix(name).and_then(|rest| rest.strip_suffix('.')) {
             Some(through) => {
                 let mut folders: BTreeSet<Option<String>> = self.whole(file, through)?.into_iter().collect();
@@ -3133,6 +3188,7 @@ impl Work<'_> {
                 let mut folders = folders.into_iter();
                 match (folders.next(), folders.next()) {
                     (Some(Some(only)), None) => self.imported(&only, name)?.flatten(),
+                    (None | Some(None), None) if !self.names(folder, clause)?.contains_key(through) => return Ok((None, self.beyond(path, file, through)?)),
                     _ => None,
                 }
             }
@@ -3151,7 +3207,21 @@ impl Work<'_> {
                 }
             },
         };
-        Ok(defined.map(|defined| (defined, name.to_string())))
+        Ok(defined.map(|defined| (defined, name.to_string())).unzip())
+    }
+
+    /// The import path of the package that `name` stands for in a Go file, if it is outside the repository. The caller knows of no package of the repository called so there.
+    /// An import without a name says only in its path what its package may be called, by one word or several: `gopkg.in/yaml.v3` is yaml, `github.com/mattn/go-isatty/v2` isatty.
+    /// A name no import may stand for is one of a declaration that could not be read.
+    fn beyond(&self, path: &str, file: i64, name: &str) -> rusqlite::Result<Option<String>> {
+        let mut rows = self.tx.prepare_cached("SELECT spec, local FROM import WHERE file = ?1 AND name = '*' AND spec <> '' AND other IS NULL AND local IN (?2, '') ORDER BY local = '', rowid")?;
+        let specs: Vec<(String, bool)> = rows.query_map(params![file, name], |row| Ok((row.get(0)?, row.get::<_, String>(1)? == name)))?.collect::<Result<_, _>>()?;
+        let called = |part: &str| {
+            let words: Vec<&str> = part.split(['-', '.', '_']).collect();
+            (0..words.len()).any(|from| (from + 1..=words.len()).any(|to| words[from..to].concat() == name))
+        };
+        let may = |spec: &str| spec.rsplit('/').take(2).enumerate().any(|(nth, part)| called(part) && (nth == 0 || spec.rsplit('/').next().is_some_and(crate::extract::is_version)));
+        Ok(specs.into_iter().find(|(spec, named)| (*named || may(spec)) && self.go_modules.beyond(path, spec)).map(|(spec, _)| spec))
     }
 
     /// The definition for a Java empty-spec row: a type name the file uses, does not declare and does not import by a single-type import (`type_facts` in extract.rs).
@@ -3260,11 +3330,11 @@ impl Work<'_> {
                 resolved.insert(&import.spec, self.resolve(&file.path, &import.spec)?);
             }
             let (target, other) = resolved[import.spec.as_str()].columns();
-            let found = match import.spec.is_empty() {
+            let (def_file, def_name) = match import.spec.is_empty() {
                 true => self.scope(rel, file.id, &import.name, &import.local)?,
-                false => self.define(memo, target, other, &import.name)?.map_or_else(|| self.member(target, &import.spec, &import.name), |found| Ok(Some(found)))?,
+                false if target.is_none() && other.is_none() && is_python(rel) => (None, self.python_outside(&import.spec)?),
+                false => self.define(memo, target, other, &import.name)?.map_or_else(|| self.member(target, &import.spec, &import.name), |found| Ok(Some(found)))?.unzip(),
             };
-            let (def_file, def_name) = found.unzip();
             let late = file.late.get(&(import.spec.clone(), import.name.clone()));
             insert.execute(params![file.id, import.spec, import.name, import.local, target, other, def_file, def_name, late])?;
         }
@@ -3294,6 +3364,39 @@ impl Work<'_> {
             },
         }
         Ok(())
+    }
+
+    /// The module an absolute import of a Python file names, if it is outside the repository: no file or folder of Python files here has its first name.
+    fn python_outside(&self, spec: &str) -> rusqlite::Result<Option<String>> {
+        if self.python_modules.get().is_none() {
+            let paths = self.tx.prepare(&format!("SELECT path FROM file WHERE {}", lang::sql_like("path", lang::Resolver::Python)))?.query_map([], |row| row.get(0))?.collect::<Result<Vec<String>, _>>()?;
+            let names = paths.iter().flat_map(|path| path.split('/')).map(|part| part.split('.').next().unwrap_or(part));
+            drop(self.python_modules.set(names.map(str::to_string).collect()));
+        }
+        let first = spec.split('.').next().unwrap_or_default();
+        Ok((!first.is_empty() && !self.python_modules.get().is_some_and(|names| names.contains(first))).then(|| spec.to_string()))
+    }
+
+    /// Says again of the imports of Python files that lead nowhere whether they are of a module outside the repository, once files came or went. Returns the number of changed rows.
+    fn mark_outside(&self) -> rusqlite::Result<usize> {
+        let rows: Vec<(i64, i64, String, String, Option<String>)> = self
+            .tx
+            .prepare(&format!(
+                "SELECT i.rowid, i.file, i.spec, i.local, i.def_name FROM import i CROSS JOIN file f ON f.id = i.file WHERE i.target IS NULL AND i.other IS NULL AND i.def_file IS NULL AND i.spec <> '' AND {}",
+                lang::sql_like("f.path", lang::Resolver::Python)
+            ))?
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)))?
+            .collect::<Result<_, _>>()?;
+        let mut updated = 0;
+        for (rowid, file, spec, local, before) in rows {
+            let now = self.python_outside(&spec)?;
+            if now != before {
+                self.tx.prepare_cached("UPDATE import SET def_name = ?2 WHERE rowid = ?1")?.execute(params![rowid, now])?;
+                self.touch(file, &local, &spec)?;
+                updated += 1;
+            }
+        }
+        Ok(updated)
     }
 
     /// Resolves the import strings of every language but Rust again, or of Java alone. Returns the number of changed rows.
@@ -3484,15 +3587,17 @@ impl Work<'_> {
         let mut holds = self.tx.prepare_cached("SELECT EXISTS (SELECT 1 FROM symbol WHERE file = ?1 AND container = ?2 AND binding = 'member')")?;
         let mut spec = self.tx.prepare_cached("SELECT spec FROM import WHERE rowid = ?1")?;
         for (rowid, target, name, def_file, def_name, file, other, scoped, local) in rows {
-            let found = match &scoped {
+            let now = match &scoped {
                 Some(path) => self.scope(path, file, &name, &local)?,
                 None => match self.define(memo, target, other.as_deref(), &name)? {
                     Some(found) => Some(found),
                     None if target.is_some() => self.member(target, &spec.query_row([rowid], |row| row.get::<_, String>(0))?, &name)?,
+                    // `mark_outside` looks after what such a row says.
+                    None if other.is_none() && def_file.is_none() => continue,
                     None => None,
-                },
+                }
+                .unzip(),
             };
-            let now = found.unzip();
             if now != (def_file, def_name) {
                 update.execute(params![rowid, now.0, now.1])?;
                 self.touch(file, &local, &spec.query_row([rowid], |row| row.get::<_, String>(0))?)?;

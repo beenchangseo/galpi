@@ -608,13 +608,13 @@ fn through_type(db: &Connection, scope: Scope, outside: &mut HashSet<i64>) -> ru
     // Calls of these languages are linked by the types the code writes. The walk below does not keep them.
     let mut by_types = Vec::new();
     if go_files {
-        by_types.extend(go_typed(db, scope)?);
+        by_types.extend(go_typed(db, scope, outside)?);
     }
     if rust_files {
-        by_types.extend(rust_typed(db, scope)?);
+        by_types.extend(rust_typed(db, scope, outside)?);
     }
     if py_files {
-        by_types.extend(python_typed(db, scope)?);
+        by_types.extend(python_typed(db, scope, outside)?);
     }
     if ts_files {
         by_types.extend(ts_typed(db, scope, outside)?);
@@ -882,7 +882,7 @@ fn through_type(db: &Connection, scope: Scope, outside: &mut HashSet<i64>) -> ru
             .collect()
     };
     let linked: HashSet<i64> = settled.iter().map(|typed| typed.0).collect();
-    settled.extend(java_typed(db, scope, &linked)?);
+    settled.extend(java_typed(db, scope, &linked, outside)?);
     settled.retain(|typed| lang::of(&typed.4.0).is_some_and(|lang| matches!(lang.resolver, lang::Resolver::Java)));
     settled.extend(by_types);
     Ok(settled)
@@ -923,7 +923,7 @@ fn ts_typed(db: &Connection, scope: Scope, outside: &mut HashSet<i64>) -> rusqli
 }
 
 /// Rust calls by the types the code writes (`rust_types.rs`).
-fn rust_typed(db: &Connection, scope: Scope) -> rusqlite::Result<Vec<Typed>> {
+fn rust_typed(db: &Connection, scope: Scope, outside: &mut HashSet<i64>) -> rusqlite::Result<Vec<Typed>> {
     const TYPED: &str = "SELECT c.id, s.id, k.container, k.name, f.path, c.line, c.name, c.lexical, d.path, s.name, s.line, s.end_line, c.file, s.file
            FROM call c CROSS JOIN symbol s ON s.id = ?2 CROSS JOIN file f ON f.id = c.file CROSS JOIN file d ON d.id = s.file LEFT JOIN symbol k ON k.id = c.caller WHERE c.id = ?1";
     let ours = written_in(&scope, lang::Resolver::Rust);
@@ -940,7 +940,12 @@ fn rust_typed(db: &Connection, scope: Scope) -> rusqlite::Result<Vec<Typed>> {
     let mut rules = rust_types::Rules::new(db);
     let mut out = Vec::new();
     for (call, name) in rows {
-        let Some(def) = rules.link(call, &name)? else { continue };
+        let Some(def) = rules.link(call, &name)? else {
+            if rules.outside(call, &name)? {
+                outside.insert(call);
+            }
+            continue;
+        };
         out.push(db.prepare_cached(TYPED)?.query_row(params![call, def], |row| {
             let confirmed = (row.get(4)?, row.get(5)?, row.get(6)?, row.get(7)?, row.get(8)?, row.get(9)?, Some((row.get(10)?, row.get(11)?)));
             Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, confirmed, row.get(12)?, row.get(13)?))
@@ -951,7 +956,7 @@ fn rust_typed(db: &Connection, scope: Scope) -> rusqlite::Result<Vec<Typed>> {
 
 
 /// Links Python calls by the values they are made on (`python_types.rs`). A value of several types links the definition of each.
-fn python_typed(db: &Connection, scope: Scope) -> rusqlite::Result<Vec<Typed>> {
+fn python_typed(db: &Connection, scope: Scope, outside: &mut HashSet<i64>) -> rusqlite::Result<Vec<Typed>> {
     const TYPED: &str = "SELECT c.id, s.id, k.container, k.name, f.path, c.line, c.name, c.lexical, d.path, s.name, s.line, s.end_line, c.file, s.file
            FROM call c CROSS JOIN symbol s ON s.id = ?2 CROSS JOIN file f ON f.id = c.file CROSS JOIN file d ON d.id = s.file LEFT JOIN symbol k ON k.id = c.caller WHERE c.id = ?1";
     let ours = written_in(&scope, lang::Resolver::Python);
@@ -978,7 +983,10 @@ fn python_typed(db: &Connection, scope: Scope) -> rusqlite::Result<Vec<Typed>> {
     let mut rules = python_types::Rules::new(db);
     let mut out = Vec::new();
     for (call, name) in rows {
-        let found = rules.link(call, &name)?;
+        let (found, beyond) = rules.link(call, &name)?;
+        if beyond {
+            outside.insert(call);
+        }
         for def in found {
             out.push(db.prepare_cached(TYPED)?.query_row(params![call, def], |row| {
                 let confirmed = (row.get(4)?, row.get(5)?, row.get(6)?, row.get(7)?, row.get(8)?, row.get(9)?, Some((row.get(10)?, row.get(11)?)));
@@ -1035,7 +1043,7 @@ fn typed_to(db: &Connection, call: i64, def: i64) -> rusqlite::Result<Typed> {
 }
 
 /// Go calls through a value by the types the code writes (`go_types.rs`).
-fn go_typed(db: &Connection, scope: Scope) -> rusqlite::Result<Vec<Typed>> {
+fn go_typed(db: &Connection, scope: Scope, outside: &mut HashSet<i64>) -> rusqlite::Result<Vec<Typed>> {
     let ours = written_in(&scope, lang::Resolver::Go);
     let (calls, asked, name) = match scope {
         Scope::Named(name) => ("call c", " AND c.name = ?1", Some(name)),
@@ -1051,15 +1059,22 @@ fn go_typed(db: &Connection, scope: Scope) -> rusqlite::Result<Vec<Typed>> {
     let mut rules = go_types::Rules::new(db);
     let mut out = Vec::new();
     for (call, file, name, expr) in rows {
-        if let Some(def) = rules.link(file, &expr, &name)? {
-            out.push(typed_to(db, call, def)?);
+        match rules.link(file, &expr, &name)? {
+            Some(Some(def)) => out.push(typed_to(db, call, def)?),
+            Some(None) => drop(outside.insert(call)),
+            None => {}
         }
+    }
+    // `p.X()` of a package outside the repository, which its row says (`scope` in index.rs).
+    let beyond = format!("SELECT c.id FROM {calls} WHERE c.receiver IS NOT NULL AND EXISTS (SELECT 1 FROM import i INDEXED BY import_by_file WHERE i.file = c.file AND i.local = c.receiver || '.' || c.name AND i.spec = '' AND i.def_file IS NULL AND i.def_name IS NOT NULL){asked}{ours}");
+    for call in db.prepare_cached(&beyond)?.query_map(rusqlite::params_from_iter(name), |row| row.get(0))? {
+        outside.insert(call?);
     }
     Ok(out)
 }
 
 /// Java calls nothing above linked, by the types of their receivers and arguments with type arguments (`java_types.rs`).
-fn java_typed(db: &Connection, scope: Scope, linked: &HashSet<i64>) -> rusqlite::Result<Vec<Typed>> {
+fn java_typed(db: &Connection, scope: Scope, linked: &HashSet<i64>, outside: &mut HashSet<i64>) -> rusqlite::Result<Vec<Typed>> {
     let ours = written_in(&scope, lang::Resolver::Java);
     // `super(...)` makes the superclass its class names.
     let named = format!(" AND (c.name = ?1 OR c.name = 'super' AND EXISTS (SELECT 1 FROM typed t WHERE t.file = c.file AND t.name = '' AND t.rank = {SUPERCLASS} AND (t.type = ?1 OR substr(t.type, -length(?1) - 1) = '.' || ?1)))");
@@ -1086,10 +1101,15 @@ fn java_typed(db: &Connection, scope: Scope, linked: &HashSet<i64>) -> rusqlite:
     let mut out = Vec::new();
     for (call, asked) in rows {
         let made = asked.6;
-        if linked.contains(&call) || !(if made { asked.1 == "super" || rules.has_type(&asked.1)? } else { rules.has_method(&asked.1)? }) {
+        if linked.contains(&call) || made && asked.1 != "super" && !rules.has_type(&asked.1)? {
             continue;
         }
-        let Some(def) = rules.link(call)? else { continue };
+        let Some(def) = (if made || rules.has_method(&asked.1)? { rules.link(call)? } else { None }) else {
+            if !made && rules.outside(call)? {
+                outside.insert(call);
+            }
+            continue;
+        };
         let theirs = match settled.get(&asked) {
             Some(&known) => known,
             None => {
