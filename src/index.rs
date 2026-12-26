@@ -533,6 +533,8 @@ pub fn snapshot(from: &Path, donor: &Path, staged: &Path) -> Result<Taken, Error
 /// Writes a new `instance` into the copy and folds the write log into the main file. The graph and `root` stay as copied. `root` differs from this worktree, so the copy is not used in answers before the first `sync`.
 pub fn adopt(taken: Taken) -> Result<Adopted, Error> {
     let Taken(staged) = taken;
+    // The system has nothing of a cloned file in memory: read in one go it is there before SQLite asks page by page.
+    io::copy(&mut io::BufReader::with_capacity(1 << 20, fs::File::open(&staged.0)?), &mut io::sink())?;
     let db = Connection::open_with_flags(&staged.0, OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX)?;
     db.execute("UPDATE meta SET value = ?1 WHERE key = 'instance'", [instance(&staged.0)])?;
     let busy: bool = db.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| row.get(0))?;
