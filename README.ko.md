@@ -91,6 +91,20 @@ Before you search or read code files, use galpi's `find_symbol` tool, or `galpi 
 | [CodeGraph](https://github.com/colbymchenry/codegraph#how-it-works) | 로컬 프로젝트의 SQLite | 로컬 프로젝트의 소스, 호출 경로, 변경 영향, 영향받는 테스트를 살펴봅니다. |
 | [Gortex](https://github.com/zzet/gortex) | 로컬 데몬의 SQLite 저장소 (다중 저장소) | 다중 저장소 코드 그래프, 시맨틱 검색, 확장 MCP 도구 모음을 함께 씁니다(LSP 연동 선택). |
 | [SpannerCG](https://github.com/cloudspannerecosystem/spannercg#get-started) | 공유 Cloud Spanner 또는 로컬 Spanner Omni | 색인한 여러 저장소의 호출 경로, 변경 영향, 영향받는 테스트를 조회합니다. |
+| [Graphify](https://github.com/Graphify-Labs/graphify) | 프로젝트 안의 파일, 상주 프로세스 없음 | 코드와 문서, PDF, 그림을 그래프 하나로 봅니다. |
+| [Serena](https://github.com/oraios/serena) | 프로젝트마다 언어 서버 | 언어마다 그 언어 서버로 심볼을 찾고 고칩니다. |
+
+### 다른 도구가 더 맞는 경우
+
+Galpi는 코드를 읽기만 하고, 한 번에 저장소 하나만, 위에 적은 언어만 봅니다. 아래가 필요하면 그 도구를 그대로 쓰거나 함께 쓰세요.
+
+- **이름 바꾸기, 심볼 고치기**: Serena 또는 Gortex
+- **저장소 사이의 계약**(HTTP API와 그것을 부르는 쪽 등): Gortex
+- **문서, PDF, 그림**까지 코드와 같은 그래프에서 보기: Graphify
+- **웹 경로**와 그것을 처리하는 함수의 연결: CodeGraph
+- **다른 언어**: CodeGraph, Gortex, Graphify, Serena는 저마다 30개가 넘는 언어를 다룹니다.
+
+Serena와 Graphify는 Galpi와 다른 질문에 답하므로 나란히 써도 됩니다. CodeGraph와 Gortex는 대부분 같은 질문에 답해서, 둘을 함께 두면 에이전트가 골라야 합니다.
 
 ## 플러그인 및 에이전트 확인
 

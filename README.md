@@ -91,6 +91,20 @@ The [reference](docs/reference.md#questions) lists all questions and what galpi 
 | [CodeGraph](https://github.com/colbymchenry/codegraph#how-it-works) | SQLite in the local project | Explore source, call paths, change impact, and affected tests in a local project. |
 | [Gortex](https://github.com/zzet/gortex) | Local daemon SQLite store (multi-repo) | Multi-repo code graph, semantic search, and broad MCP tool suite (with optional LSP). |
 | [SpannerCG](https://github.com/cloudspannerecosystem/spannercg#get-started) | Shared Cloud Spanner or local Spanner Omni | Query call paths, change impact, and affected tests across indexed repositories. |
+| [Graphify](https://github.com/Graphify-Labs/graphify) | Files in the project, no process kept | One graph of code, documents, PDFs and images. |
+| [Serena](https://github.com/oraios/serena) | Language servers, one set per project | Look up and edit symbols through the language server of each language. |
+
+### When another tool fits better
+
+Galpi only reads code, in one repository at a time, in the languages listed above. Stay with, or add, another tool if you need:
+
+- **Renaming or editing symbols**: Serena or Gortex.
+- **Contracts between repositories**, such as an HTTP API and its clients: Gortex.
+- **Documents, PDFs and images** in the same graph as the code: Graphify.
+- **Web routes** linked to the functions that serve them: CodeGraph.
+- **Another language**: CodeGraph, Gortex, Graphify and Serena each cover more than 30.
+
+Serena and Graphify answer other questions than Galpi and can run next to it. CodeGraph and Gortex answer mostly the same ones, and an agent with two such tools has to choose.
 
 ## Plugin & agent verification
 
