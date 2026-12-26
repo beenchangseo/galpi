@@ -1501,6 +1501,18 @@ fn a_text_search_shows_what_is_not_sure_to_be_something_else() {
 }
 
 #[test]
+fn nothing_is_said_of_a_text_search_that_does_not_reach_all_files() {
+    // The folder that is asked about is in a repository that ignores it, or a part of it.
+    for ignored in ["copy/", "copy/gen/"] {
+        let dir = scratch("ignored");
+        committed(&dir, &[(".gitignore", ignored), ("copy/src/a.ts", "export function build() {}\n"), ("copy/gen/b.ts", "import { build } from '../src/a';\nbuild();\n")]);
+        let answer = Client::handshake(&dir, &["--root", dir.join("copy").to_str().unwrap()]).find_settled(json!({ "name": "build" }));
+        assert!(answer.contains("callers: 1 confirmed") && !answer.contains("text search"), "{ignored}: {answer}");
+        let _ = fs::remove_dir_all(dir);
+    }
+}
+
+#[test]
 fn an_answer_that_fills_its_lines_still_has_the_text_search() {
     let dir = scratch("tight");
     let long = |name: &str, lines: usize| format!("export function {name}() {{\n{}}}\n", "  // line\n".repeat(lines - 2));

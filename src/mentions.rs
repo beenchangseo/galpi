@@ -108,6 +108,12 @@ pub(crate) fn note(db: &Connection, root: &Path, name: &str, own: &[&Found], giv
         *calls.entry((caller.0, caller.1)).or_insert(true) &= known;
     }
 
+    // A repository around this folder may ignore files that are indexed. Then git has not searched them, and nothing is said.
+    let searched: HashSet<&str> = found.keys().map(|(path, _)| path.as_str()).collect();
+    if definitions.keys().chain(calls.keys().map(|(path, _)| path)).any(|path| !searched.contains(path.as_str())) {
+        return Ok(None);
+    }
+
     let (mut others, mut elsewhere, mut comments, mut uses, mut unread) = (0, 0, 0, 0, Vec::new());
     let (mut unlinked, mut rest): (BTreeMap<&str, Vec<String>>, Vec<String>) = Default::default();
     for (place, text) in &found {
