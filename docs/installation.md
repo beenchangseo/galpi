@@ -91,7 +91,7 @@ The binary is at `target/release/galpi`. From the worktree to index, run that bi
 
 An agent decides by itself whether it asks Galpi or searches with grep, and without instructions it mostly searches.
 
-- `galpi install` asks once whether to write them. Without a terminal to ask on, it writes nothing. `galpi install --instructions` writes them without asking.
+- `galpi install` asks once whether to write them. Without a terminal to ask on, or with `CI` set, it writes nothing. `galpi install --instructions` writes them without asking.
 
   | Agent | File |
   | --- | --- |

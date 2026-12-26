@@ -9,7 +9,7 @@ This release is about work on code, not only questions about it. When an agent c
 - `galpi install` asks whether to write instructions for Claude Code (`~/.claude/rules/galpi.md`) and Codex (`~/.codex/AGENTS.md`), so that they ask galpi before they search files. `--instructions` writes them without asking, `galpi uninstall` removes them, and `galpi upgrade` keeps them up to date from this version on. [Details](docs/installation.md#instructions-for-the-agent).
 - An answer about callers is meant to hold every place to edit when the definition changes, so that nothing has to be searched again:
   - Without a `limit`, it is given whole if that takes up to 200 lines, instead of in pages of 60.
-  - It ends with what a text search for the name finds besides its lines: other definitions, comments and other files as counts, and the lines that are none of these.
+  - It ends with what a text search for the name finds besides its lines. Other definitions and their calls, comments and files that are not indexed are counted. Calls that could not be linked, and all other lines, are written out.
   - It names the import and export statements of the definition, up to 20.
   - A large `limit` no longer fills the answer with code around each call. That stops at 60 lines.
 - The tool description and the guidance of the server, which are in every session, take `1,088` tokens instead of `1,390`.

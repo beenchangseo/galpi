@@ -742,21 +742,25 @@ fn stage(target: &Path, like: &Path, bytes: &[u8]) -> io::Result<PathBuf> {
 /// Adds (when `command` is set) or removes only our entry in one config file. Returns true if the file changed.
 /// `between` is called after the temporary file is written and before the re-read. Tests use it to slip in another entry at that moment.
 pub fn rewrite(config: &Path, agent: &Agent, command: Option<&str>, between: impl FnMut()) -> Result<bool, String> {
-    replace(config, command.is_some(), |text| agent.edit(text, command), |text| agent.is_bare(text), between)
+    replace(config, command.is_some(), |text| agent.edit(text, command), |text| agent.is_bare(text), |_| false, between)
 }
 
 /// Writes (`on`) or removes only our section in one file of instructions. Returns true if the file changed.
 pub fn instruct(guide: &Path, on: bool) -> Result<bool, String> {
-    replace(guide, on, |text| section(text, on), str::is_empty, || {})
+    replace(guide, on, |text| section(text, on), str::is_empty, |text| on && text.contains(START), || {})
 }
 
-/// Replaces the content of one file of the user with what `edit` makes of it. Returns true if the file changed. `adds` tells if our part is written or removed, and `bare` if nothing is left in the content.
+/// Replaces the content of one file of the user with what `edit` makes of it. Returns true if the file changed. `adds` tells if our part is written or removed, `bare` if nothing is left in the content, and `kept` if no original needs to be kept, because our part is in it already.
 ///
 /// Before the first change the original is kept alongside; the new content goes to a temporary file that then replaces the original. Right before replacing, the file is read again; if it changed in between, start over from the new content.
 /// A short gap between the re-read and the replace remains; it cannot be removed and is an accepted risk.
-fn replace(config: &Path, adds: bool, edit: impl Fn(&str) -> Result<Option<String>, String>, bare: impl Fn(&str) -> bool, mut between: impl FnMut()) -> Result<bool, String> {
+fn replace(config: &Path, adds: bool, edit: impl Fn(&str) -> Result<Option<String>, String>, bare: impl Fn(&str) -> bool, kept: impl Fn(&str) -> bool, mut between: impl FnMut()) -> Result<bool, String> {
     // If the config is a symlink, change the file it points to, so the link is not replaced by a regular file.
-    let config = &fs::canonicalize(config).unwrap_or_else(|_| config.to_path_buf());
+    let config = &match fs::canonicalize(config) {
+        Ok(real) => real,
+        Err(_) if adds && config.is_symlink() => return Err(format!("{} is a link to a file that is not there", config.display())),
+        Err(_) => config.to_path_buf(),
+    };
     let failed = |what: &str, path: &Path, error: io::Error| format!("cannot {what} {}: {error}", path.display());
     let read = || match fs::read(config) {
         Ok(bytes) => Ok(Some(bytes)),
@@ -771,7 +775,7 @@ fn replace(config: &Path, adds: bool, edit: impl Fn(&str) -> Result<Option<Strin
         let backup = config.with_file_name(format!("{name}.{NAME}-backup"));
         // A config without a backup was made by us. If nobody else put anything in it, uninstalling removes it.
         let ours = !adds && !backup.exists() && bare(&after);
-        if let (Some(original), false) = (&before, ours || backup.exists()) {
+        if let (Some(original), false) = (&before, ours || kept(text) || backup.exists()) {
             stage(&backup, config, original).and_then(|staged| fs::rename(staged, &backup)).map_err(|error| failed("write", &backup, error))?;
         }
         if adds {
@@ -1002,7 +1006,13 @@ fn section(text: &str, on: bool) -> Result<Option<String>, String> {
             let (head, tail) = (&text[..start], &text[end + END.len()..]);
             match on {
                 true => format!("{head}{SECTION}{tail}"),
-                false => head.strip_suffix('\n').unwrap_or(head).to_string() + tail.strip_prefix('\n').unwrap_or(tail),
+                false => {
+                    // An editor may have changed the line ends since.
+                    let tail = tail.strip_prefix("\r\n").or(tail.strip_prefix('\n')).unwrap_or(tail);
+                    let before = head.strip_suffix("\r\n").or(head.strip_suffix('\n')).unwrap_or(head);
+                    // The empty line above is ours. Without one, the newline ends a line that others follow.
+                    if tail.is_empty() || before.ends_with('\n') { before.to_string() + tail } else { head.to_string() + tail }
+                }
             }
         }
         _ => return Err(format!("the lines `{START}` and `{END}` are not one pair, so nothing was changed. Remove them by hand")),
@@ -1010,9 +1020,14 @@ fn section(text: &str, on: bool) -> Result<Option<String>, String> {
     Ok((after != text).then_some(after))
 }
 
-/// Asks on the terminal. Only an answer counts: without a terminal, or at the end of the input, it is no.
+/// Whether our section is in the file.
+fn told(guide: &Path) -> bool {
+    fs::read_to_string(guide).is_ok_and(|text| text.contains(START))
+}
+
+/// Asks on the terminal. Only an answer counts: without a terminal, or at the end of the input, it is no. Build machines have terminals nobody sits at.
 fn agreed(guides: &[&Path]) -> bool {
-    if !io::stdin().is_terminal() || !io::stderr().is_terminal() {
+    if std::env::var_os("CI").is_some() || !io::stdin().is_terminal() || !io::stderr().is_terminal() {
         return false;
     }
     let files = guides.iter().map(|guide| guide.display().to_string()).collect::<Vec<_>>().join(" and ");
@@ -1025,12 +1040,15 @@ fn agreed(guides: &[&Path]) -> bool {
 /// Brings the instructions that are already there to this version's text. `galpi upgrade` calls it in the new binary.
 pub fn refresh() -> Result<(), Error> {
     let home = home()?;
-    for guide in AGENTS.iter().filter_map(|agent| agent.place(&home, &|name| std::env::var_os(name)).2) {
-        if fs::read_to_string(&guide).is_ok_and(|text| text.contains(START)) && instruct(&guide, true)? {
-            eprintln!("{NAME}: updated the instructions in {}", guide.display());
+    let mut failed = Vec::new();
+    for guide in AGENTS.iter().filter_map(|agent| agent.place(&home, &|name| std::env::var_os(name)).2).filter(|guide| told(guide)) {
+        match instruct(&guide, true) {
+            Ok(true) => eprintln!("{NAME}: updated the instructions in {}", guide.display()),
+            Ok(false) => {}
+            Err(reason) => failed.push(reason),
         }
     }
-    Ok(())
+    if failed.is_empty() { Ok(()) } else { Err(failed.join("\n").into()) }
 }
 
 /// A line for the instructions of the other agents. The READMEs have it too.
@@ -1095,7 +1113,6 @@ pub fn run(install: bool, project: Option<&Path>, only: Option<&str>, instructio
 
     // An agent that could not be registered is not told to use the server.
     guides.retain(|(name, _)| !install || outcomes.iter().any(|(agent, _, outcome)| agent.name == *name && present(outcome)));
-    let told = |guide: &Path| fs::read_to_string(guide).is_ok_and(|text| text.contains(START));
     let new: Vec<&Path> = guides.iter().map(|(_, guide)| guide.as_path()).filter(|guide| !told(guide)).collect();
     let write = install && !new.is_empty() && (instructions || agreed(&new));
     for (name, guide) in guides.iter().filter(|(_, guide)| !install || write || told(guide)) {
@@ -1108,7 +1125,8 @@ pub fn run(install: bool, project: Option<&Path>, only: Option<&str>, instructio
             }
         }
     }
-    if install && outcomes.iter().any(|(agent, _, outcome)| matches!(outcome, Outcome::Changed) && !(write && !agent.guide.is_empty())) {
+    let knows = |agent: &Agent| guides.iter().any(|(name, guide)| agent.name == *name && told(guide));
+    if install && outcomes.iter().any(|(agent, _, outcome)| matches!(outcome, Outcome::Changed) && !knows(agent)) {
         eprintln!("{NAME}: agents seldom ask {NAME} unless their instructions tell them to. `{NAME} install --instructions` writes that for Claude Code and Codex. For other agents, add this line to the instructions yourself:\n  {ADVICE}");
     }
 

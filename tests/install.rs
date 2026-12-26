@@ -766,6 +766,33 @@ fn what_is_written_around_the_instructions_stays() {
 }
 
 #[test]
+fn lines_the_user_adds_around_the_instructions_are_not_joined() {
+    // The text before, and what the user writes above and below afterwards.
+    for (nth, (text, above, below, left)) in [(None, "# above\n", "# below\n", "# above\n# below\n"), (Some("be brief"), "", "be kind\n", "be brief\nbe kind\n"), (Some("be brief\n"), "", "\nbe kind\n", "be brief\n\nbe kind\n")].into_iter().enumerate() {
+        for ends in ["\n", "\r\n"] {
+            let (dir, guides) = guided(&format!("guide-lines-{nth}-{}", ends.len()), text);
+            assert!(galpi(&dir, &dir.join("plain"), &["install", "--instructions"]).ok);
+            let written = fs::read_to_string(&guides[1]).unwrap();
+            fs::write(&guides[1], format!("{above}{written}{below}").replace('\n', ends)).unwrap();
+            assert!(galpi(&dir, &dir.join("plain"), &["uninstall"]).ok);
+            assert_eq!(fs::read_to_string(&guides[1]).unwrap(), left.replace('\n', ends));
+            let _ = fs::remove_dir_all(dir);
+        }
+    }
+}
+
+#[test]
+fn a_link_that_leads_nowhere_is_not_replaced_by_a_file() {
+    let (dir, guides) = guided("guide-link", None);
+    std::os::unix::fs::symlink(dir.join("gone.md"), &guides[1]).unwrap();
+    let run = galpi(&dir, &dir.join("plain"), &["install", "--instructions"]);
+    assert!(!run.ok && run.lines.iter().any(|line| line.contains("is a link to a file that is not there")), "{:?}", run.lines);
+    assert!(guides[1].is_symlink() && guides[0].exists());
+    assert!(galpi(&dir, &dir.join("plain"), &["uninstall"]).ok && guides[1].is_symlink());
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
 fn instructions_with_a_broken_pair_of_marks_are_not_touched() {
     for (nth, text) in ["<!-- galpi:start -->\nmine\n", "mine\n<!-- galpi:end -->\n", "<!-- galpi:end -->\nmine\n<!-- galpi:start -->\n", "<!-- galpi:start -->\n<!-- galpi:start -->\nmine\n<!-- galpi:end -->\n"].iter().enumerate() {
         let (dir, guides) = guided(&format!("guide-broken-{nth}"), Some(text));
@@ -800,6 +827,23 @@ fn refresh_renews_the_instructions_that_are_there_and_nothing_else() {
     let text = fs::read_to_string(&guides[1]).unwrap();
     assert!(run.ok && run.lines.is_empty() && text.starts_with("mine\n\n<!-- galpi:start") && text.contains("`find_symbol`") && !text.contains("old\n"), "{text}\n{}", run.notes);
     assert!(!guides[0].exists() && !dir.join("home/.claude.json").exists() && !dir.join("home/.codex/config.toml").exists());
+    // One that cannot be renewed does not keep the other from it.
+    fs::write(&guides[0], "<!-- galpi:start -->\n").unwrap();
+    fs::write(&guides[1], text.replace("`find_symbol`", "old")).unwrap();
+    let run = galpi(&dir, &dir.join("plain"), &["install", "--refresh"]);
+    assert!(!run.ok && run.notes.contains("not one pair") && fs::read_to_string(&guides[1]).unwrap() == text, "{}", run.notes);
+    let _ = fs::remove_dir_all(dir);
+
+    // Files we made are gone after a renewal and a removal.
+    let (dir, guides) = guided("guide-renewed", None);
+    assert!(galpi(&dir, &dir.join("plain"), &["install", "--instructions"]).ok);
+    for guide in &guides {
+        fs::write(guide, fs::read_to_string(guide).unwrap().replace("`find_symbol`", "old")).unwrap();
+    }
+    assert!(galpi(&dir, &dir.join("plain"), &["install", "--refresh"]).ok && galpi(&dir, &dir.join("plain"), &["uninstall"]).ok);
+    for guide in &guides {
+        assert!(!guide.exists() && !backup_of(guide).exists(), "{}", guide.display());
+    }
     let _ = fs::remove_dir_all(dir);
 }
 

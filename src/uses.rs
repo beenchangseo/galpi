@@ -623,22 +623,23 @@ impl Uses {
         Ok(list)
     }
 
-    /// The first few under a heading, for an answer about something else: its lines, and how many uses they give.
-    pub fn first(&self, db: &Connection, root: &Path, window: &Window) -> rusqlite::Result<(Vec<Value>, usize)> {
+    /// The first few under a heading, for an answer about something else: its lines, how many uses they give, and where those and the statements named are.
+    pub fn first(&self, db: &Connection, root: &Path, window: &Window) -> rusqlite::Result<(Vec<Value>, usize, Vec<(String, usize)>)> {
         let mut part = json!({});
         let shown = self.list(db, true, 0..window.limit)?.write(db, root, window, &mut part)?.at;
         let mut lines = part["lines"].as_array_mut().filter(|_| shown > 0).map(std::mem::take).unwrap_or_default();
         let all: usize = self.places.values().map(BTreeMap::len).sum();
         // Whoever renames or moves the definition needs these too, and asked once more for them.
-        let statements: Vec<String> = self.places.iter().flat_map(|(path, lines)| lines.iter().filter(|(_, kinds)| only_named(**kinds)).map(move |(line, _)| format!("{path}:{line}"))).collect();
-        let named = (1..=STATEMENTS).contains(&statements.len()) && shown + statements.len() == all && window.lines > lines.len() + window.limit;
+        let places = |statements: bool| self.places.iter().flat_map(move |(path, lines)| lines.iter().filter(move |(_, kinds)| only_named(**kinds) == statements).map(move |(&line, _)| (path.clone(), line)));
+        let statements: Vec<(String, usize)> = places(true).collect();
+        let named = (1..=STATEMENTS).contains(&statements.len()) && shown + statements.len() == all && window.lines > lines.len() + window.limit.max(1);
         if shown > 0 {
             lines[0] = json!(if named || shown == all { "other uses:".to_string() } else { format!("other uses ({shown} of {all} lines; `show: \"uses\"` lists all):") });
         }
         if named {
-            lines.push(json!(format!("import and export statements: {}", statements.join(", "))));
+            lines.push(json!(format!("import and export statements: {}", statements.iter().map(|(path, line)| format!("{path}:{line}")).collect::<Vec<_>>().join(", "))));
         }
-        Ok((lines, shown))
+        Ok((lines, shown, places(false).take(shown).chain(statements.into_iter().filter(|_| named)).collect()))
     }
 }
 

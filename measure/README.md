@@ -321,7 +321,7 @@ For the symbols with the most callers the default answer is often larger than `c
 
 ### Changing a definition and all its calls
 
-Measured on 2026-12-26 with paid models, after the design and the bar had been written down: a parameter is added to one function or method, and every call of it has to pass a value. Claude Code 2.1.358 had a shell in a sandbox and its editing tools. Galpi 0.3.3 (before the release, with the same answers) and CodeGraph 1.6.7 were set up the way their installers do it, instructions included. 46 tasks in eight public repositories, 643 sessions. The compiler's own list of calls graded the edits.
+Measured on 2026-12-26 with paid models, after the design and the bar had been written down: a parameter is added to one function or method, and every call of it has to pass a value. Claude Code 2.1.358 had a shell in a sandbox and its editing tools. Galpi 0.3.3 and CodeGraph 1.6.7 were set up the way their installers do it, instructions included. 46 tasks in eight public repositories, 643 sessions. The compiler's own list of calls graded the edits.
 
 | Model | Tools | Sessions | Cost per session | Time | Calls missed |
 | --- | --- | ---: | ---: | ---: | ---: |
@@ -336,7 +336,7 @@ Measured on 2026-12-26 with paid models, after the design and the bar had been w
 - Galpi does not make the result more correct. No session missed a call. The grader marked one task wrong in all 14 of its sessions, for a call through a dynamic `import()` that the compiler does not follow. Read by hand, those edits are right.
 - It helps most where other definitions have the same name (21 tasks): cost -27% with Opus and -19% with Haiku. Where the name is all but unique (25 tasks) it is -14% and -8%, as `grep` and `sed` do well there. This split was not part of the bar.
 - The agents called CodeGraph's tool in 9 of 184 sessions, so its rows show what it costs to have it there in this kind of work, not what its answers are worth. Galpi was called in all 229.
-- Every call gets the same value here. Edits that differ from call to call, and work on features, were not measured. The answers of 0.3.3 were tuned on eight other tasks in the same repositories. The edited code was not compiled. Nothing here shows a saving for everyday work such as building, planning or reviewing a change.
+- Every call gets the same value here. Edits that differ from call to call, and work on features, were not measured. The answers of 0.3.3 were tuned on eight other tasks in the same repositories. The edited code was not compiled. After the sessions, a review led to corrections in the text search at the end of an answer. For these tasks they change its heading, and in six of the 46 answers up to three listed lines. The answers got 0.9% longer. Nothing here shows a saving for everyday work such as building, planning or reviewing a change.
 
 <details>
 <summary>The 46 tasks (definition; its calls of all calls with that name)</summary>

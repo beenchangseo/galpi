@@ -14,7 +14,7 @@ const SHARE: usize = 6;
 
 /// Answers a `name` that is a list (`A, B`) or asks for a way (`A -> B`).
 pub(crate) fn answer(tx: &Connection, root: &Path, request: &Request, asked: &str, offset: usize, shown: (bool, bool), now: &str, mut answer: Value) -> rusqlite::Result<Value> {
-    let one = |name: &str| Request { name: Some(name.to_string()), file: request.file.clone(), limit: request.limit, show: request.show, ..Default::default() };
+    let one = |name: &str| Request { name: Some(name.to_string()), file: request.file.clone(), limit: request.limit, show: request.show, search: request.search, ..Default::default() };
     if let Some((from, to)) = asked.split_once("->") {
         let mut ends = Vec::new();
         for name in [from.trim(), to.trim()] {

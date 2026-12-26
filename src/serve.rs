@@ -123,7 +123,7 @@ pub fn request(arguments: &JsonObject, fixed: Option<usize>) -> Result<Request, 
         return Err("`show: \"uses\"` needs a `name`".to_string());
     }
     let stretch = fixed.is_none() && arguments.get("limit").is_none_or(Value::is_null);
-    Ok(Request { name, file, limit, stretch, cursor: text("cursor")?, source: flag("source")?, snippets: flag("snippets")?, show, diff })
+    Ok(Request { name, file, limit, stretch, search: true, cursor: text("cursor")?, source: flag("source")?, snippets: flag("snippets")?, show, diff })
 }
 
 /// A worktree with its index, which a thread keeps fresh.

@@ -134,7 +134,9 @@ fn answers(index: &Index, what: &str) -> Vec<String> {
         let limit = if turn.wrapping_add(at) % 8 == 0 { 3 } else { 1000 };
         let mut cursor = None;
         loop {
-            let request = Request { name: Some(name.clone()), file: Some(file.clone()), limit, cursor, source: true, snippets: true, ..Default::default() };
+            // The text search starts git, which takes longer than all else here. What it reads of the graph is judged ahead as well.
+            let search = turn.wrapping_add(at) % 8 == 2;
+            let request = Request { name: Some(name.clone()), file: Some(file.clone()), limit, search, cursor, source: true, snippets: true, ..Default::default() };
             let answer = find(db, index.root(), &request, &Pending::default(), || {}).unwrap();
             pages.push(answer.to_string());
             cursor = answer.get("cursor").map(|cursor| cursor.as_str().unwrap().to_string());
@@ -6388,6 +6390,7 @@ fn a_name_in_a_few_files_is_answered_per_file_and_in_many_files_asks_to_pick() {
             "callers: 1 confirmed, 1 unconfirmed; other uses: 1 import",
             "c.ts",
             &format!("  {call}"),
+            "import and export statements: c.ts:1",
             "more: 1 omitted; file a.ts",
             "b.ts:1-1 function run",
             "b.ts:2-2 method Job.run",
@@ -6429,6 +6432,7 @@ fn a_name_in_a_few_files_is_answered_per_file_and_in_many_files_asks_to_pick() {
             "callers: 1 confirmed, 1 unconfirmed; other uses: 1 import",
             "c.ts",
             &format!("  {call}"),
+            "import and export statements: c.ts:1",
             "unconfirmed: the receiver's type is unknown; 3 definitions are named run",
             "  candidate a.ts:1 function",
             "  candidate b.ts:1 function",
@@ -6476,7 +6480,7 @@ fn lines_of_files_changed_after_indexing_are_not_listed_in_call_sites() {
     assert_eq!(texts(&answer), [("edited.ts:2".to_string(), None), ("kept.ts:3".to_string(), Some("return target();".to_string())), ("long.ts:2".to_string(), Some(cut.clone()))]);
     assert_eq!(
         render(&answer).lines().skip(2).collect::<Vec<_>>(),
-        ["callers: 3 confirmed, 0 unconfirmed; other uses: 3 import", "edited.ts (changed since indexed)", "  2 edited", "kept.ts", "  3 kept", "    2| export function kept() {", "    3|     return target();  ", "    4| }", "long.ts", &format!("  2 long | {cut}")]
+        ["callers: 3 confirmed, 0 unconfirmed; other uses: 3 import", "edited.ts (changed since indexed)", "  2 edited", "kept.ts", "  3 kept", "    2| export function kept() {", "    3|     return target();  ", "    4| }", "long.ts", &format!("  2 long | {cut}"), "import and export statements: edited.ts:1, kept.ts:1, long.ts:1"]
     );
 
     // Without line source, the calling file is not read. Whether it changed is not stated either.
