@@ -192,7 +192,7 @@ Imports, types, values passed on, reads and ancestors, by file and line. The tru
 Measured on 2026-12-23 with [perf.sh](perf.sh) on an Apple M4 with 24 GB of memory and macOS 15.6. Nothing else ran but the desktop of that machine and its screen sharing, together less than one core. The tools took turns and the order moved by one each round. Cells are medians: of five rounds for the first index, of three for netty in the first table and for tokio, rust-analyzer and vscode in the second.
 
 - **First index** runs from the start of the command on a fresh copy to its end. **Peak memory** is that of all processes of the command. **Index size** is what lies on disk right after.
-- **Callers of a symbol** asks a running server over MCP for the callers of three symbols, ten times each. The cell has the middle one and the slowest of the three.
+- **Callers of a symbol** asks a running server over MCP for the callers of three symbols, ten times each. The cell has the middle one and the slowest of the three. Since 0.3.3 such an answer also has a text search (`git grep`). On 2026-12-26 the middle one of the 46 [tasks for agents](#changing-a-definition-and-all-its-calls) took 15 ms in clap (645 files), 26 ms in ytm-rs (1,115), 30 ms in mybatis-3 (2,121), 29 ms in traefik (2,466), 41 ms in langchain (3,323), 64 ms in typeorm (3,829), 51 ms in techo5 (5,834) and 129 ms in openidea (11,688). With 0.3.2 it took 2 ms at most.
 - **Edit to answer** runs from writing a new function into a file until a running server finds it. **Refresh by command** is the same without a server, with the command that brings the index up to date. Gortex has no such command.
 
 ### Speed against the other tools

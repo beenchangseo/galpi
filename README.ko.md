@@ -13,7 +13,7 @@ Git 워크트리별 SQLite 색인으로 코딩 에이전트에 답하는 로컬 
 
 <sub>**단일 Rust 바이너리** · MCP 도구 1개(`find_symbol`) · 에이전트 33종 자동 감지 · 클라우드·API 키 없음</sub>
 
-28개 저장소 중앙값 **누락 0.03% · 오탐 0.04%** &nbsp;·&nbsp; `rg + Read` 대비 **응답 토큰 6.1배 절감** &nbsp;·&nbsp; 첫 응답 **8–10 ms**<br>
+28개 저장소 중앙값 **누락 0.03% · 오탐 0.04%** &nbsp;·&nbsp; `rg + Read` 대비 **응답 토큰 6.1배 절감** &nbsp;·&nbsp; 호출자 답 **15–130 ms**(글자 검색 포함)<br>
 <sub>컴파일러 5종 대조 ([정확도](measure/README.md#call-links-across-tools)) · 1,153 vs 6,979 토큰, 출력 제한 `rg + Read` 기준 ([토큰](measure/README.md#stratified-100-symbol-response-efficiency)) · 피크 메모리 115–290 MB ([속도](measure/README.md#speed-and-size))</sub>
 
 [빠른 시작](#빠른-시작) &nbsp;·&nbsp; [물어볼 수 있는 것](#물어볼-수-있는-것) &nbsp;·&nbsp; [벤치마크](measure/README.md) &nbsp;·&nbsp; [English](README.md)
@@ -79,7 +79,7 @@ Before you search or read code files, use galpi's `find_symbol` tool, or `galpi 
 | 새 세션 첫 응답 | **8–10 ms** | 425–703 ms | 263–427 ms | — |
 | 턴당 고정 MCP 스키마 비용 (도구 수) | **1,197 tok (1개)** | 1,224 tok (1개) | — | 4,863 tok (21개) |
 
-<sub>2026년 12월 23일 Apple M4(24 GB)에서 컴파일러 5종(`tsc`, `pyright`, `go/types`, `javac`, `rust-analyzer`)과 대조 측정. 28개 저장소 전체 표와 미관측 저장소 5종, 재현 스크립트는 [measure/README.md](measure/README.md)에 있습니다.</sub>
+<sub>2026년 12월 23일 Apple M4(24 GB)에서 컴파일러 5종(`tsc`, `pyright`, `go/types`, `javac`, `rust-analyzer`)과 대조 측정. 28개 저장소 전체 표와 미관측 저장소 5종, 재현 스크립트는 [measure/README.md](measure/README.md)에 있습니다. 0.3.3부터는 호출자를 묻는 답에 글자 검색이 붙어, 파일 645~11,688개인 저장소에서 15~130ms가 더 걸립니다.</sub>
 
 **에이전트 세션에서.** Claude Code로 정의 하나와 그 호출처를 모두 고치는 작업을 공개 저장소 8개의 과제 46개로 쟀습니다. galpi 0.3.3을 붙이면 Opus 5.6에서는 Claude Code만 쓸 때보다 비용이 21%, 시간이 23% 줄었습니다. Haiku 5.5에서는 14%와 15%로, 미리 정한 기준 20%에 못 미쳤습니다. 호출처는 galpi가 있든 없든 모두 찾았습니다. 다른 종류의 작업은 재지 않았습니다. [자세한 값과 한계(영문)](measure/README.md#changing-a-definition-and-all-its-calls).
 

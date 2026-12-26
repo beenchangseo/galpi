@@ -13,7 +13,7 @@ This release is about work on code, not only questions about it. When an agent c
   - It names the import and export statements of the definition, up to 20.
   - A large `limit` no longer fills the answer with code around each call. That stops at 60 lines.
 - The tool description and the guidance of the server, which are in every session, take `1,088` tokens instead of `1,390`.
-- The text search is a `git grep` and makes these answers slower: `50` to `130 ms` instead of `1` to `2 ms` in repositories of a few thousand files, and about a second in one of 31,741.
+- The text search is a `git grep` and makes these answers slower: `15` to `130 ms` instead of `1` to `2 ms` in repositories of 645 to 11,688 files, and about a second in one of 31,741.
 - Tried with agents before the release: Claude Code changed one definition and all its calls, in 46 tasks from eight public repositories (643 sessions). With Opus 5.6, galpi made that `21%` cheaper (95% range 13 to 27) and `23%` faster (18 to 28). With Haiku 5.5 it was `14%` and `15%`, short of the 20% set as the bar beforehand. No session missed a call, with or without galpi. [Details and limits](measure/README.md#changing-a-definition-and-all-its-calls).
 
 ## 0.3.2
