@@ -3,6 +3,7 @@
 ; so a general rule comes first and its exceptions follow.
 ; What a capture says of the name: @use.value read or passed on, @use.write assigned, @use.import and @use.export named in an import or export statement, @use.extends and @use.implements an ancestor, @use.new made without a call, @use.not no use.
 ; @use.type is looked up among types only (@use.typeof: the type of a value), @use.base among types unless a variable has the name. Names inside a node captured as @use.types are types.
+; @use.by is the type that has the ancestor a rule captures.
 ; @use.of is what is written before the dot of `ns.X`: X is then looked up in the module imported as ns. @use.module is such an ns where it is imported, @use.again the name a re-export gives.
 ; @use.itself is the type that Self stands for in that node, @use.quoted a string that holds a type. A file with a node captured as @use.open may use names of other files that no import names.
 ; Declared names and names of calls need no rule: the engine knows their places.

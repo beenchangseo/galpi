@@ -17,6 +17,47 @@
   (generic_type name: (nested_type_identifier module: (identifier) @use.of name: (type_identifier) @use.implements))
 ])
 
+; The same with the type that has them. The body of a class stands for one without a name.
+(class (class_heritage (extends_clause value: [(identifier) @use.extends (member_expression object: (identifier) @use.of property: (property_identifier) @use.extends)])) body: (_) @use.by)
+(class (class_heritage (implements_clause [
+  (type_identifier) @use.implements
+  (generic_type name: (type_identifier) @use.implements)
+  (nested_type_identifier module: (identifier) @use.of name: (type_identifier) @use.implements)
+  (generic_type name: (nested_type_identifier module: (identifier) @use.of name: (type_identifier) @use.implements))
+])) body: (_) @use.by)
+[
+  (class_declaration name: (_) @use.by (class_heritage (extends_clause value: [(identifier) @use.extends (member_expression object: (identifier) @use.of property: (property_identifier) @use.extends)])))
+  (abstract_class_declaration name: (_) @use.by (class_heritage (extends_clause value: [(identifier) @use.extends (member_expression object: (identifier) @use.of property: (property_identifier) @use.extends)])))
+  (variable_declarator name: (_) @use.by value: (class (class_heritage (extends_clause value: [(identifier) @use.extends (member_expression object: (identifier) @use.of property: (property_identifier) @use.extends)]))))
+  (export_statement "default" @use.by value: (class (class_heritage (extends_clause value: [(identifier) @use.extends (member_expression object: (identifier) @use.of property: (property_identifier) @use.extends)]))))
+]
+(interface_declaration name: (_) @use.by (extends_type_clause type: [
+  (type_identifier) @use.extends
+  (generic_type name: (type_identifier) @use.extends)
+  (nested_type_identifier module: (identifier) @use.of name: (type_identifier) @use.extends)
+  (generic_type name: (nested_type_identifier module: (identifier) @use.of name: (type_identifier) @use.extends))
+]))
+[
+  (class_declaration name: (_) @use.by (class_heritage (implements_clause [
+    (type_identifier) @use.implements
+    (generic_type name: (type_identifier) @use.implements)
+    (nested_type_identifier module: (identifier) @use.of name: (type_identifier) @use.implements)
+    (generic_type name: (nested_type_identifier module: (identifier) @use.of name: (type_identifier) @use.implements))
+  ])))
+  (abstract_class_declaration name: (_) @use.by (class_heritage (implements_clause [
+    (type_identifier) @use.implements
+    (generic_type name: (type_identifier) @use.implements)
+    (nested_type_identifier module: (identifier) @use.of name: (type_identifier) @use.implements)
+    (generic_type name: (nested_type_identifier module: (identifier) @use.of name: (type_identifier) @use.implements))
+  ])))
+  (variable_declarator name: (_) @use.by value: (class (class_heritage (implements_clause [
+    (type_identifier) @use.implements
+    (generic_type name: (type_identifier) @use.implements)
+    (nested_type_identifier module: (identifier) @use.of name: (type_identifier) @use.implements)
+    (generic_type name: (nested_type_identifier module: (identifier) @use.of name: (type_identifier) @use.implements))
+  ]))))
+]
+
 ; The grammar reads tag<T>`..` as two comparisons.
 (binary_expression left: (binary_expression right: (identifier) @use.type) right: (template_string))
 

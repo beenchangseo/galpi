@@ -11,6 +11,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
 
 use crate::{
+    hierarchy::{self, Kin},
     extract::{Binding, Extractor, Facts, Symbol},
     lang::{self, Resolver},
     links::{Callers, full, reached_by},
@@ -420,7 +421,7 @@ fn direct(db: &Connection, root: &Path, groups: &[(String, Vec<Touched>)], page:
     let rows: Vec<(&str, &Touched)> = groups.iter().flat_map(|(heading, rows)| rows.iter().map(|row| (heading.as_str(), row))).collect();
     // Few definitions leave room to name more callers of each.
     let most = (30 / rows.len().max(1)).clamp(FILES, 10);
-    let mut callers = Callers::new(db)?;
+    let (mut callers, mut kin) = (Callers::new(db)?, Kin::new(db));
     let mut asked = Vec::new();
     for (at, (_, row)) in rows.iter().enumerate() {
         asked.push(if page.contains(&at) { row.asked(db, &mut callers)? } else { None });
@@ -434,20 +435,21 @@ fn direct(db: &Connection, root: &Path, groups: &[(String, Vec<Touched>)], page:
             _ if !page.contains(&at) => String::new(),
             Touched::Is { found, name, new } => {
                 let (calls, unconfirmed) = walk::direct(&mut callers, db, found)?;
+                let through = kin.through(&[found], hierarchy::FEW)?.told(most);
                 let (tests, others): (Vec<_>, Vec<_>) = calls.into_iter().partition(|call| call.1);
                 let places: Vec<String> = others.iter().chain(&tests).map(|call| call.0.clone()).collect();
                 let calls = match (others.len(), tests.len()) {
                     (0, 0) => {
                         let users = walk::importing(db, &[found], last(name))?;
                         let users = if users.paths.is_empty() { String::new() } else { format!(", {} importing {}: {}", count(users.paths.len(), "file"), users.what, some(&users.paths, FILES)) };
-                        format!("no caller found{users}")
+                        format!("no {}caller found{users}", if through.is_empty() { "" } else { "direct " })
                     }
                     (others, 0) => format!("{}: {}", count(others, "caller"), some(&places, most)),
                     (0, tests) => format!("{} in tests: {}", count(tests, "caller"), some(&places, most)),
                     (others, tests) => format!("{} and {tests} in tests: {}", count(others, "caller"), some(&places, most)),
                 };
                 let unconfirmed = if unconfirmed > 0 { format!("; {}", count(unconfirmed, "unconfirmed call")) } else { String::new() };
-                format!("{}-{} {}{} {name}: {calls}{unconfirmed}{unread}", found.6, found.7, if *new { "new " } else { "" }, found.3)
+                format!("{}-{} {}{} {name}: {calls}{unconfirmed}{}{unread}", found.6, found.7, if *new { "new " } else { "" }, found.3, through.iter().map(|line| format!("; {line}")).collect::<String>())
             }
             Touched::Was { kind, name, .. } => {
                 let now = rows.iter().find(|(_, row)| matches!(row, Touched::Is { found, name: other, new: true } if other == name && found.3 == *kind));

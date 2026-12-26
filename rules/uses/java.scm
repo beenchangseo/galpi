@@ -14,21 +14,31 @@
 (marker_annotation name: (identifier) @use.type)
 (annotation name: (identifier) @use.type)
 
-(superclass [(type_identifier) @use.extends (generic_type . (type_identifier) @use.extends)])
-(superclass [
-  (scoped_type_identifier . (_) @use.of (type_identifier) @use.extends)
-  (generic_type . (scoped_type_identifier . (_) @use.of (type_identifier) @use.extends))
-])
-(extends_interfaces (type_list [(type_identifier) @use.extends (generic_type . (type_identifier) @use.extends)]))
-(extends_interfaces (type_list [
+(class_declaration name: (_) @use.by superclass: (superclass [
+  (type_identifier) @use.extends
+  (generic_type . (type_identifier) @use.extends)
   (scoped_type_identifier . (_) @use.of (type_identifier) @use.extends)
   (generic_type . (scoped_type_identifier . (_) @use.of (type_identifier) @use.extends))
 ]))
-(super_interfaces (type_list [(type_identifier) @use.implements (generic_type . (type_identifier) @use.implements)]))
-(super_interfaces (type_list [
+(interface_declaration name: (_) @use.by (extends_interfaces (type_list [
+  (type_identifier) @use.extends
+  (generic_type . (type_identifier) @use.extends)
+  (scoped_type_identifier . (_) @use.of (type_identifier) @use.extends)
+  (generic_type . (scoped_type_identifier . (_) @use.of (type_identifier) @use.extends))
+])))
+(_ name: (_) @use.by interfaces: (super_interfaces (type_list [
+  (type_identifier) @use.implements
+  (generic_type . (type_identifier) @use.implements)
   (scoped_type_identifier . (_) @use.of (type_identifier) @use.implements)
   (generic_type . (scoped_type_identifier . (_) @use.of (type_identifier) @use.implements))
-]))
+])))
+; A class without a name: its body stands for it (`new Shape() { ... }`).
+(object_creation_expression type: [
+  (type_identifier) @use.extends
+  (generic_type . (type_identifier) @use.extends)
+  (scoped_type_identifier . (_) @use.of (type_identifier) @use.extends)
+  (generic_type . (scoped_type_identifier . (_) @use.of (type_identifier) @use.extends))
+] (class_body) @use.by)
 
 (type_parameter (type_identifier) @use.not)
 ; `var` names no type. The annotations of java.lang are in most files; a package that declares one of them loses its uses.

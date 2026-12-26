@@ -13,6 +13,7 @@ use std::sync::OnceLock;
 
 use rusqlite::{Connection, OptionalExtension, params};
 
+use crate::hierarchy::On;
 use crate::lang::{RUST_EXT, RUST_LIB, RUST_MAIN_FILE, RUST_MOD};
 use crate::rust_read::{IMPL, LET, last};
 
@@ -30,7 +31,7 @@ const ANY: u8 = u8::MAX;
 /// Pointers and results other crates offer under the library's names, with the same methods (`triomphe::Arc`, `anyhow::Result`).
 const ALIKE: &[&str] = &["Arc", "Rc", "Box", "Result", "Option"];
 /// Types of `LIBRARY` that are iterators.
-const ITERATORS: &[&str] = &["Iter", "Range", "RangeInclusive", "Peekable"];
+const ITERATORS: &[&str] = &["Iter", "Range", "RangeInclusive", "Peekable", "Fuse", "Rev", "Skip", "Take", "StepBy", "Enumerate", "Cloned", "Copied", "Cycle"];
 
 type Read<T> = rusqlite::Result<T>;
 type Name = Rc<str>;
@@ -173,7 +174,8 @@ fn variables(text: &str) -> Vec<(Name, &str)> {
 /// The bounds a `where` clause gives type parameters.
 fn wheres(text: &str) -> Vec<(&str, &str)> {
     split(text.strip_prefix("where").unwrap_or("").trim_start(), ',').into_iter().filter_map(|one| {
-        let at = one.find(':').filter(|&at| !one[at..].starts_with("::"))?;
+        // The first `:` that is no part of a `::`.
+        let at = one.match_indices(':').map(|(at, _)| at).find(|&at| !one[at + 1..].starts_with(':') && !one[..at].ends_with(':'))?;
         Some((&one[..at], &one[at + 1..]))
     }).collect()
 }
@@ -559,6 +561,26 @@ impl<'a> Rules<'a> {
             return self.built(call, name);
         }
         Ok(method)
+    }
+
+    /// What call `call` is made on: a type of its own runs the method the call is linked to, and `dyn T`, `impl T` or a type parameter may run any other of the trait.
+    pub(crate) fn made_on(&mut self, call: i64) -> Read<On> {
+        self.cut = usize::MAX;
+        let choice = self.choose(call)?;
+        Ok(if choice.is_some_and(|choice| matches!(choice.signature.this, Ty::Named(..))) { On::Itself } else { On::Unknown })
+    }
+
+    /// The method `Trait::f(x)` runs, by the type of x: such a call is linked to the one the trait declares.
+    pub(crate) fn runs(&mut self, call: i64) -> Read<Option<i64>> {
+        self.cut = usize::MAX;
+        let Some(row) = self.row(call)? else { return Ok(None) };
+        let pieces = split(&row.expr, '|');
+        let Some((of, name)) = pieces[0].strip_prefix("P(").and_then(|path| path.strip_suffix(')')).and_then(|path| path.rsplit_once("::")) else { return Ok(None) };
+        // `<T as Trait>::f(x)` says of which type, whatever x is.
+        let Some(first) = pieces.get(1).filter(|piece| !piece.starts_with('>') && !of.starts_with('<')) else { return Ok(None) };
+        let scope = self.scope(&row)?;
+        let of = self.parse(of, &scope)?;
+        Ok(self.by_argument(&of, name, first, &row)?.and_then(|choice| choice.id))
     }
 
     /// The variant `Self::Circle(..)` or `Alias::Circle(..)` builds. An enum declared in a function counts there only, before others of its name.
@@ -1390,6 +1412,8 @@ impl<'a> Rules<'a> {
                     }
                     if ITERATORS.contains(library_name) {
                         // What `Iterator` does not have comes from a trait in scope: one of the repository, or else of another crate.
+                        let args: Rc<[Ty]> = Rc::new([self.part(of, "Item", None)?]);
+                        let args = &args;
                         return Ok(match self.of_library("Iterator", args, of, name)? {
                             Look::Missing => match self.of_traits(of, name, &methods, from)? {
                                 Some(found) => found,
@@ -1691,15 +1715,32 @@ impl<'a> Rules<'a> {
             let wheres: Vec<(&str, &str)> = wheres(parts[4]).into_iter().chain(wheres(parts[8])).collect();
             // A bound may name another parameter, whose own bounds are left out there.
             scope.vars = every.iter().map(|(name, _)| (name.clone(), Ty::Bound(Rc::new([])))).collect();
-            let mut vars = Vec::new();
-            for (name, bounds) in &every {
-                let mut found = Vec::new();
-                for bounds in std::iter::once(*bounds).chain(wheres.iter().filter(|(of, _)| **of == **name).map(|(_, bounds)| *bounds)) {
-                    found.extend(self.bounds(&mut Cursor { text: bounds, at: 0 }, &scope)?);
+            // `I: Iterator<Item = T>, T: Read`: the item has T's bounds, known the second time.
+            for _ in 0..if parts.iter().any(|part| part.contains('=')) { 2 } else { 1 } {
+                let mut vars = Vec::new();
+                for (name, bounds) in &every {
+                    let mut found = Vec::new();
+                    for bounds in std::iter::once(*bounds).chain(wheres.iter().filter(|(of, _)| **of == **name).map(|(_, bounds)| *bounds)) {
+                        found.extend(self.bounds(&mut Cursor { text: bounds, at: 0 }, &scope)?);
+                    }
+                    let mut of = self.bound(found);
+                    // `P: Deref, P::Target: Read`
+                    for (item, bounds) in wheres.iter().filter_map(|(of, bounds)| Some((of.strip_prefix(&**name)?.strip_prefix("::")?, *bounds))) {
+                        let more = self.bounds(&mut Cursor { text: bounds, at: 0 }, &scope)?;
+                        let (own, more) = (self.part(&of, item, None)?, self.bound(more));
+                        if let (Ty::Bound(traits), Ty::Bound(own), Ty::Bound(more)) = (&mut of, if own == Ty::Unknown { Ty::Bound(Rc::new([])) } else { own }, more) {
+                            let mut all = traits.to_vec();
+                            if let Some(first) = all.first_mut() {
+                                first.parts.retain(|(known, _)| **known != *item);
+                                first.parts.push((item.into(), Ty::Bound(own.iter().chain(&*more).cloned().collect())));
+                            }
+                            *traits = all.into();
+                        }
+                    }
+                    vars.push((name.clone(), of));
                 }
-                vars.push((name.clone(), self.bound(found)));
+                scope.vars = vars;
             }
-            scope.vars = vars;
             let this = match parts[0].starts_with('t') {
                 true => {
                     let args = variables(parts[1]).into_iter().filter_map(|(name, _)| scope.vars.iter().find(|(of, _)| *of == name).map(|(_, of)| of.clone())).collect();
@@ -1861,7 +1902,11 @@ impl<'a> Rules<'a> {
 
     /// `X::from(a)` where X has several `impl From<A>`: for the type of a there is at most one. `Display::fmt(&x, f)`: the one for the type of x.
     fn by_argument(&mut self, of: &Ty, name: &str, piece: &str, row: &Row) -> Read<Option<Choice>> {
-        let Ty::Named(id, wanted) = of else { return Ok(None) };
+        let (id, wanted) = match of {
+            Ty::Named(id, args) => (id, args),
+            Ty::Bound(traits) if traits.len() == 1 => (&traits[0].id, &traits[0].args),
+            _ => return Ok(None),
+        };
         let methods = self.named_methods(name)?;
         let first = self.value(piece, row)?;
         // `Ord::cmp(a, b)` with a `&&X` is the one of `&X`.
@@ -1875,11 +1920,12 @@ impl<'a> Rules<'a> {
                 fits.push((method.clone(), of.clone()));
             }
         }
-        if placed && matches!(id, Id::Other(_)) {
+        if placed {
             for method in methods.of_types.get(first_id.own()).into_iter().flatten() {
                 let signature = self.signature(method)?;
                 let of_trait = signature.of.as_ref().is_some_and(|of| of.id == *id && (wanted.is_empty() || of.args.iter().zip(wanted.iter()).all(|(one, other)| exact(one, other))));
-                if of_trait && signature.method && exact(&signature.this, &first) {
+                let unfilled = matches!((&signature.this, &first), (Ty::Named(this, _), Ty::Named(of, args)) if this == of && args.is_empty());
+                if of_trait && signature.method && (unfilled || exact(&signature.this, &first)) {
                     fits.push((method.clone(), first.clone()));
                 }
             }

@@ -15,6 +15,7 @@ use std::sync::OnceLock;
 
 use rusqlite::{Connection, OptionalExtension, params};
 
+use crate::hierarchy::On;
 use crate::python_read::{self, enclosed, split};
 use crate::{index, lang};
 
@@ -606,6 +607,61 @@ impl<'a> Rules<'a> {
         out.sort();
         out.dedup();
         Ok(out)
+    }
+
+    /// What call `call` of the method `name` is made on.
+    pub(crate) fn made_on(&mut self, call: i64, name: &str) -> Read<On> {
+        let row: Option<(i64, Option<String>)> = self.db.prepare_cached("SELECT file, expr FROM call WHERE id = ?1")?.query_row([call], |row| Ok((row.get(0)?, row.get(1)?))).optional()?;
+        let Some((file, Some(expr))) = row else { return Ok(On::Unknown) };
+        let Some(of) = halves(&expr).0.strip_suffix(name).and_then(|rest| rest.strip_suffix('.')) else { return Ok(On::Unknown) };
+        let at = self.outside(file)?;
+        self.steps = 0;
+        // `A().f()`
+        if let Some(made) = of.strip_prefix('#').and_then(|number| at.calls.get(number.parse::<usize>().ok()?).cloned()) {
+            if self.names_class(halves(&made).0, &at)? {
+                return Ok(On::Itself);
+            }
+        }
+        let value = self.value(of, &at)?;
+        if matches!(value, Ty::Super(..)) || self.names_class(of, &at)? {
+            return Ok(On::Itself);
+        }
+        let mut types = Vec::new();
+        let mut parts = vec![value];
+        while let Some(part) = parts.pop() {
+            match part {
+                Ty::Inst((file, def), _) => types.push(self.file(file)?.defs[def as usize].id),
+                Ty::Union(of) => parts.extend(of.iter().cloned()),
+                Ty::Var(var) => parts.push(self.bound(&var)?),
+                Ty::Type(of) => parts.push((*of).clone()),
+                Ty::None => {}
+                _ => return Ok(On::Unknown),
+            }
+        }
+        Ok(On::Types(types))
+    }
+
+    /// Whether the class a file calls `name` may have `member`: not if it is one of the library that is listed without it.
+    pub(crate) fn may_have(&mut self, file: i64, name: &str, member: &str) -> Read<bool> {
+        let at = self.outside(file)?;
+        self.steps = 0;
+        Ok(match self.value(name, &at)? {
+            Ty::Form(_) => false,
+            Ty::Type(of) => match &*of {
+                Ty::Inst(class, _) => !matches!(self.slot(*class, member, None)?, Slot::Absent),
+                _ => true,
+            },
+            _ => true,
+        })
+    }
+
+    /// Whether `text` is the name of a class. What an attribute or a variable holds may be a class below the one it is known to be.
+    fn names_class(&mut self, text: &str, at: &At) -> Read<bool> {
+        let Ty::Type(of) = self.value(text, at)? else { return Ok(false) };
+        let Ty::Inst(class, _) = &*of else { return Ok(false) };
+        let text = text.split('[').next().unwrap_or(text);
+        let last = text.rsplit(['.', '/']).next().unwrap_or(text);
+        Ok(*last == *self.name(*class)? || matches!(self.place(at.file, text)?, Some(Place::Defs(file, defs)) if file == class.0 && defs.contains(&class.1)))
     }
 
     /// `from . import x` brings module x as long as the package has not given x another value. A member that value does not have is the module's.

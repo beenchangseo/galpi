@@ -323,9 +323,22 @@ into_vec into_sorted_vec()->Vec<T>
 #Iter<T> item=T
 #Range<T> item=T
 #RangeInclusive<T> item=T
-#Peekable<T> item=T
-peek peek_mut()->Option<T>
-next_if(Fn(T)->bool)->Option<T>
+// Their only field is `.0`, which a tuple has.
+#Wrapping<T> deref=(T,)
+#Saturating<T> deref=(T,)
+#Reverse<T> deref=(T,)
+#Peekable<I> item=<I as Iterator>::Item
+peek peek_mut()->Option<<I as Iterator>::Item>
+next_if(Fn(<I as Iterator>::Item)->bool)->Option<<I as Iterator>::Item>
+#Fuse<I> item=<I as Iterator>::Item
+#Rev<I> item=<I as Iterator>::Item
+#Skip<I> item=<I as Iterator>::Item
+#Take<I> item=<I as Iterator>::Item
+#StepBy<I> item=<I as Iterator>::Item
+#Enumerate<I> item=(_,<I as Iterator>::Item)
+#Cloned<I> item=<I as Iterator>::Item
+#Copied<I> item=<I as Iterator>::Item
+#Cycle<I> item=<I as Iterator>::Item
 #Iterator<T> item=T
 next next_back last min max()->Option<T>
 nth nth_back(_)->Option<T>
@@ -342,7 +355,7 @@ flatten()->Iter<<T as IntoIterator>::Item>
 inspect(Fn(T))->Iter<T>
 rev fuse cycle cloned copied by_ref into_iter()->Iter<T>
 skip take step_by chain(_)->Iter<T>
-peekable()->Peekable<T>
+peekable()->Peekable<Iter<T>>
 enumerate()->Iter<(_,T)>
 zip<U>(U)->Iter<(T,<U as IntoIterator>::Item)>
 fold<B>(B,Fn(B,T)->B)->B

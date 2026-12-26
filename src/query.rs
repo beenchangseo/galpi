@@ -19,6 +19,7 @@ use crate::{
     cycles,
     diff::{self, some},
     extract::{EITHER, MADE, NESTED, SUPERCLASS, fits},
+    hierarchy,
     index::{View, fingerprint, view},
     go_types, java_types, lang,
     links::{self, Callers, Wrapper},
@@ -1677,11 +1678,21 @@ pub enum Show {
     Cycles,
     /// Where it is used without a call.
     Uses,
+    /// What it extends, implements and overrides, and what does so to it.
+    Hierarchy,
 }
 
 impl Show {
     /// The values the tool takes, in the order it lists them.
-    pub const ALL: [(&'static str, Show); 6] = [("callers", Show::Callers), ("calls", Show::Calls), ("impact", Show::Impact), ("tests", Show::Tests), ("uses", Show::Uses), ("cycles", Show::Cycles)];
+    pub const ALL: [(&'static str, Show); 7] = [
+        ("callers", Show::Callers),
+        ("calls", Show::Calls),
+        ("impact", Show::Impact),
+        ("tests", Show::Tests),
+        ("uses", Show::Uses),
+        ("hierarchy", Show::Hierarchy),
+        ("cycles", Show::Cycles),
+    ];
 }
 
 #[derive(Default, Clone)]
@@ -2231,6 +2242,7 @@ fn section(tx: &Connection, root: &Path, show: Show, name: &str, named: &[Found]
         Show::Impact => walk::callers(tx, found, &HashSet::new())?.impact(walk::importing(tx, found, name)?),
         Show::Tests => walk::callers(tx, found, &HashSet::new())?.tests(walk::importing(tx, found, name)?, &BTreeSet::new()),
         Show::Uses => uses::listing(tx, root, name, found, &window)?,
+        Show::Hierarchy => hierarchy::listing(tx, found)?,
     };
     if matches!(show, Show::Impact | Show::Tests | Show::Uses) {
         list.also(unread::note(tx, root, name, found, window.limit)?);
@@ -2445,12 +2457,17 @@ fn one_file(tx: &Connection, root: &Path, name: &str, named: &[Found], found: &[
     let start = offset.min(last);
     // What the definition calls follows its source, on the first page.
     let calls = if source && offset == 0 && line_limit > ROOM_FOR_CALLS { links::summary(tx, found)? } else { None };
+    // What it extends, implements and overrides too, and what does so to it. The calls of a method it overrides may run it as well.
+    let mut kin = hierarchy::Kin::new(tx);
+    let mut relations = if offset == 0 && line_limit > ROOM_FOR_CALLS { kin.lines(found)? } else { Vec::new() };
+    relations.truncate(line_limit.saturating_sub(ROOM_FOR_CALLS));
+    let through = if offset == 0 { kin.through(found, hierarchy::FEW)? } else { hierarchy::Through::default() };
     // So do the nearest tests, if the callers do not show one. A definition with very many callers is left alone: following them takes long.
-    let tests = if source && offset == 0 && line_limit > ROOM_FOR_CALLS && (1..walk::FEW).contains(&callers_known) { walk::nearest_tests(tx, found)? } else { None };
+    let tests = if source && offset == 0 && line_limit > ROOM_FOR_CALLS && (1..walk::FEW).contains(&(callers_known + through.count())) { walk::nearest_tests(tx, &mut kin, found)? } else { None };
     // The files that are not read may call it too. Said even where that leaves no room for a call.
     let unread = if offset == 0 { unread::note(tx, root, name, found, limit)?.into_iter().chain(unknown).reduce(|unread, unknown| format!("{unread}; {unknown}")) } else { None };
     // One line each for the definition's location (or the definition list summary), the call count and the cursor.
-    let mut pagination = Page { skip: start, limit, lines: line_limit - 3 - [&calls, &tests, &unread].into_iter().flatten().count(), shown: 0, full: false };
+    let mut pagination = Page { skip: start, limit, lines: line_limit - 3 - [&calls, &tests, &unread].into_iter().flatten().count() - relations.len(), shown: 0, full: false };
     let priority = usize::from(callers_known > 0);
     let opened = confirmed.0.keys().next();
     let first_lines = 1 + opened.map_or(0, |place| headings(None, place));
@@ -2482,22 +2499,34 @@ fn one_file(tx: &Connection, root: &Path, name: &str, named: &[Found], found: &[
             first_rem..end
         }
     };
-    // On the page the confirmed calls end on, the first uses that are not calls. They are no part of the paged list,
+    // On the page the confirmed calls end on, the first calls through another method and the first uses that are not calls. They are no part of the paged list,
     // so they leave room for an unconfirmed call (`unknown_page` below): a page without anything of the list would end in the cursor it began with.
     let remaining_unconfirmed = if skip_unconfirmed { 0 } else { callers_unconfirmed };
-    let mut used = Vec::new();
-    if let Some(uses) = uses.as_ref().filter(|_| !pagination.full && start <= definitions + lead + callers_known) {
-        let next = usize::from(remaining_unconfirmed > 0);
-        // One line more than there is: this list needs none for a cursor.
+    let there = !pagination.full && start <= definitions + lead + callers_known;
+    let next = usize::from(remaining_unconfirmed > 0);
+    let (mut beside, mut used): (Vec<Value>, _) = (Vec::new(), Vec::new());
+    for part in [0, 1] {
+        // One line more than there is: these lists need none for a cursor.
         let few = Window { source, snippets, offset: 0, limit: pagination.limit.saturating_sub(next).min(FIRST_USES.max(FIRST_USES * line_limit / DEFAULT_LIMIT)), lines: (pagination.lines + 1).saturating_sub(4 * next), skip_unconfirmed };
-        let (lines, shown);
-        (lines, shown, used) = uses.first(tx, root, &few)?;
+        let (lines, shown) = match (part, &uses) {
+            (0, _) if there => through.first(tx, root, &path, &few)?,
+            (1, Some(uses)) if there => {
+                let (lines, shown);
+                (lines, shown, used) = uses.first(tx, root, &few)?;
+                (lines, shown)
+            }
+            _ => continue,
+        };
         pagination.limit -= shown;
         pagination.lines -= lines.len();
-        answer["uses"] = json!({ "counts": uses.counted(), "lines": lines });
-    } else if let Some(uses) = &uses {
-        answer["uses"] = json!({ "counts": uses.counted() });
+        beside.extend(lines);
     }
+    // What the counts of callers leave out.
+    let mut others = through.counted();
+    others.extend(uses.as_ref().map(|uses| format!("other uses: {}", uses.counted())));
+    answer["others"] = json!(others);
+    answer["beside"] = json!(beside);
+    answer["relations"] = json!(relations);
     let first = if priority_page.is_empty() { priority + confirmed_page.start } else { priority_page.start };
     let past = first + priority_page.len() + confirmed_page.len();
 
@@ -2759,6 +2788,9 @@ pub fn render(answer: &Value) -> String {
                     None => line!("{from}-{} unavailable: the file changed after it was indexed", chunk["to_line"]),
                 }
             }
+            for text in list(&answer["relations"]).iter().map(text) {
+                line!("{text}");
+            }
             for about in ["calls", "tests"] {
                 if let Some(text) = answer[about].as_str() {
                     line!("{about}: {text}");
@@ -2767,9 +2799,8 @@ pub fn render(answer: &Value) -> String {
             for text in list(&answer["lines"]).iter().map(text) {
                 line!("{text}");
             }
-            let uses = &answer["uses"];
             if answer["callers"].is_array() {
-                let others = uses["counts"].as_str().map(|counts| format!("; other uses: {counts}")).unwrap_or_default();
+                let others: String = list(&answer["others"]).iter().map(|others| format!("; {}", text(others))).collect();
                 let library = answer["total"]["outside_calls"].as_u64().map(|calls| format!("; {calls} more on library types")).unwrap_or_default();
                 let through = answer["total"]["through_callers"].as_u64().map(|calls| format!("; {calls} through a wrapper")).unwrap_or_default();
                 line!("callers: {} confirmed, {} unconfirmed{through}{library}{others}", answer["total"]["confirmed_callers"], answer["total"]["unconfirmed_callers"]);
@@ -2785,7 +2816,7 @@ pub fn render(answer: &Value) -> String {
             let (confirmed, unconfirmed) = callers.split_at(callers.iter().position(|site| site["certainty"] == "unconfirmed").unwrap_or(callers.len()));
             for site in confirmed.iter().map(Some).chain([None]).chain(unconfirmed.iter().map(Some)) {
                 let Some(site) = site else {
-                    list(&uses["lines"]).iter().for_each(|text_line| line!("{}", text(text_line)));
+                    list(&answer["beside"]).iter().for_each(|beside| line!("{}", text(beside)));
                     continue;
                 };
                 let (file, certainty) = (text(&site["file"]), text(&site["certainty"]));

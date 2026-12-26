@@ -14,7 +14,7 @@ use crate::{
     lang::{RUST_BUILD, RUST_EXT, RUST_LIB, RUST_MAIN, RUST_MAIN_FILE, RUST_MOD},
     rust_macros::Grown,
     rust_shared::Macros,
-    uses::Kind,
+    uses::{Ancestor, Kind},
 };
 
 /// Drops a Rust raw identifier prefix (`r#match` -> `match`).
@@ -343,6 +343,12 @@ pub(crate) fn keep_uses(uses: &mut Vec<(String, Option<usize>, (usize, usize), K
     uses.retain_mut(|(_, _, (line, at), _)| grown.line(*at).map(|own| *line = own).is_some());
 }
 
+/// Gives what types implement the lines it has in the file. `at` is where each trait is named.
+pub(crate) fn place_bases(bases: &mut [Ancestor], at: &[usize], opened: &Opened) {
+    let Some(grown) = &opened.grown else { return };
+    bases.iter_mut().zip(at).for_each(|(base, at)| base.lines = grown.lines(*at, base.lines.0, base.lines.1));
+}
+
 /// Enriches generic tree-sitter `Facts` with Rust-specific AST structure (`use`, `pub use`, `mod`, `#[path]`,
 /// `impl`/`trait`, `Self`, `<T as Tr>::f`, raw identifiers, macro-argument calls, and empty-spec scope rows).
 /// `called` is where the name of each call starts, `named` that of each definition. `source` is the file itself.
@@ -651,6 +657,7 @@ pub(crate) fn enrich(mut facts: Facts, called: Vec<usize>, named: &[usize], open
         imports.push(Import { spec: String::new(), name: found.name.rsplit("::").next().unwrap_or(&found.name).to_string(), local: found.name.clone() });
         true
     });
+    facts.bases.iter_mut().for_each(|base| base.name = strip_raw(&base.name).to_string());
 
     // Keep explicit imports before empty-spec scope rows (so `put_imports` sees explicit/glob rows first, matching Go/Java).
     imports.sort_by(|a, b| a.spec.is_empty().cmp(&b.spec.is_empty()).then_with(|| a.cmp(b)));

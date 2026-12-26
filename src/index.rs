@@ -92,7 +92,7 @@ CREATE INDEX symbol_by_value ON symbol (file) WHERE substr(written, 1, 1) = '=';
 -- Java bare method calls, this.f() and this(...) get a same-file target when exactly one method of that name in the enclosing type fits the argument count.
 -- free is 1 for a Java bare method call when no enclosing or outer type declares that name and none can hold members the engine does not read; otherwise NULL.
 --   Only these calls link to statically imported methods (STATIC_IMPORTED in query.rs).
--- outer is NULL everywhere: Python calls through super() are written in expr.
+-- outer is 'fixed' for a call that never runs an overriding method (`hierarchy.rs`); otherwise NULL.
 -- expr is what a call is made on: with its arguments for Java, Rust, Go and Python (`java.rs`, `rust_read.rs`, `go_read.rs`, `python_read.rs`), for a call through an object in TypeScript and JavaScript as `ts_read.rs` describes. NULL for other languages.
 CREATE TABLE call (id INTEGER PRIMARY KEY, file INTEGER NOT NULL, line INTEGER NOT NULL, name TEXT NOT NULL, lexical INTEGER NOT NULL,
     caller INTEGER, target INTEGER, receiver TEXT, via TEXT, field TEXT, value INTEGER, arg TEXT, arity INTEGER, free INTEGER, outer TEXT, expr TEXT);
@@ -164,6 +164,12 @@ CREATE INDEX import_by_package ON import (def_file, def_name, file, local, name)
 -- Uses that are not calls (`uses.rs`): one row per file and name, at holds the lines and kinds packed. def is the definition of the same file the name means,
 -- 0 for a name linked at query time through this file's import row of that local name. '>X' is the name X that a re-export statement gives other files (the export row X).
 CREATE TABLE use (file INTEGER NOT NULL, name TEXT NOT NULL, def INTEGER NOT NULL, at BLOB NOT NULL, PRIMARY KEY (file, name, def)) WITHOUT ROWID;
+-- Ancestors that types name (`hierarchy.rs`). name and def as in use. sub is the type that has the ancestor, 0 if it is of another file: then by is the name this file gives it.
+-- kind is that of the use: 2 extends, 3 implements, or 4 if sub is only another name for name (Go). line and last are the lines of the declaration that says so (the impl in Rust).
+CREATE TABLE base (file INTEGER NOT NULL, name TEXT NOT NULL, def INTEGER NOT NULL, sub INTEGER NOT NULL, by TEXT NOT NULL, line INTEGER NOT NULL, last INTEGER NOT NULL, kind INTEGER NOT NULL,
+    PRIMARY KEY (file, name, def, sub, by, line, last, kind)) WITHOUT ROWID;
+-- What the methods of a Go file take and give, by type and name (`go_sets.rs`). A row without a name is about the type: what it embeds that `base` cannot name, or what another name for a type stands for.
+CREATE TABLE signature (file INTEGER NOT NULL, holder TEXT NOT NULL, name TEXT NOT NULL, symbol INTEGER NOT NULL, text TEXT NOT NULL, PRIMARY KEY (file, holder, name, symbol)) WITHOUT ROWID;
 -- Rust macros (`rust_shared.rs`): what a file defines and what it says about where macros are seen, and in the row 'calls' the names of the macros its content hangs on.
 CREATE TABLE macro (file INTEGER NOT NULL, how TEXT NOT NULL, name TEXT NOT NULL, text TEXT NOT NULL);
 CREATE INDEX macro_by_file ON macro (file);
@@ -910,7 +916,7 @@ impl Index {
                 tx.execute(&format!("DELETE FROM {table} WHERE file = ?1"), [id])?;
             }
             macros_moved.gone(&tx, *id)?;
-            for table in ["symbol", "call", "typed", "typing", "export", "import", "use", "macro"] {
+            for table in ["symbol", "call", "typed", "typing", "export", "import", "use", "macro", "base", "signature"] {
                 tx.execute(&format!("DELETE FROM {table} WHERE file = ?1"), [id])?;
             }
             tx.execute("DELETE FROM file WHERE id = ?1", [id])?;
@@ -1385,6 +1391,10 @@ impl Index {
             "SELECT 'use', f.path, u.name, CASE WHEN u.def <> 0 AND s.id IS NULL THEN '!broken' ELSE s.name END, s.line, hex(u.at)
                FROM use u JOIN file f ON f.id = u.file LEFT JOIN symbol s ON s.id = u.def"
                 .to_string(),
+            "SELECT 'base', f.path, b.name, CASE WHEN b.def <> 0 AND d.id IS NULL OR b.sub <> 0 AND s.id IS NULL THEN '!broken' ELSE d.name END, d.line, s.name, s.line, b.by, b.line, b.last, b.kind
+               FROM base b JOIN file f ON f.id = b.file LEFT JOIN symbol d ON d.id = b.def LEFT JOIN symbol s ON s.id = b.sub"
+                .to_string(),
+            "SELECT 'signature', f.path, g.holder, g.name, s.name, s.line, g.text FROM signature g JOIN file f ON f.id = g.file LEFT JOIN symbol s ON s.id = g.symbol".to_string(),
             // Sorted calls. Which call remained as the representative is not written. Same line and same enclosing definition mean the same row. A function may call a definition under another name.
             "SELECT 'tied', h.name, f.path, CASE WHEN f.id IS NULL OR c.id IS NULL OR d.id IS NULL OR s.id IS NULL THEN '!broken' END, c.line, k.container, k.name, d.path, h.holder, h.again
                FROM tied h LEFT JOIN file f ON f.id = h.file LEFT JOIN call c ON c.id = h.call AND c.file = h.file
@@ -2912,7 +2922,7 @@ impl Work<'_> {
             false => None,
         };
         forget(tx, id)?;
-        for table in ["symbol", "call", "typed", "typing", "export", "import", "use"] {
+        for table in ["symbol", "call", "typed", "typing", "export", "import", "use", "base", "signature"] {
             tx.prepare_cached(&format!("DELETE FROM {table} WHERE file = ?1"))?.execute([id])?;
         }
         tx.prepare_cached("UPDATE file SET hash = ?2, unreadable = ?3, shape = ?4 WHERE id = ?1")?.execute(params![id, hash, facts.unreadable, shape])?;
@@ -2971,8 +2981,19 @@ impl Work<'_> {
             insert.execute(params![id, export.name, export.local, spec, from_file, from_other, there, late])?;
         }
         let mut insert = tx.prepare_cached("INSERT INTO use (file, name, def, at) VALUES (?1, ?2, ?3, ?4)")?;
+        let there = |target: Option<usize>| target.map_or(0, |i| ids[i]);
         for found in &facts.uses {
-            insert.execute(params![id, found.name, found.target.map_or(0, |i| ids[i]), crate::uses::pack(&found.at)])?;
+            insert.execute(params![id, found.name, there(found.target), crate::uses::pack(&found.at)])?;
+        }
+        let mut insert = tx.prepare_cached("INSERT OR IGNORE INTO base (file, name, def, sub, by, line, last, kind) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)")?;
+        for base in &facts.bases {
+            insert.execute(params![id, base.name, there(base.target), there(base.sub), base.by, base.lines.0, base.lines.1, base.kind as u8])?;
+        }
+        let mut insert = tx.prepare_cached("INSERT INTO signature (file, holder, name, symbol, text) VALUES (?1, ?2, ?3, ?4, ?5)")?;
+        for (symbol, text) in &facts.signatures {
+            let of = &facts.symbols[*symbol];
+            let (holder, name) = of.container.as_ref().map_or((&of.name, ""), |holder| (holder, &of.name));
+            insert.execute(params![id, holder, name, ids[*symbol], text])?;
         }
         if is_rust {
             return Ok((false, kept, hosts, Some(before)));

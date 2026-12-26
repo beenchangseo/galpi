@@ -11,6 +11,7 @@ use std::sync::OnceLock;
 
 use rusqlite::{params, Connection, OptionalExtension};
 
+use crate::hierarchy::On;
 use crate::go_read::PREDECLARED;
 
 const LIBRARY: &str = include_str!("../rules/go-library.txt");
@@ -351,6 +352,16 @@ impl<'a> Rules<'a> {
         let (of, _) = self.eval(file, expr)?;
         let found = self.select(&of, name)?.and_then(|(symbol, _)| symbol);
         Ok(found.filter(|_| !self.cut))
+    }
+
+    /// What a call made in `file` on `expr` is made on.
+    pub(crate) fn made_on(&mut self, file: i64, expr: &str) -> Read<On> {
+        self.cut = false;
+        let (mut of, _) = self.eval(file, expr)?;
+        while let Ty::Pointer(inner) = of {
+            of = (*inner).clone();
+        }
+        Ok(if let Ty::Named(Id::Repo(_, symbol), _) = of { On::Types(vec![symbol]) } else { On::Unknown })
     }
 
     // Names.

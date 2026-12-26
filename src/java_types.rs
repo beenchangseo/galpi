@@ -16,6 +16,7 @@ use std::sync::OnceLock;
 
 use rusqlite::{Connection, OptionalExtension, params};
 
+use crate::hierarchy::On;
 use crate::lang::JAVA_BOXES;
 
 const LIBRARY: &str = include_str!("../rules/java-library.txt");
@@ -514,6 +515,40 @@ impl<'a> Rules<'a> {
             return Ok(self.types(file)?.iter().find(|of| of.key == key).map(|of| of.id));
         }
         Ok(self.choose(call)?.and_then(|choice| choice.link))
+    }
+
+    /// The method call `call` runs, or one that overrides it: a link does not tell overloads apart.
+    pub(crate) fn chosen(&mut self, call: i64) -> Read<Option<i64>> {
+        Ok(self.choose(call)?.and_then(|choice| choice.candidate.method.id))
+    }
+
+    /// What call `call` is made on.
+    pub(crate) fn made_on(&mut self, call: i64) -> Read<On> {
+        let Some(row) = self.row(call)? else { return Ok(On::Unknown) };
+        let expr = row.expr.clone().unwrap_or_default();
+        let on = split(&expr, '|')[0];
+        let of = match opened(on) {
+            ('x', _) => return Ok(On::Itself),
+            // The innermost class around that has the method, as in `choose_bare`.
+            ('b', levels) => {
+                let mut found = None;
+                for level in levels.split(';').filter_map(|level| level.strip_prefix("C:")) {
+                    let of = self.parse(&Scope::File(row.file, row.within.clone()), &format!("{level}<@>"), false)?;
+                    let Some((id, args)) = self.instance(&of) else { break };
+                    if self.members(&id, &args, &row.name, row.file)?.named {
+                        found = Some(id);
+                        break;
+                    }
+                }
+                found
+            }
+            _ => match self.eval(&row, on, Reading::Alone)? {
+                (_, true) => return Ok(On::Itself),
+                (of, _) => self.instance(&of).map(|of| of.0),
+            },
+        };
+        let Some(Id::Repo(file, key)) = of else { return Ok(On::Unknown) };
+        Ok(On::Types(self.types(file)?.iter().filter(|of| of.key == key).map(|of| of.id).collect()))
     }
 
     /// Whether the repository has a type of this name: no other `new T()` can link.

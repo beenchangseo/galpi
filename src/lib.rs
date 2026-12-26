@@ -1,6 +1,8 @@
 mod cycles;
 mod diff;
 pub mod extract;
+mod go_sets;
+pub mod hierarchy;
 pub mod index;
 pub mod install;
 pub mod lang;

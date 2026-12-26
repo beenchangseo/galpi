@@ -1,0 +1,131 @@
+# Interfaces of Go's standard library with their methods, written from its documentation (pkg.go.dev/std, Go 1.27).
+# A type that has all methods of one may be called through it by code outside the repository.
+# A line is an import path with a name, a space, and what it has, split by `; `: methods as `src/go_sets.rs` writes them, or interfaces listed above that it embeds. `=` gives the type another name.
+# Names of other packages are written with their import path. Left out are interfaces that share their one method with a better known one (expvar.Var), and those whose one method many types have for another reason (IsValid of database/sql/driver.Validator).
+error Error()string
+
+io.Reader Read([]byte)(int,error)
+io.Writer Write([]byte)(int,error)
+io.Closer Close()error
+io.Seeker Seek(int64,int)(int64,error)
+io.ReadWriter io.Reader; io.Writer
+io.ReadCloser io.Reader; io.Closer
+io.WriteCloser io.Writer; io.Closer
+io.ReadWriteCloser io.Reader; io.Writer; io.Closer
+io.ReadSeeker io.Reader; io.Seeker
+io.ReadSeekCloser io.Reader; io.Seeker; io.Closer
+io.WriteSeeker io.Writer; io.Seeker
+io.ReadWriteSeeker io.Reader; io.Writer; io.Seeker
+io.ReaderFrom ReadFrom(io.Reader)(int64,error)
+io.WriterTo WriteTo(io.Writer)(int64,error)
+io.ReaderAt ReadAt([]byte,int64)(int,error)
+io.WriterAt WriteAt([]byte,int64)(int,error)
+io.ByteReader ReadByte()(byte,error)
+io.ByteScanner io.ByteReader; UnreadByte()error
+io.ByteWriter WriteByte(byte)error
+io.RuneReader ReadRune()(rune,int,error)
+io.RuneScanner io.RuneReader; UnreadRune()error
+io.StringWriter WriteString(string)(int,error)
+
+io/fs.FileInfo Name()string; Size()int64; Mode()io/fs.FileMode; ModTime()time.Time; IsDir()bool; Sys()any
+io/fs.DirEntry Name()string; IsDir()bool; Type()io/fs.FileMode; Info()(io/fs.FileInfo,error)
+io/fs.File Stat()(io/fs.FileInfo,error); Read([]byte)(int,error); Close()error
+io/fs.ReadDirFile io/fs.File; ReadDir(int)([]io/fs.DirEntry,error)
+io/fs.FS Open(string)(io/fs.File,error)
+io/fs.GlobFS io/fs.FS; Glob(string)([]string,error)
+io/fs.ReadDirFS io/fs.FS; ReadDir(string)([]io/fs.DirEntry,error)
+io/fs.ReadFileFS io/fs.FS; ReadFile(string)([]byte,error)
+io/fs.StatFS io/fs.FS; Stat(string)(io/fs.FileInfo,error)
+io/fs.SubFS io/fs.FS; Sub(string)(io/fs.FS,error)
+os.FileInfo =io/fs.FileInfo
+os.FileMode =io/fs.FileMode
+os.DirEntry =io/fs.DirEntry
+os.PathError =io/fs.PathError
+
+fmt.Stringer String()string
+fmt.GoStringer GoString()string
+fmt.State Write([]byte)(int,error); Width()(int,bool); Precision()(int,bool); Flag(int)bool
+fmt.Formatter Format(fmt.State,rune)
+fmt.Scanner Scan(fmt.ScanState,rune)error
+
+sort.Interface Len()int; Less(int,int)bool; Swap(int,int)
+container/heap.Interface sort.Interface; Push(any); Pop()any
+sync.Locker Lock(); Unlock()
+context.Context Deadline()(time.Time,bool); Done()<-chan struct{}; Err()error; Value(any)any
+flag.Value String()string; Set(string)error
+flag.Getter flag.Value; Get()any
+
+encoding.TextMarshaler MarshalText()([]byte,error)
+encoding.TextUnmarshaler UnmarshalText([]byte)error
+encoding.TextAppender AppendText([]byte)([]byte,error)
+encoding.BinaryMarshaler MarshalBinary()([]byte,error)
+encoding.BinaryUnmarshaler UnmarshalBinary([]byte)error
+encoding.BinaryAppender AppendBinary([]byte)([]byte,error)
+encoding/json.Marshaler MarshalJSON()([]byte,error)
+encoding/json.Unmarshaler UnmarshalJSON([]byte)error
+encoding/xml.Marshaler MarshalXML(*encoding/xml.Encoder,encoding/xml.StartElement)error
+encoding/xml.Unmarshaler UnmarshalXML(*encoding/xml.Decoder,encoding/xml.StartElement)error
+encoding/gob.GobEncoder GobEncode()([]byte,error)
+encoding/gob.GobDecoder GobDecode([]byte)error
+
+net.Addr Network()string; String()string
+net.Conn Read([]byte)(int,error); Write([]byte)(int,error); Close()error; LocalAddr()net.Addr; RemoteAddr()net.Addr; SetDeadline(time.Time)error; SetReadDeadline(time.Time)error; SetWriteDeadline(time.Time)error
+net.PacketConn ReadFrom([]byte)(int,net.Addr,error); WriteTo([]byte,net.Addr)(int,error); Close()error; LocalAddr()net.Addr; SetDeadline(time.Time)error; SetReadDeadline(time.Time)error; SetWriteDeadline(time.Time)error
+net.Listener Accept()(net.Conn,error); Close()error; Addr()net.Addr
+net.Error error; Timeout()bool; Temporary()bool
+net/http.Handler ServeHTTP(net/http.ResponseWriter,*net/http.Request)
+net/http.ResponseWriter Header()net/http.Header; Write([]byte)(int,error); WriteHeader(int)
+net/http.Flusher Flush()
+net/http.CloseNotifier CloseNotify()<-chan bool
+net/http.Hijacker Hijack()(net.Conn,*bufio.ReadWriter,error)
+net/http.Pusher Push(string,*net/http.PushOptions)error
+net/http.RoundTripper RoundTrip(*net/http.Request)(*net/http.Response,error)
+net/http.CookieJar SetCookies(*net/url.URL,[]*net/http.Cookie); Cookies(*net/url.URL)[]*net/http.Cookie
+net/http.File Close()error; Read([]byte)(int,error); Seek(int64,int)(int64,error); Readdir(int)([]io/fs.FileInfo,error); Stat()(io/fs.FileInfo,error)
+net/http.FileSystem Open(string)(net/http.File,error)
+
+log/slog.Handler Enabled(context.Context,log/slog.Level)bool; Handle(context.Context,log/slog.Record)error; WithAttrs([]log/slog.Attr)log/slog.Handler; WithGroup(string)log/slog.Handler
+log/slog.LogValuer LogValue()log/slog.Value
+log/slog.Leveler Level()log/slog.Level
+
+database/sql.Scanner Scan(any)error
+database/sql/driver.Valuer Value()(database/sql/driver.Value,error)
+database/sql/driver.Driver Open(string)(database/sql/driver.Conn,error)
+database/sql/driver.Result LastInsertId()(int64,error); RowsAffected()(int64,error)
+database/sql/driver.Rows Columns()[]string; Close()error; Next([]database/sql/driver.Value)error
+database/sql/driver.Tx Commit()error; Rollback()error
+database/sql/driver.Conn Prepare(string)(database/sql/driver.Stmt,error); Close()error; Begin()(database/sql/driver.Tx,error)
+database/sql/driver.ConnBeginTx BeginTx(context.Context,database/sql/driver.TxOptions)(database/sql/driver.Tx,error)
+database/sql/driver.ConnPrepareContext PrepareContext(context.Context,string)(database/sql/driver.Stmt,error)
+database/sql/driver.Connector Connect(context.Context)(database/sql/driver.Conn,error); Driver()database/sql/driver.Driver
+database/sql/driver.DriverContext OpenConnector(string)(database/sql/driver.Connector,error)
+database/sql/driver.ExecerContext ExecContext(context.Context,string,[]database/sql/driver.NamedValue)(database/sql/driver.Result,error)
+database/sql/driver.QueryerContext QueryContext(context.Context,string,[]database/sql/driver.NamedValue)(database/sql/driver.Rows,error)
+database/sql/driver.SessionResetter ResetSession(context.Context)error
+database/sql/driver.NamedValueChecker CheckNamedValue(*database/sql/driver.NamedValue)error
+database/sql/driver.ValueConverter ConvertValue(any)(database/sql/driver.Value,error)
+database/sql/driver.Stmt Close()error; NumInput()int; Exec([]database/sql/driver.Value)(database/sql/driver.Result,error); Query([]database/sql/driver.Value)(database/sql/driver.Rows,error)
+database/sql/driver.StmtExecContext ExecContext(context.Context,[]database/sql/driver.NamedValue)(database/sql/driver.Result,error)
+database/sql/driver.StmtQueryContext QueryContext(context.Context,[]database/sql/driver.NamedValue)(database/sql/driver.Rows,error)
+
+hash.Hash io.Writer; Sum([]byte)[]byte; Reset(); Size()int; BlockSize()int
+hash.Hash32 hash.Hash; Sum32()uint32
+hash.Hash64 hash.Hash; Sum64()uint64
+crypto.SignerOpts HashFunc()crypto.Hash
+crypto.Signer Public()crypto.PublicKey; Sign(io.Reader,[]byte,crypto.SignerOpts)([]byte,error)
+crypto/cipher.Block BlockSize()int; Encrypt([]byte,[]byte); Decrypt([]byte,[]byte)
+math/rand.Source Int63()int64; Seed(int64)
+go/ast.Visitor Visit(go/ast.Node)go/ast.Visitor
+crypto.Decrypter Public()crypto.PublicKey; Decrypt(io.Reader,[]byte,crypto.DecrypterOpts)([]byte,error)
+crypto/cipher.AEAD NonceSize()int; Overhead()int; Seal([]byte,[]byte,[]byte,[]byte)[]byte; Open([]byte,[]byte,[]byte,[]byte)([]byte,error)
+crypto/cipher.BlockMode BlockSize()int; CryptBlocks([]byte,[]byte)
+crypto/cipher.Stream XORKeyStream([]byte,[]byte)
+
+image/color.Color RGBA()(uint32,uint32,uint32,uint32)
+image/color.Model Convert(image/color.Color)image/color.Color
+image.Image ColorModel()image/color.Model; Bounds()image.Rectangle; At(int,int)image/color.Color
+image/draw.Image image.Image; Set(int,int,image/color.Color)
+
+go/ast.Node Pos()go/token.Pos; End()go/token.Pos
+os.Signal String()string; Signal()
+syscall.Conn SyscallConn()(syscall.RawConn,error)

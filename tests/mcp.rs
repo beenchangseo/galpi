@@ -1574,8 +1574,8 @@ fn uses_that_are_not_calls_follow_the_callers_with_the_kind_of_each() {
     assert_eq!(uses(&limit), ["src/app.ts:5 read Circle.area", "src/app.ts:6 read use", "src/app.ts:10 read use", "src/app.ts:11 read use", "src/base.ts:5 read run"], "{limit}");
     let shape = asked("uses-type", &files, json!({ "name": "Shape" }));
     assert_eq!(counted(&shape), "callers: 0 confirmed, 0 unconfirmed; other uses: 1 implements, 2 type, 1 import", "{shape}");
-    // The type that has the ancestor, not the method written on the same line.
-    assert_eq!(uses(&shape), ["src/app.ts:5 implements Circle", "src/app.ts:6 type use", "src/base.ts:6 type Alias"], "{shape}");
+    // What implements it has a line of its own.
+    assert_eq!(uses(&shape), ["src/app.ts:6 type use", "src/base.ts:6 type Alias"], "{shape}");
     let run = asked("uses-function", &files, json!({ "name": "run" }));
     assert_eq!(counted(&run), "callers: 1 confirmed, 0 unconfirmed; other uses: 1 value, 1 import, 1 export", "{run}");
     assert_eq!((lines_of(&run), uses(&run)), (vec!["src/app.ts:8".to_string()], vec!["src/app.ts:7 value use".to_string()]), "{run}");
@@ -1676,6 +1676,342 @@ fn names_a_python_function_imports_for_itself_are_uses() {
     }
     let answer = asked("own-import-view", files, json!({ "name": "view", "file": "pkg/view.py", "show": "uses" }));
     assert_eq!(uses(&answer), ["pkg/view.py:5 value make", "pkg/view.py:6 value,write make", "pkg/view.py:7 value make"], "{answer}");
+}
+
+/// The lines that say what a definition extends, implements and overrides, and what does so to it.
+fn kin(answer: &str) -> Vec<&str> {
+    let words = ["extends", "implements", "overrides", "extended by", "implemented by", "overridden by"];
+    answer.lines().filter(|line| words.iter().any(|word| line.strip_prefix(word).is_some_and(|rest| rest.starts_with([':', ' '])))).collect()
+}
+
+/// A name, what its answer says of ancestors and overrides, and what the line of counts says after the callers.
+type Kin<'a> = (&'a str, &'a [&'a str], &'a str);
+
+fn related(name: &str, files: &[(&str, &str)], expected: &[Kin]) {
+    let dir = scratch(name);
+    committed(&dir, files);
+    let mut client = Client::handshake(&dir, &[]);
+    for (name, lines, counts) in expected {
+        let answer = client.find_settled(json!({ "name": name }));
+        assert_eq!(kin(&answer), *lines, "{answer}");
+        let counted = counted(&answer);
+        let counted = counted.split_once("; other uses").map_or(counted, |(before, _)| before);
+        assert_eq!(counted, format!("callers: {counts}"), "{answer}");
+    }
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn a_type_says_who_implements_it_and_a_method_whose_calls_may_run_it() {
+    related(
+        "kin-ts",
+        &[
+            (
+                "shape.ts",
+                "export interface Shape { area(): number; name(): string }\nexport interface Solid extends Shape { volume(): number }\nexport class Base { name() { return ''; } static make() {} }\n",
+            ),
+            (
+                "circle.ts",
+                "import { Base, Shape, Solid } from './shape';\nimport * as all from './shape';\nexport class Circle extends all.Base implements Shape {\n  area() { return 1; }\n  name() { return ''; }\n  static make() {}\n}\n\
+                 export class Ball implements Solid { area() { return 2; } name() { return ''; } volume() { return 3; } }\nexport class Ring extends Base { name() { return super.name(); } }\n\
+                 export function half() { return class extends Circle { area() { return 4; } }; }\n",
+            ),
+            ("use.ts", "import { Shape } from './shape';\nimport { Ball } from './circle';\nexport function sum(shape: Shape) { return shape.area(); }\nexport function own(ball: Ball) { return ball.area(); }\n"),
+        ],
+        &[
+            ("Shape", &["extended by: here Solid:2", "implemented by: circle.ts Circle:3"], "0 confirmed, 0 unconfirmed"),
+            ("Circle", &["extends: shape.ts Base:3", "implements: shape.ts Shape:1", "extended by: here class extends Circle:10"], "0 confirmed, 0 unconfirmed"),
+            ("Shape.area", &["implemented by 3: circle.ts Circle.area:4, half.area:10, Ball.area:8"], "1 confirmed, 0 unconfirmed"),
+            ("Circle.area", &["implements: shape.ts Shape.area:1", "overridden by: here half.area:10"], "0 confirmed, 0 unconfirmed; 1 through Shape.area"),
+            ("half.area", &["overrides: here Circle.area:4", "implements: shape.ts Shape.area:1"], "0 confirmed, 0 unconfirmed; 1 through Shape.area"),
+            ("Ball.area", &["implements: shape.ts Shape.area:1"], "1 confirmed, 0 unconfirmed; 1 through Shape.area"),
+            // `super.name()` in Ring runs the method of Base and no other.
+            ("Circle.name", &["overrides: shape.ts Base.name:3", "implements: shape.ts Shape.name:1"], "0 confirmed, 0 unconfirmed"),
+            ("Circle.make", &[], "0 confirmed, 0 unconfirmed"),
+        ],
+    );
+    related(
+        "kin-python",
+        &[
+            ("shape.py", "class Shape:\n    def area(self):\n        return 0\n\n    def name(self):\n        return ''\n\n\nclass Form:\n    class Meta:\n        pass\n"),
+            (
+                "circle.py",
+                "import shape\nfrom shape import Form, Shape\n\n\nclass Circle(Shape):\n    def __init__(self):\n        pass\n\n    def area(self):\n        return 1\n\n    def name(self):\n        return ''\n\n\n\
+                 class Ring(shape.Shape):\n    def __init__(self):\n        pass\n\n    def name(self):\n        return super().name() + Shape.name(self)\n\n\nclass Own(Form):\n    class Meta(Form.Meta):\n        pass\n\n    class Last(Meta):\n        pass\n",
+            ),
+            (
+                "use.py",
+                "from circle import Circle, Ring\nfrom shape import Shape\n\n\ndef total(one: Shape):\n    return one.area()\n\n\ndef ring(one: Ring):\n    return one.area() + Ring().area()\n",
+            ),
+        ],
+        &[
+            ("Shape", &["extended by 2: circle.py Circle:5, Ring:16"], "0 confirmed, 0 unconfirmed"),
+            // A Ring is no Circle.
+            ("Circle.area", &["overrides: shape.py Shape.area:2"], "0 confirmed, 0 unconfirmed; 1 through Shape.area"),
+            ("Circle.name", &["overrides: shape.py Shape.name:5"], "0 confirmed, 0 unconfirmed"),
+            ("Circle.__init__", &[], "0 confirmed, 0 unconfirmed"),
+            ("Form.Meta", &["extended by: circle.py Own.Meta:25"], "0 confirmed, 0 unconfirmed"),
+            ("Own.Meta", &["extends: shape.py Form.Meta:10", "extended by: here Own.Last:28"], "0 confirmed, 0 unconfirmed"),
+        ],
+    );
+    related(
+        "kin-java",
+        &[
+            ("p/Shape.java", "package p;\npublic interface Shape<T> {\n    int area(T of);\n    interface Part {}\n}\n"),
+            ("p/Base.java", "package p;\npublic abstract class Base<A> implements Shape<A> {\n    void own() {}\n    public int area(A of) { return 0; }\n}\n"),
+            (
+                "q/Circle.java",
+                "package q;\nimport p.*;\npublic class Circle extends Base<String> {\n    void own() {}\n    @Override public int area(String of) { return super.area(of); }\n    public int area(Integer of) { return 1; }\n    static class Arc implements Part {}\n    \
+                 Shape<String> other = new Shape<>() { public int area(String of) { return 2; } };\n}\n",
+            ),
+            ("q/Wrong.java", "package q;\nclass Wrong extends p.Base<String> {\n    public int area(Integer of) { return 1; }\n    public int area(int of) { return 1; }\n}\n"),
+            ("q/Use.java", "package q;\nimport p.Shape;\nclass Use {\n    int all(Shape<String> one) { return one.area(\"\"); }\n    int own(Circle one) { return one.area(\"\"); }\n}\n"),
+        ],
+        &[
+            ("Shape", &["implemented by 2: p/Base.java Base:2; q/Circle.java new Shape:8"], "1 confirmed, 0 unconfirmed"),
+            ("Shape.area", &["implemented by 3: p/Base.java Base.area:4; q/Circle.java Circle.area:8, .area:5"], "1 confirmed, 0 unconfirmed"),
+            ("Circle.area", &["overrides: p/Base.java Base.area:4", "implements: p/Shape.java Shape.area:3"], "1 confirmed, 0 unconfirmed; 1 through Shape.area"),
+            // Another package does not see a method without an access word, and T is a String here.
+            ("Circle.own", &[], "0 confirmed, 0 unconfirmed"),
+            ("Wrong.area", &[], "0 confirmed, 0 unconfirmed"),
+            // A member type that Circle has from Shape.
+            ("Shape.Part", &["implemented by: q/Circle.java Circle.Arc:7"], "0 confirmed, 0 unconfirmed"),
+            ("Circle.Arc", &["implements: p/Shape.java Shape.Part:4"], "0 confirmed, 0 unconfirmed"),
+        ],
+    );
+    related(
+        "kin-rust",
+        &[
+            ("Cargo.toml", "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n"),
+            (
+                "src/lib.rs",
+                "mod circle;\npub trait Shape { fn area(&self) -> u8; fn make() -> u8; }\npub trait Round: Shape {}\nimpl<T: Shape> Shape for Vec<T> {\n    fn area(&self) -> u8 { 3 }\n    fn make() -> u8 { 3 }\n}\n\
+                 impl<'a, T: Shape> Shape for &'a T {\n    fn area(&self) -> u8 { 4 }\n    fn make() -> u8 { 4 }\n}\n",
+            ),
+            (
+                "src/circle.rs",
+                "use crate::Shape;\npub struct Circle;\nimpl Shape for Circle {\n    fn area(&self) -> u8 { 1 }\n    fn make() -> u8 { 1 }\n}\npub fn all(shape: &dyn Shape) -> u8 { shape.area() }\npub fn one(circle: &Circle) -> u8 { Shape::area(circle) }\n",
+            ),
+        ],
+        &[
+            ("Shape", &["extended by: here Round:3", "implemented by 3: src/circle.rs Circle:3; here Vec:4, for &'a T:8"], "0 confirmed, 0 unconfirmed"),
+            // `Shape::area(circle)` runs that of Circle, no other.
+            ("Circle.area", &["implements: src/lib.rs Shape.area:2"], "0 confirmed, 0 unconfirmed; 2 through Shape.area"),
+            ("Vec.area", &["implements: here Shape.area:2"], "0 confirmed, 0 unconfirmed; 1 through Shape.area"),
+            ("Shape.make", &["implemented by 3: src/circle.rs Circle.make:5; here Vec.make:6, T.make:10"], "0 confirmed, 0 unconfirmed"),
+        ],
+    );
+}
+
+/// pydantic's class has no `go`, so the next ancestor's is meant. What an attribute holds may be a class below the one it was given.
+#[test]
+fn a_python_call_finds_the_ancestor_behind_a_known_library_class_and_may_run_what_overrides_it() {
+    related(
+        "kin-python-calls",
+        &[
+            (
+                "app/base.py",
+                "from pydantic import BaseModel\n\nclass Run:\n    def go(self): ...\n    def __or__(self, other: \"Run\") -> \"Run\": ...\n    @classmethod\n    def build(cls): ...\n\nclass Model(BaseModel, Run): ...\n\n\
+                 class Own(Model):\n    def go(self): ...\n    @classmethod\n    def build(cls): ...\n",
+            ),
+            (
+                "app/use.py",
+                "from app.base import Model\n\ndef use(one: Model):\n    one.go()\n    (one | one).go()\n    one.model_dump()\n    Model.build()\n\nclass Kept:\n    made = Model\n    def make(self):\n        self.made.build()\n",
+            ),
+        ],
+        &[
+            ("Run.go", &["overridden by: here Own.go:12"], "2 confirmed, 0 unconfirmed"),
+            ("Own.go", &["overrides: here Run.go:4"], "0 confirmed, 0 unconfirmed; 2 through Run.go"),
+            // `Model.build()` names the class.
+            ("Own.build", &["overrides: here Run.build:6"], "0 confirmed, 0 unconfirmed; 1 through Run.build"),
+        ],
+    );
+}
+
+/// A call may run a method that overrides the one it names only if it names that overload, is no `super.f()`, and an object can be of both types.
+#[test]
+fn a_java_call_may_run_an_override_of_the_overload_it_names_on_a_type_both_share() {
+    related(
+        "kin-java-calls",
+        &[
+            ("p/Buf.java", "package p;\npublic class Buf {\n    public Buf put(int one) { return this; }\n    public Buf put(String one) { return this; }\n}\n"),
+            ("p/Safe.java", "package p;\npublic class Safe extends Buf {\n    @Override public Buf put(String one) { return this; }\n}\n"),
+            (
+                "p/Use.java",
+                "package p;\nclass Use {\n    void ints(Buf to) { to.put(1); }\n    void texts(Buf to) { to.put(\"\"); }\n    Buf own = new Buf() {\n        @Override public Buf put(String one) { return super.put(one); }\n    };\n}\n",
+            ),
+            ("p/Named.java", "package p;\npublic interface Named { int id(); }\n"),
+            ("p/Row.java", "package p;\npublic interface Row extends Named {}\n"),
+            ("p/Other.java", "package p;\npublic interface Other extends Named {}\n"),
+            ("p/Base.java", "package p;\npublic class Base implements Named {\n    public int id() { return 1; }\n}\n"),
+            ("p/Both.java", "package p;\npublic class Both extends Base implements Row {}\n"),
+            ("p/Ask.java", "package p;\nclass Ask {\n    int row(Row of) { return of.id(); }\n    int other(Other of) { return of.id(); }\n}\n"),
+        ],
+        &[
+            ("Safe.put", &["overrides: p/Buf.java Buf.put:4"], "0 confirmed, 0 unconfirmed; 1 through Buf.put"),
+            // `Both` is a Row and has Base's method; nothing is Base and Other.
+            ("Base.id", &["implements: p/Named.java Named.id:2"], "0 confirmed, 0 unconfirmed; 1 through Named.id"),
+        ],
+    );
+}
+
+#[test]
+fn a_go_type_implements_what_its_method_set_has_all_methods_of() {
+    related(
+        "kin-go",
+        &[
+            ("go.mod", "module example.com/app\n\ngo 1.22\n"),
+            (
+                "api/api.go",
+                "package api\n\nimport \"io\"\n\ntype Request struct{}\ntype Req = Request\n\ntype Store interface {\n\tPut(r *Request) error\n\tClose() error\n}\n\ntype Full interface {\n\tStore\n\tio.Reader\n}\n\n\
+                 type Unknown interface {\n\tClose() error\n\tother.Thing\n}\n\ntype Hidden interface{ close() error }\n",
+            ),
+            (
+                "srv/srv.go",
+                "package srv\n\nimport pb \"example.com/app/api\"\n\ntype base struct{}\n\nfunc (b *base) Close() (err error) { return nil }\n\ntype Server struct {\n\t*base\n\tname string\n}\n\n\
+                 func (s *Server) Put(r *pb.Req) error { return nil }\n\ntype Wrong struct{ base }\n\nfunc (Wrong) Put(r pb.Request) error { return nil }\nfunc (Wrong) close() error { return nil }\n\n\
+                 func use(s pb.Store) { s.Put(nil) }\n",
+            ),
+            ("srv/more.go", "package srv\n\nfunc (s *Server) Read(b []byte) (n int, err error) { return 0, nil }\nfunc (s *Server) String() string { return s.name }\n"),
+        ],
+        &[
+            // Close comes from the type it embeds, Req is another name for Request.
+            ("Store", &["extended by: here Full:13", "implemented by: srv/srv.go Server:9"], "0 confirmed, 0 unconfirmed"),
+            // Read is in another file of the package, io.Reader in the list of the standard library.
+            ("Full", &["extends: here Store:8; not in the index: io.Reader", "implemented by: srv/srv.go Server:9"], "0 confirmed, 0 unconfirmed"),
+            // The interface with the most methods says the most.
+            ("Server", &["extends: here base:5", "implements: api/api.go Full:13, Store:8; not in the index: fmt.Stringer, io.Closer, io.ReadCloser, io.Reader"], "0 confirmed, 0 unconfirmed"),
+            ("Server.Put", &["implements: api/api.go Store.Put:9"], "0 confirmed, 0 unconfirmed; 1 through Store.Put"),
+            ("Server.String", &["implements: not in the index: fmt.Stringer"], "0 confirmed, 0 unconfirmed; may be called through fmt.Stringer, not in the index"),
+            // It takes a Request where a *Request is asked for.
+            ("Wrong.Put", &[], "0 confirmed, 0 unconfirmed"),
+            // A lower-case method belongs to its package.
+            ("Hidden", &[], "0 confirmed, 0 unconfirmed"),
+            ("Unknown", &["extends: not in the index: other.Thing", "implemented by: not known without the methods of other.Thing"], "0 confirmed, 0 unconfirmed"),
+        ],
+    );
+}
+
+/// Code that holds an interface runs what implements it, so following a change goes through the interface. A call that says which method it runs does not count.
+#[test]
+fn calls_through_an_interface_are_listed_and_followed_unless_they_name_another_type() {
+    let dir = scratch("kin-walk");
+    committed(
+        &dir,
+        &[
+            (
+                "src/store.ts",
+                "export interface Store { load(id: string): string }\nexport class Disk implements Store { load(id: string) { return id; } }\nexport class Memory implements Store { load(id: string) { return id; } }\n\
+                 export class Cached extends Memory { load(id: string) { return super.load(id); } }\n",
+            ),
+            (
+                "src/service.ts",
+                "import { Memory, Store } from './store';\nexport function read(store: Store) { return store.load('a'); }\nexport function own(memory: Memory) { return memory.load('b'); }\nexport function made() { return new Memory().load('c'); }\n",
+            ),
+            ("src/app.ts", "import { read } from './service';\nimport { Disk } from './store';\nexport function main() { read(new Disk()); }\n"),
+            ("src/app.test.ts", "import { main } from './app';\nit('one', () => { main(); });\n"),
+        ],
+    );
+    let mut client = Client::handshake(&dir, &[]);
+    let cached = client.find_settled(json!({ "name": "Cached.load" }));
+    let want = [
+        "src/store.ts:4-4 method Cached.load",
+        "4| export class Cached extends Memory { load(id: string) { return super.load(id); } }",
+        "overrides: here Memory.load:3",
+        "implements: here Store.load:1",
+        "calls: here Memory.load:3",
+        "tests: src/app.test.ts (3 calls away, may run it)",
+        "callers: 0 confirmed, 0 unconfirmed; 2 through Memory.load and Store.load; other uses: 0",
+        "calls of Memory.load here:3, which may run this one:",
+        "  src/service.ts:3 own | export function own(memory: Memory) { return memory.load('b'); }",
+        "calls of Store.load here:1, which may run this one:",
+        "  src/service.ts:2 read | export function read(store: Store) { return store.load('a'); }",
+    ];
+    assert_eq!(body(&cached), want);
+    // A Memory is no Disk.
+    let (_, impact) = client.find(json!({ "name": "Disk.load", "show": "impact" }));
+    let want = [
+        "src/store.ts:2-2 method Disk.load",
+        "impact: 1 direct and 1 indirect callers in 2 files, and 1 test file; 2 of them only through an interface or base class: may run it",
+        "directly, may run it",
+        "  src/service.ts read:2 > Store.load",
+        "2 calls away, may run it",
+        "  src/app.ts main:3 > read",
+    ];
+    assert_eq!(body(&impact), want);
+    let (_, tests) = client.find(json!({ "name": "Disk.load", "show": "tests" }));
+    assert_eq!(body(&tests)[1..], ["tests: reached by calls from 1 file; 1 of them only through an interface or base class: may run it", "3 calls away, may run it", "  src/app.test.ts 2 > main"]);
+    // `super.load()` runs the method of Memory.
+    let (_, impact) = client.find(json!({ "name": "Memory.load", "show": "impact" }));
+    let want = ["directly", "  src/service.ts own:3, made:4", "  src/store.ts Cached.load:4", "directly, may run it", "  src/service.ts read:2 > Store.load", "2 calls away, may run it", "  src/app.ts main:3 > read"];
+    assert_eq!(body(&impact)[2..], want, "{impact}");
+    // Both ways are asked in one: which of the two `load` runs is not known.
+    let (_, way) = client.find(json!({ "name": "main -> Disk.load" }));
+    assert!(way.contains("path: main may reach Disk.load in 2 calls"), "{way}");
+    // A changed method nobody names is still run.
+    let store = fs::read_to_string(dir.join("src/store.ts")).unwrap();
+    fs::write(dir.join("src/store.ts"), store.replace("implements Store { load(id: string) { return id; } }\nexport class Memory", "implements Store { load(id: string) { return id + id; } }\nexport class Memory")).unwrap();
+    let began = Instant::now();
+    let changed = loop {
+        let changed = client.find_settled(json!({ "diff": "HEAD" }));
+        if changed.contains("1 changed") || began.elapsed() > WAIT {
+            break changed;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    assert!(changed.contains("  2-2 method Disk.load: no direct caller found, 1 file importing Disk: src/app.ts; 1 through Store.load: src/service.ts read:2\n"), "{changed}");
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn everything_below_and_above_a_type_is_listed_on_request_page_by_page() {
+    let dir = scratch("kin-all");
+    let below: String = (0..30).map(|n| format!("export class C{n} extends {} {{ run() {{}} }}\n", if n == 0 { "Base".to_string() } else { format!("C{}", (n - 1) / 2) })).collect();
+    committed(&dir, &[("src/base.ts", "import { Far } from 'far';\nexport interface Top { run(): void }\nexport class Base extends Far implements Top { run() {} }\n"), ("src/app.ts", &format!("import {{ Base }} from './base';\n{below}"))]);
+    let mut client = Client::handshake(&dir, &[]);
+    let answer = client.find_settled(json!({ "name": "Base" }));
+    assert_eq!(kin(&answer), ["extends: not in the index: Far", "implements: here Top:2", "extended by: src/app.ts C0:2"], "{answer}");
+    let answer = client.find(json!({ "name": "Base.run" })).1;
+    let [_, line] = kin(&answer)[..] else { panic!("{answer}") };
+    assert!(line.starts_with("overridden by 30: src/app.ts C0.run:2, C1.run:3, ") && line.ends_with(" more (`show: \"hierarchy\"`)"), "{answer}");
+
+    let whole = client.find(json!({ "name": "Base", "show": "hierarchy", "limit": 100 })).1;
+    assert_eq!(body(&whole)[1..8], [
+        "hierarchy: extends 1, implements 1, extended by 30",
+        "extends",
+        "  Far (not in the index)",
+        "implements",
+        "  src/base.ts:2-2 Top | export interface Top { run(): void }",
+        "extended by",
+        "  src/app.ts:2-2 C0 | export class C0 extends Base { run() {} }",
+    ], "{whole}");
+    assert!(whole.contains("\n  src/app.ts:4-4 C2 via C0 | export class C2 extends C0 { run() {} }\n"), "{whole}");
+    let items = |answer: &str| body(answer).into_iter().filter(|line| line.starts_with("  ")).map(String::from).collect::<Vec<_>>();
+    let (mut seen, mut answer) = (Vec::new(), client.find(json!({ "name": "Base", "show": "hierarchy", "limit": 20 })).1);
+    loop {
+        assert!(answer.lines().count() <= 20 + 1, "{answer}");
+        seen.extend(items(&answer));
+        let Some((_, cursor)) = more(&answer) else { break };
+        answer = client.find(json!({ "name": "Base", "show": "hierarchy", "limit": 20, "cursor": cursor })).1;
+    }
+    assert_eq!((seen.len(), &seen), (32, &items(&whole)));
+
+    // An answer about the type itself does not load every heir a popular one has, and says so.
+    let wide: String = (0..310).map(|n| format!("export class W{n:03} implements Wide {{ go() {{}} }}\n")).collect();
+    fs::write(dir.join("src/wide.ts"), format!("export interface Wide {{ go(): void }}\n{wide}")).unwrap();
+    let began = Instant::now();
+    let answer = loop {
+        let answer = client.find_settled(json!({ "name": "Wide" }));
+        if answer.contains("interface Wide") {
+            break answer;
+        }
+        assert!(began.elapsed() < Duration::from_secs(5), "{answer}");
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    assert!(kin(&answer)[0].starts_with("implemented by 300+: here W000:2, W001:3, "), "{answer}");
+    let (_, whole) = client.find(json!({ "name": "Wide", "show": "hierarchy" }));
+    assert_eq!(body(&whole)[1], "hierarchy: implemented by 310", "{whole}");
+    let _ = fs::remove_dir_all(dir);
 }
 
 #[test]

@@ -460,9 +460,16 @@ pub(crate) fn full(holder: Option<&str>, name: &str) -> String {
 pub(crate) fn summary(db: &Connection, found: &[&Found]) -> rusqlite::Result<Option<String>> {
     let calls = calls(db, found)?;
     let own = found[0].2.as_str();
-    let (mut line, mut shown) = (String::new(), 0);
     // What another file defines comes first: the source of this file is at hand.
-    'files: for (path, reached) in by_file(calls.confirmed.iter().filter(|at| at.path != own).chain(calls.confirmed.iter().filter(|at| at.path == own))) {
+    let (line, shown) = in_a_line(own, calls.confirmed.iter().filter(|at| at.path != own).chain(calls.confirmed.iter().filter(|at| at.path == own)));
+    let left: Vec<String> = [(calls.confirmed.len() - shown, "more"), (calls.unconfirmed.len(), "unconfirmed")].iter().filter(|(n, _)| *n > 0).map(|(n, what)| format!("{n} {what}")).collect();
+    Ok(Some([line, left.join(", ")].iter().filter(|part| !part.is_empty()).cloned().collect::<Vec<_>>().join("; ")).filter(|line| !line.is_empty()))
+}
+
+/// Definitions in one line, by file, and how many of them it holds: the first always, others while they fit. `own` is the file asked about.
+pub(crate) fn in_a_line<'a>(own: &str, reached: impl Iterator<Item = &'a Reached>) -> (String, usize) {
+    let (mut line, mut shown) = (String::new(), 0);
+    'files: for (path, reached) in by_file(reached) {
         let mut last = None;
         for one in reached {
             let head = match last {
@@ -483,8 +490,7 @@ pub(crate) fn summary(db: &Connection, found: &[&Found]) -> rusqlite::Result<Opt
             last = Some(one.holder.as_ref());
         }
     }
-    let left: Vec<String> = [(calls.confirmed.len() - shown, "more"), (calls.unconfirmed.len(), "unconfirmed")].iter().filter(|(n, _)| *n > 0).map(|(n, what)| format!("{n} {what}")).collect();
-    Ok(Some([line, left.join(", ")].iter().filter(|part| !part.is_empty()).cloned().collect::<Vec<_>>().join("; ")).filter(|line| !line.is_empty()))
+    (line, shown)
 }
 
 /// Definitions grouped by file, in the order the files first come.

@@ -11,6 +11,7 @@
 //! - How high steps stack and what they cost is counted as if none had been kept. Past `HIGHEST` or `COSTLIEST` the call links nowhere.
 //!
 //! These read only the rows of `typing` that `shape` (index.rs) covers, import rows of the files that write the names, and direct exports.
+use crate::hierarchy::On;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::OnceLock;
@@ -868,6 +869,52 @@ impl<'a> Rules<'a> {
             Err(Stop::Sql(error)) => Err(error),
             Err(Stop::Cycle | Stop::Deep) => Ok(None),
         }
+    }
+
+    /// What the call written as `expr` in `file` is made on.
+    pub(crate) fn made_on(&mut self, file: i64, expr: &str) -> rusqlite::Result<On> {
+        (self.depth, self.cost, self.height) = (0, 0, 0);
+        Ok(settled(self.made_on_read(file, expr))?.unwrap_or(On::Unknown))
+    }
+
+    fn made_on_read(&mut self, file: i64, expr: &str) -> Read<On> {
+        let Some(block) = self.body(file)? else { return Ok(On::Unknown) };
+        let property = expr.starts_with('=');
+        let read = self.read_value(block, &mut Cursor { text: expr, at: usize::from(property) });
+        let mut value = self.itself(read);
+        if let (true, Value::Prop(_, of)) = (property, &self.values[value as usize]) {
+            value = self.itself(*of);
+        }
+        let of = self.value(value)?;
+        let shown = self.shown(of)?;
+        // `C.f()` is of the class C itself; in `this.f()` the class may be one below.
+        let class = match &self.values[value as usize] {
+            Value::Super(..) => return Ok(On::Itself),
+            // `new A()`, and not `new (made())()`, which may make one of a class below.
+            Value::Call(call) if call.new => {
+                let callee = self.itself(call.callee);
+                let of = self.value(callee)?;
+                matches!(self.values[callee as usize], Value::Name(_)).then_some(of)
+            }
+            Value::Name(_) => Some(shown),
+            _ => None,
+        };
+        if let Some(class) = class {
+            let class = self.shown(class)?;
+            if matches!(self.types[class as usize], Type::Side(_)) {
+                return Ok(On::Itself);
+            }
+        }
+        let mut types = Vec::new();
+        for one in self.members_of(shown).into_iter().filter(|one| *one != UNDEFINED) {
+            let one = self.bound(one)?;
+            let one = self.shown(one)?;
+            let (Type::Instance(decl, _) | Type::Side(decl)) = self.types[one as usize] else { return Ok(On::Unknown) };
+            for def in self.defs_of(decl) {
+                types.extend(self.symbol(def)?);
+            }
+        }
+        Ok(On::Types(types))
     }
 
     /// The declarations of the property `name` written at a place of `file` (`Written::places`).

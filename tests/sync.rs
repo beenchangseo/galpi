@@ -358,6 +358,76 @@ fn uses_that_are_not_calls_follow_a_definition_that_moves_to_another_file() {
     assert_eq!(uses_of(&index, "Shape", "java/base/B.java"), ["java/base/Circle.java:3 implements"]);
 }
 
+/// What a definition extends, implements and overrides and what does so to it: "word: path name", one step away.
+fn kin_of(index: &Index, name: &str, file: &str) -> Vec<String> {
+    let request = Request { name: Some(name.to_string()), file: Some(file.to_string()), limit: 100, show: Show::Hierarchy, snippets: false, ..Default::default() };
+    let answer = find(index.db(), index.root(), &request, &Pending::default(), || {}).unwrap();
+    let (mut word, mut kin) = (String::new(), Vec::new());
+    for line in answer["lines"].as_array().map_or(&[][..], |lines| lines).iter().skip(1).map(|line| line.as_str().unwrap()) {
+        match line.strip_prefix("  ") {
+            Some(of) => kin.push(format!("{word}: {}", of.replace(':', " ").split(' ').enumerate().filter(|(at, _)| *at != 1).map(|(_, part)| part).collect::<Vec<_>>().join(" "))),
+            None => word = line.to_string(),
+        }
+    }
+    kin
+}
+
+/// The file with the class is never edited: what its ancestors are, and with them what its methods override, changes in other files.
+#[test]
+fn ancestors_and_overrides_follow_an_edit_of_another_file() {
+    let mut bench = Bench::new("kin-move");
+    let shape = |value: &str| format!("export interface Shape {{ area(): {value} }}\n");
+    let ts = bench.write("ts/index.ts", "export { Shape } from './a';\n");
+    bench.write("ts/a.ts", &shape("number"));
+    bench.write("ts/b.ts", &shape("string"));
+    bench.write("ts/circle.ts", "import { Shape } from './index';\nexport class Circle implements Shape { area(): any { return 1; } }\nexport const other = class extends Circle { area() { return 2; } };\n");
+    bench.write("ts/use.ts", "import { Shape } from './b';\nexport function use(shape: Shape) { return shape.area(); }\n");
+    let python = bench.write("pkg/__init__.py", "from .a import Shape\n");
+    let class = "class Shape:\n    def area(self):\n        pass\n";
+    bench.write("pkg/a.py", class);
+    bench.write("pkg/b.py", class);
+    bench.write("circle.py", "from pkg import Shape\n\n\nclass Circle(Shape):\n    def area(self):\n        pass\n");
+    let java = [bench.write("java/p/A.java", "package p;\npublic interface Shape { int area(); }\n"), bench.write("java/p/B.java", "package p;\n")];
+    bench.write("java/p/Circle.java", "package p;\nclass Circle implements Shape { public int area() { return 1; } }\n");
+    bench.write("Cargo.toml", "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n");
+    let rust = bench.write("src/lib.rs", "pub mod a;\npub mod b;\npub mod circle;\npub use a::Shape;\n");
+    bench.write("src/a.rs", "pub trait Shape { fn area(&self) -> u8; }\n");
+    bench.write("src/b.rs", "pub trait Shape { fn area(&self) -> u8; }\n");
+    bench.write("src/circle.rs", "use crate::Shape;\npub struct Circle;\nimpl Shape for Circle { fn area(&self) -> u8 { 1 } }\n");
+    bench.write("go.mod", "module example.com/app\n");
+    let go = [bench.write("api/api.go", "package api\n\ntype Shape interface{ Area(by int) int }\n"), bench.write("srv/more.go", "package srv\n")];
+    bench.write("srv/srv.go", "package srv\n\ntype Circle struct{}\n\nfunc (c *Circle) Area(by int) int { return 1 }\n");
+    let mut index = bench.open();
+    for (name, file, of) in [("Circle", "ts/circle.ts", "ts/a.ts Shape"), ("Circle", "circle.py", "pkg/a.py Shape"), ("Circle", "java/p/Circle.java", "java/p/A.java Shape"), ("Circle", "src/circle.rs", "src/a.rs Shape"), ("Circle", "srv/srv.go", "api/api.go Shape")] {
+        assert!(kin_of(&index, name, file)[0].ends_with(of), "{file}: {:?}", kin_of(&index, name, file));
+    }
+    assert_eq!(kin_of(&index, "area", "ts/a.ts"), ["implemented by: ts/circle.ts Circle.area", "implemented by: ts/circle.ts other.area"]);
+    assert_eq!(kin_of(&index, "area", "ts/b.ts"), [] as [&str; 0]);
+    assert_eq!(kin_of(&index, "area", "circle.py"), ["overrides: pkg/a.py Shape.area"]);
+    assert_eq!(kin_of(&index, "Area", "api/api.go"), ["implemented by: srv/srv.go Circle.Area"]);
+
+    fs::write(&ts, "export { Shape } from './b';\n").unwrap();
+    fs::write(&python, "from .b import Shape\n").unwrap();
+    fs::write(&java[0], "package p;\n").unwrap();
+    fs::write(&java[1], "package p;\npublic interface Shape { int area(); }\n").unwrap();
+    fs::write(&rust, "pub mod a;\npub mod b;\npub mod circle;\npub use b::Shape;\n").unwrap();
+    // Another method to have, in the package of the type and not in its file.
+    fs::write(&go[0], "package api\n\ntype Shape interface{ Area(by int) int; Name() string }\n").unwrap();
+    bench.check(&mut index, &[&[ts, python, rust][..], &java[..], &go[..1]].concat(), "ancestors moved to other files");
+    for (file, of) in [("ts/circle.ts", "ts/b.ts Shape"), ("circle.py", "pkg/b.py Shape"), ("java/p/Circle.java", "java/p/B.java Shape"), ("src/circle.rs", "src/b.rs Shape")] {
+        assert!(kin_of(&index, "Circle", file)[0].ends_with(of), "{file}: {:?}", kin_of(&index, "Circle", file));
+    }
+    assert_eq!(kin_of(&index, "area", "ts/a.ts"), [] as [&str; 0]);
+    assert_eq!(kin_of(&index, "area", "ts/b.ts"), ["implemented by: ts/circle.ts Circle.area", "implemented by: ts/circle.ts other.area"]);
+    assert_eq!(kin_of(&index, "area", "java/p/Circle.java"), ["implements: java/p/B.java Shape.area"]);
+    assert_eq!(kin_of(&index, "area", "src/b.rs"), ["implemented by: src/circle.rs Circle.area"]);
+    assert_eq!(kin_of(&index, "Circle", "srv/srv.go"), [] as [&str; 0]);
+
+    fs::write(&go[1], "package srv\n\nfunc (c *Circle) Name() string { return \"\" }\n").unwrap();
+    bench.check(&mut index, &go[1..], "a method added in another file of the package");
+    assert_eq!(kin_of(&index, "Circle", "srv/srv.go"), ["implements: api/api.go Shape"]);
+}
+
 /// A file whose body alone changed has only its own calls judged again. With few calls it is judged inside the refresh, and no files to judge again remain when the refresh ends.
 /// Other files are judged again only when they reach a name whose meaning changed (`readers` in index.rs).
 /// Whether the others can be skipped is checked by the graph equalling the re-indexed graph (`check`). Whether they were skipped is checked by the marks left when the refresh ends.
@@ -3329,6 +3399,8 @@ fn content(dice: &mut Dice) -> String {
     lines.push("export function inst<T>(key: T): InstanceType<T> { return null as any; }\nexport class Held<S> { held: InstanceType<S>; constructor(made: S) {} }\nexport class Of extends H9<typeof C9> {}".to_string());
     lines.push("export const give = <S>(made: S) => { const h = new Held(made); return { held: h.held, own: in9(C9) }; };".to_string());
     lines.push("export function given() { in9(C9).alpha(); new Of().held.beta(); gv9(C9).held.gamma(); give(C9).own.alpha(); in9(k9).beta(); }".to_string());
+    // Ancestors in other files, of a class with a name and of one without. Written without a roll too.
+    lines.push("export class Both extends C9 implements C9, H9<C9> { alpha() { return null as any; } }\nexport const nameless = () => class extends C9 { beta() { return super.beta(); } };".to_string());
     let base = dice.pick(&kinds);
     lines.push(format!(
         "export class K extends {base} {{ x: C9; y: () => C9; go(a: C9) {{ this.x.{}(); a.{}(); super.{}(); this.{}(); new C9().{}(); this.y().{}(); C9.{}(); same9(a).{}(); }} }}",
@@ -4869,6 +4941,8 @@ fn content_rust(dice: &mut Dice) -> String {
         "pub struct K {{ pub x: C9 }}\nimpl Base for K {{}}\nimpl K {{ pub fn go(&self, a: C9) {{ self.x.{}(); a.{}(); self.{}(); C9::{}(); }} }}",
         name(dice), name(dice), name(dice), name(dice)
     ));
+    // A trait of one file implemented for a type of another. Written without a roll, so the seeds keep the files they had.
+    lines.push("use crate::a::m1::Base as Base9;\nimpl Base9 for C9 { fn alpha(&self) -> C9 { todo!() } }\nimpl<T: Base9> Base9 for Vec<T> { fn beta(&self) -> C9 { todo!() } }".to_string());
     lines.push(format!(
         "pub fn chain() {{ mk9().{}(); let v = mk9(); v.{}(); maker().{}(); mk9().{}().{}(); }}",
         name(dice), name(dice), name(dice), name(dice), name(dice)
@@ -9333,6 +9407,44 @@ fn rust_bounds_of_an_impl_type_generic_fields_and_dereferenced_self() {
     );
     let index = bench.open();
     assert_eq!(callers_of(&index, "area", "src/shape.rs"), ["src/lib.rs:9 confirmed", "src/shape.rs:5 confirmed"]);
+}
+
+/// `where P::Target: Reads` and `I: Iterator<Item = T>, T: Make` bound what an associated type gives, and the types of the library that wrap an iterator or a value are read as written.
+#[test]
+fn rust_bounds_of_associated_types_and_library_types_around_a_value() {
+    let bench = Bench::new("rust-bounds-items");
+    bench.write("Cargo.toml", "[package]\nname = \"p\"\nversion = \"0.1.0\"\nedition = \"2021\"\n");
+    bench.write(
+        "src/lib.rs",
+        "use std::ops::{Deref, DerefMut};\n\
+         use std::pin::Pin;\n\
+         pub trait Reads { fn poll_read(self: Pin<&mut Self>, n: usize) -> usize; }\n\
+         pub trait Make { fn make(n: usize) -> Self; fn show(&self) -> usize; }\n\
+         pub trait Owns { type Owned; }\n\
+         impl<P> Reads for Pin<P> where P: DerefMut, P::Target: Reads {\n\
+         \x20   fn poll_read(self: Pin<&mut Self>, n: usize) -> usize { self.as_deref_mut().poll_read(n) }\n\
+         }\n\
+         pub fn owned<T: Owns>(n: usize) -> T::Owned where T::Owned: Make { T::Owned::make(n) }\n\
+         pub fn items<I, T>(mut i: I) -> usize where I: Iterator<Item = T>, T: Make {\n\
+         \x20   match i.next() { Some(one) => one.show(), None => 0 }\n\
+         }\n\
+         pub fn own<I>(mut i: I) -> usize where I: Iterator, I::Item: Make {\n\
+         \x20   match i.next() { Some(one) => one.show(), None => 0 }\n\
+         }\n\
+         pub struct Held<I: Iterator> { one: std::iter::Fuse<I>, two: std::iter::Peekable<I>, three: std::num::Wrapping<Real> }\n\
+         pub struct Real;\n\
+         impl Real { pub fn go(&self) {} }\n\
+         impl<I: Iterator<Item = Real>> Held<I> {\n\
+         \x20   pub fn run(&mut self) { if let Some(a) = self.one.next() { a.go(); } if let Some(b) = self.two.peek() { b.go(); } self.three.0.go(); }\n\
+         }\n\
+         pub fn chain(all: Vec<Real>) { for (_, x) in all.iter().peekable().enumerate() { x.go(); } let mut p = all.iter().peekable(); while let Some(y) = p.next() { y.go(); p.peek().unwrap().go(); } }\n",
+    );
+    let index = bench.open();
+    let lines = |name: &str| -> Vec<String> { callers_of(&index, name, "src/lib.rs").into_iter().filter(|caller| caller.ends_with(" confirmed")).collect() };
+    assert_eq!(lines("poll_read"), ["src/lib.rs:7 confirmed"]);
+    assert_eq!(lines("make"), ["src/lib.rs:9 confirmed"]);
+    assert_eq!(lines("show"), ["src/lib.rs:11 confirmed", "src/lib.rs:14 confirmed"]);
+    assert_eq!(lines("go"), ["src/lib.rs:20 confirmed", "src/lib.rs:22 confirmed"]);
 }
 
 /// Elements of a returned `Vec` and of a constant slice, `super::` in an inline module and functions called through a type alias link.

@@ -7,6 +7,7 @@ use std::{
 };
 
 use galpi::{
+    hierarchy,
     index::{self, Error, Index, Scan, default_db},
     install, properties,
     query::{self, Pending},
@@ -26,6 +27,7 @@ const USAGE: &str = "usage:
   galpi edges [--root <dir>] [--db <file>]         print each file's import edges, one JSON object per line
   galpi calls [--root <dir>] [--db <file>]         print each file's definitions and calls, one JSON object per line
   galpi uses [--root <dir>] [--db <file>]          print each linked use that is not a call, one JSON array per line
+  galpi hierarchy [--root <dir>] [--db <file>]     print each type with its ancestors and each method with those it overrides, one JSON array per line
   galpi install [--agent <name>[,<name>]] [--instructions]   register this server with the agents found here, then ask it a first query. --instructions also tells Claude Code and Codex when to use it, without asking you first
   galpi uninstall [--agent <name>[,<name>]]        remove that registration and those instructions
   galpi upgrade [--check]                          replace this binary with the newest release; --check only tells if there is one
@@ -105,7 +107,7 @@ fn run() -> Result<(), Error> {
         }
         return upgrade::run(check);
     }
-    if !matches!(command.as_str(), "index" | "find" | "edges" | "calls" | "uses" | "properties") {
+    if !matches!(command.as_str(), "index" | "find" | "edges" | "calls" | "uses" | "properties" | "hierarchy") {
         return Err(usage());
     }
     // If the folder to bind to is unknown, do not guess.
@@ -164,6 +166,10 @@ fn run() -> Result<(), Error> {
         "edges" if args.is_empty() => print_edges(&index)?,
         "calls" if args.is_empty() => print_calls(&index)?,
         "uses" if args.is_empty() => print_uses(&index)?,
+        "hierarchy" if args.is_empty() => {
+            index.settle_all()?;
+            hierarchy::dump(index.db(), |line| println!("{line}"))?
+        }
         "properties" => print_properties(&index, &args)?,
         _ => return Err(usage()),
     }
