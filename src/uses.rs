@@ -26,7 +26,6 @@ use crate::{
     list::{Item, List},
     properties::{self, How},
     query::{Found, Window, exported_as},
-    unread,
 };
 
 /// What the place of a name says of the use. The number is what the index stores.
@@ -682,7 +681,7 @@ const LINES: usize = 8;
 const STATEMENTS: usize = 20;
 
 /// The files that import something called `asked` from outside the repository, or the package `asked`, and where they use it. None if there are none.
-pub(crate) fn imported(db: &Connection, root: &Path, owner: Option<&str>, name: &str, asked: &str, file: Option<&str>) -> rusqlite::Result<Option<List>> {
+pub(crate) fn imported(db: &Connection, owner: Option<&str>, name: &str, asked: &str, file: Option<&str>) -> rusqlite::Result<Option<List>> {
     // A row without a module is a name nothing in the file binds, which need not be of a library. A path from here that leads to no file is none either.
     let within = "AND (?4 IS NULL OR f.path = ?4 OR substr(f.path, 1, length(rtrim(?4, '/')) + 1) = rtrim(?4, '/') || '/')";
     let library = |spec: &str| format!("{spec} NOT LIKE '.%' AND {spec} NOT LIKE '/%' AND {spec} NOT LIKE 'crate::%' AND {spec} NOT LIKE 'super::%' AND {spec} NOT LIKE 'self::%'");
@@ -719,9 +718,8 @@ pub(crate) fn imported(db: &Connection, root: &Path, owner: Option<&str>, name: 
         let text = [named, lines.join("; ")].into_iter().filter(|part| !part.is_empty()).collect::<Vec<_>>().join(": ");
         groups.entry(spec).or_default().entry(path).or_default().push(text);
     }
-    let unread = unread::importing(db, root, asked)?;
     if groups.is_empty() {
-        return Ok(unread.map(|unread| List { summary: format!("\"{asked}\" is imported only by files that are not read"), note: Some(unread), ..List::default() }));
+        return Ok(None);
     }
     let specs: Vec<String> = groups.keys().cloned().collect();
     let files: BTreeSet<&String> = groups.values().flat_map(BTreeMap::keys).collect();
@@ -729,7 +727,7 @@ pub(crate) fn imported(db: &Connection, root: &Path, owner: Option<&str>, name: 
     let scripts = files.iter().any(|path| lang::of(path).is_some_and(|lang| lang.resolver == Resolver::Oxc));
     let item = |(path, texts): (String, Vec<String>)| Item { text: format!("{path}: {}", texts.join(", ")), quote: None };
     let groups = groups.into_iter().map(|(spec, files)| (format!("from \"{spec}\":"), files.into_iter().map(item).collect())).collect();
-    let mut list = List { summary, note: unread, groups };
+    let mut list = List { summary, note: None, groups };
     list.also(scripts.then(|| "`require(…)` and `import(…)` are not looked at".to_string()));
     Ok(Some(list))
 }

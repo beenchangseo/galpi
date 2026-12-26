@@ -2012,11 +2012,13 @@ impl<'a> Rules<'a> {
             .prepare_cached("SELECT name, target, def_file, def_name, CASE WHEN target IS NULL AND other IS NULL THEN spec END FROM import WHERE file = ?1 AND local = ?2 ORDER BY def_file IS NULL, spec, name LIMIT 1")?
             .query_row(params![file, &*text], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)))
             .optional()?;
+        // A few packages have types of their own in `LIBRARY`.
+        let listed = row.as_ref().and_then(|(name, _, _, _, spec)| Some(format!("{}${name}", spec.as_ref()?))).filter(|name| library().contains_key(name));
         let found = row.map(|(name, target, def_file, def_name, spec)| Import {
-            def: def_file.zip(def_name).map(|(file, name)| (file, self.name(&name))),
+            def: def_file.zip(def_name).or(listed.as_ref().map(|name| (GLOBAL, name.clone()))).map(|(file, name)| (file, self.name(&name))),
             whole: target.filter(|_| name == "*"),
             // A path that leads nowhere may be to a file here, by an alias no config file writes.
-            away: def_file.is_none() && spec.is_some_and(|spec| spec.starts_with(|first: char| first.is_ascii_alphanumeric() || first == '@') && !spec.starts_with("@/")),
+            away: def_file.is_none() && listed.is_none() && spec.is_some_and(|spec| spec.starts_with(|first: char| first.is_ascii_alphanumeric() || first == '@') && !spec.starts_with("@/")),
         });
         self.imports.insert((file, local), found);
         Ok(found)
@@ -2113,7 +2115,7 @@ impl<'a> Rules<'a> {
             (def, None) => def,
         };
         let Some((file, name)) = def else { return Ok(None) };
-        let Some(local) = self.exported(file, name)? else { return Ok(None) };
+        let Some(local) = (if file == GLOBAL { Some(name) } else { self.exported(file, name)? }) else { return Ok(None) };
         let full = if rest.is_empty() { local } else { self.name(&format!("{}.{}", self.text(local), rest.join("."))) };
         self.declared(file, full, as_type)
     }
@@ -3690,6 +3692,17 @@ impl<'a> Rules<'a> {
                 && let Some(Thing::Decl(decl)) = self.thing(file, of, false)?
             {
                 defs = self.defs_of(decl);
+            }
+            // `const { f } = made(); return { f };` gives the f that `made` gave.
+            let mut taken = held.value;
+            while let Value::Piece(n) = self.values[taken as usize] {
+                taken = self.piece(self.value_block[taken as usize], n);
+            }
+            if held.how == b'~'
+                && defs.is_empty()
+                && let Value::Prop(member, of) = self.values[taken as usize]
+            {
+                defs = self.taken(of, member)?.defs.clone();
             }
             let found = Rc::new(Found { there: Some(true), ty, defs, optional: false, by: By::Name });
             if maybe.is_empty() {

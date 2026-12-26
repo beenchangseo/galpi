@@ -1303,116 +1303,162 @@ fn unindexed_language_file_and_empty_worktree_state_why_nothing_was_found() {
     let _ = fs::remove_dir_all(dir);
 }
 
+/// The callers in an answer, as `file:line name`, with a `?` where the call is not confirmed.
+fn callers(answer: &str) -> Vec<String> {
+    let (mut file, mut mark, mut found) = ("", "", Vec::new());
+    for line in body(answer).iter().skip_while(|line| !line.starts_with("callers: ")).skip(1) {
+        if let Some(call) = line.strip_prefix("  ") {
+            // Not the lines around a call outside every function.
+            if call.split(' ').next().is_some_and(|number| number.parse::<u32>().is_ok()) {
+                found.push(format!("{file}:{}{mark}", call.split(" | ").next().unwrap()));
+            }
+        } else if line.starts_with("text search ") || *line == "other uses:" {
+            break;
+        } else if let Some(rest) = line.strip_prefix("unconfirmed") {
+            (file, mark) = ("", if rest.is_empty() { "" } else { "?" });
+        } else {
+            file = line;
+        }
+    }
+    found
+}
+
 #[test]
-fn files_that_are_not_read_are_told_when_they_name_what_was_asked_about() {
-    let dir = scratch("unread");
+fn component_files_call_what_they_name() {
+    let dir = scratch("components");
     committed(
         &dir,
         &[
             (".gitignore", "out/\n"),
-            ("src/api.ts", "export function load() { return 1; }\nexport const save = () => load();\nfunction inner() { return 2; }\nexport class Store {\n  reset() { return inner(); }\n}\nexport const store = new Store();\nexport function useList() {\n  const add = () => save();\n  return { add };\n}\nexport default function plain() {}\n"),
-            ("src/api.py", "def load():\n    return 1\n"),
-            ("src/Page.vue", "<script setup lang=\"ts\">\nimport { load, store } from './api';\nload();\nstore.reset();\n</script>\n"),
-            // What a function returns is reached through that function. A word of a text is no use.
-            ("src/List.svelte", "<script lang=\"ts\">\n  import { useList } from './api';\n  const { add } = useList();\n</script>\n<button onclick={add}>load and save</button>\n"),
-            ("src/pages/index.astro", "---\nimport * as api from '../api';\nconst one = api.load();\n---\n<p>{one}</p>\n"),
-            ("out/Old.vue", "<script>\nimport { load, save } from '../src/api';\n</script>\n"),
+            ("src/api.ts", "export function load() { return 1; }\nexport const save = () => load();\nexport class Store {\n  reset() {}\n}\nexport const store = new Store();\nexport function useList() {\n  const add = () => save();\n  return { add };\n}\nexport default function plain() {}\n"),
+            ("src/Page.vue", "<script setup lang=\"ts\">\nimport { load, store } from './api';\nimport { computed } from 'vue';\nload();\nconst held = computed(() => store);\nheld.value.reset();\n</script>\n<template>\n  <p v-if=\"load()\" @click=\"held.reset()\">load</p>\n</template>\n"),
+            // A word of a text is no use.
+            ("src/List.svelte", "<script lang=\"ts\">\n  import { useList } from './api';\n  import Page from './Page.vue';\n  const { add } = useList();\n</script>\n<button onclick={() => add()}>load and save</button>\n<Page />\n"),
+            ("src/pages/index.astro", "---\nimport * as api from '../api';\nconst one = api.load();\n---\n<p>{one}</p>\n{[1].map(() => <b>{api.save()}</b>)}\n"),
+            ("out/Old.vue", "<script>\nimport { load, save } from '../src/api';\nload();\n</script>\n"),
         ],
     );
     let mut client = Client::handshake(&dir, &[]);
-    let told = |answer: &str| answer.lines().find(|line| line.starts_with("not read: ")).map(str::to_string);
-    let load = client.find_settled(json!({ "name": "load", "file": "src/api.ts", "source": false }));
-    let line = "not read: 2 .astro/.vue files name load: src/Page.vue, src/pages/index.astro";
-    assert_eq!(body(&load), ["src/api.ts:1-1 function load", "callers: 1 confirmed, 0 unconfirmed; other uses: 0", line, "src/api.ts", "  2 save | export const save = () => load();"]);
-    for show in ["impact", "tests", "uses"] {
-        let (_, answer) = client.find(json!({ "name": "load", "file": "src/api.ts", "show": show }));
-        assert_eq!(told(&answer).as_deref(), Some(line), "{show}: {answer}");
+    let load = client.find_settled(json!({ "name": "load" }));
+    assert_eq!(callers(&load), ["src/Page.vue:4 -", "src/Page.vue:9 Page", "src/api.ts:2 save", "src/pages/index.astro:3 one"], "{load}");
+    let mut ask = |name: &str| client.find(json!({ "name": name })).1;
+    for (name, want) in [
+        ("save", vec!["src/api.ts:8 useList.add", "src/pages/index.astro:6 Index"]),
+        ("Store.reset", vec!["src/Page.vue:6 -", "src/Page.vue:9 Page"]),
+        ("add", vec!["src/List.svelte:6 List"]),
+        ("Page", vec!["src/List.svelte:7 List"]),
+    ] {
+        let answer = ask(name);
+        assert_eq!(callers(&answer), want, "{answer}");
     }
-    for (name, want) in [("Store.reset", Some("not read: 1 .vue file names reset: src/Page.vue")), ("add", Some("not read: 1 .svelte file names add: src/List.svelte")), ("save", None), ("inner", None), ("plain", None)] {
-        let (_, answer) = client.find(json!({ "name": name }));
-        assert_eq!(told(&answer).as_deref(), want, "{answer}");
-    }
-    let (_, python) = client.find(json!({ "name": "load", "file": "src/api.py" }));
-    assert_eq!(told(&python), None, "{python}");
-    // Every part of an answer has its own, even where that leaves no room for a call.
-    let (_, parts) = client.find(json!({ "name": "load, useList, add", "file": "src/api.ts", "limit": 1 }));
-    assert_eq!(parts.lines().filter(|line| line.starts_with("not read: ")).count(), 3, "{parts}");
-    assert!(parts.lines().count() <= 20, "{parts}");
 
-    // What is in them is read at the time of the question, and which there are is kept up to date.
-    fs::write(dir.join("src/Page.vue"), "<script>\nimport plain, { save } from './api';\n</script>\n").unwrap();
+    // An edit shows, and so does what it means for a change.
+    fs::write(dir.join("src/Page.vue"), "<script>\nimport plain, { save } from './api';\nplain(save());\n</script>\n").unwrap();
     fs::remove_file(dir.join("src/pages/index.astro")).unwrap();
-    fs::write(dir.join("src/New.vue"), "<script>\nimport { save as keep } from './api';\n</script>\n").unwrap();
     let began = Instant::now();
     loop {
         let save = client.find_settled(json!({ "name": "save" }));
-        if told(&save).as_deref() == Some("not read: 2 .vue files name save: src/New.vue, src/Page.vue") {
+        if callers(&save) == ["src/Page.vue:3 -", "src/api.ts:8 useList.add"] {
             break;
         }
         assert!(began.elapsed() < WAIT, "{save}");
         std::thread::sleep(Duration::from_millis(20));
     }
-    let (_, load) = client.find(json!({ "name": "load", "file": "src/api.ts" }));
-    assert_eq!(told(&load), None, "{load}");
-    let (_, plain) = client.find(json!({ "name": "plain" }));
-    assert_eq!(told(&plain).as_deref(), Some("not read: 1 .vue file names plain: src/Page.vue"), "{plain}");
-
-    // So does a change: also of what is no longer there, which those files still ask for.
     let api = fs::read_to_string(dir.join("src/api.ts")).unwrap();
-    fs::write(dir.join("src/api.ts"), api.replace("export const save = () => load();\n", "").replace("save()", "load()").replace("plain() {}", "plain() { return 4; }")).unwrap();
-    let ask = |arguments: Value| Client::handshake(&dir, &[]).find_settled(arguments);
-    let changed = ask(json!({ "diff": "HEAD", "file": "src/api.ts" }));
-    assert!(changed.contains(" function plain: no caller found; not read: 1 .vue file names it: src/Page.vue\n"), "{changed}");
-    assert!(changed.contains("  taken out: function save; ") && changed.contains("; not read: 2 .vue files name it: src/New.vue, src/Page.vue\n"), "{changed}");
-    let impact = ask(json!({ "diff": "HEAD", "file": "src/api.ts", "show": "impact" }));
-    assert!(impact.contains("; not read: 3 .svelte/.vue files name what changed: "), "{impact}");
+    fs::write(dir.join("src/api.ts"), api.replace("plain() {}", "plain(one: number) {}")).unwrap();
+    let changed = Client::handshake(&dir, &[]).find_settled(json!({ "diff": "HEAD", "file": "src/api.ts" }));
+    assert!(changed.contains("src/Page.vue") && !changed.contains("not read"), "{changed}");
     let _ = fs::remove_dir_all(dir);
 }
 
 #[test]
-fn files_that_are_not_read_name_a_definition_only_where_their_imports_lead_to_it() {
-    let dir = scratch("unread-paths");
+fn component_files_name_a_definition_only_where_their_imports_lead_to_it() {
+    let dir = scratch("component-paths");
     committed(
         &dir,
         &[
             ("tsconfig.json", "{ \"compilerOptions\": { \"paths\": { \"@/*\": [\"./src/*\"] } } }\n"),
-            ("src/api.ts", "export function load() { return 1; }\nexport interface Props { id: string }\nconst service = makeService();\nexport default service;\nfunction loadUser() { return 2; }\nexport const useUser = createSharedComposable(loadUser);\nexport function importUsers() {}\n"),
+            ("src/api.ts", "export function load() { return 1; }\nconst service = makeService();\nexport default service;\n"),
             // Another file with the same names, and one that exports them again.
-            ("src/other.ts", "export function load() { return 2; }\nexport interface Props { name: string }\nexport default function other() {}\n"),
-            ("src/index.ts", "export * from './api';\nexport { default as first, load as start } from './api';\n"),
-            ("src/main.ts", "import { load } from '@/other';\nexport const main = () => load();\n"),
-            ("src/Near.vue", "<script setup lang=\"ts\">\nimport http, { load } from './api';\n</script>\n"),
-            ("src/Far.vue", "<script setup lang=\"ts\">\nimport { load } from '@/other';\nimport { load as other } from 'load';\nload();\n</script>\n"),
-            ("src/Again.vue", "<script setup lang=\"ts\">\nimport { first, start, importUsers } from '.';\n</script>\n"),
+            ("src/other.ts", "export function load() { return 2; }\nexport default function other() {}\n"),
+            ("src/index.ts", "export * from './api';\nexport { load as start } from './api';\n"),
+            ("src/Near.vue", "<script setup lang=\"ts\">\nimport http, { load } from './api';\nload();\n</script>\n"),
+            ("src/Far.vue", "<script setup lang=\"ts\">\nimport { load } from '@/other';\nimport { load as other } from 'load';\nload();\nother();\n</script>\n"),
+            ("src/Again.vue", "<script setup lang=\"ts\">\nimport { start } from '.';\n</script>\n<template><p :a=\"start()\" /></template>\n"),
             ("src/Whole.svelte", "<script lang=\"ts\">\n  import * as api from '@/api';\n  api.load();\n</script>\n"),
-            ("src/User.vue", "<script setup lang=\"ts\">\nimport { useUser } from '@/api';\nconst { user } = useUser();\n</script>\n"),
-            // Nothing is imported: in a Vue file a framework may do that, unless the name is the file's own.
+            // Nothing is imported: a framework may do that, unless the name is the file's own.
             ("src/Auto.vue", "<script setup lang=\"ts\">\nconst one = load();\n</script>\n"),
-            ("src/Own.vue", "<script lang=\"ts\">\ninterface Props { title: string }\nexport default defineComponent({ methods: { load() { return 3; } } });\n</script>\n<template><p @click=\"load()\" v-if=\"i < load\"></p></template>\n"),
+            ("src/Own.vue", "<script lang=\"ts\">\nexport default defineComponent({ methods: { load() { return 3; } } });\n</script>\n<template><p @click=\"load()\"></p></template>\n"),
             ("src/Auto.svelte", "<script lang=\"ts\">\n  let { load }: { load: () => void } = $props();\n  load();\n</script>\n"),
+            // The names SvelteKit and Nuxt give without a tsconfig that says so.
+            ("kit/svelte.config.js", "export default {};\n"),
+            ("kit/src/lib/deep.ts", "export function deep() {}\n"),
+            ("kit/src/routes/+page.svelte", "<script>\n  import { deep } from '$lib/deep';\n  deep();\n</script>\n"),
+            ("web/nuxt.config.ts", "export default {};\n"),
+            ("web/app/deep.ts", "export function wide() {}\n"),
+            ("web/app/pages/index.vue", "<script setup>\nimport { wide } from '~/deep';\nwide();\n</script>\n"),
         ],
     );
     let mut client = Client::handshake(&dir, &[]);
-    client.find_settled(json!({ "name": "main" }));
-    let mut told = |name: &str, file: &str| {
-        let (_, answer) = client.find(json!({ "name": name, "file": file, "source": false }));
-        answer.lines().find_map(|line| line.strip_prefix("not read: ")).and_then(|line| line.split_once(": ")).map_or(String::new(), |(_, files)| files.to_string())
-    };
+    client.find_settled(json!({ "name": "load" }));
     for (name, file, want) in [
-        ("load", "src/api.ts", "src/Again.vue, src/Auto.vue, src/Near.vue, src/Whole.svelte"),
-        ("load", "src/other.ts", "src/Auto.vue, src/Far.vue"),
-        ("service", "src/api.ts", "src/Again.vue, src/Near.vue"),
-        ("other", "src/other.ts", ""),
-        ("Props", "src/api.ts", ""),
-        ("loadUser", "src/api.ts", "src/User.vue"),
-        ("importUsers", "src/api.ts", "src/Again.vue"),
+        ("load", "src/api.ts", vec!["src/Again.vue:4 Again", "src/Near.vue:3 -", "src/Whole.svelte:3 -"]),
+        ("load", "src/other.ts", vec!["src/Far.vue:4 -"]),
+        ("deep", "kit/src/lib/deep.ts", vec!["kit/src/routes/+page.svelte:3 -"]),
+        ("wide", "web/app/deep.ts", vec!["web/app/pages/index.vue:3 -"]),
     ] {
-        assert_eq!(told(name, file), want, "{name} of {file}");
+        let (_, answer) = client.find(json!({ "name": name, "file": file }));
+        assert_eq!(callers(&answer).into_iter().filter(|call| !call.ends_with('?')).collect::<Vec<_>>(), want, "{answer}");
     }
-    // Also where the whole file is gone.
-    fs::remove_file(dir.join("src/other.ts")).unwrap();
-    let gone = Client::handshake(&dir, &[]).find_settled(json!({ "diff": "HEAD", "file": "src/other.ts" }));
-    assert!(gone.lines().any(|line| line.starts_with("  taken out: function load; ") && line.ends_with("; not read: 2 .vue files name it: src/Auto.vue, src/Far.vue")), "{gone}");
+    let _ = fs::remove_dir_all(dir);
+}
+
+/// Every line that calls `run` here is a call of `Held.run`, found through what Vue, Pinia and Svelte give back.
+#[test]
+fn component_files_are_followed_through_the_types_of_their_framework() {
+    let dir = scratch("component-types");
+    committed(
+        &dir,
+        &[
+            ("src/held.ts", "export class Held {\n  value = 1;\n  run() {}\n}\nexport interface Choice { value: string; run(): void }\n"),
+            ("src/store.ts", "import { defineStore } from 'pinia';\nimport { ref } from 'vue';\nimport { Held } from './held';\nexport const useKept = defineStore('kept', () => {\n  const held = ref(new Held());\n  const act = () => held.value.run();\n  return { held, act };\n});\nexport const useOld = defineStore('old', { state: () => ({ held: new Held() }), actions: { go() {} } });\nexport function useBoth() {\n  const { act } = useKept();\n  return { act };\n}\n"),
+            ("src/Panel.vue", "<script setup lang=\"ts\">\nimport { ref } from 'vue';\nimport { Held, type Choice } from './held';\nconst props = withDefaults(defineProps<{ held: Held; choice: Choice }>(), {});\nprops.held.run();\nprops.choice.run();\nconst inner = ref(new Held());\nfunction focus() {}\ndefineExpose({ focus, inner });\n</script>\n<template>\n  <p @click=\"inner.run()\" />\n</template>\n"),
+            (
+                "src/Page.vue",
+                "<script setup lang=\"ts\">\nimport { computed, ref, toRefs, unref, useTemplateRef, watch, type Ref } from 'vue';\nimport { storeToRefs } from 'pinia';\nimport { Held } from './held';\nimport { useKept, useOld, useBoth } from './store';\nimport Panel from './Panel.vue';\nconst panel = ref<InstanceType<typeof Panel> | null>(null);\nconst again = useTemplateRef<InstanceType<typeof Panel>>('again');\nconst made = computed(() => new Held());\nconst given: Ref<Held | undefined> = ref();\nmade.value.run();\ngiven.value?.run();\nunref(made).run();\nwatch(made, (now) => now.run());\nuseKept().held.run();\nuseOld().held.run();\nstoreToRefs(useKept()).held.value.run();\nconst { act } = useBoth();\nact();\npanel.value?.focus();\npanel.value?.inner.run();\n</script>\n<template>\n  <Panel ref=\"panel\" @click=\"made.run()\" />\n  <Panel ref=\"again\" @click=\"again?.focus()\" />\n</template>\n",
+            ),
+            ("src/Rune.svelte", "<script lang=\"ts\">\n  import { Held } from './held';\n  let { held = $bindable() }: { held: Held } = $props();\n  let one = $state(new Held());\n  const two = $derived(one);\n  held.run();\n  one.run();\n</script>\n<button onclick={() => two.run()}>run</button>\n"),
+        ],
+    );
+    let mut client = Client::handshake(&dir, &[]);
+    client.find_settled(json!({ "name": "Held" }));
+    for (name, want) in [
+        (
+            "Held.run",
+            vec![
+                "src/Page.vue:11 -",
+                "src/Page.vue:12 -",
+                "src/Page.vue:13 -",
+                "src/Page.vue:14 -",
+                "src/Page.vue:15 -",
+                "src/Page.vue:16 -",
+                "src/Page.vue:17 -",
+                "src/Page.vue:21 -",
+                "src/Page.vue:24 Page",
+                "src/Panel.vue:5 -",
+                "src/Panel.vue:12 Panel",
+                "src/Rune.svelte:6 -",
+                "src/Rune.svelte:7 -",
+                "src/Rune.svelte:9 Rune",
+                "src/store.ts:6 useKept.act",
+            ],
+        ),
+        ("focus", vec!["src/Page.vue:20 -", "src/Page.vue:25 Page"]),
+        ("act", vec!["src/Page.vue:19 -"]),
+    ] {
+        let (_, answer) = client.find(json!({ "name": name }));
+        assert_eq!(callers(&answer), want, "{answer}");
+    }
     let _ = fs::remove_dir_all(dir);
 }
 
@@ -2871,8 +2917,7 @@ fn names_of_properties_libraries_and_files_are_answered() {
     assert_eq!(
         body(&status),
         [
-            "property status; declared in 2 places; 3 writes, 1 read; 1 write of a type that is not known",
-            "not read: 1 .vue file names status: web/state.vue",
+            "property status; declared in 2 places; 3 writes, 1 read; 1 write, 1 read of a type that is not known",
             "  Order.status src/order.ts:1: 2 writes, 1 read | export interface Order { status: string; done: boolean }",
             "src/use.ts",
             "  5 write use | order.status = 'paid';",
@@ -2883,6 +2928,8 @@ fn names_of_properties_libraries_and_files_are_answered() {
             "  7 write use | task.status++;",
             "src/use.ts (of a type that is not known)",
             "  8 write use | any.status = 1;",
+            "web/state.vue (of a type that is not known)",
+            "  1 read State | <template>{{ order.status }}</template>",
         ],
         "{status}"
     );
@@ -2972,10 +3019,10 @@ fn answers_about_properties_and_libraries_count_what_is_there_and_say_what_is_no
     let status = ask(json!({ "name": "status", "show": "uses" }));
     assert!(status.contains("property status; declared in 1 place; 1 read") && status.contains("defined in app/both.py; "), "{status}");
 
-    // What a file passes on from a library counts, and so does what is not read.
+    // What a file passes on from a library counts, and so does what a component file imports.
     assert!(ask(json!({ "name": "rxjs" })).contains("  src/again.ts: exports * again"));
     let debounce = ask(json!({ "name": "debounce" }));
-    assert!(debounce.contains("not read: 1 .svelte file names debounce: src/page.svelte; ") && debounce.contains("  src/again.ts: exports debounce again"), "{debounce}");
+    assert!(!debounce.contains("not read") && debounce.contains("src/page.svelte") && debounce.contains("  src/again.ts: exports debounce again"), "{debounce}");
 
     // `file` chooses among the files of one name as well.
     assert_eq!(body(&ask(json!({ "name": "index.ts", "file": "x/index.ts" }))), body(&ask(json!({ "file": "x/index.ts" }))));

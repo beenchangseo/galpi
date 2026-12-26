@@ -178,6 +178,13 @@ pub(crate) struct Shared {
     parsed: Mutex<HashMap<(String, usize, String), Option<Arc<Definition>>>>,
 }
 
+/// What the content of a file hangs on: names of macros, and which texts they stood for.
+#[derive(Default)]
+pub(crate) struct Called {
+    names: BTreeSet<String>,
+    pub(crate) texts: String,
+}
+
 impl Shared {
     pub(crate) fn load(db: &Connection) -> rusqlite::Result<Shared> {
         let crates: Option<String> = db.prepare_cached("SELECT max(value) FROM meta WHERE key = 'rust_crates'")?.query_row([], |row| row.get(0))?;
@@ -264,11 +271,11 @@ impl Shared {
         found.next().map(|at| (path.to_string(), at))
     }
 
-    /// The macros of other files that a file calls, and all names of macros its content hangs on.
-    pub(crate) fn given(&self, file: &str, source: &str) -> (Macros, BTreeSet<String>) {
+    /// The macros of other files that a file calls, and what its content hangs on.
+    pub(crate) fn given(&self, file: &str, source: &str) -> (Macros, Called) {
         let mut names: BTreeSet<String> = called(source).map(|path| last(path).to_string()).collect();
-        let mut given = Macros::new();
-        let Some(from) = self.place(file).filter(|_| names.iter().any(|name| self.macros.contains_key(name))) else { return (given, names) };
+        let (mut given, mut texts) = (Macros::new(), BTreeSet::new());
+        let Some(from) = self.place(file).filter(|_| names.iter().any(|name| self.macros.contains_key(name))) else { return (given, Called { names, texts: String::new() }) };
         let uses = uses(source);
         let mut open: Vec<(String, Option<(String, usize)>)> = called(source).filter(|path| self.macros.contains_key(last(path)) || !path.contains("::")).map(|path| (path.to_string(), self.find(file, &from, path, &uses))).collect();
         while let Some((path, found)) = open.pop() {
@@ -289,10 +296,12 @@ impl Shared {
                     None => open.push((inner.to_string(), self.find(file, &from, inner, &uses))),
                 }
             }
+            texts.insert((path.clone(), word.clone(), &of.text));
             let parsed = self.parsed.lock().unwrap_or_else(PoisonError::into_inner).entry((name, at, word)).or_insert_with_key(|(.., word)| parse(of.text.replace("$crate", word))).clone();
             given.extend(parsed.map(|parsed| (path, parsed)));
         }
-        (given, names)
+        let texts = if texts.is_empty() { String::new() } else { format!("{:x}", hash(&texts)) };
+        (given, Called { names, texts })
     }
 }
 
@@ -336,8 +345,8 @@ fn rows(tx: &Connection, file: i64) -> rusqlite::Result<Vec<Row>> {
     rows.collect()
 }
 
-/// Writes what the changed ones of the Rust files `look` say of macros, before any file is read. Returns the files whose text is the same but that call a macro that may mean something else now.
-pub(crate) fn refresh<'a>(tx: &Connection, root: &Path, look: impl Iterator<Item = (&'a String, Option<i64>)>, mut moved: Moved) -> rusqlite::Result<HashSet<String>> {
+/// Writes what the changed ones of the Rust files `look` say of macros, before any file is read. Returns the files that call a macro that may mean something else now, with what their macros stood for (`Called::texts`).
+pub(crate) fn refresh<'a>(tx: &Connection, root: &Path, look: impl Iterator<Item = (&'a String, Option<i64>)>, mut moved: Moved) -> rusqlite::Result<HashMap<String, String>> {
     let mut parser = parser();
     for (rel, known) in look {
         let Ok(bytes) = fs::read(root.join(rel)) else { continue };
@@ -361,24 +370,28 @@ pub(crate) fn refresh<'a>(tx: &Connection, root: &Path, look: impl Iterator<Item
         moved.note(one.symmetric_difference(&other).map(|row| (*row).clone()));
     }
     if !moved.all && moved.names.is_empty() {
-        return Ok(HashSet::new());
+        return Ok(HashMap::new());
     }
-    let mut statement = tx.prepare_cached("SELECT f.path, m.text FROM macro m JOIN file f ON f.id = m.file WHERE m.how = ?1")?;
-    let calls = statement.query_map([CALLS], |row| Ok((row.get(0)?, row.get(1)?)))?.collect::<Result<Vec<(String, String)>, _>>()?;
-    Ok(calls.into_iter().filter(|(_, names)| moved.all || names.split(' ').any(|name| moved.names.contains(name))).map(|(path, _)| path).collect())
+    // One that was given another name moved under that name too.
+    let mut renamed = tx.prepare_cached("SELECT name, text FROM macro WHERE how = ?1")?;
+    let renamed = renamed.query_map([RENAMED], |row| Ok((row.get(0)?, row.get(1)?)))?.collect::<Result<Vec<(String, String)>, _>>()?;
+    moved.names.extend(renamed.into_iter().filter(|(_, of)| moved.names.contains(of)).map(|(name, _)| name).collect::<Vec<_>>());
+    let mut statement = tx.prepare_cached("SELECT f.path, m.text, m.name FROM macro m JOIN file f ON f.id = m.file WHERE m.how = ?1")?;
+    let calls = statement.query_map([CALLS], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?.collect::<Result<Vec<(String, String, String)>, _>>()?;
+    Ok(calls.into_iter().filter(|(_, names, _)| moved.all || names.split(' ').any(|name| moved.names.contains(name))).map(|(path, _, texts)| (path, texts)).collect())
 }
 
-/// Keeps the names of the macros a file hangs on.
-pub(crate) fn put_calls(tx: &Connection, file: i64, names: &BTreeSet<String>) -> rusqlite::Result<()> {
+/// Keeps what a file hangs on.
+pub(crate) fn put_calls(tx: &Connection, file: i64, called: &Called) -> rusqlite::Result<()> {
     tx.prepare_cached("DELETE FROM macro WHERE file = ?1 AND how = ?2")?.execute(params![file, CALLS])?;
-    if !names.is_empty() {
-        let names = names.iter().map(String::as_str).collect::<Vec<_>>().join(" ");
-        tx.prepare_cached("INSERT INTO macro (file, how, name, text) VALUES (?1, ?2, '', ?3)")?.execute(params![file, CALLS, names])?;
+    if !called.names.is_empty() {
+        let names = called.names.iter().map(String::as_str).collect::<Vec<_>>().join(" ");
+        tx.prepare_cached("INSERT INTO macro (file, how, name, text) VALUES (?1, ?2, ?3, ?4)")?.execute(params![file, CALLS, called.texts, names])?;
     }
     Ok(())
 }
 
-pub(crate) fn hash(bytes: &[u8]) -> i64 {
+pub(crate) fn hash(bytes: &(impl Hash + ?Sized)) -> i64 {
     let mut hasher = DefaultHasher::new();
     bytes.hash(&mut hasher);
     hasher.finish() as i64

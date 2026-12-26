@@ -2,6 +2,8 @@
 //!
 //! `of` alone decides which language a path is. Adding a language adds one row to `LANGS`. A row that leaves out a field does not compile.
 //! Work that stays in Rust code (reading imports and exports, resolving import strings) is chosen by an enum. Each enum is matched in one place.
+use std::path::{Path, PathBuf};
+
 use tree_sitter::Language;
 use tree_sitter_javascript as js;
 use tree_sitter_typescript as ts;
@@ -282,13 +284,14 @@ pub static LANGS: &[Lang] = &[
     // JavaScript and TypeScript. They import each other and resolve with the same config, so they are one language. Only the grammar differs by extension.
     Lang {
         grammars: &[
-            Grammar { extensions: &["ts", "mts", "cts"], language: || ts::LANGUAGE_TYPESCRIPT.into(), rules: &[JS_LOCALS, TS_LOCALS, JS_TAGS, TS_TAGS, SHARED, TYPESCRIPT], uses: &[SHARED_USES, TYPESCRIPT_USES] },
+            // Component files are read as the TypeScript they stand for (`components.rs`).
+            Grammar { extensions: &["ts", "mts", "cts", "svelte", "vue", "astro"], language: || ts::LANGUAGE_TYPESCRIPT.into(), rules: &[JS_LOCALS, TS_LOCALS, JS_TAGS, TS_TAGS, SHARED, TYPESCRIPT], uses: &[SHARED_USES, TYPESCRIPT_USES] },
             Grammar { extensions: &["tsx"], language: || ts::LANGUAGE_TSX.into(), rules: &[JS_LOCALS, TS_LOCALS, JS_TAGS, TS_TAGS, SHARED, TYPESCRIPT, JSX], uses: &[SHARED_USES, TYPESCRIPT_USES, JSX_USES] },
             Grammar { extensions: &["js", "jsx", "mjs", "cjs"], language: || js::LANGUAGE.into(), rules: &[JS_LOCALS, JS_TAGS, SHARED, JAVASCRIPT, JSX], uses: &[SHARED_USES, JAVASCRIPT_USES, JSX_USES] },
         ],
         skip_suffixes: &[".d.ts", ".d.mts", ".d.cts"],
         skip_dirs: &["node_modules"],
-        config: &["package.json", "package-lock.json", "pnpm-lock.yaml", "yarn.lock", "bun.lock", "pnpm-workspace.yaml", "lerna.json", "tsconfig*.json", "jsconfig*.json"],
+        config: &["package.json", "package-lock.json", "pnpm-lock.yaml", "yarn.lock", "bun.lock", "pnpm-workspace.yaml", "lerna.json", "tsconfig*.json", "jsconfig*.json", "svelte.config.*", "nuxt.config.*"],
         markers: &[],
         imports: Imports::ModuleRecord,
         resolver: Resolver::Oxc,
@@ -469,12 +472,32 @@ pub fn is_module(path: &str) -> bool {
     LANGS.iter().any(|lang| lang.module_suffixes.iter().any(|end| path.ends_with(end)))
 }
 
-/// Files with scripts in them that use TypeScript and JavaScript definitions. They are not read.
-const UNREAD: [&str; 3] = [".vue", ".svelte", ".astro"];
+/// The frameworks whose component files, with markup and scripts, are read as the TypeScript they stand for (`components.rs`).
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum Framework {
+    Svelte,
+    Vue,
+    Astro,
+}
 
-/// Whether this file may use definitions and is not read.
-pub fn is_unread(path: &str) -> bool {
-    UNREAD.iter().any(|end| path.ends_with(end))
+pub(crate) fn framework(path: &str) -> Option<Framework> {
+    match path.rsplit_once('.')?.1 {
+        "svelte" => Some(Framework::Svelte),
+        "vue" => Some(Framework::Vue),
+        "astro" => Some(Framework::Astro),
+        _ => None,
+    }
+}
+
+pub fn is_component(path: &str) -> bool {
+    framework(path).is_some()
+}
+
+/// The TypeScript file a component file stands for.
+pub(crate) fn script(path: &Path) -> PathBuf {
+    let mut script = path.as_os_str().to_owned();
+    script.push(".ts");
+    script.into()
 }
 
 fn named(patterns: &[&str], name: &str) -> bool {

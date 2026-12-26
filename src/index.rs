@@ -827,7 +827,7 @@ impl Index {
                     // so when the non-indexed one (a stub, a .py in the ignore list) disappears, that import links to the one left.
                     // If it was a folder or link, an import may have looked below it. The notification comes only for that one path.
                     // ponytail: what the index does not record is judged only by name and the list from the last walk. A whole ignored folder disappearing goes unseen. If that matters, record in the index the paths seen while resolving imports.
-                    let probed = lang::is_module(rel) || lang::is_unread(rel) || self.folders.contains(rel);
+                    let probed = lang::is_module(rel) || self.folders.contains(rel);
                     let (below, after) = (format!("{rel}/"), format!("{rel}0"));
                     let pointed: bool = tx
                         .prepare_cached(
@@ -853,16 +853,9 @@ impl Index {
         let moduled = |path: &String| lang::of(path).filter(|lang| lang.config.contains(&GoModules::MODULE));
         let rusted = |path: &String| lang::of(path).is_some_and(|lang| matches!(lang.resolver, lang::Resolver::Rust));
         let mut rust_moved = false;
-        let mut unread_moved = false;
         if structural {
-            let Walked { code: disk, markers, configs, folders, unread } = walk(root);
+            let Walked { code: disk, markers, configs, folders } = walk(root);
             self.folders = folders;
-            // For the answers that say which of them name a definition (`unread.rs`).
-            let unread = json!(unread).to_string();
-            if meta(&tx, "unread")?.as_ref() != Some(&unread) {
-                unread_moved = true;
-                tx.execute("INSERT OR REPLACE INTO meta (key, value) VALUES ('unread', ?1)", [unread])?;
-            }
             removed = stored.iter().filter(|(path, _)| !disk.contains(*path)).map(|(_, &(id, _))| id).collect();
             added = disk.iter().filter(|path| !stored.contains_key(*path)).cloned().collect();
             submodules_moved = added.iter().any(packaged) || stored.keys().any(|path| packaged(path) && !disk.contains(path));
@@ -982,26 +975,30 @@ impl Index {
         }
         let known = |path: &String| stored.get(path).filter(|_| !added.contains(path)).map(|(_, hash)| *hash);
         let recalled = rust_shared::refresh(&tx, root, look.iter().filter(|path| rusted(path)).map(|path| (path, known(path))), macros_moved)?;
-        look.extend(recalled.iter().cloned());
+        look.extend(recalled.keys().cloned());
         let macros = if look.iter().any(rusted) { Some(Shared::load(&tx)?) } else { None };
         let mut rewritten: Vec<Rewritten> = Vec::new();
         // The first index reads every file. Compile all the rules ahead of time.
         if stored.is_empty() && !look.is_empty() {
             extract::warm(look.iter().filter_map(|path| lang::of(path)?.grammar(path)));
         }
-        // None for a file whose content is the same.
-        let read = |extractor: &mut Extractor, rel: &String| -> Option<(i64, Facts, BTreeSet<String>)> {
+        // None for a file whose content is the same, and what its macros stand for.
+        let read = |extractor: &mut Extractor, rel: &String| -> Option<(i64, Facts, rust_shared::Called)> {
             let unreadable = || Facts { unreadable: true, ..Facts::default() };
             let path = root.join(rel);
-            let Ok(bytes) = fs::read(&path) else { return Some((0, unreadable(), BTreeSet::new())) };
+            let Ok(bytes) = fs::read(&path) else { return Some((0, unreadable(), Default::default())) };
             let hash = rust_shared::hash(&bytes);
-            if known(rel) == Some(hash) && !recalled.contains(rel) {
+            let same = known(rel) == Some(hash);
+            if same && !recalled.contains_key(rel) {
                 return None;
             }
-            let Ok(source) = String::from_utf8(bytes) else { return Some((hash, unreadable(), BTreeSet::new())) };
-            let mut called = BTreeSet::new();
+            let Ok(source) = String::from_utf8(bytes) else { return Some((hash, unreadable(), Default::default())) };
+            let mut called = rust_shared::Called::default();
             if let Some(macros) = macros.as_ref().filter(|_| rusted(rel)) {
                 (extractor.given, called) = macros.given(rel, &source);
+                if same && recalled.get(rel) == Some(&called.texts) {
+                    return None;
+                }
             }
             Some((hash, extractor.extract(&path, &source), called))
         };
@@ -1317,7 +1314,7 @@ impl Index {
             tx.execute("UPDATE meta SET value = ?1 WHERE key = 'root'", [&*root.to_string_lossy()])?;
             tx.execute("UPDATE meta SET value = ?1 WHERE key = 'instance'", [instance(root)])?;
         }
-        report.changed = foreign || unread_moved || report.removed + rewritten.len() + report.relinked > 0;
+        report.changed = foreign || report.removed + rewritten.len() + report.relinked > 0;
         if report.changed {
             tx.execute("UPDATE meta SET value = CAST(value AS INTEGER) + 1 WHERE key = 'counter'", [])?;
         }
@@ -1408,7 +1405,6 @@ impl Index {
             "SELECT 'loose_file', l.name, l.path, l.n, l.outside, CASE WHEN f.path IS NOT l.path THEN '!broken' END FROM loose_file l LEFT JOIN file f ON f.id = l.file".to_string(),
             "SELECT 'macro', f.path, m.how, m.name, m.text FROM macro m LEFT JOIN file f ON f.id = m.file".to_string(),
             "SELECT 'globals', value FROM meta WHERE key = 'globals' AND value <> ''".to_string(),
-            "SELECT 'unread', value FROM meta WHERE key = 'unread' AND value <> '[]'".to_string(),
         ];
         let mut lines = Vec::new();
         for sql in queries {
@@ -1873,8 +1869,6 @@ struct Walked {
     configs: Vec<String>,
     /// Folders and links.
     folders: HashSet<String>,
-    /// Files that may use definitions and are not read.
-    unread: BTreeSet<String>,
 }
 
 /// Follows .gitignore and does not follow links.
@@ -1895,9 +1889,6 @@ fn walk(root: &Path) -> Walked {
             }
             if lang::of(rel).is_some() {
                 found.code.insert(rel.to_string());
-            }
-            if lang::is_unread(rel) {
-                found.unread.insert(rel.to_string());
             }
         } else {
             found.folders.insert(rel.to_string());

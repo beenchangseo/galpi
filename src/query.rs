@@ -26,7 +26,6 @@ use crate::{
     list::{Item, List},
     mentions::{self, Given},
     overview, properties, python_types, rust_types, several, ts_types,
-    unread,
     uses::{self, Uses},
     walk, words,
 };
@@ -2128,7 +2127,7 @@ pub(crate) fn one_name(tx: &Connection, root: &Path, request: &Request, offset: 
         if !phrase {
             let within = request.file.as_deref();
             let list = match files_called(tx, asked, within)? {
-                paths if paths.is_empty() => [uses::imported(tx, root, owner, name, asked, within)?, properties::listing(tx, root, owner, name, within)?.map(|found| found.0)].into_iter().flatten().reduce(List::and),
+                paths if paths.is_empty() => [uses::imported(tx, owner, name, asked, within)?, properties::listing(tx, root, owner, name, within)?.map(|found| found.0)].into_iter().flatten().reduce(List::and),
                 paths => Some(List { summary: format!("{} files are called {asked}; pass `file` to choose one", paths.len()), note: None, groups: vec![(String::new(), paths.into_iter().map(|text| Item { text, quote: None }).collect())] }),
             };
             if let Some(list) = list {
@@ -2235,7 +2234,7 @@ pub(crate) fn exported_as(name: &str, found: &[&Found]) -> BTreeSet<String> {
 
 /// Answers what is asked about the definitions of one file (`found`). `named` is every definition of that name.
 fn section(tx: &Connection, root: &Path, show: Show, name: &str, named: &[Found], found: &[&Found], mut window: Window, answer: &mut Value) -> rusqlite::Result<PageEnd> {
-    let mut list = match show {
+    let list = match show {
         Show::Callers => return one_file(tx, root, name, named, found, window, answer),
         Show::Cycles => cycles::listing(tx, root, found[0].2.as_str())?.unwrap_or_default(),
         Show::Calls => links::listing(tx, found)?,
@@ -2244,9 +2243,6 @@ fn section(tx: &Connection, root: &Path, show: Show, name: &str, named: &[Found]
         Show::Uses => uses::listing(tx, root, name, found, &window)?,
         Show::Hierarchy => hierarchy::listing(tx, found)?,
     };
-    if matches!(show, Show::Impact | Show::Tests | Show::Uses) {
-        list.also(unread::note(tx, root, name, found, window.limit)?);
-    }
     // The definitions head the list: each, or how many when they would crowd it out.
     let heads = if found.len() <= SEVERAL { found } else { &[] };
     answer["symbol"] = json!({
@@ -2464,8 +2460,7 @@ fn one_file(tx: &Connection, root: &Path, name: &str, named: &[Found], found: &[
     let through = if offset == 0 { kin.through(found, hierarchy::FEW)? } else { hierarchy::Through::default() };
     // So do the nearest tests, if the callers do not show one. A definition with very many callers is left alone: following them takes long.
     let tests = if source && offset == 0 && line_limit > ROOM_FOR_CALLS && (1..walk::FEW).contains(&(callers_known + through.count())) { walk::nearest_tests(tx, &mut kin, found)? } else { None };
-    // The files that are not read may call it too. Said even where that leaves no room for a call.
-    let unread = if offset == 0 { unread::note(tx, root, name, found, limit)?.into_iter().chain(unknown).reduce(|unread, unknown| format!("{unread}; {unknown}")) } else { None };
+    let unread = unknown.filter(|_| offset == 0);
     // One line each for the definition's location (or the definition list summary), the call count and the cursor.
     let mut pagination = Page { skip: start, limit, lines: line_limit - 3 - [&calls, &tests, &unread].into_iter().flatten().count() - relations.len(), shown: 0, full: false };
     let priority = usize::from(callers_known > 0);

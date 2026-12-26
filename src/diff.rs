@@ -19,7 +19,6 @@ use crate::{
     overview,
     rust_shared::Shared,
     query::{Found, Request, Show, Window, cut, query_key, reply_room, rest, spare, unchanged},
-    unread::{self, Asked},
     walk::{self, Importing},
 };
 
@@ -56,17 +55,6 @@ enum Touched {
     Is { found: Found, name: String, new: bool },
     /// One that was in the file `path` and is no longer. `names` are what it could be imported by.
     Was { path: String, file: Option<i64>, kind: String, name: String, member: bool, names: Vec<String> },
-}
-
-impl Touched {
-    /// How files that are not read would name it.
-    fn asked(&self, db: &Connection, callers: &mut Callers) -> rusqlite::Result<Option<Asked>> {
-        match self {
-            Touched::Is { found, name, .. } => Asked::new(db, callers, last(name), &[found]),
-            // Its own name comes last, whether it was exported or not.
-            Touched::Was { path, file, name, member, names, .. } => Asked::gone(db, path, *file, name, *member, &names[..names.len() - 1]),
-        }
-    }
 }
 
 pub(crate) fn git(root: &Path, args: &[&str]) -> Option<String> {
@@ -350,7 +338,7 @@ pub(crate) fn answer(tx: &Connection, root: &Path, request: &Request, asked: &st
         .map(|(what, names)| format!("{what} {}", some(names, FILES)))
         .collect();
     let mut list = match request.show {
-        Show::Callers => List { groups: direct(tx, root, &groups, offset..offset.saturating_add(request.limit))?, ..List::default() },
+        Show::Callers => List { groups: direct(tx, &groups, offset..offset.saturating_add(request.limit))?, ..List::default() },
         show => {
             for (row, name) in &found {
                 importing.extend(walk::importing(tx, &[*row], last(name))?.paths);
@@ -361,13 +349,7 @@ pub(crate) fn answer(tx: &Connection, root: &Path, request: &Request, asked: &st
             let changed: BTreeSet<String> = changes.iter().filter(|change| !change.path.is_empty()).map(|change| change.path.clone()).collect();
             let importing = Importing { what: "what changed".to_string(), paths: importing.difference(&changed).cloned().collect() };
             let walk = walk::callers(tx, &found.iter().map(|row| row.0).collect::<Vec<_>>(), &HashSet::new())?;
-            let mut list = if show == Show::Tests { walk.tests(importing, &changed) } else { walk.impact(importing) };
-            let (mut asked, mut callers) = (Vec::new(), Callers::new(tx)?);
-            for row in groups.iter().flat_map(|group| &group.1) {
-                asked.extend(row.asked(tx, &mut callers)?);
-            }
-            list.also(unread::naming(tx, root, &[&asked])?[0].told("what changed", request.limit));
-            list
+            if show == Show::Tests { walk.tests(importing, &changed) } else { walk.impact(importing) }
         }
     };
     list.summary = if list.summary.is_empty() { head } else { format!("{head}; {}", list.summary) };
@@ -417,20 +399,14 @@ fn code(root: &Path, groups: &[(String, Vec<Touched>)], changes: &[Change], room
 }
 
 /// One line for each definition: who calls it, or what still calls one that was taken out. Lines outside of `page` stay empty: they are only counted.
-fn direct(db: &Connection, root: &Path, groups: &[(String, Vec<Touched>)], page: Range<usize>) -> rusqlite::Result<Vec<(String, Vec<Item>)>> {
+fn direct(db: &Connection, groups: &[(String, Vec<Touched>)], page: Range<usize>) -> rusqlite::Result<Vec<(String, Vec<Item>)>> {
     let rows: Vec<(&str, &Touched)> = groups.iter().flat_map(|(heading, rows)| rows.iter().map(|row| (heading.as_str(), row))).collect();
     // Few definitions leave room to name more callers of each.
     let most = (30 / rows.len().max(1)).clamp(FILES, 10);
     let (mut callers, mut kin) = (Callers::new(db)?, Kin::new(db));
-    let mut asked = Vec::new();
-    for (at, (_, row)) in rows.iter().enumerate() {
-        asked.push(if page.contains(&at) { row.asked(db, &mut callers)? } else { None });
-    }
-    let unread = unread::naming(db, root, &asked.iter().map(Option::as_slice).collect::<Vec<_>>())?;
     let mut unmet: Option<BTreeMap<String, Vec<Unmet>>> = None;
     let mut lines = Vec::new();
     for (at, (_, row)) in rows.iter().enumerate() {
-        let unread = unread[at].told("it", most).map(|unread| format!("; {unread}")).unwrap_or_default();
         lines.push(match row {
             _ if !page.contains(&at) => String::new(),
             Touched::Is { found, name, new } => {
@@ -449,7 +425,7 @@ fn direct(db: &Connection, root: &Path, groups: &[(String, Vec<Touched>)], page:
                     (others, tests) => format!("{} and {tests} in tests: {}", count(others, "caller"), some(&places, most)),
                 };
                 let unconfirmed = if unconfirmed > 0 { format!("; {}", count(unconfirmed, "unconfirmed call")) } else { String::new() };
-                format!("{}-{} {}{} {name}: {calls}{unconfirmed}{}{unread}", found.6, found.7, if *new { "new " } else { "" }, found.3, through.iter().map(|line| format!("; {line}")).collect::<String>())
+                format!("{}-{} {}{} {name}: {calls}{unconfirmed}{}", found.6, found.7, if *new { "new " } else { "" }, found.3, through.iter().map(|line| format!("; {line}")).collect::<String>())
             }
             Touched::Was { kind, name, .. } => {
                 let now = rows.iter().find(|(_, row)| matches!(row, Touched::Is { found, name: other, new: true } if other == name && found.3 == *kind));
@@ -458,7 +434,7 @@ fn direct(db: &Connection, root: &Path, groups: &[(String, Vec<Touched>)], page:
                     Some(unmet) => unmet,
                     None => unmet.insert(imports_unmet(db)?),
                 };
-                format!("taken out: {kind} {name}{now}; {}{unread}", left(db, row, unmet, most)?)
+                format!("taken out: {kind} {name}{now}; {}", left(db, row, unmet, most)?)
             }
         });
     }

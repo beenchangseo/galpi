@@ -12,6 +12,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use tree_sitter::{Node, Parser};
 
 use crate::{
+    components,
     diff::{count, some},
     lang::{self, Resolver},
     links::full,
@@ -19,7 +20,6 @@ use crate::{
     query::unchanged,
     ts_read,
     ts_types::{self, Again, Property},
-    unread,
 };
 
 /// More declarations than this are listed with their counts alone. One of them is asked for as `Owner.name`.
@@ -201,6 +201,9 @@ fn read(parsers: &mut HashMap<*const lang::Grammar, Parser>, file: i64, path: &s
         parser.set_language(&(grammar.language)()).expect("grammar version does not match");
         parser
     });
+    // Of a component file its TypeScript is read, which has the same lines.
+    let made = components::typescript(path, text);
+    let text = made.as_deref().unwrap_or(text);
     let tree = parser.parse(text, None)?;
     let root = tree.root_node();
     let (mut declared, mut at, mut uses): (Vec<Declared>, HashMap<usize, usize>, HashMap<usize, (usize, How, Option<usize>)>) = Default::default();
@@ -209,7 +212,7 @@ fn read(parsers: &mut HashMap<*const lang::Grammar, Parser>, file: i64, path: &s
         let line = node.start_position().row + 1;
         let own = if let Is::Declared(literal) = is {
             at.insert(node.start_byte(), declared.len());
-            declared.push(Declared { path: path.to_string(), line, owner: owner(node, text), literal });
+            declared.push(Declared { path: path.to_string(), line, owner: owner(node, text).replace(components::COMPONENT, &components::name(path).unwrap_or_default()), literal });
             Some(declared.len() - 1)
         } else {
             None
@@ -376,7 +379,6 @@ pub(crate) fn listing(db: &Connection, root: &Path, owner: Option<&str>, name: &
     also(&outside, "on library types");
     parts.extend((loose > 0).then(|| format!("{} of object literals written for no type", count(loose, "key"))));
     let mut list = List { summary: parts.join("; "), ..List::default() };
-    list.also(unread::of_name(db, root, name)?);
     list.also(missing);
 
     let mut around = db.prepare_cached(

@@ -1,3 +1,4 @@
+mod components;
 mod cycles;
 mod diff;
 pub mod extract;
@@ -32,7 +33,6 @@ mod several;
 mod ts_read;
 mod ts_types;
 mod typescript;
-mod unread;
 pub mod uses;
 mod walk;
 mod words;

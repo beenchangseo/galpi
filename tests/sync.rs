@@ -68,7 +68,7 @@ impl Bench {
         assert_eq!(unsettled, both_ways(index, what), "{what}: answers before judging again differ from answers after");
         let (got, want) = (index.dump().unwrap(), self.rebuilt());
         // If the fingerprints of the index state are equal the graphs are equal, and if the graph changed the fingerprint changed too.
-        assert_eq!(before.0 != fingerprint(index.db()).unwrap(), before.1 != got, "{what}: fingerprint and graph changed separately");
+        assert_eq!(before.0 != fingerprint(index.db()).unwrap(), before.1 != got, "{what}: fingerprint and graph changed separately: {report:?}");
         if got != want {
             let only = |a: &[String], b: &[String]| a.iter().filter(|line| !b.contains(line)).cloned().collect::<Vec<_>>().join("\n  ");
             panic!("{what}: graphs differ\nonly in the refreshed one:\n  {}\nonly in the re-indexed one:\n  {}", only(&got, &want), only(&want, &got));
@@ -206,15 +206,13 @@ fn a_graph_that_applied_set_edits_equals_the_reindexed_graph() {
     fs::remove_file(&data).unwrap();
     bench.check(&mut index, &[data], "unindexed file deleted");
 
-    // Of the files that are not read but use definitions, the index keeps which there are.
+    // A component file is indexed like any other.
     let page = bench.write("app/page.vue", "<script>\nimport { work } from '../lib';\n</script>\n");
-    assert!(bench.check(&mut index, &[page.clone()], "template added").changed);
-    bench.write("app/page.vue", "<p></p>\n");
-    assert!(!bench.check(&mut index, &[page.clone()], "template edited").changed);
+    assert!(bench.check(&mut index, &[page.clone()], "component added").structural);
+    bench.write("app/page.vue", "<script>\nimport { work } from '../lib';\nwork();\n</script>\n<template><p @click=\"work()\" /></template>\n");
+    assert!(bench.check(&mut index, &[page.clone()], "component edited").changed);
     fs::remove_file(&page).unwrap();
-    assert!(bench.check(&mut index, &[page], "template deleted").changed);
-    let page = bench.write("app/page.vue", "<p></p>\n");
-    bench.check(&mut index, &[page], "template added again");
+    assert_eq!(bench.check(&mut index, &[page], "component deleted").removed, 1);
 
     fs::remove_file(&later).unwrap();
     let report = bench.check(&mut index, &[later], "file deleted");
@@ -3330,6 +3328,10 @@ fn content(dice: &mut Dice) -> String {
         1 => format!("../{}/m{}", dice.pick(&FOLDERS), dice.roll(6)),
         _ => format!("@lib/m{}", dice.roll(6)),
     };
+    if dice.roll(4) == 0 {
+        lines.push(format!("import Data from '../{}/data.vue';", dice.pick(&FOLDERS)));
+        callable.push("Data".to_string());
+    }
     for n in 0..dice.roll(4) {
         let (name, from) = (*dice.pick(&NAMES), module(dice));
         match dice.roll(5) {
@@ -5674,10 +5676,12 @@ fn random_edit(dice: &mut Dice, flavor: &Flavor, repo: &Path) -> Option<(&'stati
         6 => ("config file changed", vec![(flavor.config)(dice, repo)]),
         7 => {
             let data = repo.join(format!("{}/{}", dice.pick(&FOLDERS), (flavor.other)(dice)));
+            // A component file is read, and has calls in its script and its markup.
+            let text = if data.extension().is_some_and(|ext| ext == "vue") { format!("<template><p @click=\"in0()\">{{{{ alpha() }}}}</p></template>\n<script setup lang=\"ts\">\n{}</script>\n", content(dice)) } else { "{}".to_string() };
             if fs::remove_file(&data).is_err() && data.parent().unwrap().is_dir() {
-                fs::write(&data, "{}").unwrap();
+                fs::write(&data, text).unwrap();
             }
-            ("unindexed file created or deleted", vec![data])
+            ("other file created or deleted", vec![data])
         }
         8 => {
             let (from, to) = (repo.join(dice.pick(&FOLDERS)), repo.join(dice.pick(&FOLDERS)));

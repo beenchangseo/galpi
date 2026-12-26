@@ -16,6 +16,7 @@ use oxc_syntax::module_record::{ExportExportName, ExportImportName, ExportLocalN
 use tree_sitter::{CaptureQuantifier, Node, Parser, Query, QueryCursor, QueryPredicateArg, StreamingIterator};
 
 use crate::{
+    components,
     lang::{self, Grammar, Imports},
     uses::{self, Among, Ancestor, Kind, Use, What},
 };
@@ -877,6 +878,22 @@ pub struct Extractor {
 impl Extractor {
     pub fn extract(&mut self, path: &Path, source: &str) -> Facts {
         let name = path.to_string_lossy();
+        if let Some(source) = components::typescript(&name, source) {
+            let mut facts = self.extract(&lang::script(path), &source);
+            let name = components::name(&name).unwrap_or_default();
+            let component = |known: &mut String| {
+                if known == components::COMPONENT {
+                    known.clone_from(&name);
+                }
+            };
+            facts.symbols.iter_mut().for_each(|symbol| component(&mut symbol.name));
+            facts.exports.iter_mut().flat_map(|export| &mut export.local).for_each(component);
+            // A type or value of that name in the script keeps its row: there is one for each name.
+            let taken = facts.typing.iter().any(|(known, _)| *known == name);
+            facts.typing.retain(|(known, _)| !taken || known != components::COMPONENT);
+            facts.typing.iter_mut().for_each(|(known, _)| component(known));
+            return facts;
+        }
         let Some((lang, grammar)) = lang::of(&name).and_then(|lang| Some((lang, lang.grammar(&name)?))) else {
             return Facts { unreadable: true, ..Facts::default() };
         };
@@ -4327,7 +4344,9 @@ fn modules(path: &Path, source: &str, root: Node) -> (bool, Vec<Import>, Vec<Exp
     let mut late = Late::new();
     let Ok(source_type) = SourceType::from_path(path) else { return (true, Vec::new(), Vec::new(), late) };
     let allocator = Allocator::default();
-    let parsed = oxc_parser::Parser::new(&allocator, source, source_type).parse();
+    // CommonJS files and the code of Astro components may return at the top.
+    let options = oxc_parser::ParseOptions { allow_return_outside_function: true, ..Default::default() };
+    let parsed = oxc_parser::Parser::new(&allocator, source, source_type).with_options(options).parse();
     let record = &parsed.module_record;
 
     let mut imports: Vec<Import> = record
