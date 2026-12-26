@@ -46,7 +46,7 @@ claude "Galpi를 사용해 함수 하나의 정의, 확정 호출 위치, 닿는
 codex "Galpi를 사용해 함수 하나의 정의, 확정 호출 위치, 닿는 테스트를 보여 주세요."
 ```
 
-등록한 뒤에도 에이전트가 파일부터 검색할 수 있습니다. Galpi에 먼저 묻게 하려면 `CLAUDE.md`나 `AGENTS.md`처럼 에이전트에게 주는 지침 파일에 아래 한 줄을 넣습니다. 설치 프로그램은 그 파일들을 고치지 않습니다.
+지침에 적혀 있지 않으면 에이전트는 Galpi를 거의 부르지 않습니다. Claude Code와 Codex에는 설치 프로그램이 [지침을 넣을지 묻습니다](docs/installation.md#instructions-for-the-agent). 다른 에이전트에는 `AGENTS.md` 같은 지침 파일에 아래 한 줄을 넣습니다.
 
 ```text
 Before you search or read code files, use galpi's `find_symbol` tool, or `galpi find <name>` in a shell, to find the relevant definitions and their callers.

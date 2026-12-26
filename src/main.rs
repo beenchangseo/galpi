@@ -26,13 +26,13 @@ const USAGE: &str = "usage:
   galpi edges [--root <dir>] [--db <file>]         print each file's import edges, one JSON object per line
   galpi calls [--root <dir>] [--db <file>]         print each file's definitions and calls, one JSON object per line
   galpi uses [--root <dir>] [--db <file>]          print each linked use that is not a call, one JSON array per line
-  galpi install [--agent <name>[,<name>]]          register this server with the agents found here, then ask it a first query
-  galpi uninstall [--agent <name>[,<name>]]        remove that registration
+  galpi install [--agent <name>[,<name>]] [--instructions]   register this server with the agents found here, then ask it a first query. --instructions also tells Claude Code and Codex when to use it, without asking you first
+  galpi uninstall [--agent <name>[,<name>]]        remove that registration and those instructions
   galpi upgrade [--check]                          replace this binary with the newest release; --check only tells if there is one
   galpi --version                                  print the version
 
 upgrade is the only command that uses the network.
-install and uninstall change only their own entry in each agent's config and keep the original next to it as <file>.galpi-backup.
+install and uninstall change only their own part of each agent's files and keep the original next to it as <file>.galpi-backup.
 serve --limit fixes the response line limit at <n> and ignores the limit a request asks for.
 --root defaults to the git worktree that contains the current directory.
 --db defaults to <root>/.galpi/index.sqlite.";
@@ -87,10 +87,16 @@ fn run() -> Result<(), Error> {
     if matches!(command.as_str(), "install" | "uninstall") {
         // Agents start the server without a folder argument. The self-check must run under the same condition, so it takes no folder.
         let only = option(&mut args, "--agent")?;
+        let mut flag = |name: &str| args.iter().position(|arg| arg == name).map(|at| args.remove(at)).is_some();
+        let (instructions, refresh) = (flag("--instructions"), flag("--refresh"));
         if !args.is_empty() || std::env::args().any(|arg| matches!(arg.as_str(), "--root" | "--db")) {
             return Err(usage());
         }
-        return install::run(command == "install", root.as_deref(), only.as_deref());
+        return match (command == "install", instructions, refresh) {
+            (true, false, true) if only.is_none() => install::refresh(),
+            (install, instructions, false) if install || !instructions => install::run(install, root.as_deref(), only.as_deref(), instructions),
+            _ => Err(usage()),
+        };
     }
     if command == "upgrade" {
         let check = args.iter().position(|arg| arg == "--check").map(|at| args.remove(at)).is_some();

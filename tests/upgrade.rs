@@ -80,7 +80,8 @@ fn check_only_tells() {
 
 #[test]
 fn a_newer_release_replaces_the_binary_and_a_running_server_still_answers() {
-    let dir = scratch("newer", "v99.0.0", "echo galpi 99.0.0");
+    // The new binary writes down what it was asked, except for its version.
+    let dir = scratch("newer", "v99.0.0", "[ \"$1\" = --version ] || echo \"$@\" >> \"$HOME/ran\"\necho galpi 99.0.0");
     // `gh` writes down what it was asked.
     executable(&dir.join("tools/gh"), &format!("[ \"$4\" != \"\" ] || {{ echo --hostname; exit; }}\necho \"$@\" >> '{}'", dir.join("asked").display()));
     fs::write(dir.join("project/a.ts"), "export function first() {}\n").unwrap();
@@ -102,6 +103,7 @@ fn a_newer_release_replaces_the_binary_and_a_running_server_still_answers() {
     assert_eq!(galpi(&dir, "bin/galpi", &["--version"]).1, "galpi 99.0.0\n");
     assert_eq!(names_in(&dir.join("bin")), ["galpi"], "nothing is left next to it");
     assert!(names_in(&dir.join("home/.codex")).is_empty(), "no agent config is touched");
+    assert_eq!(fs::read_to_string(dir.join("home/ran")).unwrap(), "install --refresh\n", "the new version brings the instructions up to date");
     let asked = fs::read_to_string(dir.join("asked")).unwrap();
     assert!(asked.starts_with("attestation verify /") && asked.contains(" --repo beenchangseo/galpi --signer-workflow beenchangseo/galpi/.github/workflows/release.yml"), "{asked}");
 

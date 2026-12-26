@@ -119,7 +119,12 @@ main() {
     esac
 
     # Its exit status is this script's exit status.
-    "$bin_dir/galpi" install </dev/null
+    # This script may be on stdin, so what the installer asks is answered on the terminal, if there is one.
+    if [ -t 2 ] && (: </dev/tty) 2>/dev/null; then
+        "$bin_dir/galpi" install </dev/tty
+    else
+        "$bin_dir/galpi" install </dev/null
+    fi
 }
 
 main "$@"
