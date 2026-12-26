@@ -1034,7 +1034,7 @@ pub fn refresh() -> Result<(), Error> {
 }
 
 /// A line for the instructions of the other agents. The READMEs have it too.
-const ADVICE: &str = "Before you search or read code files, use galpi's `find_symbol` tool, or `galpi find <name>` in a shell, to find the relevant definitions and their callers.";
+const ADVICE: &str = "Before you search or read code files, use galpi's `find_symbol` tool, or `galpi find <name>` in a shell, to find definitions and their callers. The answer includes a text search for the name, so do not grep for it again.";
 
 /// `galpi install` and `galpi uninstall`. `project` is the git worktree containing the current folder. `only` is a comma-separated list of agent names.
 /// `instructions` writes the instructions without asking.

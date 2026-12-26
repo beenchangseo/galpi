@@ -102,10 +102,10 @@ An agent decides by itself whether it asks Galpi or searches with grep, and with
 - For another agent, add this line to its instructions yourself.
 
   ```text
-  Before you search or read code files, use galpi's `find_symbol` tool, or `galpi find <name>` in a shell, to find the relevant definitions and their callers.
+  Before you search or read code files, use galpi's `find_symbol` tool, or `galpi find <name>` in a shell, to find definitions and their callers. The answer includes a text search for the name, so do not grep for it again.
   ```
 
-- Claude Code shows an agent only the names of most MCP tools until it looks one up. Galpi asks for `find_symbol` to be [loaded from the start](https://code.claude.com/docs/en/mcp), so its description, about 1,050 tokens, is in every session. To have it looked up like the others, set `"alwaysLoad": false` in the `galpi` entry of your config (Claude Code 2.1.287 or later).
+- Claude Code shows an agent only the names of most MCP tools until it looks one up. Galpi asks for `find_symbol` to be [loaded from the start](https://code.claude.com/docs/en/mcp), so its description, about 850 tokens, is in every session. To have it looked up like the others, set `"alwaysLoad": false` in the `galpi` entry of your config (Claude Code 2.1.287 or later).
 
 ### Register with Codex only
 

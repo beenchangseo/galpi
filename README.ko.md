@@ -49,7 +49,7 @@ codex "Galpi를 사용해 함수 하나의 정의, 확정 호출 위치, 닿는 
 지침에 적혀 있지 않으면 에이전트는 Galpi를 거의 부르지 않습니다. Claude Code와 Codex에는 설치 프로그램이 [지침을 넣을지 묻습니다](docs/installation.md#instructions-for-the-agent). 다른 에이전트에는 `AGENTS.md` 같은 지침 파일에 아래 한 줄을 넣습니다.
 
 ```text
-Before you search or read code files, use galpi's `find_symbol` tool, or `galpi find <name>` in a shell, to find the relevant definitions and their callers.
+Before you search or read code files, use galpi's `find_symbol` tool, or `galpi find <name>` in a shell, to find definitions and their callers. The answer includes a text search for the name, so do not grep for it again.
 ```
 
 ## 물어볼 수 있는 것
@@ -80,6 +80,8 @@ Before you search or read code files, use galpi's `find_symbol` tool, or `galpi 
 | 턴당 고정 MCP 스키마 비용 (도구 수) | **1,197 tok (1개)** | 1,224 tok (1개) | — | 4,863 tok (21개) |
 
 <sub>2026년 12월 23일 Apple M4(24 GB)에서 컴파일러 5종(`tsc`, `pyright`, `go/types`, `javac`, `rust-analyzer`)과 대조 측정. 28개 저장소 전체 표와 미관측 저장소 5종, 재현 스크립트는 [measure/README.md](measure/README.md)에 있습니다.</sub>
+
+**에이전트 세션에서.** Claude Code로 정의 하나와 그 호출처를 모두 고치는 작업을 공개 저장소 8개의 과제 46개로 쟀습니다. galpi 0.3.3을 붙이면 Opus 5.6에서는 Claude Code만 쓸 때보다 비용이 21%, 시간이 23% 줄었습니다. Haiku 5.5에서는 14%와 15%로, 미리 정한 기준 20%에 못 미쳤습니다. 호출처는 galpi가 있든 없든 모두 찾았습니다. 다른 종류의 작업은 재지 않았습니다. [자세한 값과 한계(영문)](measure/README.md#changing-a-definition-and-all-its-calls).
 
 ## 코드 그래프 도구 비교
 

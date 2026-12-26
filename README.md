@@ -49,7 +49,7 @@ codex "Use Galpi to show a function definition, its confirmed callers, and affec
 An agent seldom asks Galpi unless its instructions tell it to. For Claude Code and Codex the installer [offers to write that](docs/installation.md#instructions-for-the-agent). For another agent, add this line to its instructions, such as `AGENTS.md`.
 
 ```text
-Before you search or read code files, use galpi's `find_symbol` tool, or `galpi find <name>` in a shell, to find the relevant definitions and their callers.
+Before you search or read code files, use galpi's `find_symbol` tool, or `galpi find <name>` in a shell, to find definitions and their callers. The answer includes a text search for the name, so do not grep for it again.
 ```
 
 ## What you can ask
@@ -80,6 +80,8 @@ The [reference](docs/reference.md#questions) lists all questions and what galpi 
 | Fixed MCP schema tax per turn (tools) | **1,197 tok (1)** | 1,224 tok (1) | — | 4,863 tok (21) |
 
 <sub>Measured 2026-12-23 on Apple M4 (24 GB) against compiler oracles (`tsc`, `pyright`, `go/types`, `javac`, `rust-analyzer`). Full 28-repo tables, 5 unseen holdout repos, and reproduction scripts: [measure/README.md](measure/README.md).</sub>
+
+**In agent sessions.** Claude Code changed one definition and all its calls, in 46 tasks from eight public repositories. With Opus 5.6, galpi 0.3.3 made that 21% cheaper and 23% faster than Claude Code alone. With Haiku 5.5 it was 14% and 15%, which misses the 20% we had set as the bar. Every call was found with and without galpi. Other kinds of work were not measured. [Details and limits](measure/README.md#changing-a-definition-and-all-its-calls).
 
 ## Code graph tools
 

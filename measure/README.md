@@ -300,7 +300,7 @@ Every turn in an MCP session pays the server's `initialize.instructions` and `to
 | Gortex v0.64.14 | 21 | 398 / 149 | 14,783 / 4,714 | 15,181 / 4,863 | 97,260 | 4.06x |
 
 - 0.3.0 answers more questions with the same single tool. It costs 3,067 bytes (1,197 tokens) per turn, up from 2,100 bytes (797 tokens) in 0.2.1, and is now about as large as CodeGraph's. With the 21 tools Gortex shows by default it is four times that.
-- 0.3.2 costs 3,538 bytes (1,390 tokens) per turn, for the questions it adds and the command to use in a shell.
+- 0.3.2 costs 3,538 bytes (1,390 tokens) per turn, for the questions it adds and the command to use in a shell. 0.3.3 says the same in 2,769 bytes (1,088 tokens). The instructions its installer offers to write take about 385 more in each session.
 
 ### Stratified 100-symbol response efficiency
 
@@ -318,6 +318,43 @@ Compares `find_symbol` default and compact (`source: false, snippets: false`) mo
 The cells are medians in tokens. Over all 100 symbols galpi's answers add up to 124,198 tokens by default and 75,201 compact, against 438,984 for `codegraph_explore`, 113,260 for `codegraph_callers` (callers only, without source), 893,684 for `rg` + Read capped at 200 lines and 2,508,257 for it uncapped. The symbols are picked from galpi's own index, so they are not the same 100 as in 0.1.2. SpannerCG is not in this measurement.
 
 For the symbols with the most callers the default answer is often larger than `codegraph_explore`'s: for 25 of 40 in six repositories, though smaller in total (128,524 against 162,874 bytes). With `snippets: false` it is larger for 3 of them. Of 120 symbols picked at random it is smaller for 100.
+
+### Changing a definition and all its calls
+
+Measured on 2026-12-26 with paid models, after the design and the bar had been written down: a parameter is added to one function or method, and every call of it has to pass a value. Claude Code 2.1.358 had a shell in a sandbox and its editing tools. Galpi 0.3.3 (before the release, with the same answers) and CodeGraph 1.6.7 were set up the way their installers do it, instructions included. 46 tasks in eight public repositories, 643 sessions. The compiler's own list of calls graded the edits.
+
+| Model | Tools | Sessions | Cost per session | Time | Calls missed |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Opus 5.6 | Claude Code alone | 92 | $0.177 | 16 s | 0 of 1,462 |
+|  | with galpi | 91 | **$0.141** | **12 s** | 0 of 1,450 |
+|  | with CodeGraph | 46 | $0.211 | 16 s | 0 of 731 |
+| Haiku 5.5 | Claude Code alone | 138 | $0.0074 | 22 s | 0 of 2,193 |
+|  | with galpi | 138 | **$0.0064** | **19 s** | 0 of 2,193 |
+|  | with CodeGraph | 138 | $0.0084 | 22 s | 0 of 2,193 |
+
+- The bar was 20% less cost or time than Claude Code alone, with a 95% range (tasks drawn again) that stays clear of 0. **Opus meets it**: cost -21% (-27 to -13), time -23% (-28 to -18). With the state of the prompt cache evened out, the cost is -19% (-26 to -11). **Haiku does not**: cost -14% (-21 to -8), time -15% (-21 to -7).
+- Galpi does not make the result more correct. No session missed a call. The grader marked one task wrong in all 14 of its sessions, for a call through a dynamic `import()` that the compiler does not follow. Read by hand, those edits are right.
+- It helps most where other definitions have the same name (21 tasks): cost -27% with Opus and -19% with Haiku. Where the name is all but unique (25 tasks) it is -14% and -8%, as `grep` and `sed` do well there. This split was not part of the bar.
+- The agents called CodeGraph's tool in 9 of 184 sessions, so its rows show what it costs to have it there in this kind of work, not what its answers are worth. Galpi was called in all 229.
+- Every call gets the same value here. Edits that differ from call to call, and work on features, were not measured. The answers of 0.3.3 were tuned on eight other tasks in the same repositories. The edited code was not compiled. Nothing here shows a saving for everyday work such as building, planning or reviewing a change.
+
+<details>
+<summary>The 46 tasks (definition; its calls of all calls with that name)</summary>
+
+They were drawn by rule: 8 to 40 calls in at least four files, all calls of that name resolved by the compiler, and no other declaration that would have to change with it.
+
+| Repository | Definitions |
+| --- | --- |
+| typeorm/typeorm (a68efba) | `build` (packages/typeorm/src/metadata/IndexMetadata.ts:193; 8 of 105), `removeIndex` (packages/typeorm/src/schema-builder/table/Table.ts:332; 10 of 11), `broadcastAfterQueryEvent` (packages/typeorm/src/subscriber/Broadcaster.ts:499; 24 of 24), `BeforeUpdate` (packages/typeorm/src/decorator/listeners/BeforeUpdate.ts:8; 8 of 8) |
+| mybatis/mybatis-3 (b5f9844) | `getSetterType` (src/main/java/org/apache/ibatis/reflection/MetaClass.java:69; 16 of 55), `setLogWriter` (src/main/java/org/apache/ibatis/jdbc/ScriptRunner.java:98; 18 of 21), `getOriginalObject` (src/main/java/org/apache/ibatis/reflection/MetaObject.java:83; 8 of 8), `unwrapThrowable` (src/main/java/org/apache/ibatis/reflection/ExceptionUtil.java:30; 19 of 19) |
+| traefik/traefik (65afa7e) | `AddRoute` (pkg/muxer/tcp/mux.go:122; 20 of 47), `withStatus` (pkg/api/criterion.go:54; 9 of 9), `New` (pkg/server/service/loadbalancer/mirror/mirror.go:44; 18 of 734), `SetDefaults` (pkg/config/static/entrypoints.go:215; 19 of 119), `NewProxyBuilder` (pkg/proxy/httputil/builder.go:29; 12 of 28), `Read` (pkg/types/file_or_content.go:20; 33 of 128), `WriteStickyCookie` (pkg/server/service/loadbalancer/sticky.go:131; 12 of 12), `NewBackOff` (pkg/job/job.go:25; 14 of 14) |
+| clap-rs/clap (275db34) | `is_hide_set` (clap_builder/src/builder/possible_value.rs:177; 12 of 35), `is_positional` (clap_builder/src/builder/arg.rs:4431; 25 of 27), `get_matches_from` (clap_builder/src/builder/command.rs:758; 13 of 13), `contains_id` (clap_builder/src/parser/matches/arg_matches.rs:523; 8 of 8) |
+| langchain-ai/langchain (8026ff0) | `hook_config` (libs/langchain_v1/langchain/agents/middleware/types.py:881; 25 of 25), `convert_to_json_schema` (libs/core/langchain_core/utils/function_calling.py:577; 13 of 13), `get_template_variables` (libs/core/langchain_core/prompts/string.py:298; 11 of 11), `get_pydantic_field_names` (libs/core/langchain_core/utils/utils.py:193; 15 of 15) |
+| l0ng-ai/openidea (d7ce632) | `loadJson` (src/features/templates/storage.ts:3; 9 of 27), `onFileOperation` (src/platform/fileOps.ts:27; 10 of 10), `targetOf` (src/features/database/model.ts:427; 12 of 36), `attachDocument` (src/editor/core/model/attachment.ts:49; 30 of 69), `joinPath` (src/features/project-tree/paths.ts:6; 24 of 112), `formatBytes` (src/features/debugger/memory/rows.ts:66; 24 of 55), `refreshMemory` (src/features/debugger/memory/memoryState.ts:47; 15 of 15), `registerEndpointProvider` (src/workbench/contributions/services.ts:474; 20 of 21) |
+| HuskerMinion/techo5 (66cc4f2) | `Valid` (echod/internal/update/manifest.go:306; 16 of 37), `ValidName` (echod/pkg/addonapi/manifest.go:24; 23 of 33), `Sounding` (echod/internal/hardware/speaker/speaker.go:1966; 12 of 44), `ReadFrame` (echod/pkg/addonapi/wire.go:326; 18 of 53), `Weekday` (echod/internal/lib/locale/locale.go:381; 10 of 29), `Parse` (echod/internal/lib/skinpack/skinpack.go:176; 27 of 314), `openDashboard` (echod/internal/feature/display/dashboard.go:51; 10 of 10), `WriteEnd` (echod/internal/feature/vendorwake/extractproto/stream.go:180; 8 of 8) |
+| grapedjuice/ytm-rs (562ed8d) | `is` (src/ui/widgets.rs:2125; 12 of 228), `is_host` (src/ui/jam.rs:103; 15 of 15), `set_volume` (src/audio.rs:813; 16 of 40), `choose` (src/ui/lyric_prefs.rs:157; 15 of 39), `base_color` (src/ui/shell.rs:256; 15 of 15), `move_track` (src/ui/queue.rs:832; 20 of 20) |
+
+</details>
 
 ### External LLM unprompted MCP evaluation and subagent A/B
 
