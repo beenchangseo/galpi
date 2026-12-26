@@ -356,7 +356,7 @@ pub(crate) fn answer(tx: &Connection, root: &Path, request: &Request, asked: &st
     let own = list.note.take();
     list.also((!notes.is_empty()).then(|| format!("also {}", notes.join("; "))));
     list.also(own);
-    let window = Window { source: false, snippets: shown.1, offset, limit: request.limit, lines: reply_room(&answer, request.limit, 0), skip_unconfirmed: false };
+    let window = Window { source: 0, snippets: shown.1, offset, limit: request.limit, lines: reply_room(&answer, request.limit, 0), skip_unconfirmed: false };
     let end = list.write(tx, root, &window, &mut answer)?;
     rest(&mut answer, end.at, end.total, query_key(request, request.file.as_deref()), shown, now);
     if shown.0 && offset == 0 && request.show == Show::Callers && let Some(spare) = spare(&answer, request.limit) {

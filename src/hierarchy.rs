@@ -19,7 +19,7 @@ use crate::{
     links::{Callers, Reached, SUMMARY, Site, full, in_a_line},
     list::{Item, List},
     python_types,
-    query::{Found, Window},
+    query::{Found, WHOLE, Window},
     rust_types, ts_types,
     uses::Kind,
 };
@@ -408,6 +408,16 @@ struct Typed<'a> {
     java: Option<java_types::Rules<'a>>,
     go: Option<go_types::Rules<'a>>,
     rust: Option<rust_types::Rules<'a>>,
+}
+
+/// What an answer about something else says of ancestors and overrides.
+#[derive(Default)]
+pub(crate) struct Near {
+    pub lines: Vec<String>,
+    /// The methods they tell of.
+    pub methods: Vec<i64>,
+    /// A longer answer would have each with its code.
+    pub short: bool,
 }
 
 /// Answers about ancestors, remembered for the length of one question.
@@ -821,11 +831,12 @@ impl<'a> Kin<'a> {
         Ok((all, false))
     }
 
-    /// The same in a few lines, for an answer about something else.
-    pub fn lines(&mut self, found: &[&Found]) -> rusqlite::Result<Vec<String>> {
-        let (all, more) = self.all(found, false, LINES)?;
+    /// The same in a few lines, for an answer about something else. With `code`, up to that many methods that override or implement one are given with their code: whoever changes a method changes those too.
+    pub fn lines(&mut self, root: &Path, found: &[&Found], mut code: Option<usize>) -> rusqlite::Result<Near> {
+        let (mut all, more) = self.all(found, false, LINES)?;
+        all.truncate(if more { LINES - 1 } else { LINES });
         let several = found.iter().any(|row| row.4 != found[0].4);
-        let mut lines = Vec::new();
+        let (mut lines, mut methods, mut short) = (Vec::new(), Vec::new(), false);
         for (of, Relation { word, defs, outside, stopped, unknown }) in &all {
             // Overloads of one method are one. Two types of one name, or two `impl`s for one type, have a method each.
             let mut seen = HashSet::new();
@@ -837,9 +848,26 @@ impl<'a> Kin<'a> {
                     reached.push(def.reached());
                 }
             }
-            // Whoever changes a method changes those that override it too.
-            let most = if word.ends_with("by") && defs.iter().all(|(def, _)| def.is_method()) { 10 * SUMMARY } else { SUMMARY };
-            let (mut line, shown) = in_a_line(&found[0].2, most, reached.iter());
+            let below = word.ends_with("by") && defs.iter().all(|(def, _)| def.is_method());
+            methods.extend(defs.iter().filter(|(def, _)| def.is_method()).map(|(def, _)| def.id));
+            let head = format!("{}{word}", if several { format!("{of} ") } else { String::new() });
+            if let Some(room) = code.as_mut().filter(|_| below && !stopped && !reached.is_empty()) {
+                if reached.len() <= *room {
+                    *room -= reached.len();
+                    let item = |one: &Reached| Item { text: format!("{}:{} {}", one.path, one.line, full(one.holder.as_deref(), &one.name)), quote: Some((one.path.clone(), one.line, one.name.clone())) };
+                    let list = List { summary: format!("{head} {}:", reached.len()), note: None, groups: vec![(String::new(), reached.iter().map(item).collect())] };
+                    let mut part = json!({});
+                    list.write(self.db, root, &Window { source: 0, snippets: true, offset: 0, limit: usize::MAX, lines: usize::MAX, skip_unconfirmed: false }, &mut part)?;
+                    let written = part["lines"].as_array().into_iter().flatten().filter_map(Value::as_str);
+                    match reached.len() {
+                        1 => lines.extend(written.skip(1).map(|line| format!("{head}: {}", line.trim_start()))),
+                        _ => lines.extend(written.map(str::to_string)),
+                    }
+                    continue;
+                }
+                short |= reached.len() <= WHOLE / 3;
+            }
+            let (mut line, shown) = in_a_line(&found[0].2, if below { 10 * SUMMARY } else { SUMMARY }, reached.iter());
             line.extend(unknown.clone());
             let left = reached.len() - shown;
             let count = if reached.len() > 1 && word.ends_with("by") { format!(" {}{}", reached.len(), if *stopped { "+" } else { "" }) } else { String::new() };
@@ -851,13 +879,28 @@ impl<'a> Kin<'a> {
                 let more = if outside.len() > some.len() { format!(", {} more", outside.len() - some.len()) } else { String::new() };
                 line.push_str(&format!("{}not in the index: {}{more}", if line.is_empty() { "" } else { "; " }, some.join(", ")));
             }
-            lines.push(format!("{}{word}{count}: {line}", if several { format!("{of} ") } else { String::new() }));
+            lines.push(format!("{head}{count}: {line}"));
         }
         if more {
-            lines.truncate(LINES - 1);
             lines.push("what other definitions here implement or override: ask for `Owner.name`".to_string());
         }
-        Ok(lines)
+        Ok(Near { lines, methods, short })
+    }
+
+    /// Those of `found` that override or implement none of the others: an answer about them has the others with it. All, if they are too many to look at.
+    pub fn tops<'f>(&mut self, found: &'f [Found]) -> rusqlite::Result<Vec<&'f Found>> {
+        let mut tops: Vec<&Found> = found.iter().collect();
+        if found.len() <= FEW {
+            let ids: HashSet<i64> = found.iter().map(|row| row.0).collect();
+            let mut under = HashSet::new();
+            for def in defs(self.db, "WHERE s.id IN (SELECT value FROM json_each(?1))", [json!(ids).to_string()])? {
+                if self.overridden(&def)?.0.iter().any(|(over, _)| ids.contains(&over.id)) {
+                    under.insert(def.id);
+                }
+            }
+            tops.retain(|row| !under.contains(&row.0));
+        }
+        Ok(tops)
     }
 
     /// The types file `file` means by the name `name`.
@@ -926,6 +969,27 @@ impl<'a> Kin<'a> {
             }
         }
         Ok(false)
+    }
+
+    /// Whether each call of `name` at a place is known to name one of `others`, the overloads beside those asked about. A link goes by name and holder. Only Java tells which one a call names.
+    pub fn names_others(&mut self, file: i64, line: usize, name: &str, others: &HashSet<i64>) -> rusqlite::Result<bool> {
+        let calls = self.db.prepare_cached("SELECT id FROM call WHERE file = ?1 AND name = ?2 AND line = ?3")?.query_map(params![file, name, line], |row| row.get(0))?.collect::<Result<Vec<i64>, _>>()?;
+        let (db, Typed { java, .. }) = (self.db, &mut self.typed);
+        for &call in &calls {
+            let chosen = java.get_or_insert_with(|| java_types::Rules::new(db)).chosen(call)?;
+            if chosen.is_none_or(|chosen| !others.contains(&chosen)) {
+                return Ok(false);
+            }
+        }
+        Ok(!calls.is_empty())
+    }
+
+    /// The other overloads of a Java method.
+    fn overloads(&self, of: &Def) -> rusqlite::Result<HashSet<i64>> {
+        if of.resolver() != Some(Resolver::Java) {
+            return Ok(HashSet::new());
+        }
+        Ok(defs(self.db, "WHERE s.file = ?1 AND +s.name = ?2 AND s.container IS ?3 AND s.id <> ?4", params![of.file, of.name, of.container, of.id])?.into_iter().map(|def| def.id).collect())
     }
 
     /// Whether an object may be both: one type is the other or below it, or a type is below both.
@@ -1037,7 +1101,12 @@ impl<'a> Kin<'a> {
         }
         let mut seen: HashSet<i64> = found.iter().map(|row| row.0).collect();
         under.retain(|def| seen.insert(def.id));
+        let word = (!under.is_empty()).then_some(if interface { "implements" } else { "overrides" });
         let ids: Vec<i64> = under.iter().map(|def| def.id).collect();
+        let mut others: HashMap<i64, HashSet<i64>> = HashMap::new();
+        for def in &under {
+            others.insert(def.id, self.overloads(def)?.into_iter().filter(|id| !ids.contains(id)).collect());
+        }
         let mut sites = if ids.is_empty() { Vec::new() } else { Callers::new(self.db)?.of(lang::of(&found[0].2).map(|lang| lang.resolver), &ids)? };
         let paths = paths(self.db, sites.iter().map(|site| site.file))?;
         sites.sort_by(|a, b| (&paths[&a.file], a.line).cmp(&(&paths[&b.file], b.line)));
@@ -1046,6 +1115,10 @@ impl<'a> Kin<'a> {
         // Overloads share their calls, and a call may be linked to several of the methods.
         let mut placed = HashSet::new();
         for site in sites {
+            let others = others.get(&site.symbol).filter(|others| !others.is_empty());
+            if others.is_some_and(|others| self.names_others(site.file, site.line, &under[0].name, others).unwrap_or(false)) {
+                continue;
+            }
             if placed.insert((site.file, site.line)) {
                 if placed.len() > most {
                     more = true;
@@ -1055,7 +1128,7 @@ impl<'a> Kin<'a> {
                 all.entry(site.symbol).or_default().insert((paths[&site.file].clone(), site.line, within));
             }
         }
-        Ok(Beneath { calls: under.into_iter().filter_map(|def| Some((all.remove(&def.id)?, def))).map(|(places, def)| (def, places)).collect(), word: if interface { "implements" } else { "overrides" }, more })
+        Ok(Beneath { calls: under.into_iter().filter_map(|def| Some((all.remove(&def.id)?, def))).map(|(places, def)| (def, places)).collect(), word, more })
     }
 }
 
@@ -1073,6 +1146,10 @@ pub(crate) struct Through {
 }
 
 impl Through {
+    pub fn places(&self) -> impl Iterator<Item = (String, usize)> {
+        self.calls.iter().flat_map(|(_, places)| places).map(|(path, line, _)| (path.clone(), *line))
+    }
+
     pub fn count(&self) -> usize {
         self.calls.iter().map(|(_, places)| places.len()).sum()
     }
@@ -1121,32 +1198,36 @@ impl Through {
 /// Calls of the methods that override or implement one, by the method, the nearest first.
 pub(crate) struct Beneath {
     calls: Vec<(Def, BTreeSet<Place>)>,
-    /// What those methods do to it.
-    word: &'static str,
+    /// What those methods do to it. None if there are none.
+    word: Option<&'static str>,
     /// There are more than those looked at.
     pub more: bool,
 }
 
 impl Beneath {
-    /// What the line that counts callers says of them.
+    pub fn places(&self) -> impl Iterator<Item = (String, usize)> {
+        self.calls.iter().flat_map(|(_, places)| places).map(|(path, line, _)| (path.clone(), *line))
+    }
+
+    /// What the line that counts callers says of them. None is said too, or each of the methods would be asked for.
     pub fn counted(&self) -> Option<String> {
-        let count: usize = self.calls.iter().map(|(_, places)| places.len()).sum();
-        (count > 0).then(|| format!("{count}{} of what {} it", if self.more { "+" } else { "" }, self.word))
+        Some(format!("{}{} of what {} it", self.places().count(), if self.more { "+" } else { "" }, self.word?))
     }
 
     /// As many as fit in `window`, for an answer about a definition of file `own`: lines, how many calls they give, and whether a longer answer would have them all.
     pub fn first(&self, db: &Connection, root: &Path, own: &str, window: &Window) -> rusqlite::Result<(Vec<Value>, usize, bool)> {
         let mut list = List::default();
+        let word = self.word.unwrap_or_default();
         for (of, places) in &self.calls {
             let items = places.iter().map(|(path, line, within)| Item { text: format!("{path}:{line} {within}"), quote: Some((path.clone(), *line, String::new())) }).collect();
-            list.groups.push((format!("calls of {} {}:{}, which {} this one:", of.full(), if of.path == own { "here" } else { &of.path }, of.line, self.word), items));
+            list.groups.push((format!("calls of {} {}:{}, which {} this one:", of.full(), if of.path == own { "here" } else { &of.path }, of.line, word), items));
         }
         let mut part = json!({});
         let end = list.write(db, root, window, &mut part)?;
         let mut lines = part["lines"].as_array_mut().filter(|_| end.at > 0).map(|lines| lines.split_off(1)).unwrap_or_default();
         let left = end.at < end.total;
-        if (left || self.more) && !lines.is_empty() {
-            lines.push(json!(format!("{}{} more calls of what {} this one (`show: \"hierarchy\"` names it all): ask for each, or with a higher `limit`", end.total - end.at, if self.more { "+" } else { "" }, self.word)));
+        if (left || self.more) && window.lines > 0 {
+            lines.push(json!(format!("{}{} more calls of what {} this one (`show: \"hierarchy\"` names it all): ask for each, or with a higher `limit`", end.total - end.at, if self.more { "+" } else { "" }, word)));
         }
         Ok((lines, end.at, left && !self.more))
     }

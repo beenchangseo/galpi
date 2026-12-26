@@ -23,7 +23,7 @@ use crate::{
     index::{View, fingerprint, view},
     go_types, java_types, lang,
     links::{self, Callers, Wrapper},
-    list::{Item, List},
+    list::{Item, List, quote},
     mentions::{self, Given},
     overview, properties, python_types, rust_types, several, ts_types,
     uses::{self, Uses},
@@ -47,6 +47,8 @@ const SNIPPET: usize = 160;
 const SOURCE_LINE: usize = 400;
 /// Fewest and most lines of code given for one call when an answer has lines left.
 const AROUND: Range<usize> = 5..40;
+/// Lines given of each long definition when its callers would have no room: the second try, and the first.
+const BODY: Range<usize> = 8..30;
 /// Number of refreshing files named in a text answer.
 const REFRESHING: usize = 3;
 /// A section with no more lines than this leaves out the line of what the definition calls.
@@ -1709,6 +1711,8 @@ pub struct Request {
     pub name: Option<String>,
     /// Repository-relative path that picks one file when the same name is in several. A section's cursor is sent along with it.
     pub file: Option<String>,
+    /// Of several definitions there, the one around this line. Asked for as `path:line`.
+    pub line: Option<usize>,
     pub limit: usize,
     /// Nobody asked for that limit.
     pub stretch: bool,
@@ -1717,6 +1721,8 @@ pub struct Request {
     pub cursor: Option<String>,
     /// Give the definitions' source.
     pub source: bool,
+    /// At most this many lines of each definition's.
+    pub body: Option<usize>,
     /// Give the source of each call site's line.
     pub snippets: bool,
     pub show: Show,
@@ -1815,7 +1821,7 @@ fn build_profile(path: &str) -> Option<&'static str> {
 
 pub(crate) fn query_key(request: &Request, file: Option<&str>) -> u64 {
     let mut key = DefaultHasher::new();
-    (&request.name, file, request.show, &request.diff).hash(&mut key);
+    (&request.name, file, request.line, request.show, &request.diff).hash(&mut key);
     key.finish()
 }
 
@@ -1855,9 +1861,10 @@ pub fn find(db: &Connection, root: &Path, request: &Request, pending: &Pending, 
         return Ok(not_ready(answer));
     }
 
-    let request = &by_file(&tx, request)?;
+    let given = &on_line(request);
+    let mut request = by_file(&tx, given)?;
     let (mut offset, mut source, mut snippets) = (0, request.source, request.snippets);
-    if let Some(cursor) = &request.cursor {
+    if let Some(cursor) = request.cursor.clone() {
         // The cursor is "position:what was given:query.snapshot". What to give follows what the first page decided.
         let parsed = cursor.split_once('.').and_then(|(place, seen)| {
             let (at, shown) = place.split_once(':')?;
@@ -1879,14 +1886,14 @@ pub fn find(db: &Connection, root: &Path, request: &Request, pending: &Pending, 
                 answer["message"] = json!("The graph changed since the first page. Discard that page and query again without a cursor.");
                 return Ok(answer);
             }
-            Some((at, shown, key, _)) if key == query_key(request, request.file.as_deref()) => {
-                (offset, (source, snippets)) = (at, shown);
-            }
-            Some(_) => {
-                answer["error"] = json!("bad_cursor");
-                answer["message"] = json!("This cursor belongs to a different query. Use the same name, file and show as the page that issued it.");
-                return Ok(answer);
-            }
+            Some((at, shown, key, _)) => match issuer(&tx, given, &request, key)? {
+                Some(issuer) => (request, offset, (source, snippets)) = (issuer, at, shown),
+                None => {
+                    answer["error"] = json!("bad_cursor");
+                    answer["message"] = json!("This cursor belongs to a different query. Use the same name, file and show as the page that issued it.");
+                    return Ok(answer);
+                }
+            },
             None => {
                 answer["error"] = json!("bad_cursor");
                 answer["message"] = json!("The cursor is not one this server issued.");
@@ -1894,6 +1901,7 @@ pub fn find(db: &Connection, root: &Path, request: &Request, pending: &Pending, 
             }
         }
     }
+    let request = &request;
     between();
     if let Some(asked) = &request.diff {
         return diff::answer(&tx, root, request, asked, offset, (source, snippets), &now, answer);
@@ -1904,9 +1912,18 @@ pub fn find(db: &Connection, root: &Path, request: &Request, pending: &Pending, 
     };
     let mut answer = ask(request)?;
     if request.stretch && offset == 0 && request.show == Show::Callers && ["callers", "parts", "answers"].iter().any(|key| answer[key].is_array()) && (spare(&answer, request.limit).is_none() || tight(&answer)) {
-        let all = ask(&Request { limit: WHOLE, stretch: false, ..request.clone() })?;
-        if spare(&all, WHOLE).is_some() {
-            answer = all;
+        // Callers and all that goes with them are worth more than the end of a long source.
+        for body in [None, Some(BODY.end), Some(BODY.start)] {
+            if body.is_some_and(|most| longest(&answer) <= most) {
+                continue;
+            }
+            let all = ask(&Request { limit: WHOLE, stretch: false, body, ..request.clone() })?;
+            if spare(&all, WHOLE).is_some() {
+                answer = all;
+                if !tight(&answer) {
+                    break;
+                }
+            }
         }
     }
     if snippets && offset == 0 {
@@ -1925,6 +1942,12 @@ pub(crate) fn spare(answer: &Value, limit: usize) -> Option<usize> {
     whole(answer).then(|| limit.saturating_sub(render(answer).lines().count()))
 }
 
+/// Lines of the longest definition in `answer`.
+fn longest(answer: &Value) -> usize {
+    let own = answer["symbol"]["definitions"].as_array().into_iter().flatten().map(|row| (row["end_line"].as_u64().unwrap_or(0) + 1).saturating_sub(row["line"].as_u64().unwrap_or(0)) as usize);
+    own.chain(["answers", "parts"].into_iter().filter_map(|key| answer[key].as_array()).flatten().map(longest)).max().unwrap_or(0)
+}
+
 /// Whether the text search was put off in `answer` or a part of it, for want of lines.
 fn tight(answer: &Value) -> bool {
     answer.get("tight").is_some() || ["answers", "parts"].into_iter().filter_map(|key| answer[key].as_array()).flatten().any(tight)
@@ -1934,10 +1957,11 @@ fn tight(answer: &Value) -> bool {
 fn search(tx: &Connection, root: &Path, request: &Request, name: &str, found: &[&Found], given: Option<&Given>, answer: &mut Value) -> rusqlite::Result<()> {
     let Some(given) = given.filter(|_| request.search) else { return Ok(()) };
     let room = spare(answer, request.limit).unwrap_or(0);
-    if request.stretch && room < mentions::LINES {
-        answer["tight"] = json!(true);
-    } else {
-        answer["mentions"] = json!(mentions::note(tx, root, name, found, given, room)?);
+    let note = if request.stretch && room < mentions::LINES { None } else { Some(mentions::note(tx, root, name, found, given, room)?) };
+    match note {
+        Some(note) if note.as_ref().is_none_or(|(_, left)| *left == 0) => answer["mentions"] = json!(note.map(|(lines, _)| lines)),
+        Some(note) => (answer["mentions"], answer["tight"]) = (json!(note.map(|(lines, _)| lines)), json!(true)),
+        None => answer["tight"] = json!(true),
     }
     Ok(())
 }
@@ -2044,9 +2068,51 @@ fn files_called(db: &Connection, asked: &str, within: Option<&str>) -> rusqlite:
     Ok(paths)
 }
 
-/// A question whose `name` is that of one file and of no definition is about that file.
+/// `path:line` as `file` picks the definition around that line.
+fn on_line(request: &Request) -> Request {
+    let place = request.file.as_deref().filter(|_| request.name.is_some()).and_then(|file| file.rsplit_once(':'));
+    match place.and_then(|(path, line)| Some((path.to_string(), line.parse().ok()?))) {
+        Some((path, line)) => Request { file: Some(path), line: Some(line), ..request.clone() },
+        None => request.clone(),
+    }
+}
+
+/// The question that gave the cursor with `key`: `request`, or one that `given`, as it was asked, is a part of or has as a part. Agents send a cursor back without the `name` or `file` printed before it.
+fn issuer(db: &Connection, given: &Request, request: &Request, key: u64) -> rusqlite::Result<Option<Request>> {
+    let gave = |request: &Request| query_key(request, request.file.as_deref()) == key;
+    if gave(request) {
+        return Ok(Some(request.clone()));
+    }
+    for name in given.name.iter().flat_map(|names| names.split(',')).map(str::trim) {
+        let one = Request { name: Some(name.to_string()), ..given.clone() };
+        let mut could = vec![by_file(db, &one)?];
+        for row in definitions(db, name, given.file.as_deref())? {
+            let full = row.4.map(|owner| format!("{owner}.{}", split_owner(name).1));
+            could.extend([Some(name.to_string()), full].into_iter().flatten().map(|name| Request { name: Some(name), file: Some(row.2.clone()), ..one.clone() }));
+        }
+        if let Some(found) = could.into_iter().find(gave) {
+            return Ok(Some(found));
+        }
+    }
+    Ok(None)
+}
+
+/// A question whose `name` is that of one file and of no definition is about that file. One whose `name` is that of many methods that override or implement those of one file is about that file: its answer has the others and their calls.
 pub(crate) fn by_file(db: &Connection, request: &Request) -> rusqlite::Result<Request> {
     let mut asked = request.clone();
+    if let (Some(name), None, None, Show::Callers | Show::Hierarchy) = (&request.name, &request.diff, &request.file, request.show) {
+        let found = definitions(db, name, None)?;
+        if found.len() > SEVERAL && found.iter().any(|row| row.2 != found[0].2) {
+            let tops = hierarchy::Kin::new(db).tops(&found)?;
+            if let Some(top) = tops.first().filter(|top| tops.iter().all(|row| row.2 == top.2)) {
+                if let Some(owner) = top.4.as_ref().filter(|_| tops.iter().all(|row| row.4 == top.4)) {
+                    asked.name = Some(format!("{owner}.{}", split_owner(name).1));
+                }
+                asked.file = Some(top.2.clone());
+                return Ok(asked);
+            }
+        }
+    }
     if let (Some(name), None) = (&request.name, &request.diff)
         && definitions(db, name, request.file.as_deref())?.is_empty()
         && let [path] = &files_called(db, name, request.file.as_deref())?[..]
@@ -2061,7 +2127,7 @@ pub(crate) fn one_name(tx: &Connection, root: &Path, request: &Request, offset: 
     let limit = request.limit.clamp(1, MAX_LIMIT);
     let rest = |answer: &mut Value, shown: usize, total: usize, file: Option<&str>| rest(answer, shown, total, query_key(request, file), (source, snippets), now);
     let listed = |list: List, limit: usize, mut answer: Value| {
-        let window = Window { source: false, snippets, offset, limit, lines: reply_room(&answer, limit, 0), skip_unconfirmed: false };
+        let window = Window { source: 0, snippets, offset, limit, lines: reply_room(&answer, limit, 0), skip_unconfirmed: false };
         let end = list.write(tx, root, &window, &mut answer)?;
         rest(&mut answer, end.at, end.total, request.file.as_deref());
         Ok(answer)
@@ -2119,7 +2185,13 @@ pub(crate) fn one_name(tx: &Connection, root: &Path, request: &Request, offset: 
     // Asked as `Owner.name`, only that holder's definitions are looked up.
     let (owner, name) = split_owner(asked);
     let named = named(tx, name, request.file.as_deref())?;
-    let found: Vec<&Found> = named.iter().filter(|row| owned(owner, row.4.as_deref())).collect();
+    let mut found: Vec<&Found> = named.iter().filter(|row| owned(owner, row.4.as_deref())).collect();
+    let around = |row: &&Found| request.line.is_some_and(|line| (row.6..=row.7).contains(&line));
+    if let Some(&picked) = found.iter().find(|row| around(row)) {
+        // Overloads in TypeScript and Python are one function.
+        let one = lang::of(&picked.2).is_some_and(|lang| matches!(lang.resolver, lang::Resolver::Oxc | lang::Resolver::Python));
+        found.retain(|row| around(row) || one && row.4 == picked.4);
+    }
 
     let files: BTreeSet<&str> = found.iter().map(|row| row.2.as_str()).collect();
     // If a definition of a language split by one build was found, write that condition. In an answer mixed with sections of other languages, also say which file's condition it is.
@@ -2175,13 +2247,14 @@ pub(crate) fn one_name(tx: &Connection, root: &Path, request: &Request, offset: 
     {
         if request.show == Show::Uses {
             if files.len() == 1 && found.iter().all(|row| row.5.as_deref() == Some("module")) {
-                list = uses::listing(tx, root, name, &found, &Window { source: false, snippets, offset, limit, lines: 0, skip_unconfirmed: false })?.and(list);
+                list = uses::listing(tx, root, name, &found, &Window { source: 0, snippets, offset, limit, lines: 0, skip_unconfirmed: false })?.and(list);
             }
             list.also(Some(format!("defined in {}; pass `file` for the uses of one definition alone", some(&files.iter().map(|file| file.to_string()).collect::<Vec<_>>(), 3))));
             return listed(list, limit, answer);
         }
         answer["also"] = json!(format!("also a {}; `show: \"uses\"` lists its places", list.summary));
     }
+    let body = if source { request.body.unwrap_or(usize::MAX) } else { 0 };
     // A part per file needs four lines.
     if files.len() > SEVERAL || files.len() > 1 && reply_room(&answer, limit, 1) < 4 * files.len() {
         // The same name is in many files. Give only the definition list and let the caller choose.
@@ -2204,12 +2277,12 @@ pub(crate) fn one_name(tx: &Connection, root: &Path, request: &Request, offset: 
         for (at, file) in files.iter().enumerate() {
             let own: Vec<&Found> = found.iter().copied().filter(|row| row.2 == *file).collect();
             let remaining = files.len() - at;
-            let window = Window { source, snippets, offset: 0, limit: left / remaining, lines: room / remaining, skip_unconfirmed: true };
+            let window = Window { source: body, snippets, offset: 0, limit: left / remaining, lines: room / remaining, skip_unconfirmed: true };
             let mut part = json!({});
             let end = section(tx, root, request.show, name, &named, &own, window, &mut part)?;
             left -= end.at;
             room -= end.lines;
-            given = given.zip(end.given).map(|(given, more)| Given { printed: &given.printed | &more.printed, counted: &given.counted | &more.counted });
+            given = given.zip(end.given).map(|(given, more)| Given { printed: &given.printed | &more.printed, counted: &given.counted | &more.counted, methods: &given.methods | &more.methods });
             // A section's cursor is the position in the answer asked with that file chosen. Sent along with `file`, it continues from there.
             rest(&mut part, end.at, end.total, Some(file));
             parts.push(part);
@@ -2219,7 +2292,7 @@ pub(crate) fn one_name(tx: &Connection, root: &Path, request: &Request, offset: 
         search(tx, root, request, name, &found, given.as_ref(), &mut answer)?;
         return Ok(answer);
     }
-    let window = Window { source, snippets, offset, limit, lines: reply_room(&answer, limit, 0), skip_unconfirmed: false };
+    let window = Window { source: body, snippets, offset, limit, lines: reply_room(&answer, limit, 0), skip_unconfirmed: false };
     let end = section(tx, root, request.show, name, &named, &found, window, &mut answer)?;
     search(tx, root, request, name, &found, end.given.as_ref(), &mut answer)?;
     rest(&mut answer, end.at, end.total, request.file.as_deref());
@@ -2268,7 +2341,8 @@ fn section(tx: &Connection, root: &Path, show: Show, name: &str, named: &[Found]
 
 /// What one file's answer carries: up to `limit` items from `offset` in the list joining definitions, source and calls.
 pub(crate) struct Window {
-    pub source: bool,
+    /// Lines of source given of each definition at most.
+    pub source: usize,
     pub snippets: bool,
     pub offset: usize,
     pub limit: usize,
@@ -2418,6 +2492,23 @@ fn one_file(tx: &Connection, root: &Path, name: &str, named: &[Found], found: &[
             kept_loose.query_map(params![name, file], spot)?.collect()
         }
     };
+    let others: HashSet<i64> = named.iter().filter(|row| row.1 == file_id && !ids.contains(&row.0) && found.iter().any(|own| own.4 == row.4)).map(|row| row.0).collect();
+    if !others.is_empty() && lang::of(&path).is_some_and(|lang| lang.resolver == lang::Resolver::Java) {
+        let mut kin = hierarchy::Kin::new(tx);
+        let mut file_of = tx.prepare_cached("SELECT id FROM file WHERE path = ?1")?;
+        for ((_, path), group) in &mut confirmed.0 {
+            if let Some((file, _)) = group.kept.take() {
+                group.found.extend(read(file, true)?);
+            }
+            let file: i64 = file_of.query_row([path], |row| row.get(0))?;
+            for spot in std::mem::take(&mut group.found) {
+                if !kin.names_others(file, spot.0, name, &others)? {
+                    group.found.insert(spot);
+                }
+            }
+        }
+        confirmed.0.retain(|_, group| !group.found.is_empty());
+    }
     // A call of a variable that stands for the definition (`export default memo(F)`) runs it as well, but calls something else: those follow its own calls, under the line that makes the variable.
     let uses = uses::of(tx, name, found)?;
     let mut wrappers: Vec<(String, Wrapper)> = Vec::new();
@@ -2455,21 +2546,25 @@ fn one_file(tx: &Connection, root: &Path, name: &str, named: &[Found], found: &[
     // With several same-named definitions, the definition lines are part of the list too. With one definition, its location heads every page.
     // Cursor positions are fixed by the indexed content. If a file changed and its source cannot be read, the positions stay.
     let source_lines: usize = found.iter().map(|row| row.7 - row.6 + 1).sum();
-    let lead = if source { source_lines } else { 0 };
+    let lead: usize = found.iter().map(|row| (row.7 - row.6 + 1).min(source)).sum();
     let definitions = if found.len() > 1 { found.len() } else { 0 };
     let total = definitions + lead + callers_known + callers_unconfirmed;
     let last = if skip_unconfirmed { total - callers_unconfirmed } else { total };
     let start = offset.min(last);
     // What the definition calls follows its source, on the first page.
-    let calls = if source && offset == 0 && line_limit > ROOM_FOR_CALLS { links::summary(tx, found)? } else { None };
+    let calls = if source > 0 && offset == 0 && line_limit > ROOM_FOR_CALLS { links::summary(tx, found)? } else { None };
     // What it extends, implements and overrides too, and what does so to it. The calls of a method it overrides may run it as well.
     let mut kin = hierarchy::Kin::new(tx);
-    let mut relations = if offset == 0 && line_limit > ROOM_FOR_CALLS { kin.lines(found)? } else { Vec::new() };
+    let near = if offset == 0 && line_limit > ROOM_FOR_CALLS { kin.lines(root, found, snippets.then_some((line_limit - ROOM_FOR_CALLS) / 2))? } else { hierarchy::Near::default() };
+    if near.short {
+        answer["tight"] = json!(true);
+    }
+    let mut relations = near.lines;
     relations.truncate(line_limit.saturating_sub(ROOM_FOR_CALLS));
     let through = if offset == 0 { kin.through(found, hierarchy::FEW)? } else { hierarchy::Through::default() };
     let beneath = if offset == 0 { Some(kin.beneath(found, hierarchy::FEW)?) } else { None };
     // So do the nearest tests, if the callers do not show one. A definition with very many callers is left alone: following them takes long.
-    let tests = if source && offset == 0 && line_limit > ROOM_FOR_CALLS && (1..walk::FEW).contains(&(callers_known + through.count())) { walk::nearest_tests(tx, &mut kin, found)? } else { None };
+    let tests = if source > 0 && offset == 0 && line_limit > ROOM_FOR_CALLS && (1..walk::FEW).contains(&(callers_known + through.count())) { walk::nearest_tests(tx, &mut kin, found)? } else { None };
     let unread = unknown.filter(|_| offset == 0);
     // One line each for the definition's location (or the definition list summary), the call count and the cursor.
     let mut pagination = Page { skip: start, limit, lines: line_limit - 3 - [&calls, &tests, &unread].into_iter().flatten().count() - relations.len(), shown: 0, full: false };
@@ -2541,7 +2636,7 @@ fn one_file(tx: &Connection, root: &Path, name: &str, named: &[Found], found: &[
     }
     // What the counts of callers leave out.
     let mut others = through.counted();
-    others.extend(beneath.and_then(|beneath| beneath.counted()));
+    others.extend(beneath.as_ref().and_then(|beneath| beneath.counted()));
     others.extend(uses.as_ref().map(|uses| format!("other uses: {}", uses.counted())));
     answer["others"] = json!(others);
     answer["beside"] = json!(beside);
@@ -2574,7 +2669,7 @@ fn one_file(tx: &Connection, root: &Path, name: &str, named: &[Found], found: &[
         // Where this definition starts in the stream of the definitions' lines.
         let mut at = 0;
         for row in found {
-            let (first, length) = (row.6, row.7 - row.6 + 1);
+            let (first, length) = (row.6, (row.7 - row.6 + 1).min(source));
             let (start, end) = (source_page.start.max(at), source_page.end.min(at + length));
             at += length;
             if start >= end {
@@ -2582,8 +2677,9 @@ fn one_file(tx: &Connection, root: &Path, name: &str, named: &[Found], found: &[
             }
             // Lines on this page. In file line numbers, [first_line, past).
             let (first_line, past) = (first + start - (at - length), first + end - (at - length));
+            let more = if past == first + length && past <= row.7 { format!("…[+{} lines]", row.7 + 1 - past) } else { String::new() };
             chunks.push(match &lines {
-                Some(lines) => json!({ "from_line": first_line, "text": lines.get(first_line - 1..past - 1).unwrap_or(&[]).iter().map(|line| cut(line)).collect::<Vec<_>>().join("\n") }),
+                Some(lines) => json!({ "from_line": first_line, "text": lines.get(first_line - 1..past - 1).unwrap_or(&[]).iter().map(|line| cut(line)).collect::<Vec<_>>().join("\n") + &more }),
                 None => json!({ "from_line": first_line, "to_line": past - 1, "unavailable": "The file changed after it was indexed." }),
             });
         }
@@ -2651,8 +2747,8 @@ fn one_file(tx: &Connection, root: &Path, name: &str, named: &[Found], found: &[
         if snippets {
             match lines.get(path.as_str()) {
                 Some(lines) => {
-                    if let Some(text) = lines.get(line.wrapping_sub(1)) {
-                        site["text"] = json!(clip(text));
+                    if let Some(text) = quote(lines, *line, "") {
+                        site["text"] = json!(text);
                     }
                 }
                 None => {
@@ -2680,7 +2776,8 @@ fn one_file(tx: &Connection, root: &Path, name: &str, named: &[Found], found: &[
     let given = (offset == 0 && start + pagination.shown == total).then(|| {
         let mut printed: HashSet<(String, usize)> = page.iter().map(|((_, path), (line, ..), _)| (path.clone(), *line)).chain(used).collect();
         printed.extend(printed_lines(answer));
-        Given { printed, counted: uses.iter().flat_map(Uses::lines).map(|(path, line)| (path.clone(), line)).collect() }
+        printed.extend(through.places().chain(beneath.iter().flat_map(hierarchy::Beneath::places)));
+        Given { printed, counted: uses.iter().flat_map(Uses::lines).map(|(path, line)| (path.clone(), line)).collect(), methods: near.methods.iter().copied().collect() }
     });
     if callers_unconfirmed > 0 {
         // Candidate definitions an unconfirmed link may point to. Every definition of the same name.
@@ -2822,7 +2919,9 @@ pub fn render(answer: &Value) -> String {
                 let others: String = list(&answer["others"]).iter().map(|others| format!("; {}", text(others))).collect();
                 let library = answer["total"]["outside_calls"].as_u64().map(|calls| format!("; {calls} more on library types")).unwrap_or_default();
                 let through = answer["total"]["through_callers"].as_u64().map(|calls| format!("; {calls} through a wrapper")).unwrap_or_default();
-                line!("callers: {} confirmed, {} unconfirmed{through}{library}{others}", answer["total"]["confirmed_callers"], answer["total"]["unconfirmed_callers"]);
+                // A page of what several definitions have together is long for whoever asks about one.
+                let one = definitions.first().filter(|_| count > 0 && parts.is_none() && answer["cursor"].is_string()).map(|row| format!("; of one definition alone: `file` with its line, `{}:{}`", text(&row["file"]), row["line"])).unwrap_or_default();
+                line!("callers: {} confirmed, {} unconfirmed{through}{library}{others}{one}", answer["total"]["confirmed_callers"], answer["total"]["unconfirmed_callers"]);
                 if let Some(unread) = answer["unread"].as_str() {
                     line!("{unread}");
                 }

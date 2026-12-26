@@ -15,6 +15,24 @@ pub(crate) struct Item {
 /// How far below its first line a definition's name is looked for.
 const OPENING: usize = 10;
 
+/// The line `at` of `lines` for an answer: the first from there on that has `name`, with its number if that is another. If its parentheses open at its end, what they hold starts on the next one, which is then given too: whoever adds to it needs both.
+pub(crate) fn quote(lines: &[&str], at: usize, name: &str) -> Option<String> {
+    let from = lines.get(at.checked_sub(1)?..)?;
+    let found = from.iter().take(OPENING).position(|line| line.contains(name)).unwrap_or(0);
+    let line = from.get(found)?;
+    let open = line.rsplit_once('(').is_some_and(|(_, rest)| ["", "#", "//", "/*"].iter().any(|mark| if mark.is_empty() { rest.trim().is_empty() } else { rest.trim_start().starts_with(mark) }));
+    let next = from.iter().enumerate().skip(found + 1).find(|(_, line)| !line.trim().is_empty()).filter(|_| open);
+    let number = if found > 0 { format!("{}| ", at + found) } else { String::new() };
+    let next = next.map(|(below, line)| format!(" … {}| {}", at + below, clip(line))).unwrap_or_default();
+    Some(format!("{number}{}{next}", clip(line)))
+}
+
+/// `text`, which starts with `path`, without it if the line before was of that file too: `:12 run | run()`.
+pub(crate) fn once<'a>(last: &mut Option<String>, path: &str, text: &'a str) -> &'a str {
+    let again = last.replace(path.to_string()).is_some_and(|last| last == path);
+    text.strip_prefix(path).filter(|rest| again && rest.starts_with(':')).unwrap_or(text)
+}
+
 #[derive(Default)]
 pub(crate) struct List {
     /// What the whole list says in one line: its counts.
@@ -74,17 +92,15 @@ impl List {
             let (heading, items) = &self.groups[group];
             lines.extend(Some(heading).filter(|heading| !heading.is_empty()).cloned());
             shown += range.len();
+            let mut last = None;
             for item in &items[range] {
-                let mut line = format!("  {}", item.text);
+                let mut line = format!("  {}", item.quote.as_ref().map_or(&*item.text, |(path, ..)| once(&mut last, path, &item.text)));
                 if let Some((path, at, name)) = item.quote.as_ref().filter(|_| window.snippets) {
                     if !texts.contains_key(path.as_str()) {
                         texts.insert(path, unchanged(root, path, hash_of.query_row([path], |row| row.get(0))?));
                     }
                     match &texts[path.as_str()] {
-                        Some(text) => {
-                            let opening = || text.lines().skip(at - 1);
-                            line.extend(opening().take(OPENING).find(|line| line.contains(name)).or(opening().next()).map(|text| format!(" | {}", clip(text))));
-                        }
+                        Some(text) => line.extend(quote(&text.lines().collect::<Vec<_>>(), *at, name).map(|text| format!(" | {text}"))),
                         None => line.push_str(" (changed since indexed)"),
                     }
                 }
@@ -100,6 +116,16 @@ impl List {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_line_that_opens_parentheses_brings_the_next() {
+        let lines = ["@decorated", "def run(", "", "    self,", "a.run(b)", "a.run(  # why", "    b,"];
+        assert_eq!(quote(&lines, 1, "run").unwrap(), "2| def run( … 4| self,");
+        assert_eq!(quote(&lines, 5, "").unwrap(), "a.run(b)");
+        assert_eq!(quote(&lines, 6, "run").unwrap(), "a.run(  # why … 7| b,");
+        assert_eq!(quote(&lines, 7, "absent").unwrap(), "b,");
+        assert_eq!(quote(&lines, 8, ""), None);
+    }
 
     #[test]
     fn pages_of_a_grouped_list_give_every_item_once_and_stay_within_the_lines() {

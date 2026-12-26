@@ -14,25 +14,27 @@ use crate::{
     diff::{count, git, some},
     index::{above, parent},
     lang,
+    list::once,
     query::{Caller, Found, clip, followed, receiver_settled},
 };
 
-/// Lines written out.
-const SHOWN: usize = 10;
-/// Lines the note takes at most.
-pub(crate) const LINES: usize = SHOWN + 1;
+/// Lines the note asks for: with fewer it is put off to a longer answer. It takes more if they are free, as whoever gets a part of the lines searches for them all.
+pub(crate) const LINES: usize = 11;
 /// A word on more lines than this is a plain one (`of`). Its first lines say nothing.
 const PLAIN: usize = 40;
 /// Files named that are not read.
 const NAMED: usize = 3;
 
 type Lines = HashSet<(String, usize)>;
+/// The file of a line, and how it is written out.
+type Line<'a> = (&'a str, String);
 
-/// Lines an answer has, and lines with a use that it only counts.
+/// Lines an answer has, lines with a use that it only counts, and the other definitions it tells of.
 #[derive(Default)]
 pub(crate) struct Given {
     pub printed: Lines,
     pub counted: Lines,
+    pub methods: HashSet<i64>,
 }
 
 /// Whether `line`, the line `at` of the file at `path`, is nothing but a comment, which starts with `mark` in that language.
@@ -64,8 +66,8 @@ fn repositories(db: &Connection, root: &Path) -> rusqlite::Result<Vec<String>> {
     Ok(folders.into_iter().collect())
 }
 
-/// A heading and the first lines, at most `room` in all, for the definitions `own`. None if git cannot search here.
-pub(crate) fn note(db: &Connection, root: &Path, name: &str, own: &[&Found], given: &Given, room: usize) -> rusqlite::Result<Option<Vec<String>>> {
+/// A heading and the first lines, at most `room` in all, for the definitions `own`, and how many lines had no room. None if git cannot search here.
+pub(crate) fn note(db: &Connection, root: &Path, name: &str, own: &[&Found], given: &Given, room: usize) -> rusqlite::Result<Option<(Vec<String>, usize)>> {
     if room == 0 {
         return Ok(None);
     }
@@ -115,7 +117,7 @@ pub(crate) fn note(db: &Connection, root: &Path, name: &str, own: &[&Found], giv
     }
 
     let (mut others, mut elsewhere, mut comments, mut uses, mut unread) = (0, 0, 0, 0, Vec::new());
-    let (mut unlinked, mut rest): (BTreeMap<&str, Vec<String>>, Vec<String>) = Default::default();
+    let (mut unlinked, mut rest): (BTreeMap<&str, Vec<Line>>, Vec<Line>) = Default::default();
     for (place, text) in &found {
         let (path, at) = (place.0.as_str(), place.1);
         // The first line with the name is the definition's own.
@@ -123,13 +125,13 @@ pub(crate) fn note(db: &Connection, root: &Path, name: &str, own: &[&Found], giv
         if let Some(definitions) = definitions.get_mut(path) {
             here.extend(definitions.extract_if(.., |(_, first, last)| (*first..=*last).contains(&at)).map(|(id, ..)| id));
         }
-        let shown = || format!("  {path}:{at} | {}", clip(text));
+        let shown = || (path, format!("{path}:{at} | {}", clip(text)));
         if given.printed.contains(place) {
             continue;
         }
         match calls.get(place) {
             Some(false) => unlinked.entry(path).or_default().push(shown()),
-            _ if !here.is_empty() => others += here.iter().filter(|id| own.iter().all(|row| row.0 != **id)).count(),
+            _ if !here.is_empty() => others += here.iter().filter(|id| !given.methods.contains(id) && own.iter().all(|row| row.0 != **id)).count(),
             Some(true) => elsewhere += 1,
             None if given.counted.contains(place) => uses += 1,
             None => match lang::of(path) {
@@ -145,7 +147,7 @@ pub(crate) fn note(db: &Connection, root: &Path, name: &str, own: &[&Found], giv
         elsewhere += if known { lines.len() } else { 0 };
         !known
     });
-    let unlinked: Vec<String> = unlinked.into_values().flatten().collect();
+    let unlinked: Vec<Line> = unlinked.into_values().flatten().collect();
 
     let files: BTreeSet<&str> = unread.iter().copied().collect();
     let files: Vec<String> = files.into_iter().map(str::to_string).collect();
@@ -159,7 +161,7 @@ pub(crate) fn note(db: &Connection, root: &Path, name: &str, own: &[&Found], giv
     .into_iter()
     .filter_map(|(number, told)| (number > 0).then_some(told))
     .collect();
-    let unlisted = |lines: &[String]| if lines.len() > PLAIN { " (not listed)" } else { "" };
+    let unlisted = |lines: &[Line]| if lines.len() > PLAIN { " (not listed)" } else { "" };
     if !unlinked.is_empty() {
         counts.push(format!("{} not linked to a definition{}", count(unlinked.len(), "call"), unlisted(&unlinked)));
     }
@@ -169,9 +171,11 @@ pub(crate) fn note(db: &Connection, root: &Path, name: &str, own: &[&Found], giv
     if counts.is_empty() {
         counts.push("nothing".to_string());
     }
-    let mut lines: Vec<String> = [unlinked, rest].into_iter().filter(|lines| lines.len() <= PLAIN).flatten().collect();
+    let mut lines: Vec<Line> = [unlinked, rest].into_iter().filter(|lines| lines.len() <= PLAIN).flatten().collect();
     let all = lines.len();
-    lines.truncate(SHOWN.min(room - 1));
+    lines.truncate(room - 1);
     let colon = if lines.is_empty() { String::new() } else if lines.len() < all { format!("; the first {}:", lines.len()) } else { ":".to_string() };
-    Ok(Some([vec![format!("text search for the word {name}, already done, finds besides these lines: {}{colon}", counts.join(", "))], lines].concat()))
+    let (left, mut last) = (all - lines.len(), None);
+    let lines = lines.iter().map(|(path, text)| format!("  {}", once(&mut last, path, text))).collect();
+    Ok(Some(([vec![format!("text search for the word {name}, already done, finds besides these lines: {}{colon}", counts.join(", "))], lines].concat(), left)))
 }

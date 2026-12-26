@@ -78,7 +78,7 @@ pub fn tool_schema(fixed: Option<usize>) -> Value {
         "type": "object",
         "properties": {
             "name": { "type": "string", "description": "Function, method, class, type, constant, field or property (TS/JS), library, or file. `Class.method` picks one of several. `A, B`: several in one answer. `A -> B`: how one reaches the other through calls. Name not known: words of it in any order, `date parse`." },
-            "file": { "type": "string", "description": "File or folder, from the worktree root. With `name`: only the definition in that file. Alone: what is defined there, most used first (`.` for the top)." },
+            "file": { "type": "string", "description": "File or folder, from the worktree root. With `name`: only the definition in that file, `path:line` for one of several there. Alone: what is defined there, most used first (`.` for the top)." },
             "show": { "type": "string", "enum": Show::ALL.map(|(name, _)| name), "description": "`callers` (default): source, callers and the other places with the name. `calls`: what it calls and where that is defined. `impact`: callers of callers. `tests`: test files that reach it. `uses`: all types, reads, writes and imports, without the callers. `hierarchy`: what it extends, implements and overrides, and what does so to it. `cycles`: import cycles, of everything or through a `file`." },
             "diff": { "type": "string", "description": "Instead of `name`: a commit or branch (`HEAD`, `main`). Which definitions differ from it on disk, with their callers and changed code; with `show`, what that reaches and which tests to run." },
             "root": { "type": "string", "description": "Another git worktree or indexed repository: its absolute path." },
@@ -123,7 +123,7 @@ pub fn request(arguments: &JsonObject, fixed: Option<usize>) -> Result<Request, 
         return Err("`show: \"uses\"` and `show: \"hierarchy\"` need a `name`".to_string());
     }
     let stretch = fixed.is_none() && arguments.get("limit").is_none_or(Value::is_null);
-    Ok(Request { name, file, limit, stretch, search: true, cursor: text("cursor")?, source: flag("source")?, snippets: flag("snippets")?, show, diff })
+    Ok(Request { name, file, line: None, limit, stretch, search: true, cursor: text("cursor")?, source: flag("source")?, body: None, snippets: flag("snippets")?, show, diff })
 }
 
 /// A worktree with its index, which a thread keeps fresh.

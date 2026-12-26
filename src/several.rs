@@ -14,7 +14,7 @@ const SHARE: usize = 6;
 
 /// Answers a `name` that is a list (`A, B`) or asks for a way (`A -> B`).
 pub(crate) fn answer(tx: &Connection, root: &Path, request: &Request, asked: &str, offset: usize, shown: (bool, bool), now: &str, mut answer: Value) -> rusqlite::Result<Value> {
-    let one = |name: &str| Request { name: Some(name.to_string()), file: request.file.clone(), limit: request.limit, show: request.show, stretch: request.stretch, search: request.search, ..Default::default() };
+    let one = |name: &str| Request { name: Some(name.to_string()), file: request.file.clone(), limit: request.limit, show: request.show, stretch: request.stretch, search: request.search, body: request.body, ..Default::default() };
     if let Some((from, to)) = asked.split_once("->") {
         let mut ends = Vec::new();
         for name in [from.trim(), to.trim()] {
@@ -32,7 +32,7 @@ pub(crate) fn answer(tx: &Connection, root: &Path, request: &Request, asked: &st
         }
         let (to_found, from_found) = (ends.pop().expect("two ends"), ends.pop().expect("two ends"));
         let list = walk::way(tx, from_found, to_found, (from.trim(), to.trim()))?;
-        let window = Window { source: false, snippets: shown.1, offset, limit: request.limit, lines: reply_room(&answer, request.limit, 0), skip_unconfirmed: false };
+        let window = Window { source: 0, snippets: shown.1, offset, limit: request.limit, lines: reply_room(&answer, request.limit, 0), skip_unconfirmed: false };
         let end = list.write(tx, root, &window, &mut answer)?;
         rest(&mut answer, end.at, end.total, query_key(request, request.file.as_deref()), shown, now);
         return Ok(answer);

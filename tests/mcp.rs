@@ -801,13 +801,16 @@ fn a_cursor_continues_only_for_the_same_name_and_file() {
     for query in [
         json!({ "name": "use0", "file": "src/lib.ts", "cursor": cursor }),
         json!({ "name": "target", "file": "src/app.ts", "cursor": cursor }),
-        json!({ "name": "target", "cursor": cursor }),
     ] {
         let (failed, answer) = client.find(query);
         assert!(failed && error(&answer) == Some("bad_cursor"), "{answer}");
     }
+    // Left out or in a list with others, the file and the name are clear from the cursor.
     let (failed, next) = client.find(json!({ "name": "target", "file": "src/lib.ts", "cursor": cursor }));
     assert!(!failed && !lines_of(&next).is_empty(), "{next}");
+    for query in [json!({ "name": "target", "cursor": cursor }), json!({ "name": "use0, target", "cursor": cursor })] {
+        assert_eq!(client.find(query).1, next);
+    }
     let _ = fs::remove_dir_all(dir);
 }
 
@@ -1530,9 +1533,9 @@ fn a_text_search_shows_what_is_not_sure_to_be_something_else() {
         [
             heading,
             "  app/alias.ts:2 | build(1);",
-            "  app/alias.ts:1 | import { build } from '@app/a';",
+            "  :1 | import { build } from '@app/a';",
             "  app/ok.ts:7 | /* build */ const w = 2;",
-            "  app/ok.ts:8 | export const say = 'http://host/build';",
+            "  :8 | export const say = 'http://host/build';",
             "  src/gen.ts:1 | export const gen = 'build';",
             "  sub/lib/s.ts:1 | export const s = 'build';",
         ],
@@ -1542,7 +1545,7 @@ fn a_text_search_shows_what_is_not_sure_to_be_something_else() {
     let (_, size) = client.find(json!({ "name": "size", "file": "lib/size.py", "snippets": false }));
     assert!(size.contains("1 comment line") && size.contains("lib/size.py:6"), "{size}");
     let (_, limit) = client.find(json!({ "name": "limit", "file": "lib/limit.rs" }));
-    assert!(limit.contains("lib/limit.rs:1") && limit.contains("lib/limit.rs:5") && !limit.contains("comment"), "{limit}");
+    assert!(limit.contains("lib/limit.rs:1") && limit.contains("\n  :5 | ") && !limit.contains("comment"), "{limit}");
     let _ = fs::remove_dir_all(dir);
 }
 
@@ -1725,9 +1728,19 @@ fn names_a_python_function_imports_for_itself_are_uses() {
 }
 
 /// The lines that say what a definition extends, implements and overrides, and what does so to it.
-fn kin(answer: &str) -> Vec<&str> {
+/// What an answer says of ancestors and overrides, one line each: those with a line of their own joined by `; `, without their code.
+fn kin(answer: &str) -> Vec<String> {
     let words = ["extends", "implements", "overrides", "extended by", "implemented by", "overridden by"];
-    answer.lines().filter(|line| words.iter().any(|word| line.strip_prefix(word).is_some_and(|rest| rest.starts_with([':', ' '])))).collect()
+    let without = |line: &str| line.split(" | ").next().unwrap().to_string();
+    let mut lines = answer.lines().peekable();
+    let mut found = Vec::new();
+    while let Some(line) = lines.next() {
+        if words.iter().any(|word| line.strip_prefix(word).is_some_and(|rest| rest.starts_with([':', ' ']))) {
+            let items: Vec<String> = std::iter::from_fn(|| lines.next_if(|next| line.ends_with(':') && next.starts_with("  "))).map(|item| without(item.trim_start())).collect();
+            found.push([without(line), items.join("; ")].join(if items.is_empty() { "" } else { " " }));
+        }
+    }
+    found
 }
 
 /// A name, what its answer says of ancestors and overrides, and what the line of counts says after the callers.
@@ -1767,8 +1780,8 @@ fn a_type_says_who_implements_it_and_a_method_whose_calls_may_run_it() {
         &[
             ("Shape", &["extended by: here Solid:2", "implemented by: circle.ts Circle:3"], "0 confirmed, 0 unconfirmed"),
             ("Circle", &["extends: shape.ts Base:3", "implements: shape.ts Shape:1", "extended by: here class extends Circle:10"], "0 confirmed, 0 unconfirmed"),
-            ("Shape.area", &["implemented by 3: circle.ts Circle.area:4, half.area:10, Ball.area:8"], "1 confirmed, 0 unconfirmed; 1 of what implements it"),
-            ("Circle.area", &["implements: shape.ts Shape.area:1", "overridden by: here half.area:10"], "0 confirmed, 0 unconfirmed; 1 through Shape.area"),
+            ("Shape.area", &["implemented by 3: circle.ts:4 Circle.area; :10 half.area; :8 Ball.area"], "1 confirmed, 0 unconfirmed; 1 of what implements it"),
+            ("Circle.area", &["implements: shape.ts Shape.area:1", "overridden by: circle.ts:10 half.area"], "0 confirmed, 0 unconfirmed; 1 through Shape.area; 0 of what overrides it"),
             ("half.area", &["overrides: here Circle.area:4", "implements: shape.ts Shape.area:1"], "0 confirmed, 0 unconfirmed; 1 through Shape.area"),
             ("Ball.area", &["implements: shape.ts Shape.area:1"], "1 confirmed, 0 unconfirmed; 1 through Shape.area"),
             // `super.name()` in Ring runs the method of Base and no other.
@@ -1815,7 +1828,7 @@ fn a_type_says_who_implements_it_and_a_method_whose_calls_may_run_it() {
         ],
         &[
             ("Shape", &["implemented by 2: p/Base.java Base:2; q/Circle.java new Shape:8"], "1 confirmed, 0 unconfirmed"),
-            ("Shape.area", &["implemented by 3: p/Base.java Base.area:4; q/Circle.java Circle.area:8, .area:5"], "1 confirmed, 0 unconfirmed; 2 of what implements it"),
+            ("Shape.area", &["implemented by 3: p/Base.java:4 Base.area; q/Circle.java:8 Circle.area; :5 Circle.area"], "1 confirmed, 0 unconfirmed; 2 of what implements it"),
             ("Circle.area", &["overrides: p/Base.java Base.area:4", "implements: p/Shape.java Shape.area:3"], "1 confirmed, 0 unconfirmed; 1 through Shape.area"),
             // Another package does not see a method without an access word, and T is a String here.
             ("Circle.own", &[], "0 confirmed, 0 unconfirmed"),
@@ -1844,7 +1857,7 @@ fn a_type_says_who_implements_it_and_a_method_whose_calls_may_run_it() {
             // `Shape::area(circle)` runs that of Circle, no other.
             ("Circle.area", &["implements: src/lib.rs Shape.area:2"], "0 confirmed, 0 unconfirmed; 2 through Shape.area"),
             ("Vec.area", &["implements: here Shape.area:2"], "0 confirmed, 0 unconfirmed; 1 through Shape.area"),
-            ("Shape.make", &["implemented by 3: src/circle.rs Circle.make:5; here Vec.make:6, T.make:10"], "0 confirmed, 0 unconfirmed"),
+            ("Shape.make", &["implemented by 3: src/circle.rs:5 Circle.make; src/lib.rs:6 Vec.make; :10 T.make"], "0 confirmed, 0 unconfirmed; 0 of what implements it"),
         ],
     );
 }
@@ -1858,7 +1871,7 @@ fn what_overrides_a_method_is_named_once_for_each_type() {
             "run.py",
             "class Run:\n    def go(self): ...\n\ndef one():\n    class Own(Run):\n        def go(self): ...\n\ndef two():\n    class Own(Run):\n        def go(self): ...\n",
         )],
-        &[("Run.go", &["overridden by 2: here Own.go:6, .go:10"], "0 confirmed, 0 unconfirmed")],
+        &[("Run.go", &["overridden by 2: run.py:6 Own.go; :10 Own.go"], "0 confirmed, 0 unconfirmed; 0 of what overrides it")],
     );
     related(
         "kin-same-type",
@@ -1866,7 +1879,7 @@ fn what_overrides_a_method_is_named_once_for_each_type() {
             ("Cargo.toml", "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n"),
             ("src/lib.rs", "pub trait Go { fn go(&self); }\npub struct Of<T>(T);\nimpl Go for Of<u8> { fn go(&self) {} }\nimpl Go for Of<i8> { fn go(&self) {} }\n"),
         ],
-        &[("Go.go", &["implemented by 2: here Of.go:3, .go:4"], "0 confirmed, 0 unconfirmed")],
+        &[("Go.go", &["implemented by 2: src/lib.rs:3 Of.go; :4 Of.go"], "0 confirmed, 0 unconfirmed; 0 of what implements it")],
     );
 }
 
@@ -1875,7 +1888,7 @@ fn what_overrides_a_method_is_named_once_for_each_type() {
 fn what_overrides_a_method_of_a_class_with_hundreds_of_heirs_is_counted_to_the_end() {
     let heirs: String = (0..400).map(|at| format!("class Heir{at}(Run): ...\n")).collect();
     let run = format!("class Run:\n    def go(self): ...\n    def stay(self): ...\n{heirs}class Last(Heir399):\n    def go(self): ...\nclass Other:\n    def go(self): ...\nLast().go()\n");
-    related("kin-many-heirs", &[("run.py", &run)], &[("Run.go", &["overridden by: here Last.go:405"], "0 confirmed, 0 unconfirmed; 1 of what overrides it"), ("Run.stay", &[], "0 confirmed, 0 unconfirmed")]);
+    related("kin-many-heirs", &[("run.py", &run)], &[("Run.go", &["overridden by: run.py:405 Last.go"], "0 confirmed, 0 unconfirmed; 1 of what overrides it"), ("Run.stay", &[], "0 confirmed, 0 unconfirmed")]);
 }
 
 /// pydantic's class has no `go`, so the next ancestor's is meant. What an attribute holds may be a class below the one it was given.
@@ -1895,7 +1908,7 @@ fn a_python_call_finds_the_ancestor_behind_a_known_library_class_and_may_run_wha
             ),
         ],
         &[
-            ("Run.go", &["overridden by: here Own.go:12"], "2 confirmed, 0 unconfirmed"),
+            ("Run.go", &["overridden by: app/base.py:12 Own.go"], "2 confirmed, 0 unconfirmed; 0 of what overrides it"),
             ("Own.go", &["overrides: here Run.go:4"], "0 confirmed, 0 unconfirmed; 2 through Run.go"),
             // `Model.build()` names the class.
             ("Own.build", &["overrides: here Run.build:6"], "0 confirmed, 0 unconfirmed; 1 through Run.build"),
@@ -1986,7 +1999,7 @@ fn an_answer_about_a_method_has_the_calls_of_what_overrides_it() {
     assert_eq!(counted(&answer), "callers: 1 confirmed, 0 unconfirmed; 3 of what implements it", "{answer}");
     let all = "calls of Disk.load here:2, which implements this one:
   src/disk.ts:2 f0 | export function f0(disk: Disk) { return disk.load('0'); }
-  src/disk.ts:3 f1 | export function f1(disk: Disk) { return disk.load('1'); }
+  :3 f1 | export function f1(disk: Disk) { return disk.load('1'); }
 calls of Ram.load here:3, which implements this one:
   src/ram.ts:2 ram | export function ram(ram: Ram) { return ram.load('b'); }
 ";
@@ -2005,11 +2018,64 @@ calls of Ram.load here:3, which implements this one:
         }
     };
     let answer = settled(&mut client, 100, json!({ "name": "Store.load" }));
-    assert!(answer.contains("  src/disk.ts:101 f99 | ") && answer.contains("  src/ram.ts:2 ram | ") && !answer.contains("more calls of what"), "{answer}");
+    assert!(answer.contains("\n  :101 f99 | ") && answer.contains("  src/ram.ts:2 ram | ") && !answer.contains("more calls of what"), "{answer}");
     let answer = client.find(json!({ "name": "Store.load", "limit": 40 })).1;
     assert!(answer.lines().count() <= 40 + 1 && answer.contains(" more calls of what implements this one (`show: \"hierarchy\"` names it all): "), "{answer}");
     let answer = settled(&mut client, 400, json!({ "name": "Store.load" }));
     assert!(answer.contains("+ more calls of what implements this one ") && answer.contains("\n  2 any | "), "{answer}");
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn a_file_with_a_line_picks_one_of_several_definitions_there() {
+    let dir = scratch("overload-line");
+    let calls = |of: &str| (0..150).map(|n| format!("    void {of}{n}(Store s) {{ s.put({of}); }}\n")).collect::<String>();
+    committed(
+        &dir,
+        &[
+            ("p/Store.java", "package p;\npublic interface Store {\n    void put(int a);\n    void put(String a);\n}\n"),
+            ("p/Mem.java", "package p;\nclass Mem implements Store {\n    public void put(int a) {}\n    public void put(String a) { put(1); this.put(\"\"); }\n}\n"),
+            ("p/Use.java", &format!("package p;\nclass Use {{\n    int i;\n    String t;\n{}{}}}\n", calls("i"), calls("t"))),
+        ],
+    );
+    let mut client = Client::handshake(&dir, &[]);
+    let both = client.find_settled(json!({ "name": "put", "file": "p/Store.java" }));
+    assert!(both.contains("\ncallers: 300 confirmed, 0 unconfirmed; 1 of what implements it; of one definition alone: `file` with its line, `p/Store.java:3`\n"), "{both}");
+    let (_, one) = client.find(json!({ "name": "put", "file": "p/Store.java:4" }));
+    assert!(body(&one)[0] == "p/Store.java:4-4 method Store.put" && one.contains("callers: 150 confirmed, 0 unconfirmed; 1 of what implements it") && one.contains("\nimplemented by: p/Mem.java:4 Mem.put | ") && more(&one).is_none(), "{one}");
+    // A line of nothing says nothing.
+    let (_, none) = client.find(json!({ "name": "put", "file": "p/Store.java:9" }));
+    assert!(none.contains("callers: 300 confirmed"), "{none}");
+    let _ = fs::remove_dir_all(dir);
+}
+
+/// Agents ask for a method by its name alone. If all of that name belong together, choosing one of the files would be a question for nothing.
+#[test]
+fn a_name_whose_definitions_all_override_those_of_one_file_is_answered_at_once() {
+    let dir = scratch("kin-bare");
+    let long: String = (0..220).map(|n| format!("        self.n = {n}\n")).collect();
+    let heir = |n: usize| (format!("app/h{n}.py"), format!("from app.base import Run\n\nclass H{n}(Run):\n    @wrapped\n    def go(\n        self, one):\n        return super().go(one)\n\ndef use{n}(h: H{n}):\n    return h.go(\n        {n})\n"));
+    let heirs: Vec<(String, String)> = (0..5).map(heir).collect();
+    let mut files = vec![("app/base.py", format!("class Run:\n    def go(self, one):\n{long}\ndef go(): ...\n"))];
+    files.extend(heirs.iter().map(|(path, text)| (path.as_str(), text.clone())));
+    committed(&dir, &files.iter().map(|(path, text)| (*path, text.as_str())).collect::<Vec<_>>());
+    let mut client = Client::handshake(&dir, &[]);
+    let answer = client.find_settled(json!({ "name": "go" }));
+    let all = body(&answer);
+    assert_eq!(all[..2], ["app/base.py:2-222 method Run.go", "app/base.py:224-224 function go"], "{answer}");
+    // The long source gives way to what has to change along with it.
+    assert!(answer.contains("\n31|         self.n = 28…[+191 lines]\n224| def go(): ...\n"), "{answer}");
+    assert!(answer.contains("Run.go overridden by 5:\n  app/h0.py:4 H0.go | 5| def go( … 6| self, one):\n  app/h1.py:4 H1.go | "), "{answer}");
+    assert!(answer.contains("callers: 5 confirmed, 0 unconfirmed; 5 of what overrides it"), "{answer}");
+    assert!(answer.contains("\n  7 H4.go | return super().go(one)\n") && answer.contains("\n  app/h4.py:10 use4 | return h.go( … 11| 4)\n"), "{answer}");
+    assert!(answer.contains("finds besides these lines: nothing"), "{answer}");
+    // With a class of its own in another file there is a choice to make.
+    fs::write(dir.join("app/other.py"), "class Other:\n    def go(self): ...\n").unwrap();
+    let began = Instant::now();
+    while !client.find_settled(json!({ "name": "go" })).contains("\"go\" is defined in 7 files; pass `file` to choose one") {
+        assert!(began.elapsed() < WAIT, "the new file is read");
+        std::thread::sleep(Duration::from_millis(20));
+    }
     let _ = fs::remove_dir_all(dir);
 }
 
@@ -2093,8 +2159,8 @@ fn everything_below_and_above_a_type_is_listed_on_request_page_by_page() {
     let answer = client.find_settled(json!({ "name": "Base" }));
     assert_eq!(kin(&answer), ["extends: not in the index: Far", "implements: here Top:2", "extended by: src/app.ts C0:2"], "{answer}");
     let answer = client.find(json!({ "name": "Base.run" })).1;
-    let [_, line] = kin(&answer)[..] else { panic!("{answer}") };
-    assert!(line.starts_with("overridden by 30: src/app.ts C0.run:2, C1.run:3, ") && line.ends_with(", C29.run:31"), "whoever changes it needs them all: {answer}");
+    let [_, line] = &kin(&answer)[..] else { panic!("{answer}") };
+    assert!(line.starts_with("overridden by 30: src/app.ts:2 C0.run; :3 C1.run; ") && line.ends_with("; :31 C29.run") && answer.contains("\n  :4 C2.run | export class C2 extends C0 { run() {} }\n"), "whoever changes it needs them all: {answer}");
 
     let whole = client.find(json!({ "name": "Base", "show": "hierarchy", "limit": 100 })).1;
     assert_eq!(body(&whole)[1..8], [
@@ -2106,8 +2172,9 @@ fn everything_below_and_above_a_type_is_listed_on_request_page_by_page() {
         "extended by",
         "  src/app.ts:2-2 C0 | export class C0 extends Base { run() {} }",
     ], "{whole}");
-    assert!(whole.contains("\n  src/app.ts:4-4 C2 via C0 | export class C2 extends C0 { run() {} }\n"), "{whole}");
-    let items = |answer: &str| body(answer).into_iter().filter(|line| line.starts_with("  ")).map(String::from).collect::<Vec<_>>();
+    assert!(whole.contains("\n  :4-4 C2 via C0 | export class C2 extends C0 { run() {} }\n"), "{whole}");
+    // A page names the file again.
+    let items = |answer: &str| body(answer).into_iter().filter(|line| line.starts_with("  ")).map(|line| line.trim_start().trim_start_matches("src/app.ts").to_string()).collect::<Vec<_>>();
     let (mut seen, mut answer) = (Vec::new(), client.find(json!({ "name": "Base", "show": "hierarchy", "limit": 20 })).1);
     loop {
         assert!(answer.lines().count() <= 20 + 1, "{answer}");
@@ -2226,7 +2293,7 @@ fn what_a_definition_calls_follows_its_source_and_can_be_listed_in_full() {
         "  2-2 Store.save | save(a: string) { return a; }",
         "  9-9 Cache.save | save(a: string) { return a; }",
         // The line with the name, not the decorator above it.
-        "  3-6 Store.load | load = (",
+        "  3-6 Store.load | 4| load = ( … 5| key: string,",
         "src/main.ts",
         "  3-3 local | function local() { return 1; }",
         "unconfirmed: which of the definitions of that name is called is not known",
@@ -2473,7 +2540,7 @@ fn callers_of_what_a_wrapper_makes_are_given_apart_with_the_line_that_makes_it()
     let want = [
         "path: end reaches base in 2 calls",
         "  src/circle.ts:4 end | export const end = () => two();",
-        "  src/circle.ts:3 two | export const two = wrap(one, () => base());",
+        "  :3 two | export const two = wrap(one, () => base());",
         "  src/circle.ts:1-1 function base",
     ];
     assert_eq!(body(&circle), want);
@@ -2524,8 +2591,8 @@ fn callers_of_what_a_wrapper_makes_are_given_apart_with_the_line_that_makes_it()
         "path: Page reaches load in 2 calls",
         "  src/page.tsx:3 Page | return <Avatar />;",
         "  src/Avatar.tsx:7 default | export default observer(Small);",
-        "  src/Avatar.tsx:6 Small | export const Small = memo(Avatar);",
-        "  src/Avatar.tsx:4 Avatar | return load();",
+        "  :6 Small | export const Small = memo(Avatar);",
+        "  :4 Avatar | return load();",
         "  src/Avatar.tsx:8-8 function load",
     ];
     assert_eq!(body(&way), want);
@@ -2534,7 +2601,7 @@ fn callers_of_what_a_wrapper_makes_are_given_apart_with_the_line_that_makes_it()
     let want = [
         "path: Small reaches load in 1 call",
         "  src/Avatar.tsx:6 Small | export const Small = memo(Avatar);",
-        "  src/Avatar.tsx:4 Avatar | return load();",
+        "  :4 Avatar | return load();",
         "  src/Avatar.tsx:8-8 function load",
     ];
     assert_eq!(body(&way), want);
@@ -2572,7 +2639,7 @@ fn several_names_share_an_answer_and_the_way_between_two_is_shown_call_by_call()
     let want = [
         "path: start reaches write in 3 calls",
         "  src/steps.ts:2 start | export function start() { return middle(); }",
-        "  src/steps.ts:3 middle | export function middle() { return new Store().save(); }",
+        "  :3 middle | export function middle() { return new Store().save(); }",
         "  src/store.ts:3 Store.save | save() { return write('x'); }",
         "  src/write.ts:1-42 function write",
     ];

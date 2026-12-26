@@ -360,10 +360,13 @@ fn uses_that_are_not_calls_follow_a_definition_that_moves_to_another_file() {
 fn kin_of(index: &Index, name: &str, file: &str) -> Vec<String> {
     let request = Request { name: Some(name.to_string()), file: Some(file.to_string()), limit: 100, show: Show::Hierarchy, snippets: false, ..Default::default() };
     let answer = find(index.db(), index.root(), &request, &Pending::default(), || {}).unwrap();
-    let (mut word, mut kin) = (String::new(), Vec::new());
+    let (mut word, mut path, mut kin) = (String::new(), "", Vec::new());
     for line in answer["lines"].as_array().map_or(&[][..], |lines| lines).iter().skip(1).map(|line| line.as_str().unwrap()) {
-        match line.strip_prefix("  ") {
-            Some(of) => kin.push(format!("{word}: {}", of.replace(':', " ").split(' ').enumerate().filter(|(at, _)| *at != 1).map(|(_, part)| part).collect::<Vec<_>>().join(" "))),
+        match line.strip_prefix("  ").map(|of| of.split_once(':').unwrap_or((of, ""))) {
+            Some((file, of)) => {
+                path = if file.is_empty() { path } else { file };
+                kin.push(format!("{word}: {path} {}", of.split(' ').skip(1).collect::<Vec<_>>().join(" ")).trim_end().to_string());
+            }
             None => word = line.to_string(),
         }
     }
@@ -6543,11 +6546,10 @@ fn a_name_in_a_few_files_is_answered_per_file_and_in_many_files_asks_to_pick() {
             "more: 1 omitted; file b.ts",
         ]
     );
-    // Sending a branch's marker with its file continues what the branch did not list. Sent without the file, that marker cannot be used.
+    // Sending a branch's marker with its file continues what the branch did not list. So does sending it without.
     let cursor = several.lines().find_map(|line| line.strip_prefix("more: 1 omitted; file a.ts cursor ")).unwrap();
     assert_eq!(places(&query("run", Some("a.ts"), Some(cursor))), ["c.ts:3 unconfirmed"]);
-    let refused = query("run", None, Some(cursor));
-    assert_eq!(refused["error"], "bad_cursor", "{refused}");
+    assert_eq!(places(&query("run", None, Some(cursor))), ["c.ts:3 unconfirmed"]);
 
     // Up to four files it answers per file; beyond that it gives only the list of definitions to pick from.
     let four = render(&query("hop", None, None));
