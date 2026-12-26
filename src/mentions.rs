@@ -119,11 +119,16 @@ pub(crate) fn note(db: &Connection, root: &Path, name: &str, own: &[&Found], giv
         *calls.entry((caller.0, caller.1)).or_insert(true) &= known;
     }
 
+    // A component goes by the name of its file, and a tag may write that in another way (`<my-card>`). Neither has the word.
+    let component = |path: &str| lang::framework(path).is_some();
     // A repository around this folder may ignore files that are indexed. Then git has not searched them, and nothing is said.
     let searched: HashSet<&str> = found.keys().map(|(path, _)| path.as_str()).collect();
-    if definitions.keys().chain(calls.keys().map(|(path, _)| path)).any(|path| !searched.contains(path.as_str())) {
+    if definitions.keys().chain(calls.keys().map(|(path, _)| path)).any(|path| !component(path) && !searched.contains(path.as_str())) {
         return Ok(None);
     }
+    let tags = calls.iter().filter(|&(place, known)| !known && component(&place.0) && !found.contains_key(place));
+    let tags: Vec<_> = tags.filter_map(|(place, _)| Some((place.clone(), fs::read_to_string(root.join(&place.0)).ok()?.lines().nth(place.1 - 1)?.to_string()))).collect();
+    found.extend(tags.iter().map(|(place, text)| (place.clone(), text.as_str())));
 
     let (mut others, mut elsewhere, mut comments, mut uses, mut unread) = (0, 0, 0, 0, Vec::new());
     let (mut unlinked, mut rest, mut told): (BTreeMap<&str, Vec<Line>>, Vec<(Line, bool)>, Vec<Line>) = Default::default();

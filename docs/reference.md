@@ -61,6 +61,7 @@ Every question goes to `galpi find` or to the MCP tool `find_symbol`. The middle
 | --- | --- | --- |
 | What a symbol is and who calls it | `Greeter.greet` | `name: "Greeter.greet"` |
 | The same for several symbols | `"make_response, jsonify"` | `name: "make_response, jsonify"` |
+| What a type extends or implements, and what does so to it | `Flask --show hierarchy` | `show: "hierarchy"` |
 | What it calls, and where that is defined | `dispatch_request --show calls` | `show: "calls"` |
 | Callers of its callers, before changing it | `dispatch_request --show impact` | `show: "impact"` |
 | Which test files reach it | `dispatch_request --show tests` | `show: "tests"` |
@@ -92,8 +93,8 @@ Every question goes to `galpi find` or to the MCP tool `find_symbol`. The middle
 | Argument | Type | Purpose |
 | --- | --- | --- |
 | `name` | string | Name of a symbol, a property, a library or a file, optionally qualified as `Owner.name`. `A, B` asks for several, `A -> B` for the calls between two, and words in any order for names made of them. |
-| `file` | string | Path relative to the worktree. Selects one file when paired with a name. On its own, lists the definitions of that file or the files of that folder. |
-| `show` | string | `callers` (default), `calls`, `impact`, `tests`, `uses` or `cycles`. See [questions](#questions). |
+| `file` | string | Path relative to the worktree. With a name, the file the definition is in; its callers in all files are listed. `src/Store.java:27` picks one of several definitions there, such as one overload. On its own, lists the definitions of that file or the files of that folder. |
+| `show` | string | `callers` (default), `calls`, `impact`, `tests`, `uses`, `hierarchy` or `cycles`. See [questions](#questions). |
 | `diff` | string | A commit or branch to compare the files on disk with. Takes the place of `name`. |
 | `root` | string | Absolute path of another worktree of the same repository, or of any repository that already has an index. |
 | `limit` | integer | Response line budget, default 60. Without it, an answer about callers that needs up to 200 lines is given whole. Values below 20 cap content items within a 20-line reply. |
@@ -101,9 +102,9 @@ Every question goes to `galpi find` or to the MCP tool `find_symbol`. The middle
 | `source` | boolean | Include the source of definitions, and with `diff` the changed code. Defaults to `true`. |
 | `snippets` | boolean | Include the calling lines, and the code around them where the line budget has room. Defaults to `true`. |
 
-When a name occurs in two to four files, the response has a section per file. When it occurs in more than four files, choose a definition from the list and query with its path. An absent name can return similar names.
+When a name occurs in two to four files, the response has a section per file. When it occurs in more than four files, choose a definition from the list and query with its path. The list says which definitions override another one of them. If all of them override those of one file, the answer is about that file right away. An absent name can return similar names.
 
-Continue a paginated reply with its `cursor` and the same `name` and `file`. For a cursor printed in a per-file section, send the file in that section. If the graph revision changes, query again from the first page.
+Continue a paginated reply with its `cursor` and the same `name`. The file may be left out if the reply printed it with the cursor. If the graph revision changes, query again from the first page.
 
 ## Read an answer
 
@@ -115,10 +116,13 @@ Continue a paginated reply with its `cursor` and the same `name` and `file`. For
 | `analysis: …` | Go build used to compute the links. |
 | `path:lines kind name` | Definition and location. |
 | `call path:line …` | A confirmed call site can appear before the definition's source. |
-| `number\| …` | Source line of the definition. |
-| `callers: …` | Total confirmed and unconfirmed call sites. `N more on library types` counts calls of the same name that are known to be on a type or module from outside the repository. They are not listed. `N through a wrapper` counts calls of what another function makes of the definition, as in `export default observer(Avatar)` (TypeScript and JavaScript). `other uses` counts the uses that are no calls. |
-| `not read: …` | Files of a kind Galpi does not read (`.vue`, `.svelte`, `.astro`) that use the definition. Search them for the calls. Listed are those that import it, also by another name or through a file that exports it again. What is reached through something else, such as a method, counts where the file names it and imports from its file. In `.vue` files a call or a tag also counts without an import, because Nuxt and others import by themselves. Where only a member's name fits, more than five files are counted without being listed. |
-| A file path followed by numbered lines | Call sites in that file. A file that changed since indexing is marked as such. |
+| `number\| …` | Source line of the definition. Where the callers would have no room, long source is cut and ends in `…[+127 lines]`. |
+| `extends: …`, `implements: …`, `overrides: …` | What the definition is built on. Ancestors from outside the repository are named as `not in the index`. |
+| `implemented by …`, `overridden by …` | What has to change along with a method. Each is on a line of its own with its code, as far as there is room. `calls in this answer too` means that their callers need not be asked for. |
+| `callers: …` | Total confirmed and unconfirmed call sites. `N more on library types` counts calls of the same name that are known to be on a type or module from outside the repository. They are not listed. `N through a wrapper` counts calls of what another function makes of the definition, as in `export default observer(Avatar)` (TypeScript and JavaScript). `N through Shape.area` counts calls of the method it overrides or implements, which may run this one. `N of what overrides it` counts calls of the methods that override it. Both are listed under a line of their own. `other uses` counts the uses that are no calls. `of one definition alone: …` is there if the name has several definitions in the file. |
+| A file path followed by numbered lines | Call sites in that file. A file that changed since indexing is marked as such. `f( … 11\| 4)` is a call that goes on in line 11. |
+| `:80 …` below a line with a path | Another line of the same file. |
+| `calls of X path:line, which …` | Calls of a method that X overrides or that overrides X. |
 | `number\| …` below a call site | The code around the call: its whole function if that is short, up to 40 lines. It is there when the answer is complete and leaves lines free. |
 | `property name; declared in …` | Where a property is declared, and how often it is written, read and called. The places follow, files that write it first. |
 | `also a property …` | A property has the name of the definition that is shown. |
@@ -131,7 +135,7 @@ Continue a paginated reply with its `cursor` and the same `name` and `file`. For
 | `imported or called by …` | How many other files import a file or a folder, or call something it defines. While a new index is still being linked, `calls through objects not counted yet` follows. |
 | `other uses: …` | Lines that name the definition without calling it, each with its kind. |
 | `import and export statements: …` | Where the definition is imported and exported again, up to 20 places. |
-| `text search for the word …, already done, …` | What `git grep` finds for the name besides the lines of the answer. Counted: other definitions of that name, calls known to be of those, comment lines, uses the answer only counts, and lines in files that are not indexed, with the first three files. Written out, up to 10: calls that could not be linked to a definition of it, such as those behind an import that leads nowhere, and every line that is none of these. More than 40 of either are only counted. Repositories inside the worktree are searched too. It is there when the answer has all callers and a line left for it, unless git ignores files that are indexed. |
+| `text search for the word …, already done, …` | What `git grep` finds for the name besides the lines of the answer. Counted: other definitions of that name, calls known to be of those, comment lines, uses the answer only counts, and lines in files that are not indexed, with the first three files. Written out, as far as there is room: calls that could not be linked to a definition of it, such as those behind an import that leads nowhere, and every line that is none of these. Of a word on more than 40 such lines, and in files that are not indexed, only the lines that call it or reach it through a value (`name(`, `.name`) are written out. Repositories inside the worktree are searched too. It is there when the answer has all callers and a line left for it, unless git ignores files that are indexed. |
 | `taken out: …` | In an answer to `diff`: a definition that is gone, with the calls that find no definition now, the unconfirmed calls of that name and the files that still import it. A call that reaches another definition now, such as the method of a base class, is not listed. |
 | `more: …` | Omitted items and the cursor to continue. |
 
@@ -143,14 +147,14 @@ Continue a paginated reply with its `cursor` and the same `name` and `file`. For
 | `bad_root` | `root` is not in a Git worktree, or its repository has no index yet. The message says how to make one. |
 | `not_ready` | The first index is being built or a copied worktree index is being synced. Retry shortly or build it ahead of time with `galpi index`. |
 | `revision_changed` | Query again without a cursor. |
-| `bad_cursor` | Reuse the same name and file. For a per-file cursor, send the file printed alongside it. |
+| `bad_cursor` | The cursor is of another question. Reuse the same name, or ask again without it. |
 | Persistent `refreshing: all` | Check the server's stderr for `galpi: cannot watch`. |
 
 ## Language details
 
 | Language | Indexed extensions | How calls are linked |
 | --- | --- | --- |
-| TypeScript and JavaScript | `.ts`, `.mts`, `.cts`, `.tsx`, `.js`, `.jsx`, `.mjs`, `.cjs` | Scopes, imports and receiver types visible in source. Includes capitalized JSX components. |
+| TypeScript and JavaScript | `.ts`, `.mts`, `.cts`, `.tsx`, `.js`, `.jsx`, `.mjs`, `.cjs`, `.vue`, `.svelte`, `.astro` | Scopes, imports and receiver types visible in source. Includes capitalized JSX components. |
 | Python | `.py` | Local scopes and imports, qualified receivers such as `self` and `cls`, and types visible in source. |
 | Go | `.go` | Same-package and imported functions, and methods whose receiver type can be followed. |
 | Java | `.java` | Package and type names, enclosing or inherited methods, constructors, static imports and typed receivers. |
@@ -160,14 +164,14 @@ Continue a paginated reply with its `cursor` and the same `name` and `file`. For
 - **Python.** Import resolution uses relative imports and source roots from `pyproject.toml`, `setup.py`, or `setup.cfg`. Types come from annotations and, where none is written, from the values the code gives: assignments, returns, containers, conditions, decorators and pytest fixtures. C3 order is used for multiple inheritance. Installed packages, stub files and `__all__` are outside this analysis.
 - **Go.** Call links use one build, `linux/amd64` with `CGO_ENABLED=0`, shown in the reply as `analysis:`. Import resolution uses `go.mod` and `go.work`. Embedded methods are linked to a unique method at the shallowest depth. Type parameters are filled from the arguments of the call. The index skips symbolic links.
 - **Java.** Package declarations determine source roots. Overloads are resolved by argument count and known argument types, lambdas and method references included. The public interface of the JDK, its desktop packages aside, and of a few test and logging libraries is built in. An ancestor from any other library can leave calls unconfirmed. Java build files are outside the analysis.
-- **Rust.** Crate roots, workspace dependencies and `[patch.crates-io]` come from `Cargo.toml`. Module resolution follows `mod` declarations, `#[path]` overrides, `use`/`pub use` re-exports, `extern crate` and zero-argument item macros. Inherent methods shadow same-named trait-impl methods. `macro_rules!` macros are written out in the file that defines them, and calls inside macro arguments are scanned as call sites. Of `#[cfg]` twins the one for x86-64 Linux with every feature counts. Macros defined in other files, build scripts (`build.rs`), procedural macros and most external crates are outside this analysis.
+- **Rust.** Crate roots, workspace dependencies and `[patch.crates-io]` come from `Cargo.toml`. Module resolution follows `mod` declarations, `#[path]` overrides, `use`/`pub use` re-exports, `extern crate` and zero-argument item macros. Inherent methods shadow same-named trait-impl methods. `macro_rules!` macros of the repository are written out where they are called, also those of another file, and calls inside macro arguments are scanned as call sites. Of `#[cfg]` twins the one for x86-64 Linux with every feature counts. Macros of other crates, build scripts (`build.rs`), procedural macros and most external crates are outside this analysis.
 
 ### Known limits
 
-- A call through an interface, a trait or a base class is linked to the method that type declares. Its implementations and overrides do not list the call, so a method that is only reached that way shows no callers.
+- A call through an interface, a trait or a base class is linked to the method that type declares. An answer about one of its implementations lists such calls apart (`through Shape.area`), because which one runs is not known before. An ancestor from outside the repository is named, but calls through it are not known.
 - Calls through a wrapper are found where a variable or a default export holds what the wrapper gives, and its value or a call shows that it can be called. Not followed are wrapped methods (`cache(UserService.load)`), `load.bind(null, 1)`, variables that get their value later or inside a function, `lazy(() => import("./Avatar"))`, `module.exports = memo(Avatar)` and wrapped components in objects or lists.
 - What a wrapper gives need not call the definition: after `const stop = subscribe(listener)`, calls of `stop` are listed for `listener`. The `through` line shows how it was made.
-- `.vue`, `.svelte` and `.astro` files are not read. A `not read:` line names those that use the definition asked about, but not the lines, nor the files that use its callers. `impact`, `tests` and `->` do not go on through them.
+- Of `.vue`, `.svelte` and `.astro` files the scripts, the expressions in the markup and the component tags are read. A tag of a component the file does not import, as Nuxt allows, is not linked. The text search lists it.
 - Which files use a library is read from `import` and `export … from`. `require(…)` and `import(…)` are not looked at, and the answer says so.
 - Without a class field for it, `this.count = 0` in a JavaScript constructor declares nothing: the uses of `count` are listed as of a type that is not known. Properties of imported JSON files are not known either.
 - `callers: 0 confirmed, 0 unconfirmed` is not proof that code is unused. Check `other uses` and search for the name before removing anything.

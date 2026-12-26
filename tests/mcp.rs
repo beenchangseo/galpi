@@ -1339,6 +1339,9 @@ fn component_files_call_what_they_name() {
             ("src/List.svelte", "<script lang=\"ts\">\n  import { useList } from './api';\n  import Page from './Page.vue';\n  const { add } = useList();\n</script>\n<button onclick={() => add()}>load and save</button>\n<Page />\n"),
             ("src/pages/index.astro", "---\nimport * as api from '../api';\nconst one = api.load();\n---\n<p>{one}</p>\n{[1].map(() => <b>{api.save()}</b>)}\n"),
             ("out/Old.vue", "<script>\nimport { load, save } from '../src/api';\nload();\n</script>\n"),
+            // Nuxt and others import components by themselves.
+            ("src/my-card.vue", "<template><b>1</b></template>\n"),
+            ("src/Cards.vue", "<template>\n<my-card />\n<MyCard />\n</template>\n"),
         ],
     );
     let mut client = Client::handshake(&dir, &[]);
@@ -1354,6 +1357,9 @@ fn component_files_call_what_they_name() {
         let answer = ask(name);
         assert_eq!(callers(&answer), want, "{answer}");
     }
+
+    let card = ask("MyCard");
+    assert_eq!(searched(&card).1, ["text search for the word MyCard, already done, finds besides these lines: 2 calls not linked to a definition:", "  src/Cards.vue:2 | <my-card />", "  :3 | <MyCard />"], "{card}");
 
     // An edit shows, and so does what it means for a change.
     fs::write(dir.join("src/Page.vue"), "<script>\nimport plain, { save } from './api';\nplain(save());\n</script>\n").unwrap();
