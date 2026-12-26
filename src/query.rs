@@ -22,6 +22,7 @@ use crate::{
     index::{View, fingerprint, view},
     go_types, java_types, lang,
     links::{self, Callers, Wrapper},
+    mentions,
     list::{Item, List},
     overview, properties, python_types, rust_types, several, ts_types,
     unread,
@@ -32,11 +33,13 @@ use crate::{
 /// Default number of answer lines given at once.
 pub const DEFAULT_LIMIT: usize = 60;
 const MAX_LIMIT: usize = 1000;
+/// If nobody asked for a limit, callers are given up to this many lines when those are all of them. Whoever changes a definition needs all, and another question costs more than the lines.
+pub const WHOLE: usize = 200;
 /// Even a small limit must fit the headers of four sections, the call count and the cursor.
 pub const MIN_REPLY_LINES: usize = 20;
 /// Length of the candidate list attached to an unconfirmed link.
 const CANDIDATES: usize = 10;
-/// Lines of uses that are not calls in an answer that asks for callers.
+/// Lines of uses that are not calls in an answer of `DEFAULT_LIMIT` lines that asks for callers. A longer answer has more of them.
 const FIRST_USES: usize = 5;
 /// The source of a calling line is cut at this many characters.
 const SNIPPET: usize = 160;
@@ -1651,6 +1654,8 @@ pub struct Request {
     /// Repository-relative path that picks one file when the same name is in several. A section's cursor is sent along with it.
     pub file: Option<String>,
     pub limit: usize,
+    /// Nobody asked for that limit.
+    pub stretch: bool,
     pub cursor: Option<String>,
     /// Give the definitions' source.
     pub source: bool,
@@ -1835,12 +1840,20 @@ pub fn find(db: &Connection, root: &Path, request: &Request, pending: &Pending, 
     if let Some(asked) = &request.diff {
         return diff::answer(&tx, root, request, asked, offset, (source, snippets), &now, answer);
     }
-    let mut answer = match request.name.as_deref().filter(|name| name.contains(',') || name.contains("->")) {
-        Some(name) => several::answer(&tx, root, request, name, offset, (source, snippets), &now, answer)?,
-        None => one_name(&tx, root, request, offset, (source, snippets), &now, answer)?,
+    let ask = |request: &Request| match request.name.as_deref().filter(|name| name.contains(',') || name.contains("->")) {
+        Some(name) => several::answer(&tx, root, request, name, offset, (source, snippets), &now, answer.clone()),
+        None => one_name(&tx, root, request, offset, (source, snippets), &now, answer.clone()),
     };
+    let mut answer = ask(request)?;
+    if request.stretch && offset == 0 && request.show == Show::Callers && ["callers", "parts", "answers"].iter().any(|key| answer[key].is_array()) && spare(&answer, request.limit).is_none() {
+        let all = ask(&Request { limit: WHOLE, ..request.clone() })?;
+        if spare(&all, WHOLE).is_some() {
+            answer = all;
+        }
+    }
     if snippets && offset == 0 {
-        widen(&tx, root, request.limit, &mut answer)?;
+        // Whoever asks for more lines wants all callers, not more code around each.
+        widen(&tx, root, request.limit.min(DEFAULT_LIMIT), &mut answer)?;
     }
     Ok(answer)
 }
@@ -2108,6 +2121,7 @@ pub(crate) fn one_name(tx: &Connection, root: &Path, request: &Request, offset: 
         let mut left = limit;
         let mut room = reply_room(&answer, limit, 1);
         let mut parts = Vec::new();
+        let mut given = Some(HashSet::new());
         for (at, file) in files.iter().enumerate() {
             let own: Vec<&Found> = found.iter().copied().filter(|row| row.2 == *file).collect();
             let remaining = files.len() - at;
@@ -2116,16 +2130,24 @@ pub(crate) fn one_name(tx: &Connection, root: &Path, request: &Request, offset: 
             let end = section(tx, root, request.show, name, &named, &own, window, &mut part)?;
             left -= end.at;
             room -= end.lines;
+            given = given.zip(end.given).map(|(given, more)| &given | &more);
             // A section's cursor is the position in the answer asked with that file chosen. Sent along with `file`, it continues from there.
             rest(&mut part, end.at, end.total, Some(file));
             parts.push(part);
         }
         answer["name"] = json!(asked);
         answer["parts"] = json!(parts);
+        if let Some(given) = given {
+            answer["mentions"] = json!(mentions::note(tx, root, name, &given, room)?);
+        }
         return Ok(answer);
     }
     let window = Window { source, snippets, offset, limit, lines: reply_room(&answer, limit, 0), skip_unconfirmed: false };
+    let room = window.lines;
     let end = section(tx, root, request.show, name, &named, &found, window, &mut answer)?;
+    if let Some(given) = &end.given {
+        answer["mentions"] = json!(mentions::note(tx, root, name, given, room - end.lines)?);
+    }
     rest(&mut answer, end.at, end.total, request.file.as_deref());
     Ok(answer)
 }
@@ -2217,6 +2239,8 @@ pub(crate) struct PageEnd {
     pub total: usize,
     /// Upper bound of lines this section used. Used to give the remaining limit to the next section.
     pub lines: usize,
+    /// If these are all callers there are: the lines the answer has or counts.
+    pub given: Option<HashSet<(String, usize)>>,
 }
 
 /// Writes the answer for the definitions in one file (`found`) into `answer`: definitions, source, call sites, counts. `named` is every definition of that name.
@@ -2409,7 +2433,7 @@ fn one_file(tx: &Connection, root: &Path, name: &str, named: &[Found], found: &[
     if let Some(uses) = uses.as_ref().filter(|_| !pagination.full && start <= definitions + lead + callers_known) {
         let next = usize::from(remaining_unconfirmed > 0);
         // One line more than there is: this list needs none for a cursor.
-        let few = Window { source, snippets, offset: 0, limit: pagination.limit.saturating_sub(next).min(FIRST_USES), lines: (pagination.lines + 1).saturating_sub(4 * next), skip_unconfirmed };
+        let few = Window { source, snippets, offset: 0, limit: pagination.limit.saturating_sub(next).min(FIRST_USES.max(FIRST_USES * line_limit / DEFAULT_LIMIT)), lines: (pagination.lines + 1).saturating_sub(4 * next), skip_unconfirmed };
         let (lines, shown) = uses.first(tx, root, &few)?;
         pagination.limit -= shown;
         pagination.lines -= lines.len();
@@ -2548,11 +2572,17 @@ fn one_file(tx: &Connection, root: &Path, name: &str, named: &[Found], found: &[
     if left_out > 0 && found.iter().any(|row| row.4.is_some()) {
         answer["total"]["outside_calls"] = json!(left_out);
     }
+    let given = (offset == 0 && start + pagination.shown == total).then(|| {
+        let mut given: HashSet<(String, usize)> = page.iter().map(|((_, path), (line, ..), _)| (path.clone(), *line)).collect();
+        given.extend(found.iter().flat_map(|row| (row.6..=row.7).map(|line| (row.2.clone(), line))));
+        given.extend(uses.iter().flat_map(Uses::lines).map(|(path, line)| (path.clone(), line)));
+        given
+    });
     if callers_unconfirmed > 0 {
         // Candidate definitions an unconfirmed link may point to. Every definition of the same name.
         answer["unconfirmed_candidates"] = json!({ "count": candidate_count, "definitions": listed });
     }
-    Ok(PageEnd { at: start + pagination.shown, total, lines: line_limit - pagination.lines })
+    Ok(PageEnd { at: start + pagination.shown, total, lines: line_limit - pagination.lines, given })
 }
 
 /// Turns the answer into text for agents and people. This is the only place that knows the text format.
@@ -2745,6 +2775,7 @@ pub fn render(answer: &Value) -> String {
             }
         }
     }
+    list(&answer["mentions"]).iter().for_each(|mention| line!("{}", text(mention)));
     if let Some(cursor) = answer["cursor"].as_str() {
         line!("more: {} omitted; {ask}cursor {cursor}", answer["omitted"]);
     }

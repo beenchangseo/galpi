@@ -988,12 +988,9 @@ const END: &str = "<!-- galpi:end -->";
 const SECTION: &str = "<!-- galpi:start: written by `galpi install`, removed by `galpi uninstall`. Changes between these two lines are lost. -->
 ## galpi
 
-In a git repository with TypeScript, JavaScript, Python, Go, Java or Rust code, use galpi's `find_symbol` tool, or `galpi find <name>` in a shell, before you search or read code files:
+In a git repository with TypeScript, JavaScript, Python, Go, Java or Rust code, ask galpi's `find_symbol` tool (`galpi find <name>` in a shell) before you search or read code files to find where something is defined, called or used, and always before you change or remove a definition that other files use. Pass `file` too if you know it. To see what a change touches, pass `diff` with the commit or branch it started from.
 
-- to find where something is defined, called or used. Always do this before you change or remove a definition that other files use.
-- to see what a change touches: pass `diff` with the commit or branch the change started from.
-
-Callers it lists as confirmed are resolved, so do not search for them again. Use grep for text, config files and other languages. When you give code work to a subagent, tell it to use galpi too.
+One answer holds every place to edit, a text search for the name included, so do not grep for it afterwards. Edit right from the listed lines, all in one command (`sed`, `perl`) when the change is the same everywhere. Use grep for text, config files and other languages. When you give code work to a subagent, tell it to use galpi too.
 <!-- galpi:end -->";
 
 /// `text` with our section written (`on`) or removed. None if nothing changes. Removing gives back the exact text from before.

@@ -582,6 +582,10 @@ impl Uses {
         self.places.values().flat_map(BTreeMap::values).any(|kinds| kinds & 1 << Kind::Value as u8 != 0)
     }
 
+    pub fn lines(&self) -> impl Iterator<Item = (&String, usize)> {
+        self.places.iter().flat_map(|(path, lines)| lines.keys().map(move |&line| (path, line)))
+    }
+
     /// How many lines have each kind of use: `2 read, 1 import`, or `0`.
     pub fn counted(&self) -> String {
         let mut count = [0; 8];
@@ -623,15 +627,25 @@ impl Uses {
     pub fn first(&self, db: &Connection, root: &Path, window: &Window) -> rusqlite::Result<(Vec<Value>, usize)> {
         let mut part = json!({});
         let shown = self.list(db, true, 0..window.limit)?.write(db, root, window, &mut part)?.at;
-        let Some(lines) = part["lines"].as_array_mut().filter(|_| shown > 0) else { return Ok(Default::default()) };
+        let mut lines = part["lines"].as_array_mut().filter(|_| shown > 0).map(std::mem::take).unwrap_or_default();
         let all: usize = self.places.values().map(BTreeMap::len).sum();
-        lines[0] = json!(if shown == all { "other uses:".to_string() } else { format!("other uses ({shown} of {all} lines; `show: \"uses\"` lists all):") });
-        Ok((std::mem::take(lines), shown))
+        // Whoever renames or moves the definition needs these too, and asked once more for them.
+        let statements: Vec<String> = self.places.iter().flat_map(|(path, lines)| lines.iter().filter(|(_, kinds)| only_named(**kinds)).map(move |(line, _)| format!("{path}:{line}"))).collect();
+        let named = (1..=STATEMENTS).contains(&statements.len()) && shown + statements.len() == all && window.lines > lines.len() + window.limit;
+        if shown > 0 {
+            lines[0] = json!(if named || shown == all { "other uses:".to_string() } else { format!("other uses ({shown} of {all} lines; `show: \"uses\"` lists all):") });
+        }
+        if named {
+            lines.push(json!(format!("import and export statements: {}", statements.join(", "))));
+        }
+        Ok((lines, shown))
     }
 }
 
 /// Lines written out for one file.
 const LINES: usize = 8;
+/// Import and export statements an answer about something else names. A definition with more is asked about with `show: "uses"`.
+const STATEMENTS: usize = 20;
 
 /// The files that import something called `asked` from outside the repository, or the package `asked`, and where they use it. None if there are none.
 pub(crate) fn imported(db: &Connection, root: &Path, owner: Option<&str>, name: &str, asked: &str, file: Option<&str>) -> rusqlite::Result<Option<List>> {

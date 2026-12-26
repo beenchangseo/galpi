@@ -67,7 +67,7 @@ impl Touched {
     }
 }
 
-fn git(root: &Path, args: &[&str]) -> Option<String> {
+pub(crate) fn git(root: &Path, args: &[&str]) -> Option<String> {
     // git's own index is not written, and no diff program, converter or watcher that the configuration names is started.
     let output = Command::new("git").arg("-C").arg(root).args(["--no-optional-locks", "--literal-pathspecs", "-c", "core.fsmonitor=false", "-c", "core.quotePath=false"]).args(args).output().ok()?;
     output.status.success().then(|| String::from_utf8_lossy(&output.stdout).into_owned())

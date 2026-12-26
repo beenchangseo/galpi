@@ -177,7 +177,16 @@ fn error(answer: &str) -> Option<&str> {
 
 /// The lines after the snapshot line. Compared whole when the entire answer is fixed text.
 fn body(answer: &str) -> Vec<&str> {
-    answer.lines().skip(1).collect()
+    searched(answer).0.into_iter().skip(1).collect()
+}
+
+/// The lines of an answer without those of its text search, and those.
+fn searched(answer: &str) -> (Vec<&str>, Vec<&str>) {
+    let mut within = false;
+    answer.lines().partition(|line| {
+        within = line.starts_with("text search for the word ") || within && line.starts_with("  ");
+        !within
+    })
 }
 
 /// Source lines carried in the answer: "<line number>| <content>".
@@ -235,7 +244,7 @@ fn sites(answer: &str) -> Vec<(String, Option<String>)> {
 fn uses(answer: &str) -> Vec<String> {
     let mut file = "";
     let mut found = Vec::new();
-    let listed = answer.lines().skip_while(|line| !line.starts_with("other uses")).skip(1);
+    let listed = searched(answer).0.into_iter().skip_while(|line| !line.starts_with("other uses")).skip(1);
     for line in listed.take_while(|line| !line.starts_with("unconfirmed: ") && !line.starts_with("more: ")) {
         match line.strip_prefix("  ") {
             Some(site) => found.push(format!("{file}:{}", site.split(" | ").next().unwrap())),
@@ -699,7 +708,7 @@ fn the_first_page_of_a_long_definition_also_carries_call_sites() {
         &[("lib.ts", &definition), ("use.ts", "import { target } from './lib';\nexport function use() { target(); }\n")],
     );
     let mut client = Client::handshake(&dir, &[]);
-    let mut page = client.find_settled(json!({ "name": "target" }));
+    let mut page = client.find_settled(json!({ "name": "target", "limit": 60 }));
     assert_eq!(lines_of(&page), ["use.ts:2"], "{page}");
     assert!(page.lines().count() <= 60, "{page}");
     let mut joined = source(&page).into_iter().map(str::to_string).collect::<Vec<_>>();
@@ -1412,6 +1421,40 @@ fn counted(answer: &str) -> &str {
     answer.lines().find(|line| line.starts_with("callers: ")).unwrap_or_else(|| panic!("no counts: {answer}"))
 }
 
+/// Whoever changes a definition needs every place with its name. The answer says which are left after the callers, so that nobody has to search again.
+#[test]
+fn all_callers_come_at_once_and_a_text_search_tells_what_else_has_the_name() {
+    let calls = |count: usize| "  load(1);\n".repeat(count);
+    let dir = scratch("mentions");
+    committed(
+        &dir,
+        &[
+            ("src/api.ts", "// load reads one row.\nexport function load(id: number) { return id; }\nexport function wide() {}\n"),
+            ("src/use.ts", &format!("import {{ load }} from './api';\nexport function all() {{\n{}}}\n", calls(80))),
+            ("src/other.ts", "export class Box {\n  load() { return 'load'; }\n}\nexport const own = (box: Box) => box.load();\nexport const names = ['load', 'store'];\nexport const reload = 1;\n"),
+            ("src/wide.ts", &format!("import {{ wide }} from './api';\nexport function every() {{\n{}}}\n", "  wide();\n".repeat(300))),
+            ("docs/api.md", "Call `load` with an id.\n"),
+        ],
+    );
+    let mut client = Client::handshake(&dir, &[]);
+    let answer = client.find_settled(json!({ "name": "load", "file": "src/api.ts" }));
+    assert_eq!((totals(&answer), lines_of(&answer).len(), more(&answer)), ((80, 0), 80, None), "{answer}");
+    let found = "text search for the word load, already done, finds besides these lines: 1 other definition, 1 call of another, 2 in comments or files that are not code, 1 more:";
+    assert_eq!(searched(&answer).1, [found, "  src/other.ts:5 | export const names = ['load', 'store'];"], "{answer}");
+    assert!(answer.contains("\nimport and export statements: src/use.ts:1\n"), "{answer}");
+    // Files git does not know yet are searched as well. The two definitions are in two files here.
+    fs::write(dir.join("notes.txt"), "load\n").unwrap();
+    let (_, both) = client.find(json!({ "name": "load" }));
+    assert_eq!(searched(&both).1, [found.replace("1 other definition, 1 call of another, 2 in", "3 in").as_str(), "  src/other.ts:5 | export const names = ['load', 'store'];"], "{both}");
+    // Asking for many lines is asking for all callers, not for more code around each.
+    let (_, wide) = client.find(json!({ "name": "load", "file": "src/api.ts", "limit": 500 }));
+    assert_eq!(after(&wide, "src/api.ts:2-2 "), after(&answer, "src/api.ts:2-2 "));
+    // What does not fit either way comes in pages as before, and a page says nothing of the rest.
+    let (_, page) = client.find(json!({ "name": "wide" }));
+    assert!(page.lines().count() <= 60 && more(&page).is_some() && searched(&page).1.is_empty(), "{page}");
+    let _ = fs::remove_dir_all(dir);
+}
+
 /// Writes the files, indexes them and answers about one name.
 fn asked(name: &str, files: &[(&str, &str)], arguments: Value) -> String {
     let dir = scratch(name);
@@ -1592,7 +1635,7 @@ fn all_other_uses_are_listed_on_request_and_continue_with_the_cursor() {
 
 /// The answer's lines after the first one that starts with `from`, that one included.
 fn after<'a>(answer: &'a str, from: &str) -> Vec<&'a str> {
-    answer.lines().skip_while(|line| !line.starts_with(from)).collect()
+    searched(answer).0.into_iter().skip_while(|line| !line.starts_with(from)).collect()
 }
 
 /// An agent that read a definition goes on to what it calls. The answer says where that is, what is not certain, and leaves out what no indexed file defines.
@@ -1852,9 +1895,10 @@ fn callers_of_what_a_wrapper_makes_are_given_apart_with_the_line_that_makes_it()
         "    2| export function Page() {",
         "    3|   return <Avatar />;",
         "    4| }",
-        "other uses (1 of 2 lines; `show: \"uses\"` lists all):",
+        "other uses:",
         "src/Avatar.tsx",
         "  6 value Small | export const Small = memo(Avatar);",
+        "import and export statements: src/page.tsx:1",
     ];
     assert_eq!(body(&avatar), want);
     let (_, page) = client.find(json!({ "name": "Page", "source": false }));
@@ -1991,7 +2035,7 @@ fn several_names_share_an_answer_and_the_way_between_two_is_shown_call_by_call()
     assert_eq!(body(&asked("loose -> write")), ["path: no confirmed calls lead from loose to write or back", "not followed: unconfirmed calls of save (1)"]);
     assert_eq!(body(&asked("start -> Stor"))[..3], ["no definition named \"Stor\"", "similar names:", "Store class src/store.ts:2"]);
 
-    let answer = asked("write, Store.save, Stor");
+    let answer = client.find(json!({ "name": "write, Store.save, Stor", "limit": 60 })).1;
     assert!(answer.lines().count() <= 60, "{answer}");
     let at = |line: &str| answer.lines().position(|have| have == line).unwrap_or_else(|| panic!("no {line} in {answer}"));
     let order = [at("src/write.ts:1-42 function write"), at("src/store.ts:3-3 method Store.save"), at("no definition named \"Stor\"")];

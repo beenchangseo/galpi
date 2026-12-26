@@ -10,6 +10,7 @@ mod java;
 mod java_types;
 mod links;
 mod list;
+mod mentions;
 mod node_packages;
 mod others;
 mod overview;

@@ -96,7 +96,7 @@ Every question goes to `galpi find` or to the MCP tool `find_symbol`. The middle
 | `show` | string | `callers` (default), `calls`, `impact`, `tests`, `uses` or `cycles`. See [questions](#questions). |
 | `diff` | string | A commit or branch to compare the files on disk with. Takes the place of `name`. |
 | `root` | string | Absolute path of another worktree of the same repository, or of any repository that already has an index. |
-| `limit` | integer | Response line budget, default 60. Values below 20 cap content items within a 20-line reply. |
+| `limit` | integer | Response line budget, default 60. Without it, an answer about callers that needs up to 200 lines is given whole. Values below 20 cap content items within a 20-line reply. |
 | `cursor` | string | Continue the previous reply at the same graph revision. |
 | `source` | boolean | Include the source of definitions, and with `diff` the changed code. Defaults to `true`. |
 | `snippets` | boolean | Include the calling lines, and the code around them where the line budget has room. Defaults to `true`. |
@@ -130,6 +130,8 @@ Continue a paginated reply with its `cursor` and the same `name` and `file`. For
 | `tests: …` | The nearest test files, if none of them calls the definition directly. |
 | `imported or called by …` | How many other files import a file or a folder, or call something it defines. While a new index is still being linked, `calls through objects not counted yet` follows. |
 | `other uses: …` | Lines that name the definition without calling it, each with its kind. |
+| `import and export statements: …` | Where the definition is imported and exported again, up to 20 places. |
+| `text search for the word …, already done, …` | What `git grep` finds for the name besides the lines of the answer: other definitions of that name, calls of those or of libraries, comments and files that are not code as counts, and up to 10 of the lines that are none of these. It is there when the answer has all callers. A name on more than 40 such lines gets their number alone. |
 | `taken out: …` | In an answer to `diff`: a definition that is gone, with the calls that find no definition now, the unconfirmed calls of that name and the files that still import it. A call that reaches another definition now, such as the method of a base class, is not listed. |
 | `more: …` | Omitted items and the cursor to continue. |
 
