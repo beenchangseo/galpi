@@ -1884,8 +1884,8 @@ pub fn find(db: &Connection, root: &Path, request: &Request, pending: &Pending, 
         None => one_name(&tx, root, request, offset, (source, snippets), &now, answer.clone()),
     };
     let mut answer = ask(request)?;
-    if request.stretch && offset == 0 && request.show == Show::Callers && ["callers", "parts", "answers"].iter().any(|key| answer[key].is_array()) && spare(&answer, request.limit).is_none_or(|free| free <= mentions::LINES) {
-        let all = ask(&Request { limit: WHOLE, ..request.clone() })?;
+    if request.stretch && offset == 0 && request.show == Show::Callers && ["callers", "parts", "answers"].iter().any(|key| answer[key].is_array()) && (spare(&answer, request.limit).is_none() || tight(&answer)) {
+        let all = ask(&Request { limit: WHOLE, stretch: false, ..request.clone() })?;
         if spare(&all, WHOLE).is_some() {
             answer = all;
         }
@@ -1904,6 +1904,23 @@ pub(crate) fn spare(answer: &Value, limit: usize) -> Option<usize> {
     }
     let limit = answer["room"].as_u64().map_or(limit.clamp(MIN_REPLY_LINES, MAX_LIMIT), |room| room as usize);
     whole(answer).then(|| limit.saturating_sub(render(answer).lines().count()))
+}
+
+/// Whether the text search was put off in `answer` or a part of it, for want of lines.
+fn tight(answer: &Value) -> bool {
+    answer.get("tight").is_some() || ["answers", "parts"].into_iter().filter_map(|key| answer[key].as_array()).flatten().any(tight)
+}
+
+/// Ends an answer that has all callers with the text search. If its lines may not do and more can be had, that is left to the next try: git takes longer than the rest.
+fn search(tx: &Connection, root: &Path, request: &Request, name: &str, found: &[&Found], given: Option<&Given>, answer: &mut Value) -> rusqlite::Result<()> {
+    let Some(given) = given.filter(|_| request.search) else { return Ok(()) };
+    let room = spare(answer, request.limit).unwrap_or(0);
+    if request.stretch && room < mentions::LINES {
+        answer["tight"] = json!(true);
+    } else {
+        answer["mentions"] = json!(mentions::note(tx, root, name, found, given, room)?);
+    }
+    Ok(())
 }
 
 /// The lines of the definitions in `answer`.
@@ -2180,16 +2197,12 @@ pub(crate) fn one_name(tx: &Connection, root: &Path, request: &Request, offset: 
         }
         answer["name"] = json!(asked);
         answer["parts"] = json!(parts);
-        if let Some(given) = given.filter(|_| request.search) {
-            answer["mentions"] = json!(mentions::note(tx, root, name, &found, &given, spare(&answer, limit).unwrap_or(0))?);
-        }
+        search(tx, root, request, name, &found, given.as_ref(), &mut answer)?;
         return Ok(answer);
     }
     let window = Window { source, snippets, offset, limit, lines: reply_room(&answer, limit, 0), skip_unconfirmed: false };
     let end = section(tx, root, request.show, name, &named, &found, window, &mut answer)?;
-    if let Some(given) = end.given.as_ref().filter(|_| request.search) {
-        answer["mentions"] = json!(mentions::note(tx, root, name, &found, given, spare(&answer, limit).unwrap_or(0))?);
-    }
+    search(tx, root, request, name, &found, end.given.as_ref(), &mut answer)?;
     rest(&mut answer, end.at, end.total, request.file.as_deref());
     Ok(answer)
 }
