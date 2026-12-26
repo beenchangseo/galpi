@@ -1870,6 +1870,14 @@ fn what_overrides_a_method_is_named_once_for_each_type() {
     );
 }
 
+/// More types than an answer walks through, but few methods of that name.
+#[test]
+fn what_overrides_a_method_of_a_class_with_hundreds_of_heirs_is_counted_to_the_end() {
+    let heirs: String = (0..400).map(|at| format!("class Heir{at}(Run): ...\n")).collect();
+    let run = format!("class Run:\n    def go(self): ...\n    def stay(self): ...\n{heirs}class Last(Heir399):\n    def go(self): ...\nclass Other:\n    def go(self): ...\nLast().go()\n");
+    related("kin-many-heirs", &[("run.py", &run)], &[("Run.go", &["overridden by: here Last.go:405"], "0 confirmed, 0 unconfirmed; 1 of what overrides it"), ("Run.stay", &[], "0 confirmed, 0 unconfirmed")]);
+}
+
 /// pydantic's class has no `go`, so the next ancestor's is meant. What an attribute holds may be a class below the one it was given.
 #[test]
 fn a_python_call_finds_the_ancestor_behind_a_known_library_class_and_may_run_what_overrides_it() {

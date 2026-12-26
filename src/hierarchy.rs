@@ -704,6 +704,22 @@ impl<'a> Kin<'a> {
         }
         let Some(owner) = owner(self.db, of)? else { return Ok((Vec::new(), false)) };
         let Descendants { types, stopped, .. } = self.descendants(&owner, true, most)?;
+        if stopped {
+            // A class that everything extends: go up from the methods of that name, if they are fewer.
+            let named = defs(self.db, "WHERE s.name = ?1 AND s.kind IN ('method', 'function') AND s.container IS NOT NULL AND s.id <> ?2 LIMIT ?3", params![of.name, of.id, most + 1])?;
+            if named.len() <= most {
+                let mut found = Vec::new();
+                for own in named.into_iter().filter(|own| own.resolver() == of.resolver()) {
+                    if self.overridden(&own)?.0.iter().any(|(def, _)| def.id == of.id) {
+                        let class = self::owner(self.db, &own)?;
+                        let away = class.map(|class| self.ancestry(&class)).transpose()?.and_then(|above| above.types.iter().find(|(def, _)| def.id == owner.id).map(|(_, away)| *away));
+                        found.push((away, own));
+                    }
+                }
+                found.sort_by(|(a, own), (b, other)| (a, &own.path, own.line).cmp(&(b, &other.path, other.line)));
+                return Ok((found.into_iter().map(|(_, own)| own).collect(), false));
+            }
+        }
         let mut found = Vec::new();
         if owner.kind == "enum" && of.binding.is_some() {
             found.extend(self.members(&owner, &of.name, owner.file, (owner.line, owner.end))?.into_iter().filter(|own| own.binding.is_none() && overrides(own, of)));
