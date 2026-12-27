@@ -180,11 +180,13 @@ fn body(answer: &str) -> Vec<&str> {
     searched(answer).0.into_iter().skip(1).collect()
 }
 
-/// The lines of an answer without those of its text search, and those.
+const COMPLETE: &str = "complete: every line with the name and every override is listed or counted above";
+
+/// The lines of an answer without those of its text search, and those. Neither has the one that says nothing is left out.
 fn searched(answer: &str) -> (Vec<&str>, Vec<&str>) {
     let mut within = false;
-    answer.lines().partition(|line| {
-        within = line.starts_with("text search for the word ") || within && line.starts_with("  ");
+    answer.lines().filter(|line| *line != COMPLETE).partition(|line| {
+        within = line.starts_with("`git grep --untracked -w ") || within && line.starts_with("  ");
         !within
     })
 }
@@ -1359,7 +1361,7 @@ fn component_files_call_what_they_name() {
     }
 
     let card = ask("MyCard");
-    assert_eq!(searched(&card).1, ["text search for the word MyCard, already done, finds besides these lines: 2 calls not linked to a definition:", "  src/Cards.vue:2 | <my-card />", "  :3 | <MyCard />"], "{card}");
+    assert_eq!(searched(&card).1, ["`git grep --untracked -w MyCard`, already done, finds besides these lines: 2 calls not linked to a definition:", "  src/Cards.vue:2 | <my-card />", "  :3 | <MyCard />"], "{card}");
 
     // An edit shows, and so does what it means for a change.
     fs::write(dir.join("src/Page.vue"), "<script>\nimport plain, { save } from './api';\nplain(save());\n</script>\n").unwrap();
@@ -1489,15 +1491,26 @@ fn all_callers_come_at_once_and_a_text_search_tells_what_else_has_the_name() {
             ("src/other.ts", "export class Box {\n  load() { return 'load'; }\n}\nexport const own = (box: Box) => box.load();\nexport const names = ['load', 'store'];\nexport const reload = 1;\n"),
             ("src/wide.ts", &format!("import {{ wide }} from './api';\nexport function every() {{\n{}}}\n", "  wide();\n".repeat(300))),
             ("docs/api.md", "Call `load` with an id.\n"),
+            ("src/bare.ts", "export function bare() {}\nexport const entry = {\n  event:\n    'bare',\n  of: 1,\n};\n"),
             ("src/plain.ts", &format!("export function plain() {{}}\n{}export const q = 'plain()';\n", (0..45).map(|n| format!("export const p{n} = 'plain';\n")).collect::<String>())),
         ],
     );
     let mut client = Client::handshake(&dir, &[]);
     let answer = client.find_settled(json!({ "name": "load", "file": "src/api.ts" }));
     assert_eq!((totals(&answer), lines_of(&answer).len(), more(&answer)), ((80, 0), 80, None), "{answer}");
-    let found = "text search for the word load, already done, finds besides these lines: 1 other definition, 1 call of something else, 1 comment line, 1 in files that are not indexed (docs/api.md), none of them `load(` or `.load`, 1 more:";
+    let found = "`git grep --untracked -w load`, already done, finds besides these lines: 1 other definition, 1 call of something else, 1 comment line, 1 in files that are not indexed (docs/api.md), none of them `load(` or `.load`, 1 more:";
     assert_eq!(searched(&answer).1, [found, "  src/other.ts:5 | export const names = ['load', 'store'];"], "{answer}");
     assert!(answer.contains("\nimport and export statements: src/use.ts:1\n"), "{answer}");
+    // Agents went on searching to be sure that this is all, so the answer says it is. Not one with a call that may be of another definition, or without the search.
+    assert_eq!(answer.trim_end().lines().last(), Some(COMPLETE), "it says that nothing is left out");
+    assert!(!client.find(json!({ "name": "load", "file": "src/api.ts", "limit": 20 })).1.contains(COMPLETE));
+    // Nor while an edit waits to be indexed: it may have brought another call. One name or several.
+    let index = Connection::open(default_db(&dir).unwrap()).unwrap();
+    for name in ["load", "every, all"] {
+        let request = Request { name: Some(name.into()), file: Some("src/api.ts".into()).filter(|_| name == "load"), limit: 600, search: true, snippets: true, ..Default::default() };
+        let said = [Pending::default(), Pending { files: [("src/use.ts".to_string(), 1)].into(), ..Pending::default() }].map(|pending| render(&find(&index, &dir, &request, &pending, || {}).unwrap()).contains(COMPLETE));
+        assert_eq!(said, [true, false], "{name}");
+    }
     // Files git does not know yet are searched as well. The two definitions are in two files here.
     fs::write(dir.join("notes.txt"), "load\n").unwrap();
     let (_, both) = client.find(json!({ "name": "load" }));
@@ -1507,7 +1520,10 @@ fn all_callers_come_at_once_and_a_text_search_tells_what_else_has_the_name() {
     assert_eq!(after(&wide, "src/api.ts:2-2 "), after(&answer, "src/api.ts:2-2 "));
     // Of a word on many lines only those that use it are listed.
     let (_, plain) = client.find(json!({ "name": "plain" }));
-    assert_eq!(searched(&plain).1, ["text search for the word plain, already done, finds besides these lines: 46 more, 1 of them `plain(` or `.plain`:", "  src/plain.ts:47 | export const q = 'plain()';"], "{plain}");
+    assert_eq!(searched(&plain).1, ["`git grep --untracked -w plain`, already done, finds besides these lines: 46 more, 1 of them `plain(` or `.plain`:", "  src/plain.ts:47 | export const q = 'plain()';"], "{plain}");
+    // A line that has nothing but the name comes with the lines around it: they say what it is for.
+    let (_, bare) = client.find(json!({ "name": "bare" }));
+    assert_eq!(searched(&bare).1, ["`git grep --untracked -w bare`, already done, finds besides these lines: 1 more:", "  src/bare.ts:4 | 2| export const entry = { … event: … 'bare', … of: 1, … };"], "{bare}");
     // What does not fit either way comes in pages as before, and a page says nothing of the rest.
     let (_, page) = client.find(json!({ "name": "wide" }));
     assert!(page.lines().count() <= 60 && more(&page).is_some() && searched(&page).1.is_empty(), "{page}");
@@ -1537,7 +1553,7 @@ fn a_text_search_shows_what_is_not_sure_to_be_something_else() {
     let mut client = Client::handshake(&dir, &[]);
     let answer = client.find_settled(json!({ "name": "build", "file": "src/a.ts" }));
     // The method of that name is asked about as well, as it is in the same file.
-    let heading = "text search for the word build, already done, finds besides these lines: 2 comment lines, 9 other uses (`show: \"uses\"`), 1 in files that are not indexed (app/k.kt), 1 call not linked to a definition, 5 more:";
+    let heading = "`git grep --untracked -w build`, already done, finds besides these lines: 2 comment lines, 9 other uses (`show: \"uses\"`), 1 in files that are not indexed (app/k.kt), 1 call not linked to a definition, 5 more:";
     assert_eq!(
         searched(&answer).1,
         [
@@ -1742,7 +1758,11 @@ fn names_a_python_function_imports_for_itself_are_uses() {
 /// What an answer says of ancestors and overrides, one line each: those with a line of their own joined by `; `, without their code.
 fn kin(answer: &str) -> Vec<String> {
     let words = ["extends", "implements", "overrides", "extended by", "implemented by", "overridden by"];
-    let without = |line: &str| line.split(" | ").next().unwrap().replace(" (calls in this answer too)", "");
+    // What stands in brackets after the count says how many of them are called by themselves.
+    let without = |line: &str| {
+        let line = line.split(" | ").next().unwrap();
+        [" (calls in this answer too)", " (all there are, ", " (the only one, "].iter().find_map(|told| line.split_once(told)).map_or(line.to_string(), |(head, rest)| format!("{head}{}", &rest[rest.find(':').unwrap_or(0)..]))
+    };
     let mut lines = answer.lines().peekable();
     let mut found = Vec::new();
     while let Some(line) = lines.next() {
@@ -2031,7 +2051,7 @@ calls of Ram.load here:3, which implements this one:
     let answer = settled(&mut client, 100, json!({ "name": "Store.load" }));
     assert!(answer.contains("\n  :101 f99 | ") && answer.contains("  src/ram.ts:2 ram | ") && !answer.contains("more calls of what"), "{answer}");
     let answer = client.find(json!({ "name": "Store.load", "limit": 40 })).1;
-    assert!(answer.lines().count() <= 40 + 1 && answer.contains(" more calls of what implements this one (`show: \"hierarchy\"` names it all): "), "{answer}");
+    assert!(answer.lines().count() <= 40 + 1 && answer.contains(" more calls of what implements this one (`show: \"type_hierarchy\"` names it all): "), "{answer}");
     let answer = settled(&mut client, 400, json!({ "name": "Store.load" }));
     assert!(answer.contains("+ more calls of what implements this one ") && answer.contains("\n  2 any | "), "{answer}");
     let _ = fs::remove_dir_all(dir);
@@ -2053,7 +2073,7 @@ fn a_file_with_a_line_picks_one_of_several_definitions_there() {
     let both = client.find_settled(json!({ "name": "put", "file": "p/Store.java" }));
     assert!(both.contains("\ncallers: 300 confirmed, 0 unconfirmed; 1 of what implements it; of one definition alone: `file` with its line, `p/Store.java:3`\n"), "{both}");
     let (_, one) = client.find(json!({ "name": "put", "file": "p/Store.java:4" }));
-    assert!(body(&one)[0] == "p/Store.java:4-4 method Store.put" && one.contains("callers: 150 confirmed, 0 unconfirmed; 1 of what implements it") && one.contains("\nimplemented by (calls in this answer too): p/Mem.java:4 Mem.put | ") && more(&one).is_none(), "{one}");
+    assert!(body(&one)[0] == "p/Store.java:4-4 method Store.put" && one.contains("callers: 150 confirmed, 0 unconfirmed; 1 of what implements it") && one.contains("\nimplemented by (the only one, every call of its own is below): p/Mem.java:4 Mem.put | ") && more(&one).is_none(), "{one}");
     // A line of nothing says nothing.
     let (_, none) = client.find(json!({ "name": "put", "file": "p/Store.java:9" }));
     assert!(none.contains("callers: 300 confirmed"), "{none}");
@@ -2076,7 +2096,7 @@ fn a_name_whose_definitions_all_override_those_of_one_file_is_answered_at_once()
     assert_eq!(all[..2], ["app/base.py:2-222 method Run.go", "app/base.py:224-224 function go"], "{answer}");
     // The long source gives way to what has to change along with it.
     assert!(answer.contains("\n31|         self.n = 28…[+191 lines]\n224| def go(): ...\n"), "{answer}");
-    assert!(answer.contains("Run.go overridden by 5 (calls in this answer too):\n  app/h0.py:4 H0.go | 5| def go( … 6| self, one):\n  app/h1.py:4 H1.go | "), "{answer}");
+    assert!(answer.contains("Run.go overridden by 5 (all there are, every call of their own is below):\n  app/h0.py:5 H0.go | def go( … 6| self, one):\n  app/h1.py:5 H1.go | "), "{answer}");
     assert!(answer.contains("callers: 5 confirmed, 0 unconfirmed; 5 of what overrides it"), "{answer}");
     assert!(answer.contains("\n  7 H4.go | return super().go(one)\n") && answer.contains("\n  app/h4.py:10 use4 | return h.go( … 11| 4)\n"), "{answer}");
     assert!(answer.contains("finds besides these lines: nothing"), "{answer}");
@@ -2129,7 +2149,7 @@ fn calls_through_an_interface_are_listed_and_followed_unless_they_name_another_t
     ];
     assert_eq!(body(&cached), want);
     // A Memory is no Disk.
-    let (_, impact) = client.find(json!({ "name": "Disk.load", "show": "impact" }));
+    let (_, impact) = client.find(json!({ "name": "Disk.load", "show": "indirect_callers" }));
     let want = [
         "src/store.ts:2-2 method Disk.load",
         "impact: 1 direct and 1 indirect callers in 2 files, and 1 test file; 2 of them only through an interface or base class: may run it",
@@ -2142,7 +2162,7 @@ fn calls_through_an_interface_are_listed_and_followed_unless_they_name_another_t
     let (_, tests) = client.find(json!({ "name": "Disk.load", "show": "tests" }));
     assert_eq!(body(&tests)[1..], ["tests: reached by calls from 1 file; 1 of them only through an interface or base class: may run it", "3 calls away, may run it", "  src/app.test.ts 2 > main"]);
     // `super.load()` runs the method of Memory.
-    let (_, impact) = client.find(json!({ "name": "Memory.load", "show": "impact" }));
+    let (_, impact) = client.find(json!({ "name": "Memory.load", "show": "indirect_callers" }));
     let want = ["directly", "  src/service.ts own:3, made:4", "  src/store.ts Cached.load:4", "directly, may run it", "  src/service.ts read:2 > Store.load", "2 calls away, may run it", "  src/app.ts main:3 > read"];
     assert_eq!(body(&impact)[2..], want, "{impact}");
     // Both ways are asked in one: which of the two `load` runs is not known.
@@ -2175,7 +2195,18 @@ fn everything_below_and_above_a_type_is_listed_on_request_page_by_page() {
     let [_, line] = &kin(&answer)[..] else { panic!("{answer}") };
     assert!(line.starts_with("overridden by 30: src/app.ts:2 C0.run; :3 C1.run; ") && line.ends_with("; :31 C29.run") && answer.contains("\n  :4 C2.run | export class C2 extends C0 { run() {} }\n"), "whoever changes it needs them all: {answer}");
 
-    let whole = client.find(json!({ "name": "Base", "show": "hierarchy", "limit": 100 })).1;
+    // Nobody asks for the ones of a method and not for its calls next, so `hierarchy` of it gives the same. With few lines, or for overloads, it is the bare list.
+    assert!(answer.contains("\noverridden by 30 (all there are, without calls of their own):\n"), "{answer}");
+    assert_eq!(body(&client.find(json!({ "name": "Base.run", "show": "type_hierarchy" })).1), body(&answer));
+    // The names of 0.3 are still taken.
+    for (before, now) in [("hierarchy", "type_hierarchy"), ("impact", "indirect_callers")] {
+        let [before, now] = [before, now].map(|show| client.find(json!({ "name": "Base", "show": show })).1);
+        assert_eq!(before, now);
+    }
+    let few = client.find(json!({ "name": "Base.run", "show": "type_hierarchy", "limit": 20 })).1;
+    assert!(few.contains("\nhierarchy: implements 1, overridden by 30\n"), "{few}");
+
+    let whole = client.find(json!({ "name": "Base", "show": "type_hierarchy", "limit": 100 })).1;
     assert_eq!(body(&whole)[1..8], [
         "hierarchy: extends 1, implements 1, extended by 30",
         "extends",
@@ -2188,12 +2219,12 @@ fn everything_below_and_above_a_type_is_listed_on_request_page_by_page() {
     assert!(whole.contains("\n  :4-4 C2 via C0 | export class C2 extends C0 { run() {} }\n"), "{whole}");
     // A page names the file again.
     let items = |answer: &str| body(answer).into_iter().filter(|line| line.starts_with("  ")).map(|line| line.trim_start().trim_start_matches("src/app.ts").to_string()).collect::<Vec<_>>();
-    let (mut seen, mut answer) = (Vec::new(), client.find(json!({ "name": "Base", "show": "hierarchy", "limit": 20 })).1);
+    let (mut seen, mut answer) = (Vec::new(), client.find(json!({ "name": "Base", "show": "type_hierarchy", "limit": 20 })).1);
     loop {
         assert!(answer.lines().count() <= 20 + 1, "{answer}");
         seen.extend(items(&answer));
         let Some((_, cursor)) = more(&answer) else { break };
-        answer = client.find(json!({ "name": "Base", "show": "hierarchy", "limit": 20, "cursor": cursor })).1;
+        answer = client.find(json!({ "name": "Base", "show": "type_hierarchy", "limit": 20, "cursor": cursor })).1;
     }
     assert_eq!((seen.len(), &seen), (32, &items(&whole)));
 
@@ -2211,8 +2242,8 @@ fn everything_below_and_above_a_type_is_listed_on_request_page_by_page() {
     };
     assert!(kin(&answer)[0].starts_with("implemented by 300+: here W000:2, W001:3, "), "{answer}");
     let answer = client.find(json!({ "name": "Wide.go" })).1;
-    assert!(kin(&answer)[0].starts_with("implemented by 300+: here W000.go:2, ") && kin(&answer)[0].ends_with(" more (`show: \"hierarchy\"`)"), "{answer}");
-    let (_, whole) = client.find(json!({ "name": "Wide", "show": "hierarchy" }));
+    assert!(kin(&answer)[0].starts_with("implemented by 300+: here W000.go:2, ") && kin(&answer)[0].ends_with(" more (`show: \"type_hierarchy\"`)"), "{answer}");
+    let (_, whole) = client.find(json!({ "name": "Wide", "show": "type_hierarchy" }));
     assert_eq!(body(&whole)[1], "hierarchy: implemented by 310", "{whole}");
     let _ = fs::remove_dir_all(dir);
 }
@@ -2290,6 +2321,7 @@ fn what_a_definition_calls_follows_its_source_and_can_be_listed_in_full() {
     assert_eq!(after(&whole, "12| ")[1..], ["calls: src/store.ts Store.save:2, Cache.save:9, Store.load:3; here local:3; 1 unconfirmed", "callers: 0 confirmed, 0 unconfirmed; other uses: 0"], "{whole}");
     let (_, saved) = client.find(json!({ "name": "save", "file": "src/store.ts", "source": false }));
     assert_eq!((totals(&saved), lines_of(&saved)), ((1, 2), ["src/main.ts:5", "src/main.ts:8", "src/main.ts:9"].map(String::from).to_vec()), "a line that calls both is one call site of the name: {saved}");
+    assert!(!saved.contains(COMPLETE), "{saved}");
     let (_, saved) = client.find(json!({ "name": "Cache.save", "source": false }));
     assert_eq!((totals(&saved), &lines_of(&saved)[..1]), ((1, 2), &["src/main.ts:5".to_string()][..]), "{saved}");
     // Nothing is said of a definition that calls nothing, or when only callers are asked.
@@ -2349,7 +2381,7 @@ fn a_change_is_followed_to_indirect_callers_and_to_the_tests_that_reach_it() {
         ],
     );
     let mut client = Client::handshake(&dir, &[]);
-    let impact = client.find_settled(json!({ "name": "query", "show": "impact" }));
+    let impact = client.find_settled(json!({ "name": "query", "show": "indirect_callers" }));
     let want = [
         "src/db.ts:1-1 function query",
         "impact: 2 direct and 2 indirect callers in 3 files, and 1 test file; 1 more import query",
@@ -2375,12 +2407,12 @@ fn a_change_is_followed_to_indirect_callers_and_to_the_tests_that_reach_it() {
     let (_, answer) = client.find(json!({ "name": "main" }));
     assert!(!answer.contains("\ntests: "), "{answer}");
     // Pages join without a gap here too, and a kind of answer there is not is refused with those there are.
-    let (_, first) = client.find(json!({ "name": "query", "show": "impact", "limit": 2 }));
-    let (_, next) = client.find(json!({ "name": "query", "show": "impact", "limit": 100, "cursor": more(&first).unwrap().1 }));
+    let (_, first) = client.find(json!({ "name": "query", "show": "indirect_callers", "limit": 2 }));
+    let (_, next) = client.find(json!({ "name": "query", "show": "indirect_callers", "limit": 100, "cursor": more(&first).unwrap().1 }));
     let items = |answer: &str| body(answer).into_iter().filter(|line| line.starts_with("  ")).map(String::from).collect::<Vec<_>>();
     assert_eq!([items(&first), items(&next)].concat(), items(&impact));
     let refused = client.request("tools/call", json!({ "name": "find_symbol", "arguments": { "name": "query", "show": "everything" } }));
-    assert!(refused["error"]["message"].as_str().is_some_and(|message| message.contains("callers, calls, impact, tests")), "{refused}");
+    assert!(refused["error"]["message"].as_str().is_some_and(|message| message.contains("callers, calls, indirect_callers, tests")), "{refused}");
     let _ = fs::remove_dir_all(dir);
 }
 
@@ -2584,7 +2616,7 @@ fn callers_of_what_a_wrapper_makes_are_given_apart_with_the_line_that_makes_it()
     }
 
     // What follows calls goes on through the wrapper and says so.
-    let (_, impact) = client.find(json!({ "name": "load", "show": "impact" }));
+    let (_, impact) = client.find(json!({ "name": "load", "show": "indirect_callers" }));
     let want = [
         "impact: 1 direct and 5 indirect callers in 3 files, and 1 test file",
         "directly",
@@ -2680,7 +2712,7 @@ fn several_names_share_an_answer_and_the_way_between_two_is_shown_call_by_call()
     // Two methods that override one have the same calls, and one word is searched for once.
     let (_, both) = client.find(json!({ "name": "Disc.area, Tile.area" }));
     assert!(both.contains("calls of Shape.area here:1, which may run this one:\n  src/kin.ts:4 size | ") && both.contains("\ncalls of Shape.area here:1: listed above\n"), "{both}");
-    assert_eq!((both.matches("size | ").count(), both.matches("text search for").count()), (1, 1), "{both}");
+    assert_eq!((both.matches("size | ").count(), both.matches("`git grep").count()), (1, 1), "{both}");
     let (_, few) = client.find(json!({ "name": "write, start, middle, Store, save, loose", "limit": 20 }));
     assert!(few.lines().count() <= 20 && few.ends_with("left out for lack of lines: Store, save, loose\n"), "{few}");
     let _ = fs::remove_dir_all(dir);
@@ -2740,7 +2772,7 @@ fn a_folder_tells_what_is_in_it_and_a_file_who_uses_it() {
     assert_eq!(body(&asked(json!({ "file": "src/lib/unused.ts" })))[0], "src/lib/unused.ts: 1 definitions; imported or called by no indexed file");
     assert_eq!(body(&asked(json!({ "file": "src/store.ts" })))[0], "src/store.ts: 2 definitions; imported or called by 2 files");
     assert_eq!(body(&asked(json!({ "file": "src/lib/dates.test.ts" })))[0], "src/lib/dates.test.ts: 0 definitions");
-    let impact = asked(json!({ "file": "src/lib/dates.ts", "show": "impact" }));
+    let impact = asked(json!({ "file": "src/lib/dates.ts", "show": "indirect_callers" }));
     let want = [
         "src/lib/dates.ts: impact: 2 direct and 0 indirect callers in 2 files, and 1 test file; 1 more import it",
         "directly",
@@ -3008,7 +3040,7 @@ fn a_change_since_a_commit_is_told_by_definition_with_what_calls_it() {
     let short = ask(json!({ "diff": "HEAD", "limit": 26 }));
     assert_eq!(body(&short)[15..], ["code of what changed:", "src/inner.ts", "  1| export function inner() {", "  2| }", "src/price.ts", "  2| export function price(x: number) {", "  3|   return x * RATE + 1;", "  4| }", "no room for the code of 4 more definitions; ask with `file`"], "{short}");
     // The same change, followed to indirect callers and to the tests to run.
-    let impact = ask(json!({ "diff": "HEAD", "show": "impact" }));
+    let impact = ask(json!({ "diff": "HEAD", "show": "indirect_callers" }));
     assert_eq!(body(&impact)[0], format!("{since}: definitions 3 changed, 3 new, 3 taken out, in 4 files; impact: 1 direct and 0 indirect callers in 1 file, and 1 test file"));
     assert!(body(&impact)[1].ends_with("; taken out, their callers are not here: drop, sent, gone"), "{impact}");
     let tests = ask(json!({ "diff": "HEAD", "show": "tests" }));

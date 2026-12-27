@@ -61,9 +61,9 @@ Every question goes to `galpi find` or to the MCP tool `find_symbol`. The middle
 | --- | --- | --- |
 | What a symbol is and who calls it | `Greeter.greet` | `name: "Greeter.greet"` |
 | The same for several symbols | `"make_response, jsonify"` | `name: "make_response, jsonify"` |
-| What a type extends or implements, and what does so to it | `Flask --show hierarchy` | `show: "hierarchy"` |
+| What a type extends or implements, and what does so to it (for a method, the default answer has it) | `Flask --show type_hierarchy` | `show: "type_hierarchy"` |
 | What it calls, and where that is defined | `dispatch_request --show calls` | `show: "calls"` |
-| Callers of its callers, before changing it | `dispatch_request --show impact` | `show: "impact"` |
+| Callers of its callers | `dispatch_request --show indirect_callers` | `show: "indirect_callers"` |
 | Which test files reach it | `dispatch_request --show tests` | `show: "tests"` |
 | Where it is named without a call | `Flask --show uses` | `show: "uses"` |
 | Where a field or property is written, read and called (TypeScript and JavaScript) | `Order.status`, or `status` for those of every type | `name: "Order.status"` |
@@ -77,13 +77,13 @@ Every question goes to `galpi find` or to the MCP tool `find_symbol`. The middle
 | Which tests to run for those changes | `--diff main --show tests` | `diff: "main", show: "tests"` |
 | The same in another worktree | `--root <dir>` | `root: "<dir>"` |
 
-- `impact`, `tests` and `->` follow confirmed calls and calls through a wrapper, such as `memo(Avatar)`. `->` lists the line that makes the wrapper and does not count it as a call. Unconfirmed calls they had to leave out are counted in a `not followed:` line.
+- `indirect_callers`, `tests` and `->` follow confirmed calls and calls through a wrapper, such as `memo(Avatar)`. `->` lists the line that makes the wrapper and does not count it as a call. Unconfirmed calls they had to leave out are counted in a `not followed:` line.
 - `uses` covers types, `extends` and `implements`, values passed or read, and imports. It answers for definitions that a file can name directly, and in TypeScript and JavaScript for members too. If a property has the name that was asked for, its places follow.
 - A property is found by the type of what stands before the dot, like a method call. Places whose type is not known are listed apart (`of a type that is not known`), those on types of a library are counted. More than four declarations of a name are listed with their counts, and one is asked for as `Owner.name`. Nothing is stored for this: the files that have the name are read when it is asked for, which takes longer than other questions ([numbers](../measure/README.md#questions-beyond-callers)). In other languages fields are not found.
 - If nothing calls a member of a TypeScript or JavaScript class, the default answer tells what reads it or passes it on, as `show: "uses"` does. If the name is defined in several files, or the repository has more than 5,000 files of these languages, only `show: "uses"` does that.
 - A name nothing in the index defines is looked for among the files, then among what files import from outside the index, then among properties. If it is none of these, similar names are listed.
 - `cycles` counts an import only if it loads the other file when this one loads. Type-only imports and imports inside functions are named in a note.
-- `diff` compares the files on disk with the commit. It goes with `file` and with `show` set to `callers`, `impact` or `tests`. With `callers` the changed code follows the list, as far as the line budget goes.
+- `diff` compares the files on disk with the commit. It goes with `file` and with `show` set to `callers`, `indirect_callers` or `tests`. With `callers` the changed code follows the list, as far as the line budget goes.
 - Test files are told by their path or module, as listed in [`rules/tests.txt`](../rules/tests.txt).
 
 ## MCP tool
@@ -94,7 +94,7 @@ Every question goes to `galpi find` or to the MCP tool `find_symbol`. The middle
 | --- | --- | --- |
 | `name` | string | Name of a symbol, a property, a library or a file, optionally qualified as `Owner.name`. `A, B` asks for several, `A -> B` for the calls between two, and words in any order for names made of them. |
 | `file` | string | Path relative to the worktree. With a name, the file the definition is in; its callers in all files are listed. `src/Store.java:27` picks one of several definitions there, such as one overload. On its own, lists the definitions of that file or the files of that folder. |
-| `show` | string | `callers` (default), `calls`, `impact`, `tests`, `uses`, `hierarchy` or `cycles`. See [questions](#questions). |
+| `show` | string | `callers` (default), `calls`, `indirect_callers`, `tests`, `uses`, `type_hierarchy` or `cycles`. See [questions](#questions). The names of 0.3, `impact` and `hierarchy`, still work for the third and the sixth. |
 | `diff` | string | A commit or branch to compare the files on disk with. Takes the place of `name`. |
 | `root` | string | Absolute path of another worktree of the same repository, or of any repository that already has an index. |
 | `limit` | integer | Response line budget, default 60. Without it, an answer about callers that needs up to 200 lines is given whole. Values below 20 cap content items within a 20-line reply. |
@@ -118,7 +118,7 @@ Continue a paginated reply with its `cursor` and the same `name`. The file may b
 | `call path:line …` | A confirmed call site can appear before the definition's source. |
 | `number\| …` | Source line of the definition. Where the callers would have no room, long source is cut and ends in `…[+127 lines]`. |
 | `extends: …`, `implements: …`, `overrides: …` | What the definition is built on. Ancestors from outside the repository are named as `not in the index`. |
-| `implemented by …`, `overridden by …` | What has to change along with a method. Each is on a line of its own with its code, as far as there is room. `calls in this answer too` means that their callers need not be asked for. |
+| `implemented by …`, `overridden by …` | What has to change along with a method. Each is on a line of its own with its code, as far as there is room. The heading says when the list is whole and whether the calls of each are in the answer too: `all there are, every call of their own is below`, `all there are, without calls of their own`. The line number is that of the name, below annotations such as `@Override`. |
 | `callers: …` | Total confirmed and unconfirmed call sites. `N more on library types` counts calls of the same name that are known to be on a type or module from outside the repository. They are not listed. `N through a wrapper` counts calls of what another function makes of the definition, as in `export default observer(Avatar)` (TypeScript and JavaScript). `N through Shape.area` counts calls of the method it overrides or implements, which may run this one. `N of what overrides it` counts calls of the methods that override it. Both are listed under a line of their own. `other uses` counts the uses that are no calls. `of one definition alone: …` is there if the name has several definitions in the file. |
 | A file path followed by numbered lines | Call sites in that file. A file that changed since indexing is marked as such. `f( … 11\| 4)` is a call that goes on in line 11. |
 | `:80 …` below a line with a path | Another line of the same file. |
@@ -135,8 +135,9 @@ Continue a paginated reply with its `cursor` and the same `name`. The file may b
 | `imported or called by …` | How many other files import a file or a folder, or call something it defines. While a new index is still being linked, `calls through objects not counted yet` follows. |
 | `other uses: …` | Lines that name the definition without calling it, each with its kind. |
 | `import and export statements: …` | Where the definition is imported and exported again, up to 20 places. |
-| `text search for the word …, already done, …` | What `git grep` finds for the name besides the lines of the answer. Counted: other definitions of that name, calls known to be of those, comment lines, uses the answer only counts, and lines in files that are not indexed, with the first three files. Written out, as far as there is room: calls that could not be linked to a definition of it, such as those behind an import that leads nowhere, and every line that is none of these. Of a word on more than 40 such lines, and in files that are not indexed, only the lines that call it or reach it through a value (`name(`, `.name`) are written out. Repositories inside the worktree are searched too. It is there when the answer has all callers and a line left for it, unless git ignores files that are indexed. |
+| `` `git grep --untracked -w …`, already done, … `` | What `git grep` finds for the name besides the lines of the answer. Counted: other definitions of that name, calls known to be of those, comment lines, uses the answer only counts, and lines in files that are not indexed, with the first three files. Written out, as far as there is room: calls that could not be linked to a definition of it, such as those behind an import that leads nowhere, and every line that is none of these. A line that has nothing but the name comes with the two lines above and below it. Of a word on more than 40 such lines, and in files that are not indexed, only the lines that call it or reach it through a value (`name(`, `.name`) are written out. Repositories inside the worktree are searched too. It is there when the answer has all callers and a line left for it, unless git ignores files that are indexed. |
 | `taken out: …` | In an answer to `diff`: a definition that is gone, with the calls that find no definition now, the unconfirmed calls of that name and the files that still import it. A call that reaches another definition now, such as the method of a base class, is not listed. |
+| `complete: …` | Nothing is left out: the answer has all confirmed calls, no call is unconfirmed, all that overrides or implements the definition is named with its calls, and every other line of the worktree with the name is listed or counted. Without this line one of these does not hold, or the answer had no room for it. |
 | `more: …` | Omitted items and the cursor to continue. |
 
 ### Query errors

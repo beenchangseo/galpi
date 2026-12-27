@@ -59,7 +59,7 @@ Before you search or read code files, use galpi's `find_symbol` tool, or `galpi 
 | 알고 싶은 것 | 터미널 명령 |
 | --- | --- |
 | 누가 이 심볼을 호출하는지 | `galpi find Greeter.greet` |
-| 고치면 어디까지 닿는지(호출자의 호출자 포함) | `galpi find Greeter.greet --show impact` |
+| 고치면 어디까지 닿는지(호출자의 호출자 포함) | `galpi find Greeter.greet --show indirect_callers` |
 | 어느 테스트 파일이 여기에 닿는지 | `galpi find Greeter.greet --show tests` |
 | 무엇을 호출하고, 그 정의가 어디 있는지 | `galpi find greetUser --show calls` |
 | 한 심볼에서 다른 심볼로 어떻게 이어지는지 | `galpi find "greetUser -> Greeter.greet"` |
@@ -158,7 +158,7 @@ src/main.ts
     7| export function greetUnknown(greeter: any) {
     8|   return greeter.greet();
     9| }
-text search for the word greet, already done, finds besides these lines: 1 other definition
+`git grep --untracked -w greet`, already done, finds besides these lines: 1 other definition
 ```
 
 </details>

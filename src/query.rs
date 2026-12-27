@@ -1693,16 +1693,22 @@ pub enum Show {
 }
 
 impl Show {
-    /// The values the tool takes, in the order it lists them.
+    /// The values the tool lists, in that order. Agents picked `impact` and `hierarchy` by the name alone to learn what to edit, which is what `callers` tells, and asked again.
     pub const ALL: [(&'static str, Show); 7] = [
         ("callers", Show::Callers),
         ("calls", Show::Calls),
-        ("impact", Show::Impact),
+        ("indirect_callers", Show::Impact),
         ("tests", Show::Tests),
         ("uses", Show::Uses),
-        ("hierarchy", Show::Hierarchy),
+        ("type_hierarchy", Show::Hierarchy),
         ("cycles", Show::Cycles),
     ];
+    /// What two of them were called before 0.4.0. Still taken.
+    const BEFORE: [(&'static str, Show); 2] = [("impact", Show::Impact), ("hierarchy", Show::Hierarchy)];
+
+    pub fn of(name: &str) -> Option<Show> {
+        Self::ALL.iter().chain(&Self::BEFORE).find(|(known, _)| *known == name).map(|(_, show)| *show)
+    }
 }
 
 #[derive(Default, Clone)]
@@ -1926,11 +1932,22 @@ pub fn find(db: &Connection, root: &Path, request: &Request, pending: &Pending, 
             }
         }
     }
+    if answer.get("refreshing").is_some() {
+        unsure(&mut answer);
+    }
     if snippets && offset == 0 {
         // Whoever asks for more lines wants all callers, not more code around each.
         widen(&tx, root, request.limit.min(DEFAULT_LIMIT), &mut answer)?;
     }
     Ok(answer)
+}
+
+/// While edits wait to be indexed, no part of `answer` can say that it has it all.
+fn unsure(answer: &mut Value) {
+    if let Some(lines) = answer.get_mut("mentions").and_then(Value::as_array_mut) {
+        lines.retain(|line| line != mentions::ENDS);
+    }
+    ["answers", "parts"].iter().for_each(|key| answer.get_mut(key).and_then(Value::as_array_mut).into_iter().flatten().for_each(unsure));
 }
 
 /// Lines of `limit` that `answer` leaves free. None if there is more to the answer than what is on this page.
@@ -2097,9 +2114,19 @@ fn issuer(db: &Connection, given: &Request, request: &Request, key: u64) -> rusq
     Ok(None)
 }
 
+/// `type_hierarchy` of a method is in its default answer, with the calls: agents that asked for one asked for the other next. A family too large for that answer, or one of overloads, is still listed alone.
 /// A question whose `name` is that of one file and of no definition is about that file. One whose `name` is that of many methods that override or implement those of one file is about that file: its answer has the others and their calls.
 pub(crate) fn by_file(db: &Connection, request: &Request) -> rusqlite::Result<Request> {
     let mut asked = request.clone();
+    if let (Some(name), Show::Hierarchy, true) = (&request.name, request.show, request.stretch || request.limit >= WHOLE) {
+        let found = definitions(db, name, request.file.as_deref())?;
+        let found: Vec<&Found> = found.iter().filter(|row| request.line.is_none_or(|line| (row.6..=row.7).contains(&line))).collect();
+        // The default answer names overloads once per type, the list names each.
+        let mut types = HashSet::new();
+        if !found.is_empty() && found.iter().all(|row| row.4.is_some() && row.3 == "method" && types.insert((&row.2, &row.4))) && hierarchy::listing(db, &found)?.groups.iter().map(|(_, items)| items.len()).sum::<usize>() <= WHOLE / 3 {
+            asked.show = Show::Callers;
+        }
+    }
     if let (Some(name), None, None, Show::Callers | Show::Hierarchy) = (&request.name, &request.diff, &request.file, request.show) {
         let found = definitions(db, name, None)?;
         if found.len() > SEVERAL && found.iter().any(|row| row.2 != found[0].2) {
@@ -2288,7 +2315,7 @@ pub(crate) fn one_name(tx: &Connection, root: &Path, request: &Request, offset: 
             let end = section(tx, root, request.show, name, &named, &own, window, &mut part)?;
             left -= end.at;
             room -= end.lines;
-            given = given.zip(end.given).map(|(given, more)| Given { printed: &given.printed | &more.printed, counted: &given.counted | &more.counted, methods: &given.methods | &more.methods });
+            given = given.zip(end.given).map(|(given, more)| Given { whole: given.whole && more.whole, printed: &given.printed | &more.printed, counted: &given.counted | &more.counted, methods: &given.methods | &more.methods });
             // A section's cursor is the position in the answer asked with that file chosen. Sent along with `file`, it continues from there.
             rest(&mut part, end.at, end.total, Some(file));
             parts.push(part);
@@ -2561,14 +2588,14 @@ fn one_file(tx: &Connection, root: &Path, name: &str, named: &[Found], found: &[
     let calls = if source > 0 && offset == 0 && line_limit > ROOM_FOR_CALLS { links::summary(tx, found)? } else { None };
     // What it extends, implements and overrides too, and what does so to it. The calls of a method it overrides may run it as well.
     let mut kin = hierarchy::Kin::new(tx);
-    let near = if offset == 0 && line_limit > ROOM_FOR_CALLS { kin.lines(root, found, snippets.then_some((line_limit - ROOM_FOR_CALLS) / 2))? } else { hierarchy::Near::default() };
+    let beneath = if offset == 0 { Some(kin.beneath(found, hierarchy::FEW)?) } else { None };
+    let near = if offset == 0 && line_limit > ROOM_FOR_CALLS { kin.lines(root, found, snippets.then_some((line_limit - ROOM_FOR_CALLS) / 2), beneath.as_ref())? } else { hierarchy::Near::default() };
     if near.short {
         answer["tight"] = json!(true);
     }
     let mut relations = near.lines;
     relations.truncate(line_limit.saturating_sub(ROOM_FOR_CALLS));
     let through = if offset == 0 { kin.through(found, hierarchy::FEW)? } else { hierarchy::Through::default() };
-    let beneath = if offset == 0 { Some(kin.beneath(found, hierarchy::FEW)?) } else { None };
     // So do the nearest tests, if the callers do not show one. A definition with very many callers is left alone: following them takes long.
     let tests = if source > 0 && offset == 0 && line_limit > ROOM_FOR_CALLS && (1..walk::FEW).contains(&(callers_known + through.count())) { walk::nearest_tests(tx, &mut kin, found)? } else { None };
     let unread = unknown.filter(|_| offset == 0);
@@ -2612,11 +2639,16 @@ fn one_file(tx: &Connection, root: &Path, name: &str, named: &[Found], found: &[
     let next = usize::from(remaining_unconfirmed > 0);
     let first_few = FIRST_USES.max(FIRST_USES * line_limit / DEFAULT_LIMIT);
     let (mut beside, mut used): (Vec<Value>, _) = (Vec::new(), Vec::new());
+    let mut whole = near.whole && callers_unconfirmed == 0;
     for part in [0, 1] {
         // One line more than there is: these lists need none for a cursor.
         let few = Window { source, snippets, offset: 0, limit: pagination.limit.saturating_sub(next).min(first_few), lines: (pagination.lines + 1).saturating_sub(4 * next), skip_unconfirmed };
         let (lines, shown) = match (part, &uses) {
-            (0, _) if there => through.first(tx, root, &path, &few)?,
+            (0, _) if there => {
+                let (lines, shown) = through.first(tx, root, &path, &few)?;
+                whole &= through.whole(shown);
+                (lines, shown)
+            }
             (1, Some(uses)) if there => {
                 let (lines, shown);
                 (lines, shown, used) = uses.first(tx, root, &few)?;
@@ -2633,6 +2665,7 @@ fn one_file(tx: &Connection, root: &Path, name: &str, named: &[Found], found: &[
         // One line is kept for the count of those left out.
         let few = Window { source, snippets, offset: 0, limit: pagination.limit.saturating_sub(next).min(if beneath.more { first_few } else { usize::MAX }), lines: pagination.lines.saturating_sub(4 * next), skip_unconfirmed };
         let (lines, shown, short) = beneath.first(tx, root, &path, &few)?;
+        whole &= shown == beneath.places().count() && !beneath.more;
         pagination.limit -= shown;
         pagination.lines -= lines.len();
         beside.extend(lines);
@@ -2753,7 +2786,7 @@ fn one_file(tx: &Connection, root: &Path, name: &str, named: &[Found], found: &[
         if snippets {
             match lines.get(path.as_str()) {
                 Some(lines) => {
-                    if let Some(text) = quote(lines, *line, "") {
+                    if let Some((_, text)) = quote(lines, *line, "") {
                         site["text"] = json!(text);
                     }
                 }
@@ -2783,7 +2816,7 @@ fn one_file(tx: &Connection, root: &Path, name: &str, named: &[Found], found: &[
         let mut printed: HashSet<(String, usize)> = page.iter().map(|((_, path), (line, ..), _)| (path.clone(), *line)).chain(used).collect();
         printed.extend(printed_lines(answer));
         printed.extend(through.places().chain(beneath.iter().flat_map(hierarchy::Beneath::places)));
-        Given { printed, counted: uses.iter().flat_map(Uses::lines).map(|(path, line)| (path.clone(), line)).collect(), methods: near.methods.iter().copied().collect() }
+        Given { printed, counted: uses.iter().flat_map(Uses::lines).map(|(path, line)| (path.clone(), line)).collect(), methods: near.methods.iter().copied().collect(), whole: whole && answer.get("changed").is_none() }
     });
     if callers_unconfirmed > 0 {
         // Candidate definitions an unconfirmed link may point to. Every definition of the same name.

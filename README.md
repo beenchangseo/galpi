@@ -59,7 +59,7 @@ Agents ask through one tool, `find_symbol`. The same questions work in the termi
 | To learn | In the terminal |
 | --- | --- |
 | Who calls a symbol | `galpi find Greeter.greet` |
-| What a change to it can reach, callers of callers included | `galpi find Greeter.greet --show impact` |
+| What a change to it can reach, callers of callers included | `galpi find Greeter.greet --show indirect_callers` |
 | Which test files reach it | `galpi find Greeter.greet --show tests` |
 | What it calls, and where that is defined | `galpi find greetUser --show calls` |
 | How one symbol reaches another | `galpi find "greetUser -> Greeter.greet"` |
@@ -158,7 +158,7 @@ src/main.ts
     7| export function greetUnknown(greeter: any) {
     8|   return greeter.greet();
     9| }
-text search for the word greet, already done, finds besides these lines: 1 other definition
+`git grep --untracked -w greet`, already done, finds besides these lines: 1 other definition
 ```
 
 </details>

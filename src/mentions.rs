@@ -22,6 +22,10 @@ use crate::{
 pub(crate) const LINES: usize = 11;
 /// A word on more lines than this is a plain one (`of`). Only the lines that use it are listed, if those are not more.
 const PLAIN: usize = 40;
+/// Ends the count of lines that are too many to list.
+const LEFT_OUT: &str = " (not listed)";
+/// Ends an answer that has it all. Agents asked for each override again, or searched, to be sure of that.
+pub(crate) const ENDS: &str = "complete: every line with the name and every override is listed or counted above";
 /// Files named that are not read.
 const NAMED: usize = 3;
 
@@ -35,6 +39,8 @@ pub(crate) struct Given {
     pub printed: Lines,
     pub counted: Lines,
     pub methods: HashSet<i64>,
+    /// All calls of the definition are among them, and all that overrides or implements it with its calls.
+    pub whole: bool,
 }
 
 /// Whether `line`, the line `at` of the file at `path`, is nothing but a comment, which starts with `mark` in that language.
@@ -56,6 +62,15 @@ fn used(line: &str, name: &str) -> bool {
         let (before, after) = (&line[..at], &line[at + name.len()..]);
         !before.ends_with(word) && !after.starts_with(word) && (after.starts_with('(') || [".", "::", "->"].iter().any(|mark| before.ends_with(mark)))
     })
+}
+
+/// The line `at` of the file at `path`, `text`, which has the name. If it has nothing else (`"on_start",`), then with the two lines above and below: it is an argument or an entry, and agents searched again to see of what.
+fn shown(path: &Path, at: usize, text: &str, name: &str) -> String {
+    let bare = text.trim_matches(|c: char| !(c.is_alphanumeric() || c == '_')) == name;
+    let file = if bare { fs::read_to_string(path).unwrap_or_default() } else { String::new() };
+    let first = at.saturating_sub(2).max(1);
+    let around: Vec<String> = file.lines().skip(first - 1).take(at + 3 - first).filter(|line| !line.trim().is_empty()).map(clip).collect();
+    if around.len() > 1 { format!("{first}| {}", around.join(" … ")) } else { clip(text) }
 }
 
 /// The folders of the worktree that are git repositories: itself, and those inside it, which git does not search along with it.
@@ -131,7 +146,7 @@ pub(crate) fn note(db: &Connection, root: &Path, name: &str, own: &[&Found], giv
     found.extend(tags.iter().map(|(place, text)| (place.clone(), text.as_str())));
 
     let (mut others, mut elsewhere, mut comments, mut uses, mut unread) = (0, 0, 0, 0, Vec::new());
-    let (mut unlinked, mut rest, mut told): (BTreeMap<&str, Vec<Line>>, Vec<(Line, bool)>, Vec<Line>) = Default::default();
+    let (mut unlinked, mut rest, mut told): (BTreeMap<&str, Vec<Line>>, Vec<(&str, usize, &str)>, Vec<Line>) = Default::default();
     for (place, text) in &found {
         let (path, at) = (place.0.as_str(), place.1);
         // The first line with the name is the definition's own.
@@ -139,22 +154,22 @@ pub(crate) fn note(db: &Connection, root: &Path, name: &str, own: &[&Found], giv
         if let Some(definitions) = definitions.get_mut(path) {
             here.extend(definitions.extract_if(.., |(_, first, last)| (*first..=*last).contains(&at)).map(|(id, ..)| id));
         }
-        let shown = || (path, format!("{path}:{at} | {}", clip(text)));
+        let plain = || (path, format!("{path}:{at} | {}", clip(text)));
         if given.printed.contains(place) {
             continue;
         }
         match calls.get(place) {
-            Some(false) => unlinked.entry(path).or_default().push(shown()),
+            Some(false) => unlinked.entry(path).or_default().push(plain()),
             _ if !here.is_empty() => others += here.iter().filter(|id| !given.methods.contains(id) && own.iter().all(|row| row.0 != **id)).count(),
             Some(true) => elsewhere += 1,
             None if given.counted.contains(place) => uses += 1,
             None => match lang::of(path) {
                 None => {
                     unread.push(path);
-                    told.extend(used(text, name).then(shown));
+                    told.extend(used(text, name).then(plain));
                 }
                 Some(lang) if comment(&root.join(path), at, text, lang.comment) => comments += 1,
-                Some(_) => rest.push((shown(), used(text, name))),
+                Some(_) => rest.push((path, at, text)),
             },
         }
     }
@@ -167,11 +182,14 @@ pub(crate) fn note(db: &Connection, root: &Path, name: &str, own: &[&Found], giv
     let unlinked: Vec<Line> = unlinked.into_values().flatten().collect();
     // Of a plain word, or of one in a file that is not indexed, the lines that use it.
     let (every, called) = (rest.len(), format!("`{name}(` or `.{name}`"));
-    let rest: Vec<Line> = rest.into_iter().filter(|(_, used)| every <= PLAIN || *used).map(|(line, _)| line).collect();
+    rest.retain(|(.., text)| every <= PLAIN || used(text, name));
+    // Too many are not listed, so their files are not read.
+    let read = rest.len() <= PLAIN;
+    let rest: Vec<Line> = rest.into_iter().map(|(path, at, text)| (path, format!("{path}:{at} | {}", if read { shown(&root.join(path), at, text, name) } else { String::new() }))).collect();
 
     let files: BTreeSet<&str> = unread.iter().copied().collect();
     let files: Vec<String> = files.into_iter().map(str::to_string).collect();
-    let unlisted = |lines: &[Line]| if lines.len() > PLAIN { " (not listed)" } else { "" };
+    let unlisted = |lines: &[Line]| if lines.len() > PLAIN { LEFT_OUT } else { "" };
     let listed = |lines: &[Line], of: usize| if lines.len() == of { unlisted(lines).to_string() } else { format!(", {} of them {called}{}", if lines.is_empty() { "none".to_string() } else { lines.len().to_string() }, unlisted(lines)) };
     let mut counts: Vec<String> = [
         (others, count(others, "other definition")),
@@ -197,8 +215,10 @@ pub(crate) fn note(db: &Connection, root: &Path, name: &str, own: &[&Found], giv
     lines.truncate(room - 1);
     let colon = if lines.is_empty() { String::new() } else if lines.len() < all { format!("; the first {}:", lines.len()) } else { ":".to_string() };
     let (left, mut last) = (all - lines.len(), None);
-    let lines = lines.iter().map(|(path, text)| format!("  {}", once(&mut last, path, text))).collect();
-    Ok(Some(([vec![format!("text search for the word {name}, already done, finds besides these lines: {}{colon}", counts.join(", "))], lines].concat(), left)))
+    let mut lines: Vec<String> = lines.iter().map(|(path, text)| format!("  {}", once(&mut last, path, text))).collect();
+    let whole = given.whole && left == 0 && lines.len() + 1 < room && !counts.iter().any(|count| count.ends_with(LEFT_OUT));
+    lines.extend(whole.then(|| ENDS.to_string()));
+    Ok(Some(([vec![format!("`git grep --untracked -w {name}`, already done, finds besides these lines: {}{colon}", counts.join(", "))], lines].concat(), left)))
 }
 
 #[cfg(test)]

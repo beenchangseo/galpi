@@ -418,6 +418,8 @@ pub(crate) struct Near {
     pub methods: Vec<i64>,
     /// A longer answer would have each with its code.
     pub short: bool,
+    /// None is left out.
+    pub whole: bool,
 }
 
 /// Answers about ancestors, remembered for the length of one question.
@@ -832,11 +834,12 @@ impl<'a> Kin<'a> {
     }
 
     /// The same in a few lines, for an answer about something else. With `code`, up to that many methods that override or implement one are given with their code: whoever changes a method changes those too.
-    pub fn lines(&mut self, root: &Path, found: &[&Found], mut code: Option<usize>) -> rusqlite::Result<Near> {
+    pub fn lines(&mut self, root: &Path, found: &[&Found], mut code: Option<usize>, beneath: Option<&Beneath>) -> rusqlite::Result<Near> {
         let (mut all, more) = self.all(found, false, LINES)?;
         all.truncate(if more { LINES - 1 } else { LINES });
         let several = found.iter().any(|row| row.4 != found[0].4);
-        let (mut lines, mut methods, mut short) = (Vec::new(), Vec::new(), false);
+        let families = all.iter().filter(|(_, relation)| relation.word.ends_with("by")).count();
+        let (mut lines, mut methods, mut short, mut whole) = (Vec::new(), Vec::new(), false, !more);
         for (of, Relation { word, defs, outside, stopped, unknown }) in &all {
             // Overloads of one method are one. Two types of one name, or two `impl`s for one type, have a method each.
             let mut seen = HashSet::new();
@@ -851,8 +854,15 @@ impl<'a> Kin<'a> {
             let below = word.ends_with("by") && defs.iter().all(|(def, _)| def.is_method());
             methods.extend(defs.iter().filter(|(def, _)| def.is_method()).map(|(def, _)| def.id));
             let head = format!("{}{word}", if several { format!("{of} ") } else { String::new() });
-            // Without this some agents ask for the callers of each of them.
-            let told = if below && !stopped && !reached.is_empty() { " (calls in this answer too)" } else { "" };
+            whole &= !stopped && unknown.is_none();
+            // Without this some agents ask for each of them.
+            let (who, own) = if reached.len() == 1 { ("the only one", "its") } else { ("all there are", "their") };
+            let told = match beneath.filter(|beneath| families == 1 && !beneath.more).map(|beneath| beneath.calls.len()) {
+                _ if !below || *stopped || reached.is_empty() => String::new(),
+                Some(0) => format!(" ({who}, without calls of {own} own)"),
+                Some(_) => format!(" ({who}, every call of {own} own is below)"),
+                None => " (calls in this answer too)".to_string(),
+            };
             if let Some(room) = code.as_mut().filter(|_| below && !stopped && !reached.is_empty()) {
                 if reached.len() <= *room {
                     *room -= reached.len();
@@ -873,8 +883,9 @@ impl<'a> Kin<'a> {
             line.extend(unknown.clone());
             let left = reached.len() - shown;
             let count = if reached.len() > 1 && word.ends_with("by") { format!(" {}{}", reached.len(), if *stopped { "+" } else { "" }) } else { String::new() };
+            whole &= left == 0;
             if left > 0 || *stopped {
-                line.push_str(&format!("; {left}{} more (`show: \"hierarchy\"`)", if *stopped { "+" } else { "" }));
+                line.push_str(&format!("; {left}{} more (`show: \"type_hierarchy\"`)", if *stopped { "+" } else { "" }));
             }
             if !outside.is_empty() {
                 let some: Vec<&str> = outside.iter().take(LINES).map(String::as_str).collect();
@@ -886,7 +897,7 @@ impl<'a> Kin<'a> {
         if more {
             lines.push("what other definitions here implement or override: ask for `Owner.name`".to_string());
         }
-        Ok(Near { lines, methods, short })
+        Ok(Near { lines, methods, short, whole })
     }
 
     /// Those of `found` that override or implement none of the others: an answer about them has the others with it. All, if they are too many to look at.
@@ -1151,6 +1162,11 @@ pub(crate) struct Through {
 }
 
 impl Through {
+    /// Whether an answer with `shown` of the calls has all there may be.
+    pub fn whole(&self, shown: usize) -> bool {
+        shown == self.count() && !self.more && self.outside.is_empty()
+    }
+
     pub fn places(&self) -> impl Iterator<Item = (String, usize)> {
         self.calls.iter().flat_map(|(_, places)| places).map(|(path, line, _)| (path.clone(), *line))
     }
@@ -1232,7 +1248,7 @@ impl Beneath {
         let mut lines = part["lines"].as_array_mut().filter(|_| end.at > 0).map(|lines| lines.split_off(1)).unwrap_or_default();
         let left = end.at < end.total;
         if (left || self.more) && window.lines > 0 {
-            lines.push(json!(format!("{}{} more calls of what {} this one (`show: \"hierarchy\"` names it all): ask for each, or with a higher `limit`", end.total - end.at, if self.more { "+" } else { "" }, word)));
+            lines.push(json!(format!("{}{} more calls of what {} this one (`show: \"type_hierarchy\"` names it all): ask for each, or with a higher `limit`", end.total - end.at, if self.more { "+" } else { "" }, word)));
         }
         Ok((lines, end.at, left && !self.more))
     }
