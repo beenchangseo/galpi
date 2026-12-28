@@ -356,6 +356,93 @@ They were drawn by rule: 8 to 40 calls in at least four files, all calls of that
 
 </details>
 
+### Adding a parameter to a method that several types implement
+
+Measured on 2026-12-28 with paid models, after the design, the bar and the tasks had been written down: a required parameter is added to a method, to everything that implements or overrides it, and every call has to pass a value. Claude Code 2.1.358 had a shell in a sandbox and its editing tools. Galpi 0.4.0 (before its last two fixes, see below), CodeGraph 1.6.7, Gortex 0.64.14, Graphify 0.9.133 and Serena 2.1.0 were set up the way their installers do it, instructions included, with their indexes made beforehand. 40 tasks, eight per language, in 20 public repositories that galpi had not been built or tried on. 1,040 sessions, none left out. The compilers' own lists of declarations and calls graded the edits.
+
+| Model | Tools | Sessions | Everything right | Calls missed | Cost per session | Time | Sessions that used the tool |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Opus 5.6 | Claude Code alone | 80 | 97.5% | 2 of 838 | $0.210 | 19 s | |
+|  | with galpi | 80 | 97.5% | 2 of 838 | **$0.135** | **9 s** | 80 |
+|  | with CodeGraph | 40 | 97.5% | 1 of 419 | $0.283 | 20 s | 16 |
+|  | with Gortex | 40 | 97.5% | 1 of 419 | $0.538 | 44 s | 40 |
+|  | with Graphify | 40 | 97.5% | 1 of 419 | $0.233 | 64 s | 40 |
+|  | with Serena | 40 | 95.0% | 3 of 419 | $0.226 | 20 s | 20 |
+| Haiku 5.5 | Claude Code alone | 120 | 85.0% | 48 of 1,257 | $0.0103 | 33 s | |
+|  | with galpi | 120 | **97.5%** | 3 of 1,257 | **$0.0044** | **10 s** | 120 |
+|  | with CodeGraph | 120 | 84.2% | 15 of 1,257 | $0.0109 | 31 s | 8 |
+|  | with Gortex | 120 | 82.5% | 83 of 1,257 | $0.0289 | 57 s | 118 |
+|  | with Graphify | 120 | 84.2% | 47 of 1,257 | $0.0116 | 80 s | 120 |
+|  | with Serena | 120 | 90.8% | 11 of 1,257 | $0.0101 | 34 s | 5 |
+
+What galpi takes off, with the 95% range (tasks drawn again). The last two columns have the three tasks that a later fix changes measured again.
+
+| Against | Model | Cost | Time | Cost, after the fix | Time, after the fix |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Claude Code alone | Opus 5.6 | -36% (-41 to -30) | -52% (-58 to -47) | -34% | -51% |
+|  | Haiku 5.5 | -57% (-62 to -52) | -69% (-75 to -63) | -54% | -66% |
+| CodeGraph | Opus 5.6 | -52% (-56 to -48) | -54% (-60 to -47) | -51% | -53% |
+|  | Haiku 5.5 | -59% (-64 to -54) | -67% (-74 to -60) | -57% | -64% |
+| Gortex | Opus 5.6 | -75% (-77 to -72) | -79% (-83 to -76) | -74% | -79% |
+|  | Haiku 5.5 | -85% (-87 to -82) | -82% (-86 to -78) | -84% | -80% |
+| Graphify | Opus 5.6 | -42% (-47 to -37) | -86% (-90 to -81) | -40% | -85% |
+|  | Haiku 5.5 | -62% (-66 to -58) | -87% (-90 to -84) | -60% | -86% |
+| Serena | Opus 5.6 | -40% (-45 to -34) | -54% (-60 to -47) | -38% | -53% |
+|  | Haiku 5.5 | -56% (-61 to -51) | -70% (-76 to -63) | -54% | -66% |
+
+- The bar was 20% less cost or time with a range that stays clear of 0, the other of the two no more than 10% higher, and no more than 5 points fewer sessions with everything right. All ten pairs meet it.
+- **This was the third attempt.** Twice before, with 29 and 32 other tasks of this kind and only `find_symbol`, the bar was missed. Against Claude Code alone, cost and time were -19% and -16% with Opus and -14% and -18% with Haiku, then -14% and -30% with Opus (which meets it) and -16% and -19.2% with Haiku. `change_signature` was built after that.
+- **It is the very work `change_signature` does.** Renaming, removing a parameter and questions about code were not measured here. In everyday sessions tried earlier no saving was seen.
+- With Opus the result is as correct with galpi as without it. What it saves is cost and time. With Haiku it is also more often right.
+- CodeGraph and Serena were seldom called, so their rows show mostly what it costs to have them there in this kind of work, not what their answers are worth. Serena's language server found 4 of the 35 calls of one task in containerd. Making the indexes is not in the times.
+- The grader takes one right edit in diesel for a missed call, in nearly all sessions with that task. It was left as it is. Otherwise galpi's 200 sessions are all right.
+- Two defects were found by reading the results. Galpi called a change complete although object literals that implement the interface were left as they were. It lists them now, and agents look at them, which costs more in three of the 40 tasks: 15 sessions, all right, are in the last two columns. And it wrote `audit` where a session had left out the quotes of `"audit"`. It refuses that now, which changes none of the 40 answers.
+- Galpi writes the parameter as it is told, also where a body does not use it. Compilers and linters may warn there. The edited code was not compiled.
+
+**In several worktrees at once.** 33 of these tasks, from the 13 repositories with more than one: a new worktree for each task, all made at the same moment without an index, with one session in each. The time includes what a tool needs to get ready.
+
+| Model | Tools | Sessions | Everything right | Cost per session | Time |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Opus 5.6 | Claude Code alone | 66 | 97.0% | $0.216 | 19 s |
+|  | with galpi | 66 | 97.0% | **$0.138** | **10 s** |
+| Haiku 5.5 | Claude Code alone | 99 | 91.9% | $0.0102 | 33 s |
+|  | with galpi | 99 | 96.0% | **$0.0049** | **12 s** |
+|  | with Serena | 99 | 89.9% | $0.0100 | 33 s |
+
+- Against Claude Code alone: cost -36% (-42 to -30) and time -50% (-57 to -42) with Opus, -52% (-57 to -47) and -63% (-69 to -57) with Haiku. Against Serena with Haiku: -52% (-56 to -47) and -64% (-69 to -58).
+- These three pairs had missed the bar with an earlier build, on other tasks. Of CodeGraph, Gortex and Graphify there is only that earlier measurement, with Haiku: galpi took 53, 70 and 87% less time and 26, 77 and 24% less cost.
+- 264 sessions were planned and 429 ran, as the number of repetitions had been left out of the command. Both counts were judged and both meet the bar.
+
+<details>
+<summary>The 40 tasks (method; its declarations, its calls, and whether the parameter goes last)</summary>
+
+They were drawn by rule: 3 to 15 declarations and 5 to 40 calls in at least four files. Left out before any session: declarations written by a macro, and types with overloads of that name, as the compilers' lists are not reliable there.
+
+| Repository | Methods |
+| --- | --- |
+| BabylonJS/Babylon.js (0bb9879) | `maximizeInPlaceFromFloats` (packages/dev/core/src/Maths/tensor.ts:245; 8, 13), `isTrue` (packages/dev/core/src/Engines/Processors/Expressions/shaderDefineExpression.ts:28; 6, 6) |
+| backstage/backstage (cfde185) | `getIndexer` (plugins/search-backend-node/src/types.ts:107; 5, 10), `readConfigData` (packages/config-loader/src/sources/types.ts:77; 8, 13), `getPrivateSigningKey` (packages/backend-defaults/src/entrypoints/auth/plugin/keys/types.ts:34; 3, 9, last) |
+| mikro-orm/mikro-orm (0b8bba1) | `propertyToColumnName` (packages/core/src/naming-strategy/NamingStrategy.ts:23; 5, 11), `nativeDelete` (packages/core/src/drivers/IDatabaseDriver.ts:129; 4, 12) |
+| microsoft/playwright (854ed01) | `updateExtraHTTPHeaders` (packages/playwright-core/src/server/page.ts:74; 6, 7) |
+| celery/celery (a81ddb8) | `_get_info` (celery/concurrency/base.py:164; 5, 6) |
+| matplotlib/matplotlib (9a6b983) | `set_message` (lib/matplotlib/backend_bases.py:3087; 6, 5, last) |
+| python/mypy (9f6f068) | `visit_comparison_expr` (mypy/visitor.py:75; 15, 5), `record_incomplete_ref` (mypy/semanal_shared.py:113; 3, 8, last) |
+| sympy/sympy (562ebf5) | `emptyPrinter` (sympy/printing/printer.py:351; 10, 11), `exsqrt` (sympy/polys/domains/domain.py:1539; 6, 29) |
+| Textualize/textual (f69e7d7) | `get_optimal_width` (src/textual/visual.py:147; 5, 5, last), `merge` (src/textual/css/styles.py:739; 3, 8, last) |
+| containerd/containerd (fe1c32d) | `Pull` (internal/cri/server/images/service.go:50; 3, 35), `Subscribe` (core/events/events.go:79; 6, 15), `UpdateImage` (internal/cri/server/service.go:105; 3, 5, last), `Transfer` (core/transfer/transfer.go:32; 5, 16) |
+| minio/minio (7aac2a2) | `ReadFile` (cmd/storage-interface.go:93; 6, 9) |
+| hashicorp/terraform (ff79b3b) | `ProvisionOutput` (internal/terraform/hook.go:102; 8, 6), `IsLocalOperations` (internal/command/meta_backend.go:93; 4, 5, last), `LogFindingLatestVersion` (internal/command/views/provider_installation_logger.go:32; 5, 5) |
+| apache/calcite (6ffa084) | `getStructKind` (core/src/main/java/org/apache/calcite/rel/type/RelDataType.java:90; 4, 24, last), `allowLenientCoercion` (core/src/main/java/org/apache/calcite/sql/validate/SqlConformance.java:722; 4, 6), `expandOrderExpr` (core/src/main/java/org/apache/calcite/sql/validate/SqlValidator.java:755; 3, 5, last) |
+| google/guava (8828ed0) | `addOutEdge` (android/guava/src/com/google/common/graph/NetworkConnections.java:76; 5, 5) |
+| jhy/jsoup (d90d575) | `wantsNodes` (src/main/java/org/jsoup/select/Evaluator.java:129; 5, 9) |
+| apache/lucene (022ac71) | `toComponent2D` (lucene/core/src/java/org/apache/lucene/geo/Geometry.java:22; 11, 5), `getNumIndexDimensions` (lucene/core/src/java/org/apache/lucene/index/PointValues.java:490; 12, 17, last) |
+| apache/zookeeper (2af5728) | `waitForNewLeaderAck` (zookeeper-server/src/main/java/org/apache/zookeeper/server/quorum/LearnerMaster.java:145; 3, 5, last) |
+| diesel-rs/diesel (7418251) | `applied_migrations` (diesel_migrations/src/migration_harness.rs:162; 4, 9), `finish` (diesel/src/query_builder/mod.rs:202; 4, 17) |
+| nushell/nushell (0fe8a76) | `collect_data` (crates/nu-explore/src/explore/views/mod.rs:105; 7, 9), `flush` (crates/nu-plugin-core/src/interface/mod.rs:69; 8, 5), `custom_value_partial_cmp` (crates/nu_plugin_polars/src/dataframe/values/mod.rs:346; 3, 8) |
+| wezterm/wezterm (5bd1a6a) | `set_position` (wezterm-gui/src/quad.rs:107; 4, 14), `image_dimensions` (window/src/bitmaps/mod.rs:98; 3, 20, last), `get_current_working_dir` (mux/src/pane.rs:330; 8, 7, last) |
+
+</details>
+
 ### External LLM unprompted MCP evaluation and subagent A/B
 
 These three evaluations call paid models. They were made with galpi 0.1.1 and 0.1.2 and **not repeated with 0.3.0**. The samples are small, so they show what happened in these sessions and are no general claim on cost or success.

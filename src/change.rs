@@ -565,6 +565,16 @@ pub fn change(db: &Connection, root: &Path, asked: &Change) -> rusqlite::Result<
         shown += lines.len();
         texts.push(text);
     }
+    // `audit` where `"audit"` was meant. A name in capitals (`None`) may come with the language.
+    if let Some(name) = argument.filter(|name| *name != parameter && name.starts_with(|letter: char| letter.is_lowercase() || letter == '_') && read.iter().all(|file| word(&file.source, name).is_none())) {
+        let written = read.iter().zip(&texts).any(|(file, text)| {
+            let tree = lang::of(&file.path).and_then(|lang| lang.grammar(&file.path)).and_then(|grammar| parse(grammar, text));
+            tree.zip(word(text, name)).is_some_and(|(tree, at)| tree.root_node().descendant_for_byte_range(at, at + name.len()).is_some_and(|node| node.kind() == "identifier"))
+        });
+        if written && !tx.prepare_cached("SELECT 1 FROM symbol WHERE name = ?1")?.exists([name])? {
+            return Ok(Err(format!("`{name}` would be passed as a name, and neither these files nor the index have one. Text needs its quotes in `argument`: `\"{name}\"`. Nothing was written.")));
+        }
+    }
     if shown > SHOWN {
         told.push(format!("{} more, changed in the same way (`git diff` has them)", shown - SHOWN));
     }
@@ -656,6 +666,12 @@ fn passed(list: &List, source: &str, position: usize, argument: Option<&str>, pa
         return Err("a call that leaves out arguments before this one");
     }
     Ok(Some(list.insert(source, position, argument)))
+}
+
+/// Where `name` stands as a word of its own.
+fn word(text: &str, name: &str) -> Option<usize> {
+    let joins = |letter: char| letter.is_alphanumeric() || letter == '_';
+    text.match_indices(name).map(|(at, _)| at).find(|&at| !text[..at].ends_with(joins) && !text[at + name.len()..].starts_with(joins))
 }
 
 /// The definitions of the one function or method that is asked for: overloads are several.

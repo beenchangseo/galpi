@@ -139,7 +139,7 @@ What is listed and left to you, under `not changed` or `not linked`:
 - Lambdas and method references, if the method is the only one without a body in a Java interface. They are not listed, as they do not have the name, but the last line says so.
 - What the body of the definition does with the parameter, comments and documentation.
 
-The answer ends with `complete:` if nothing is left. Nothing is written if the name has several definitions and none was chosen, if a file changed since it was indexed, if a file would no longer parse, or if the definition has a parameter of that name already. Constructors are not changed. The edits are not staged or committed, so `git diff` shows them and `git checkout` takes them back.
+The answer ends with `complete:` if nothing is left. Nothing is written if the name has several definitions and none was chosen, if a file changed since it was indexed, if a file would no longer parse, if the definition has a parameter of that name already, or if `argument` is a bare name that neither the files to change nor the index have, such as `audit` where `"audit"` was meant. Constructors are not changed. The edits are not staged or committed, so `git diff` shows them and `git checkout` takes them back.
 
 ## Read an answer
 

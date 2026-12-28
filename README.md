@@ -91,7 +91,17 @@ galpi change Greeter.greet --parameter "origin: string" --argument "'web'" --pos
 
 <sub>Measured 2026-12-23 on Apple M4 (24 GB) against compiler oracles (`tsc`, `pyright`, `go/types`, `javac`, `rust-analyzer`). Full 28-repo tables, 5 unseen holdout repos, and reproduction scripts: [measure/README.md](measure/README.md). Since 0.3.3 an answer about callers also runs a text search, which adds 15 to 130 ms in repositories of 645 to 11,688 files.</sub>
 
-**In agent sessions.** Claude Code changed one definition and all its calls, in 46 tasks from eight public repositories. With Opus 5.6, galpi 0.3.3 made that 21% cheaper and 23% faster than Claude Code alone. With Haiku 5.5 it was 14% and 15%, which misses the 20% we had set as the bar. Every call was found with and without galpi. Other kinds of work were not measured. [Details and limits](measure/README.md#changing-a-definition-and-all-its-calls).
+**In agent sessions.** Claude Code added a parameter to a method that several types implement, and to all of them and their calls, in 40 tasks from 20 public repositories that galpi had not been tried on (1,040 sessions).
+
+| Galpi against | Haiku 5.5: cost / time | Opus 5.6: cost / time |
+| --- | ---: | ---: |
+| Claude Code alone | **-54% / -66%** | **-34% / -51%** |
+| with CodeGraph 1.6.7 | -57% / -64% | -51% / -53% |
+| with Gortex 0.64.14 | -84% / -80% | -74% / -79% |
+| with Graphify 0.9.133 | -60% / -86% | -40% / -85% |
+| with Serena 2.1.0 | -54% / -66% | -38% / -53% |
+
+Everything was right in 97.5% of the sessions with galpi. Without it that was 85.0% with Haiku and 97.5% with Opus. This is the work `change_signature` is made for, and it was our third attempt: with `find_symbol` alone the bar of 20% was missed twice. In everyday sessions we have seen no saving. [Details and limits](measure/README.md#adding-a-parameter-to-a-method-that-several-types-implement).
 
 ## Code graph tools
 
@@ -106,9 +116,9 @@ galpi change Greeter.greet --parameter "origin: string" --argument "'web'" --pos
 
 ### When another tool fits better
 
-Galpi only reads code, in one repository at a time, in the languages listed above. Stay with, or add, another tool if you need:
+Galpi reads code in one repository at a time, in the languages listed above, and edits nothing but parameters. Stay with, or add, another tool if you need:
 
-- **Renaming or editing symbols**: Serena or Gortex.
+- **Renaming symbols, or editing more than parameters**: Serena or Gortex.
 - **Contracts between repositories**, such as an HTTP API and its clients: Gortex.
 - **Documents, PDFs and images** in the same graph as the code: Graphify.
 - **Web routes** linked to the functions that serve them: CodeGraph.

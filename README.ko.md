@@ -91,7 +91,17 @@ galpi change Greeter.greet --parameter "origin: string" --argument "'web'" --pos
 
 <sub>2026년 12월 23일 Apple M4(24 GB)에서 컴파일러 5종(`tsc`, `pyright`, `go/types`, `javac`, `rust-analyzer`)과 대조 측정. 28개 저장소 전체 표와 미관측 저장소 5종, 재현 스크립트는 [measure/README.md](measure/README.md)에 있습니다. 0.3.3부터는 호출자를 묻는 답에 글자 검색이 붙어, 파일 645~11,688개인 저장소에서 15~130ms가 더 걸립니다.</sub>
 
-**에이전트 세션에서.** Claude Code로 정의 하나와 그 호출처를 모두 고치는 작업을 공개 저장소 8개의 과제 46개로 쟀습니다. galpi 0.3.3을 붙이면 Opus 5.6에서는 Claude Code만 쓸 때보다 비용이 21%, 시간이 23% 줄었습니다. Haiku 5.5에서는 14%와 15%로, 미리 정한 기준 20%에 못 미쳤습니다. 호출처는 galpi가 있든 없든 모두 찾았습니다. 다른 종류의 작업은 재지 않았습니다. [자세한 값과 한계(영문)](measure/README.md#changing-a-definition-and-all-its-calls).
+**에이전트 세션에서.** 여러 타입이 구현하는 메서드에 매개변수를 더하고, 구현과 호출을 모두 고치는 작업을 Claude Code로 쟀습니다. 과제는 galpi를 시험해 본 적 없는 공개 저장소 20개에서 뽑은 40개, 세션은 1,040개입니다.
+
+| galpi를 견준 상대 | Haiku 5.5: 비용 / 시간 | Opus 5.6: 비용 / 시간 |
+| --- | ---: | ---: |
+| Claude Code만 | **-54% / -66%** | **-34% / -51%** |
+| CodeGraph 1.6.7 | -57% / -64% | -51% / -53% |
+| Gortex 0.64.14 | -84% / -80% | -74% / -79% |
+| Graphify 0.9.133 | -60% / -86% | -40% / -85% |
+| Serena 2.1.0 | -54% / -66% | -38% / -53% |
+
+galpi를 붙인 세션은 97.5%가 모두 맞게 고쳤습니다. Claude Code만 쓰면 Haiku는 85.0%, Opus는 97.5%였습니다. 이 작업은 `change_signature`가 바로 하는 일이고, 세 번째 시도에서 얻은 값입니다. `find_symbol`만 있을 때는 미리 정한 기준 20%에 두 번 못 미쳤습니다. 평소의 세션에서는 아낀 것이 보이지 않았습니다. [자세한 값과 한계(영문)](measure/README.md#adding-a-parameter-to-a-method-that-several-types-implement).
 
 ## 코드 그래프 도구 비교
 
@@ -106,9 +116,9 @@ galpi change Greeter.greet --parameter "origin: string" --argument "'web'" --pos
 
 ### 다른 도구가 더 맞는 경우
 
-Galpi는 코드를 읽기만 하고, 한 번에 저장소 하나만, 위에 적은 언어만 봅니다. 아래가 필요하면 그 도구를 그대로 쓰거나 함께 쓰세요.
+Galpi는 한 번에 저장소 하나만, 위에 적은 언어만 읽고, 고치는 것은 매개변수뿐입니다. 아래가 필요하면 그 도구를 그대로 쓰거나 함께 쓰세요.
 
-- **이름 바꾸기, 심볼 고치기**: Serena 또는 Gortex
+- **이름 바꾸기, 매개변수 말고 다른 것 고치기**: Serena 또는 Gortex
 - **저장소 사이의 계약**(HTTP API와 그것을 부르는 쪽 등): Gortex
 - **문서, PDF, 그림**까지 코드와 같은 그래프에서 보기: Graphify
 - **웹 경로**와 그것을 처리하는 함수의 연결: CodeGraph

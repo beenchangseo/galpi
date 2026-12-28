@@ -281,3 +281,30 @@ fn what_may_implement_it_without_saying_so_is_told() {
     let answer = repo.ask(add("Pair.left", None, Some(0), "String origin", "\"x\""));
     assert!(done(&answer), "no lambda can stand for one of two: {answer:?}");
 }
+
+#[test]
+fn text_without_its_quotes_is_not_written_as_a_name() {
+    let files = [
+        ("src/a.ts", "export class Shape {\n  area(scale: number) { return scale; }\n}\nexport const use = (shape: Shape) => shape.area(2);\n"),
+        ("src/b.ts", "export const web = 'web';\n"),
+        ("go.mod", "module m\n\ngo 1.22\n"),
+        ("g/g.go", "package g\n\ntype T struct{}\n\nfunc (t T) Walk(n int) int { return n }\n\nfunc Use(t T) int { return t.Walk(1) }\n"),
+        ("p/p.py", "class P:\n    def go(self, n):\n        return n\n\n\ndef use(p: P):\n    return p.go(1)\n"),
+        ("src/app/Main.java", "package app;\n\npublic class Main {\n    int one(int n) { return n; }\n\n    int two() { return one(1); }\n}\n"),
+        ("Cargo.toml", "[package]\nname = \"r\"\n"),
+        ("src/lib.rs", "pub struct R;\n\nimpl R {\n    pub fn run(&self, n: u8) -> u8 { n }\n}\n\npub fn call(r: R) -> u8 { r.run(1) }\n"),
+    ];
+    let repo = Repo::new("quotes", &files);
+    for (name, parameter) in [("Shape.area", "origin: string"), ("T.Walk", "origin string"), ("P.go", "origin"), ("Main.one", "String origin"), ("R.run", "origin: &str")] {
+        let answer = repo.ask(add(name, None, Some(0), parameter, "audit"));
+        assert!(answer.as_ref().is_err_and(|why| why.contains("`\"audit\"`") && why.ends_with("Nothing was written.")), "{name}: {answer:?}");
+    }
+    for (path, text) in &files {
+        same(&repo, path, text);
+    }
+    // Names that are known: of the language, of another file, of the parameter itself, and what is more than a name.
+    for (name, parameter, argument) in [("T.Walk", "a *int", "nil"), ("P.go", "a", "None"), ("Main.one", "String a", "null"), ("R.run", "a: Option<u8>", "None"), ("Shape.area", "a: unknown", "undefined"), ("Shape.area", "b: string", "web"), ("Shape.area", "c: string", "c"), ("Shape.area", "d: string", "make()")] {
+        let answer = repo.ask(add(name, None, Some(0), parameter, argument));
+        assert!(done(&answer), "{name} {argument}: {answer:?}");
+    }
+}
