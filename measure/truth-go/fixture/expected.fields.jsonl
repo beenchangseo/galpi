@@ -1,0 +1,6 @@
+{"file":"app/main.go","line":11,"name":"Circle","k":"key","d":[["shape/embed.go",5]],"o":false}
+{"file":"app/main.go","line":11,"name":"Label","k":"key","d":[["shape/embed.go",6]],"o":false}
+{"file":"app/values.go","line":14,"name":"OnDone","k":"key","d":[["shape/embed.go",11]],"o":false}
+{"file":"app/values.go","line":15,"name":"OnDone","k":"use","d":[["shape/embed.go",11]],"o":false}
+{"file":"shape/area.go","line":7,"name":"R","k":"use","d":[["shape/shape.go",12]],"o":false}
+{"file":"shape/shape.go","line":18,"name":"R","k":"key","d":[["shape/shape.go",12]],"o":false}
