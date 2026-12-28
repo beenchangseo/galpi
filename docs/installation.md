@@ -105,7 +105,7 @@ An agent decides by itself whether it asks Galpi or searches with grep, and with
   Before you search or read code files, use galpi's `find_symbol` tool, or `galpi find <name>` in a shell, to find definitions and their callers. The answer includes a text search for the name, so do not grep for it again. To add or remove a parameter, call `change_signature` first: it edits the definition, every override and every call.
   ```
 
-- Claude Code shows an agent only the names of most MCP tools until it looks one up. Galpi asks for its two tools to be [loaded from the start](https://code.claude.com/docs/en/mcp), so their descriptions, about 1,300 tokens, are in every session. To have it looked up like the others, set `"alwaysLoad": false` in the `galpi` entry of your config (Claude Code 2.1.287 or later).
+- Claude Code shows an agent only the names of most MCP tools until it looks one up. Galpi asks for its two tools to be [loaded from the start](https://code.claude.com/docs/en/mcp), so their descriptions are in every session. With the server's instructions and the guidance lines above, that is about 1,950 tokens. To have it looked up like the others, set `"alwaysLoad": false` in the `galpi` entry of your config (Claude Code 2.1.287 or later).
 
 ### Register with Codex only
 
