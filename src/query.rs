@@ -1974,10 +1974,10 @@ fn tight(answer: &Value) -> bool {
 fn search(tx: &Connection, root: &Path, request: &Request, name: &str, found: &[&Found], given: Option<&Given>, answer: &mut Value) -> rusqlite::Result<()> {
     let Some(given) = given.filter(|_| request.search) else { return Ok(()) };
     let room = spare(answer, request.limit).unwrap_or(0);
-    let note = if request.stretch && room < mentions::LINES { None } else { Some(mentions::note(tx, root, name, found, given, room)?) };
+    let note = if request.stretch && room < mentions::LINES { None } else { Some(mentions::note(tx, root, name, found, given, room, &|_, line| line)?) };
     match note {
-        Some(note) if note.as_ref().is_none_or(|(_, left)| *left == 0) => answer["mentions"] = json!(note.map(|(lines, _)| lines)),
-        Some(note) => (answer["mentions"], answer["tight"]) = (json!(note.map(|(lines, _)| lines)), json!(true)),
+        Some(note) if note.as_ref().is_none_or(|(_, left, _)| *left == 0) => answer["mentions"] = json!(note.map(|(lines, ..)| lines)),
+        Some(note) => (answer["mentions"], answer["tight"]) = (json!(note.map(|(lines, ..)| lines)), json!(true)),
         None => answer["tight"] = json!(true),
     }
     Ok(())

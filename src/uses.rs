@@ -616,6 +616,11 @@ impl Uses {
         self.places.iter().flat_map(|(path, lines)| lines.keys().map(move |&line| (path, line)))
     }
 
+    /// Lines that only import or export it, or else those that pass it on.
+    pub fn split(&self, statements: bool) -> impl Iterator<Item = (String, usize)> {
+        self.places.iter().flat_map(move |(path, lines)| lines.iter().filter(move |(_, kinds)| only_named(**kinds) == statements).map(move |(&line, _)| (path.clone(), line)))
+    }
+
     /// How many lines have each kind of use: `2 read, 1 import`, or `0`.
     pub fn counted(&self) -> String {
         let mut count = [0; 8];

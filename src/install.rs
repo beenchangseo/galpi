@@ -992,7 +992,9 @@ const END: &str = "<!-- galpi:end -->";
 const SECTION: &str = "<!-- galpi:start: written by `galpi install`, removed by `galpi uninstall`. Changes between these two lines are lost. -->
 ## galpi
 
-For TypeScript, JavaScript, Python, Go, Java and Rust code, ask galpi's `find_symbol` tool (`galpi find <name>` in a shell) before you search or read files to find where something is defined, called or used, and always before you change or remove a definition. Pass its `file` too if you know it.
+To add or remove a parameter in TypeScript, JavaScript, Python, Go, Java or Rust code, call galpi's `change_signature` tool first, with no search and no `find_symbol` before it. It edits the definition, what overrides or implements it and every call, and lists what is left for you. If its answer ends with `complete:`, the edit is done and checked: no search, `git diff` or reading after it finds anything new.
+
+For anything else in that code, ask galpi's `find_symbol` tool (`galpi find <name>` in a shell) before you search or read files to find where something is defined, called or used, and always before you change or remove a definition. Pass its `file` too if you know it.
 
 One default answer has every place to edit: callers in all files, what overrides or implements it with the callers of that, and a text search for the name. If it ends with `complete:`, the edit comes next: change the listed lines in one command (`perl`, `sed`) that ends with `git grep -nw <name>`. That checks the edit, and the same search before it finds nothing new. Use grep for text, config files and other languages. Tell subagents to use galpi too.
 <!-- galpi:end -->";

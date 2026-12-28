@@ -7,7 +7,7 @@ use std::{
 };
 
 use galpi::{
-    hierarchy,
+    change, hierarchy,
     index::{self, Error, Index, Scan, default_db},
     install, properties,
     query::{self, Pending},
@@ -23,6 +23,7 @@ const USAGE: &str = "usage:
   galpi serve [--root <dir>] [--db <file>] [--limit <n>]   MCP server on stdin/stdout
   galpi index [--root <dir>] [--db <file>]         build or refresh the index
   galpi find [<name>] [--file <path>] [--show <what>] [--diff <commit>] [--limit <n>] [--cursor <c>] [--no-source] [--no-snippets] [--root <dir>] [--db <file>]
+  galpi change <name> [--file <path>] (--parameter <text> [--argument <code>] | --remove) [--position <n>] [--root <dir>] [--db <file>]   add or remove a parameter, in the definition, what overrides it and every call
   galpi status [--root <dir>] [--db <file>] [--json] show index and agent registration status without modifying anything
   galpi edges [--root <dir>] [--db <file>]         print each file's import edges, one JSON object per line
   galpi calls [--root <dir>] [--db <file>]         print each file's definitions and calls, one JSON object per line
@@ -107,7 +108,7 @@ fn run() -> Result<(), Error> {
         }
         return upgrade::run(check);
     }
-    if !matches!(command.as_str(), "index" | "find" | "edges" | "calls" | "uses" | "properties" | "hierarchy") {
+    if !matches!(command.as_str(), "index" | "find" | "change" | "edges" | "calls" | "uses" | "properties" | "hierarchy") {
         return Err(usage());
     }
     // If the folder to bind to is unknown, do not guess.
@@ -162,6 +163,25 @@ fn run() -> Result<(), Error> {
             arguments.extend(args.pop().map(|name| ("name".to_string(), name.into())));
             let answer = query::find(index.db(), index.root(), &serve::request(&arguments, None)?, &Pending::default(), || {})?;
             print!("{}", query::render(&answer));
+        }
+        "change" => {
+            let mut arguments = serde_json::Map::new();
+            for key in ["file", "parameter", "argument"] {
+                arguments.extend(option(&mut args, &format!("--{key}"))?.map(|value| (key.to_string(), value.into())));
+            }
+            if let Some(position) = option(&mut args, "--position")? {
+                arguments.insert("position".into(), position.parse::<u64>().map_err(|_| "--position needs a number")?.into());
+            }
+            if let Some(at) = args.iter().position(|arg| arg == "--remove") {
+                args.remove(at);
+                arguments.insert("remove".into(), true.into());
+            }
+            if args.len() != 1 || args[0].starts_with("--") {
+                return Err(usage());
+            }
+            arguments.extend(args.pop().map(|name| ("name".to_string(), name.into())));
+            index.settle_all()?;
+            println!("{}", change::change(index.db(), index.root(), &serve::asked_change(&arguments)?)??);
         }
         "edges" if args.is_empty() => print_edges(&index)?,
         "calls" if args.is_empty() => print_calls(&index)?,

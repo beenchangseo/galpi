@@ -90,8 +90,8 @@ fn repositories(db: &Connection, root: &Path) -> rusqlite::Result<Vec<String>> {
     Ok(folders.into_iter().collect())
 }
 
-/// A heading and the first lines, at most `room` in all, for the definitions `own`, and how many lines had no room. None if git cannot search here.
-pub(crate) fn note(db: &Connection, root: &Path, name: &str, own: &[&Found], given: &Given, room: usize) -> rusqlite::Result<Option<(Vec<String>, usize)>> {
+/// A heading and the first lines, at most `room` in all, for the definitions `own`, how many lines had no room, and how many calls are not linked to a definition. None if git cannot search here. `now` gives the number a line of a file will have when this is read.
+pub(crate) fn note(db: &Connection, root: &Path, name: &str, own: &[&Found], given: &Given, room: usize, now: &dyn Fn(&str, usize) -> usize) -> rusqlite::Result<Option<(Vec<String>, usize, usize)>> {
     if room == 0 {
         return Ok(None);
     }
@@ -154,7 +154,7 @@ pub(crate) fn note(db: &Connection, root: &Path, name: &str, own: &[&Found], giv
         if let Some(definitions) = definitions.get_mut(path) {
             here.extend(definitions.extract_if(.., |(_, first, last)| (*first..=*last).contains(&at)).map(|(id, ..)| id));
         }
-        let plain = || (path, format!("{path}:{at} | {}", clip(text)));
+        let plain = || (path, format!("{path}:{} | {}", now(path, at), clip(text)));
         if given.printed.contains(place) {
             continue;
         }
@@ -185,7 +185,7 @@ pub(crate) fn note(db: &Connection, root: &Path, name: &str, own: &[&Found], giv
     rest.retain(|(.., text)| every <= PLAIN || used(text, name));
     // Too many are not listed, so their files are not read.
     let read = rest.len() <= PLAIN;
-    let rest: Vec<Line> = rest.into_iter().map(|(path, at, text)| (path, format!("{path}:{at} | {}", if read { shown(&root.join(path), at, text, name) } else { String::new() }))).collect();
+    let rest: Vec<Line> = rest.into_iter().map(|(path, at, text)| (path, format!("{path}:{} | {}", now(path, at), if read { shown(&root.join(path), at, text, name) } else { String::new() }))).collect();
 
     let files: BTreeSet<&str> = unread.iter().copied().collect();
     let files: Vec<String> = files.into_iter().map(str::to_string).collect();
@@ -201,8 +201,9 @@ pub(crate) fn note(db: &Connection, root: &Path, name: &str, own: &[&Found], giv
     .into_iter()
     .filter_map(|(number, told)| (number > 0).then_some(told))
     .collect();
-    if !unlinked.is_empty() {
-        counts.push(format!("{} not linked to a definition{}", count(unlinked.len(), "call"), unlisted(&unlinked)));
+    let open = unlinked.len();
+    if open > 0 {
+        counts.push(format!("{} not linked to a definition{}", count(open, "call"), unlisted(&unlinked)));
     }
     if every > 0 {
         counts.push(format!("{every} more{}", listed(&rest, every)));
@@ -218,7 +219,7 @@ pub(crate) fn note(db: &Connection, root: &Path, name: &str, own: &[&Found], giv
     let mut lines: Vec<String> = lines.iter().map(|(path, text)| format!("  {}", once(&mut last, path, text))).collect();
     let whole = given.whole && left == 0 && lines.len() + 1 < room && !counts.iter().any(|count| count.ends_with(LEFT_OUT));
     lines.extend(whole.then(|| ENDS.to_string()));
-    Ok(Some(([vec![format!("`git grep --untracked -w {name}`, already done, finds besides these lines: {}{colon}", counts.join(", "))], lines].concat(), left)))
+    Ok(Some(([vec![format!("`git grep --untracked -w {name}`, already done, finds besides these lines: {}{colon}", counts.join(", "))], lines].concat(), left, open)))
 }
 
 #[cfg(test)]

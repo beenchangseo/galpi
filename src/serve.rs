@@ -26,6 +26,7 @@ use rusqlite::Connection;
 use serde_json::{Value, json};
 
 use crate::{
+    change::{Change, What, change},
     index::{Error, Index, SETTLE, SHARE, Scan, ignore_matcher, is_open, reader},
     lang,
     others::Others,
@@ -67,6 +68,45 @@ fn apply_settle_result(result: Result<bool, impl std::fmt::Display>, settled: &m
 }
 
 const TOOL: &str = "find_symbol";
+const CHANGE: &str = "change_signature";
+/// How long a change waits for the index to have the last edits.
+const CAUGHT_UP: Duration = Duration::from_secs(20);
+
+/// Arguments the tool that changes parameters takes.
+pub fn change_schema() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "name": { "type": "string", "description": "Function or method. `Class.method` picks one." },
+            "file": { "type": "string", "description": "Where it is defined: path from the worktree root, or `path:line`." },
+            "parameter": { "type": "string", "description": "To add one: as the definition would write it, `origin: string`, `String origin`, `origin string`." },
+            "argument": { "type": "string", "description": "What every call passes for it, as code: `'audit'`. Unset: calls stay as they are." },
+            "position": { "type": "integer", "minimum": 0, "description": "Which parameter, 0 is the first (`self` does not count). Unset: the last." },
+            "remove": { "type": "boolean", "description": "True: take the parameter at `position` out, with what calls pass for it." },
+            "root": { "type": "string", "description": "Another worktree, if you work there: absolute path." },
+        },
+        "required": ["name"],
+    })
+}
+
+/// Reads the arguments into a change.
+pub fn asked_change(arguments: &JsonObject) -> Result<Change, String> {
+    let text = |key: &str| match arguments.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(text)) => Ok(Some(text.trim().to_string()).filter(|text| !text.is_empty())),
+        Some(_) => Err(format!("`{key}` must be a string")),
+    };
+    let position = match arguments.get("position") {
+        None | Some(Value::Null) => None,
+        Some(at) => Some(at.as_u64().ok_or("`position` must be 0 or more")? as usize),
+    };
+    let what = match (arguments.get("remove").and_then(Value::as_bool).unwrap_or(false), text("parameter")?, text("argument")?) {
+        (true, None, None) => What::Remove,
+        (false, Some(parameter), argument) => What::Add { parameter, argument },
+        _ => return Err("give `parameter` with `argument` to add one, or `remove: true` with `position`".to_string()),
+    };
+    Ok(Change { name: text("name")?.ok_or("`name` is required")?, file: text("file")?, position, what })
+}
 
 /// Arguments the query tool takes. `fixed` is the page size fixed when the server started.
 pub fn tool_schema(fixed: Option<usize>) -> Value {
@@ -191,17 +231,27 @@ impl ServerHandler for Server {
         .with_annotations(ToolAnnotations::new().read_only(true))
         // Claude Code shows an agent only the names of MCP tools until it searches for one. This one is to be thought of before grep, which is always in sight. `"alwaysLoad": false` in the user's config still hides it.
         .with_meta(MetaObject(rmcp::object!({ "anthropic/alwaysLoad": true })));
-        Ok(ListToolsResult::with_all_items(vec![tool]))
+        let Value::Object(schema) = change_schema() else { unreachable!("the tool argument schema is an object") };
+        let change = Tool::new(
+            CHANGE,
+            "Adds or removes a parameter of a function or method in one step: edits its definition, everything that overrides or implements it, and every call in all files (TS/JS, Python, Go, Java, Rust). \
+             Call it first: no search or `find_symbol` is needed before. Lists each changed line, then what it left for you. If that ends with `complete:`, the change is done and checked.",
+            Arc::new(schema),
+        )
+        .with_annotations(ToolAnnotations::new().read_only(false).destructive(false).idempotent(false).open_world(false))
+        .with_meta(MetaObject(rmcp::object!({ "anthropic/alwaysLoad": true })));
+        Ok(ListToolsResult::with_all_items(vec![tool, change]))
     }
 
     async fn call_tool(&self, call: CallToolRequestParams, _: RequestContext<RoleServer>) -> Result<CallToolResponse, ErrorData> {
-        if call.name != TOOL {
+        if call.name != TOOL && call.name != CHANGE {
             return Err(ErrorData::invalid_params(format!("unknown tool: {}", call.name), None));
         }
         let refuse = |error: &str, message: &str| Ok(CallToolResult::error(vec![ContentBlock::text(query::render(&json!({ "error": error, "message": message })))]).into());
         let arguments = call.arguments.unwrap_or_default();
         // Read all of the question first, so that a wrong one opens no index.
-        let request = request(&arguments, self.limit).map_err(|message| ErrorData::invalid_params(message, None))?;
+        let wrong = |message: String| ErrorData::invalid_params(message, None);
+        let asked = if call.name == CHANGE { Err(asked_change(&arguments).map_err(wrong)?) } else { Ok(request(&arguments, self.limit).map_err(wrong)?) };
         let bound = match arguments.get("root") {
             Some(Value::String(root)) if !root.is_empty() => match self.others.open(self.bound.as_ref(), root) {
                 Ok(bound) => bound,
@@ -212,6 +262,26 @@ impl ServerHandler for Server {
                 None => return refuse("no_project", "Started outside a project. Name one with `root`, or start the server inside a git worktree or with `--root <dir>`."),
             },
             Some(_) => return Err(ErrorData::invalid_params("`root` must be a string", None)),
+        };
+        let request = match asked {
+            Ok(request) => request,
+            Err(asked) => {
+                let began = Instant::now();
+                let behind = |pending: &Pending| pending.all || !pending.files.is_empty();
+                while behind(&bound.pending.lock().expect("the refresh side has not died")) {
+                    if began.elapsed() > CAUGHT_UP {
+                        return refuse("refreshing", "The index has not caught up with the last edits. Nothing was written. Ask again in a moment.");
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                let db = bound.db.lock().expect("one query at a time");
+                let done = change(&db, &bound.root, &asked).map_err(|error| ErrorData::internal_error(error.to_string(), None))?;
+                return Ok(match done {
+                    Ok(told) => CallToolResult::success(vec![ContentBlock::text(told)]),
+                    Err(why) => CallToolResult::error(vec![ContentBlock::text(why)]),
+                }
+                .into());
+            }
         };
         // Read the in-progress set first. A refresh that ends after this read stays "refreshing", which is not wrong; the reverse order could miss one.
         let pending = bound.pending.lock().expect("the refresh side has not died").clone();

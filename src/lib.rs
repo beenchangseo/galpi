@@ -1,3 +1,4 @@
+pub mod change;
 mod components;
 mod cycles;
 mod diff;

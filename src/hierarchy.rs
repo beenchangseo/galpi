@@ -12,6 +12,7 @@ use rusqlite::{Connection, OptionalExtension, Row, params};
 use serde_json::{Value, json};
 
 use crate::{
+    change::Family,
     diff::some,
     go_sets::Sets,
     go_types, java_types,
@@ -42,7 +43,7 @@ pub(crate) struct Def {
     pub kind: String,
     binding: Option<String>,
     pub line: usize,
-    end: usize,
+    pub end: usize,
     access: Option<String>,
     written: Option<String>,
 }
@@ -747,6 +748,31 @@ impl<'a> Kin<'a> {
         Ok((found, stopped))
     }
 
+    /// The definitions that have to take the same parameters as `found`. None if there are too many to look at.
+    pub fn family(&mut self, found: &[&Found]) -> rusqlite::Result<Option<Family>> {
+        let own = defs(self.db, "WHERE s.id IN (SELECT value FROM json_each(?1)) ORDER BY s.line", [json!(found.iter().map(|row| row.0).collect::<Vec<_>>()).to_string()])?;
+        let mut all = Family { defs: Vec::new(), also: Vec::new(), outside: BTreeSet::new() };
+        let mut seen = HashSet::new();
+        for def in own {
+            let (above, outside) = &*self.overridden(&def)?;
+            all.outside.extend(outside.iter().cloned());
+            all.defs.extend(std::iter::once(def).chain(above.iter().map(|(def, _)| def.clone())).filter(|def| seen.insert(def.id)));
+        }
+        for def in all.defs.clone().iter().filter(|def| def.is_method()) {
+            let (under, stopped) = self.overriding(def, MOST)?;
+            if stopped {
+                return Ok(None);
+            }
+            all.defs.extend(under.into_iter().filter(|def| seen.insert(def.id)));
+        }
+        for def in &all.defs {
+            for (other, _) in self.overridden(def)?.0.iter().filter(|(other, _)| !seen.contains(&other.id)) {
+                all.also.push((format!("{} {}:{}", def.full(), def.path, def.line), format!("{} {}:{}", other.full(), other.path, other.line)));
+            }
+        }
+        Ok(Some(all))
+    }
+
     /// Whether the method `of` is one that others implement, not override.
     fn is_interface(&self, of: &Def) -> rusqlite::Result<bool> {
         Ok(matches!(of.resolver(), Some(Resolver::Go | Resolver::Rust)) || owner(self.db, of)?.is_some_and(|owner| owner.kind == "interface"))
@@ -1001,7 +1027,7 @@ impl<'a> Kin<'a> {
     }
 
     /// The other overloads of a Java method.
-    fn overloads(&self, of: &Def) -> rusqlite::Result<HashSet<i64>> {
+    pub fn overloads(&self, of: &Def) -> rusqlite::Result<HashSet<i64>> {
         if of.resolver() != Some(Resolver::Java) {
             return Ok(HashSet::new());
         }
