@@ -11,7 +11,7 @@ Git 워크트리별 SQLite 색인으로 코딩 에이전트에 답하는 로컬 
 
 `TypeScript` · `JavaScript` · `Python` · `Go` · `Java` · `Rust`
 
-<sub>**단일 Rust 바이너리** · MCP 도구 1개(`find_symbol`) · 에이전트 33종 자동 감지 · 클라우드·API 키 없음</sub>
+<sub>**단일 Rust 바이너리** · MCP 도구 2개(`find_symbol`, `change_signature`) · 에이전트 33종 자동 감지 · 클라우드·API 키 없음</sub>
 
 28개 저장소 중앙값 **누락 0.03% · 오탐 0.04%** &nbsp;·&nbsp; `rg + Read` 대비 **응답 토큰 6.1배 절감** &nbsp;·&nbsp; 호출자 답 **15–130 ms**(글자 검색 포함)<br>
 <sub>컴파일러 5종 대조 ([정확도](measure/README.md#call-links-across-tools)) · 1,153 vs 6,979 토큰, 출력 제한 `rg + Read` 기준 ([토큰](measure/README.md#stratified-100-symbol-response-efficiency)) · 피크 메모리 115–290 MB ([속도](measure/README.md#speed-and-size))</sub>
@@ -49,7 +49,7 @@ codex "Galpi를 사용해 함수 하나의 정의, 확정 호출 위치, 닿는 
 지침에 적혀 있지 않으면 에이전트는 Galpi를 거의 부르지 않습니다. Claude Code와 Codex에는 설치 프로그램이 [지침을 넣을지 묻습니다](docs/installation.md#instructions-for-the-agent). 다른 에이전트에는 `AGENTS.md` 같은 지침 파일에 아래 한 줄을 넣습니다.
 
 ```text
-Before you search or read code files, use galpi's `find_symbol` tool, or `galpi find <name>` in a shell, to find definitions and their callers. The answer includes a text search for the name, so do not grep for it again.
+Before you search or read code files, use galpi's `find_symbol` tool, or `galpi find <name>` in a shell, to find definitions and their callers. The answer includes a text search for the name, so do not grep for it again. To add or remove a parameter, call `change_signature` first: it edits the definition, every override and every call.
 ```
 
 ## 물어볼 수 있는 것
@@ -68,6 +68,16 @@ Before you search or read code files, use galpi's `find_symbol` tool, or `galpi 
 | `main` 이후 바꾼 코드가 어디에 닿는지 | `galpi find --diff main` |
 
 모든 질문과 찾지 못하는 것은 [참고 문서(영문)](docs/reference.md#questions)에 있습니다.
+
+## 매개변수를 한 번에 바꾸기
+
+`change_signature`(터미널에서는 `galpi change`)는 매개변수 하나를 한 번에 더하거나 뺍니다. 정의, 그것을 재정의하거나 구현한 곳, 그래프가 확정한 호출을 모두 고칩니다. 확신할 수 없는 호출은 고치지 않고 알려 주며, 고친 파일이 문법에 맞지 않게 되면 아무것도 쓰지 않습니다.
+
+```sh
+galpi change Greeter.greet --parameter "origin: string" --argument "'web'" --position 0
+```
+
+[어떻게 정하고 무엇을 남기는지](docs/reference.md#change-a-signature)(영어).
 
 ## 핵심 벤치마크 요약
 

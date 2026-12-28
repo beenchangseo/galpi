@@ -3260,3 +3260,31 @@ fn a_property_in_too_many_files_says_what_was_not_read() {
     assert!(unknown.contains("property Other.ident: no declaration in the files that were read") && unknown.contains("2 more files have this name and were not read"), "{unknown}");
     let _ = fs::remove_dir_all(dir);
 }
+
+#[test]
+fn a_parameter_is_added_everywhere_and_the_next_answer_shows_it() {
+    let dir = scratch("change");
+    repo(&dir, 3);
+    let mut client = Client::handshake(&dir, &[]);
+    let tools = client.request("tools/list", json!({}));
+    let tool = &tools["result"]["tools"][1];
+    assert_eq!((&tool["name"], &tool["annotations"]["readOnlyHint"]), (&json!("change_signature"), &json!(false)), "{tools}");
+    // The first index may not be done: the server waits for it.
+    let mut change = |arguments: Value| {
+        let answer = client.request("tools/call", json!({ "name": "change_signature", "arguments": arguments }));
+        (answer["error"].is_object() || answer["result"]["isError"] == true, answer.to_string())
+    };
+    for wrong in [json!({ "name": "target" }), json!({ "parameter": "a: number" }), json!({ "name": "target", "remove": true, "parameter": "a: number" }), json!({ "name": "target", "parameter": "a: number", "position": -1 })] {
+        assert!(change(wrong.clone()).0, "{wrong}");
+    }
+    assert!(!fs::read_to_string(dir.join("src/lib.ts")).unwrap().contains("a: number"));
+    let (failed, answer) = change(json!({ "name": "target", "file": "src/lib.ts", "parameter": "a: number", "argument": "7" }));
+    assert!(!failed && answer.contains("changed 1 definition and 3 calls of target in 2 files") && answer.contains("complete:"), "{answer}");
+    assert!(fs::read_to_string(dir.join("src/lib.ts")).unwrap().starts_with("export function target(a: number) {"));
+    assert_eq!(fs::read_to_string(dir.join("src/app.ts")).unwrap().matches("target(7)").count(), 3);
+    let began = Instant::now();
+    while !client.find_settled(json!({ "name": "target" })).contains("target(7)") {
+        assert!(began.elapsed() < WAIT, "the change was not indexed");
+    }
+    let _ = fs::remove_dir_all(dir);
+}

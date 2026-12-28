@@ -106,6 +106,39 @@ When a name occurs in two to four files, the response has a section per file. Wh
 
 Continue a paginated reply with its `cursor` and the same `name`. The file may be left out if the reply printed it with the cursor. If the graph revision changes, query again from the first page.
 
+## Change a signature
+
+`change_signature` adds or removes a parameter and writes the files. In the terminal it is `galpi change`.
+
+| Argument | Type | Purpose |
+| --- | --- | --- |
+| `name` | string | Function or method, optionally qualified as `Owner.name`. |
+| `file` | string | Where it is defined: a path from the worktree root, or `path:line` for one of several there. |
+| `parameter` | string | To add one: the parameter as the definition would write it, such as `origin: string`, `String origin` or `origin string`. |
+| `argument` | string | What every call passes for it, as code. Without it, calls stay as they are, which suits a parameter with a default value. |
+| `position` | integer | Which parameter, `0` is the first. `self` and receivers do not count. Without it, the last one that is no rest parameter. |
+| `remove` | boolean | Takes the parameter at `position` out instead, with what calls pass for it. |
+| `root` | string | Another worktree, as for `find_symbol`. |
+
+```sh
+galpi change Greeter.greet --parameter "origin: string" --argument "'web'" --position 0
+galpi change Greeter.greet --remove --position 0
+```
+
+What is edited:
+
+- The definition, its overloads in TypeScript and Python, what it overrides or implements, and everything that overrides or implements one of those.
+- Every call of them that the graph confirms, in all files. Python calls get the argument by name (`origin="web"`) where it cannot stand in its place.
+
+What is listed and left to you, under `not changed` or `not linked`:
+
+- Calls whose target is not known, and calls that may be of another definition.
+- Calls that pass a list of arguments before that position (`f(...all)`), or leave out arguments before it.
+- Places where the function is passed on instead of called, definitions and calls written by a macro, and component files (`.vue`, `.svelte`, `.astro`).
+- What the body of the definition does with the parameter, comments and documentation.
+
+The answer ends with `complete:` if nothing is left. Nothing is written if the name has several definitions and none was chosen, if a file changed since it was indexed, if a file would no longer parse, or if the definition has a parameter of that name already. Constructors are not changed. The edits are not staged or committed, so `git diff` shows them and `git checkout` takes them back.
+
 ## Read an answer
 
 | Line | Meaning |

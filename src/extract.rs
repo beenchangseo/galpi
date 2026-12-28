@@ -5304,7 +5304,7 @@ func more(c *Box[int], i int) {
         const TYPO: lang::Rule = ("rules/typo.scm", "(class_definition name: (identifier) @name) @definiton.class");
         // Names used only in predicates just need to start with `_`.
         const ONLY: lang::Rule = ("rules/only.scm", "((identifier) @_which (#eq? @_which \"x\"))");
-        let python = |rules| Grammar { extensions: &[], language: || tree_sitter_python::LANGUAGE.into(), rules, uses: &[] };
+        let python = |rules| Grammar { extensions: &[], language: || tree_sitter_python::LANGUAGE.into(), rules, uses: &[], lists: &[] };
         let error = Rules::new(&python(&[GOOD, TYPO])).err().expect("a misspelled role name was accepted");
         assert!(error.starts_with("rules/typo.scm: ") && error.contains("@definiton.class"), "reports only the wrong name and its file: {error}");
         assert!(Rules::new(&python(&[GOOD, ONLY])).is_ok());

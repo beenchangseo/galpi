@@ -11,7 +11,7 @@ When a receiver type is unknown, Galpi lists candidates instead of guessing.
 
 `TypeScript` · `JavaScript` · `Python` · `Go` · `Java` · `Rust`
 
-<sub>**Single Rust binary** · 1 MCP tool (`find_symbol`) · 33 auto-detected agents · No cloud or API key</sub>
+<sub>**Single Rust binary** · 2 MCP tools (`find_symbol`, `change_signature`) · 33 auto-detected agents · No cloud or API key</sub>
 
 **0.03% missed · 0.04% wrong** median across 28 repos &nbsp;·&nbsp; **6.1× smaller responses** vs `rg + Read` &nbsp;·&nbsp; callers in **15–130 ms**, text search included<br>
 <sub>Checked against 5 compilers ([accuracy](measure/README.md#call-links-across-tools)) · 1,153 vs 6,979 est. tokens, capped `rg + Read` ([tokens](measure/README.md#stratified-100-symbol-response-efficiency)) · 115–290 MB peak RAM ([speed](measure/README.md#speed-and-size))</sub>
@@ -49,7 +49,7 @@ codex "Use Galpi to show a function definition, its confirmed callers, and affec
 An agent seldom asks Galpi unless its instructions tell it to. For Claude Code and Codex the installer [offers to write that](docs/installation.md#instructions-for-the-agent). For another agent, add this line to its instructions, such as `AGENTS.md`.
 
 ```text
-Before you search or read code files, use galpi's `find_symbol` tool, or `galpi find <name>` in a shell, to find definitions and their callers. The answer includes a text search for the name, so do not grep for it again.
+Before you search or read code files, use galpi's `find_symbol` tool, or `galpi find <name>` in a shell, to find definitions and their callers. The answer includes a text search for the name, so do not grep for it again. To add or remove a parameter, call `change_signature` first: it edits the definition, every override and every call.
 ```
 
 ## What you can ask
@@ -68,6 +68,16 @@ Agents ask through one tool, `find_symbol`. The same questions work in the termi
 | What your changes since `main` touch | `galpi find --diff main` |
 
 The [reference](docs/reference.md#questions) lists all questions and what galpi does not find.
+
+## Change a signature everywhere
+
+`change_signature`, or `galpi change` in the terminal, adds or removes a parameter in one step. It edits the definition, what overrides or implements it, and every call the graph confirms. Calls it cannot be sure of are listed and left alone, and nothing is written if a file would no longer parse.
+
+```sh
+galpi change Greeter.greet --parameter "origin: string" --argument "'web'" --position 0
+```
+
+[How it decides, and what it leaves to you](docs/reference.md#change-a-signature).
 
 ## Benchmarks at a glance
 
