@@ -8,12 +8,13 @@ use std::{
     thread,
 };
 
-use rusqlite::Connection;
+use rusqlite::{Connection, OptionalExtension};
 
 use crate::{
     diff::{count, git, some},
+    hierarchy::resolver_of,
     index::{above, parent},
-    lang,
+    lang::{self, Resolver},
     list::once,
     query::{Caller, Found, clip, followed, receiver_settled},
 };
@@ -90,8 +91,22 @@ fn repositories(db: &Connection, root: &Path) -> rusqlite::Result<Vec<String>> {
     Ok(folders.into_iter().collect())
 }
 
-/// A heading and the first lines, at most `room` in all, for the definitions `own`, how many lines had no room, and how many calls are not linked to a definition. None if git cannot search here. `now` gives the number a line of a file will have when this is read.
-pub(crate) fn note(db: &Connection, root: &Path, name: &str, own: &[&Found], given: &Given, room: usize, now: &dyn Fn(&str, usize) -> usize) -> rusqlite::Result<Option<(Vec<String>, usize, usize)>> {
+/// The interface of a method `own` that a lambda or a method reference can stand for: the only one there without a body. They do not have its name, so no search finds them.
+fn functional(db: &Connection, own: &[&Found]) -> rusqlite::Result<Option<String>> {
+    let mut interface = db.prepare_cached(
+        "SELECT o.name FROM symbol m JOIN symbol o ON o.file = m.file AND o.name = m.container AND o.kind = 'interface' WHERE m.id = ?1 AND substr(m.written, 1, 1) = '!'
+            AND NOT EXISTS (SELECT 1 FROM symbol s WHERE s.file = m.file AND s.container = m.container AND s.id <> m.id AND substr(s.written, 1, 1) = '!' AND s.name <> 'equals')",
+    )?;
+    for row in own.iter().filter(|row| resolver_of(&row.2) == Some(Resolver::Java)) {
+        if let Some(name) = interface.query_row([row.0], |row| row.get(0)).optional()? {
+            return Ok(Some(name));
+        }
+    }
+    Ok(None)
+}
+
+/// A heading and the first lines, at most `room` in all, for the definitions `own`, how many lines had no room, how many calls are not linked to a definition, and what else may be of it. None if git cannot search here. `now` gives the number a line of a file will have when this is read.
+pub(crate) fn note(db: &Connection, root: &Path, name: &str, own: &[&Found], given: &Given, room: usize, now: &dyn Fn(&str, usize) -> usize) -> rusqlite::Result<Option<(Vec<String>, usize, usize, Vec<String>)>> {
     if room == 0 {
         return Ok(None);
     }
@@ -114,9 +129,14 @@ pub(crate) fn note(db: &Connection, root: &Path, name: &str, own: &[&Found], giv
 
     // A definition starts at what is written above its name (`@Override`).
     let mut definitions: HashMap<String, Vec<(i64, usize, usize)>> = HashMap::new();
-    let mut rows = db.prepare_cached("SELECT f.path, s.id, s.line, min(s.end_line, s.line + 5) FROM symbol s JOIN file f ON f.id = s.file WHERE s.name = ?1")?;
-    for row in rows.query_map([name], |row| Ok((row.get(0)?, (row.get(1)?, row.get(2)?, row.get(3)?))))? {
-        let (path, definition) = row?;
+    // An object can be what an interface or a class asks for without saying so.
+    let script = |path: &str| resolver_of(path) == Some(Resolver::Oxc);
+    let member = own.iter().any(|row| row.5.as_deref() == Some("member") && script(&row.2));
+    let mut literal = HashSet::new();
+    let mut rows = db.prepare_cached("SELECT f.path, s.id, s.line, min(s.end_line, s.line + 5), s.binding IS NULL AND s.kind IN ('function', 'method') FROM symbol s JOIN file f ON f.id = s.file WHERE s.name = ?1")?;
+    for row in rows.query_map([name], |row| Ok((row.get(0)?, (row.get(1)?, row.get(2)?, row.get(3)?), row.get(4)?)))? {
+        let (path, definition, object): (String, (i64, usize, usize), bool) = row?;
+        literal.extend((object && member && script(&path)).then_some(definition.0));
         definitions.entry(path).or_default().push(definition);
     }
     // Lines with calls, and whether all of them are known to be of something else. A bare call of a name the file binds to one with another name is.
@@ -146,7 +166,7 @@ pub(crate) fn note(db: &Connection, root: &Path, name: &str, own: &[&Found], giv
     found.extend(tags.iter().map(|(place, text)| (place.clone(), text.as_str())));
 
     let (mut others, mut elsewhere, mut comments, mut uses, mut unread) = (0, 0, 0, 0, Vec::new());
-    let (mut unlinked, mut rest, mut told): (BTreeMap<&str, Vec<Line>>, Vec<(&str, usize, &str)>, Vec<Line>) = Default::default();
+    let (mut unlinked, mut objects, mut rest, mut told): (BTreeMap<&str, Vec<Line>>, Vec<Line>, Vec<(&str, usize, &str)>, Vec<Line>) = Default::default();
     for (place, text) in &found {
         let (path, at) = (place.0.as_str(), place.1);
         // The first line with the name is the definition's own.
@@ -160,7 +180,12 @@ pub(crate) fn note(db: &Connection, root: &Path, name: &str, own: &[&Found], giv
         }
         match calls.get(place) {
             Some(false) => unlinked.entry(path).or_default().push(plain()),
-            _ if !here.is_empty() => others += here.iter().filter(|id| !given.methods.contains(id) && own.iter().all(|row| row.0 != **id)).count(),
+            _ if !here.is_empty() => {
+                here.retain(|id| !given.methods.contains(id) && own.iter().all(|row| row.0 != *id));
+                let settled = here.iter().filter(|id| !literal.contains(id)).count();
+                others += settled;
+                objects.extend((settled < here.len()).then(plain));
+            }
             Some(true) => elsewhere += 1,
             None if given.counted.contains(place) => uses += 1,
             None => match lang::of(path) {
@@ -205,21 +230,29 @@ pub(crate) fn note(db: &Connection, root: &Path, name: &str, own: &[&Found], giv
     if open > 0 {
         counts.push(format!("{} not linked to a definition{}", count(open, "call"), unlisted(&unlinked)));
     }
+    let mut may = Vec::new();
+    if !objects.is_empty() {
+        let these = format!("{} with it", count(objects.len(), "object literal"));
+        counts.push(format!("{these}, which may implement it{}", unlisted(&objects)));
+        may.push(format!("the {these}, if any implements it"));
+    }
     if every > 0 {
         counts.push(format!("{every} more{}", listed(&rest, every)));
     }
     if counts.is_empty() {
         counts.push("nothing".to_string());
     }
-    let mut lines: Vec<Line> = [unlinked, rest, told].into_iter().filter(|lines| lines.len() <= PLAIN).flatten().collect();
+    let mut lines: Vec<Line> = [unlinked, objects, rest, told].into_iter().filter(|lines| lines.len() <= PLAIN).flatten().collect();
     let all = lines.len();
     lines.truncate(room - 1);
     let colon = if lines.is_empty() { String::new() } else if lines.len() < all { format!("; the first {}:", lines.len()) } else { ":".to_string() };
     let (left, mut last) = (all - lines.len(), None);
     let mut lines: Vec<String> = lines.iter().map(|(path, text)| format!("  {}", once(&mut last, path, text))).collect();
     let whole = given.whole && left == 0 && lines.len() + 1 < room && !counts.iter().any(|count| count.ends_with(LEFT_OUT));
-    lines.extend(whole.then(|| ENDS.to_string()));
-    Ok(Some(([vec![format!("`git grep --untracked -w {name}`, already done, finds besides these lines: {}{colon}", counts.join(", "))], lines].concat(), left, open)))
+    let lambdas = functional(db, own)?.map(|name| format!("lambdas and method references for `{name}`, which no search for the name finds"));
+    lines.extend(whole.then(|| lambdas.iter().fold(ENDS.to_string(), |ends, lambdas| format!("{ends}, but not {lambdas}"))));
+    may.extend(lambdas);
+    Ok(Some(([vec![format!("`git grep --untracked -w {name}`, already done, finds besides these lines: {}{colon}", counts.join(", "))], lines].concat(), left, open, may)))
 }
 
 #[cfg(test)]

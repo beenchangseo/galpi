@@ -1950,7 +1950,7 @@ pub fn find(db: &Connection, root: &Path, request: &Request, pending: &Pending, 
 /// While edits wait to be indexed, no part of `answer` can say that it has it all.
 fn unsure(answer: &mut Value) {
     if let Some(lines) = answer.get_mut("mentions").and_then(Value::as_array_mut) {
-        lines.retain(|line| line != mentions::ENDS);
+        lines.retain(|line| !line.as_str().is_some_and(|line| line.starts_with(mentions::ENDS)));
     }
     ["answers", "parts"].iter().for_each(|key| answer.get_mut(key).and_then(Value::as_array_mut).into_iter().flatten().for_each(unsure));
 }
@@ -1981,7 +1981,7 @@ fn search(tx: &Connection, root: &Path, request: &Request, name: &str, found: &[
     let room = spare(answer, request.limit).unwrap_or(0);
     let note = if request.stretch && room < mentions::LINES { None } else { Some(mentions::note(tx, root, name, found, given, room, &|_, line| line)?) };
     match note {
-        Some(note) if note.as_ref().is_none_or(|(_, left, _)| *left == 0) => answer["mentions"] = json!(note.map(|(lines, ..)| lines)),
+        Some(note) if note.as_ref().is_none_or(|(_, left, ..)| *left == 0) => answer["mentions"] = json!(note.map(|(lines, ..)| lines)),
         Some(note) => (answer["mentions"], answer["tight"]) = (json!(note.map(|(lines, ..)| lines)), json!(true)),
         None => answer["tight"] = json!(true),
     }

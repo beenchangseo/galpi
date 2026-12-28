@@ -256,3 +256,28 @@ fn functions_of_one_name_in_two_blocks_are_two_and_overloads_are_one() {
         "describe('a', () => {\n  const make = (a: number) => a;\n  make(1);\n});\ndescribe('b', () => {\n  const make = (a: number, b: number) => a;\n  make(2, 9);\n});\nexport function get(a: string, b: number): string;\nexport function get(a: number, b: number): number;\nexport function get(a: any, b: number): any { return a; }\nget(3, 9);\n",
     );
 }
+
+#[test]
+fn what_may_implement_it_without_saying_so_is_told() {
+    let repo = Repo::new(
+        "unsaid",
+        &[
+            ("src/source.ts", "export interface Source {\n  read(limit: number): string[];\n}\nexport class File implements Source {\n  read(limit: number) { return []; }\n}\nexport class Radio {\n  read(limit: number) { return []; }\n}\n"),
+            ("src/make.ts", "import { Source } from './source';\nexport function make(): Source {\n  return {\n    read(limit: number) { return ['x']; },\n  };\n}\nexport const use = (source: Source) => source.read(3);\n"),
+            ("src/app/Count.java", "package app;\n\npublic interface Count {\n    int count(int limit);\n\n    default int twice() {\n        return 2 * count(1);\n    }\n}\n"),
+            ("src/app/Main.java", "package app;\n\npublic class Main {\n    Count plus() {\n        return limit -> limit + 1;\n    }\n}\n"),
+            ("src/app/Pair.java", "package app;\n\npublic interface Pair {\n    int left(int limit);\n\n    int right();\n}\n"),
+        ],
+    );
+    let answer = repo.ask(add("Source.read", None, Some(0), "origin: string", "'x'"));
+    let said = answer.as_ref().unwrap();
+    assert!(said.contains("1 other definition, 1 object literal with it, which may implement it:\n  src/make.ts:4 | read(limit: number) { return ['x']; },"), "{said}");
+    assert!(said.ends_with("all changed but the 1 object literal with it, if any implements it: look at those only") && !done(&answer), "{said}");
+    let answer = repo.ask(add("Radio.read", None, Some(0), "origin: string", "'x'"));
+    assert!(answer.as_ref().unwrap().contains("object literal"), "an object can stand for a class too: {answer:?}");
+    let answer = repo.ask(add("Count.count", None, Some(0), "String origin", "\"x\""));
+    assert!(answer.as_ref().unwrap().ends_with("all changed but lambdas and method references for `Count`, which no search for the name finds: look at those only"), "{answer:?}");
+    assert!(repo.text("src/app/Count.java").contains("2 * count(\"x\", 1)"));
+    let answer = repo.ask(add("Pair.left", None, Some(0), "String origin", "\"x\""));
+    assert!(done(&answer), "no lambda can stand for one of two: {answer:?}");
+}

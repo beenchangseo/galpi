@@ -609,25 +609,25 @@ pub fn change(db: &Connection, root: &Path, asked: &Change) -> rusqlite::Result<
         }
     }
     // Without a search nothing is known of lines that are no use in the graph.
-    let Some((searched, _, unlinked)) = note else { return Ok(Ok(lines.join("\n"))) };
+    let Some((searched, _, unlinked, may)) = note else { return Ok(Ok(lines.join("\n"))) };
     let mentioned = searched.len() > 1;
     lines.extend(searched);
-    let rest = open.len() + unlinked + family.also.len() + family.outside.len();
+    let rest = open.len() + unlinked + family.also.len() + family.outside.len() + may.len();
     lines.push(match rest {
         0 => format!(
             "complete: the definition, every override and {} changed{}",
             if argument.is_some() { "every call are" } else { "no call is" },
             if mentioned { ". The lines just above only name it: edit one only if it writes out the parameters" } else { "" }
         ),
-        _ => format!("all changed but {}: look at those only", some_left(open.len(), unlinked, family.also.len() + family.outside.len())),
+        _ => format!("all changed but {}: look at those only", some_left(open.len(), unlinked, family.also.len() + family.outside.len(), may)),
     });
     Ok(Ok(lines.join("\n")))
 }
 
 /// What is left to look at.
-fn some_left(open: usize, unlinked: usize, others: usize) -> String {
+fn some_left(open: usize, unlinked: usize, others: usize, may: Vec<String>) -> String {
     let parts = [(open, format!("the {} not changed", count(open, "place"))), (unlinked, format!("the {} not linked, if any is of it", count(unlinked, "call"))), (others, "the types named above".to_string())];
-    parts.into_iter().filter_map(|(number, told)| (number > 0).then_some(told)).collect::<Vec<_>>().join(", ")
+    parts.into_iter().filter_map(|(number, told)| (number > 0).then_some(told)).chain(may).collect::<Vec<_>>().join(", ")
 }
 
 /// The change of one call. None if it does not pass what is taken out.

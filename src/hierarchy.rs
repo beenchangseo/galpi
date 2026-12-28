@@ -81,7 +81,7 @@ pub(crate) fn defs(db: &Connection, which: &str, given: impl rusqlite::Params) -
     db.prepare_cached(&sql)?.query_map(given, read)?.collect()
 }
 
-fn resolver_of(path: &str) -> Option<Resolver> {
+pub(crate) fn resolver_of(path: &str) -> Option<Resolver> {
     lang::of(path).map(|lang| lang.resolver)
 }
 
