@@ -291,6 +291,7 @@ const GO_LISTS: Rule = rule!("lists/go.scm");
 const JAVA_LISTS: Rule = rule!("lists/java.scm");
 const RUST_LISTS: Rule = rule!("lists/rust.scm");
 const GO_MEMBERS: Rule = rule!("members/go.scm");
+const RUST_MEMBERS: Rule = rule!("members/rust.scm");
 
 pub static LANGS: &[Lang] = &[
     // JavaScript and TypeScript. They import each other and resolve with the same config, so they are one language. Only the grammar differs by extension.
@@ -422,7 +423,7 @@ pub static LANGS: &[Lang] = &[
     // Rust. Reads definitions, call sites (including calls inside macro arguments), `mod`/`#[path]`/`use`/`pub use` trees, `impl` blocks, traits, and types.
     // Resolves imports through Cargo.toml workspaces, crate roots, module trees, and `pub use` re-exports (`rust.rs`).
     Lang {
-        grammars: &[Grammar { extensions: &["rs"], language: || tree_sitter_rust::LANGUAGE.into(), rules: &[RUST], uses: &[RUST_USES], lists: &[RUST_LISTS], members: &[] }],
+        grammars: &[Grammar { extensions: &["rs"], language: || tree_sitter_rust::LANGUAGE.into(), rules: &[RUST], uses: &[RUST_USES], lists: &[RUST_LISTS], members: &[RUST_MEMBERS] }],
         skip_suffixes: &[],
         skip_dirs: &[],
         config: &["Cargo.toml"],

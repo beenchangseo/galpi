@@ -15,6 +15,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::hierarchy::On;
 use crate::lang::{RUST_EXT, RUST_LIB, RUST_MAIN_FILE, RUST_MOD};
+use crate::properties::Held;
 use crate::rust::is_rust_primitive;
 use crate::rust_read::{IMPL, LET, last};
 
@@ -731,6 +732,149 @@ impl<'a> Rules<'a> {
             of = self.part(&of, "Target", Some("Deref"))?;
         }
         Ok(false)
+    }
+
+    /// What declares the field a place names (`Facts::places`, `rust_read.rs`): `LINE;f(E;name)` for `E.name`, `LINE;v(E;PATH;name)` for a field of a struct expression or pattern of PATH. The line is that of the place in `file`.
+    pub(crate) fn member(&mut self, file: i64, place: &str) -> Read<Held> {
+        self.cut = usize::MAX;
+        let Some((line, expr)) = place.split_once(';').and_then(|(line, expr)| Some((line.parse::<i64>().ok()?, expr))) else { return Ok(Held::Unknown) };
+        // The function around gives the type parameters and `Self`. Of two on the same lines it is not known which it is.
+        let around: Vec<(i64, i64, i64)> = self
+            .db
+            .prepare_cached("SELECT id, line, end_line FROM symbol WHERE file = ?1 AND line <= ?2 AND end_line >= ?2 AND substr(written, 1, 1) IN ('f', 'i', 't') ORDER BY line DESC, end_line LIMIT 2")?
+            .query_map(params![file, line], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
+            .collect::<Result<_, _>>()?;
+        if matches!(around[..], [(_, first, last), (_, other_first, other_last)] if (first, last) == (other_first, other_last)) {
+            return Ok(Held::Unknown);
+        }
+        let row = Row { file, name: String::new(), caller: around.first().map(|(id, ..)| *id), target: None, expr: String::new() };
+        let parts = split(expr.get(2..expr.len().saturating_sub(1)).unwrap_or(""), ';');
+        let held = match (expr.as_bytes().first(), &parts[..]) {
+            (Some(b'f'), [of, name]) => {
+                let of = self.value(of, &row)?;
+                self.holds(of, name, file, line)?
+            }
+            (Some(b'v'), [of, path, name]) => {
+                let (of, _) = projected(referred(self.value(of, &row)?));
+                // `E::V::<T> { .. }`: what the variant is of does not say which it is.
+                let path = match path.rfind("::<") {
+                    Some(at) if path.ends_with('>') && !path[at..].contains(">::") => &path[..at],
+                    _ => *path,
+                };
+                match self.shaped(&of, path, &row)? {
+                    // `S { .. }`, `S::Variant { .. }` and `Self` name a type where they stand; a longer path or a variant known by an import does not name one declared in a function.
+                    Some((id, under)) => {
+                        let named = if under.is_empty() { path } else { path.rsplit_once("::").map_or("::", |(of, _)| of) };
+                        self.declares(&id, &under, name, file, line, !named.split('<').next().unwrap_or("").contains("::"))?.unwrap_or(Held::Unknown)
+                    }
+                    None => {
+                        let scope = self.scope(&row)?;
+                        let mut outside = false;
+                        let mut named = None;
+                        for of in [Some(path), path.rsplit_once("::").map(|(of, _)| of)].into_iter().flatten() {
+                            match self.parse(of, &scope)? {
+                                // A struct or a variant of an enum of another crate.
+                                Ty::Named(id, _) if id.is_outside() => outside = true,
+                                Ty::Named(id, _) if of == path && !path.contains("::") => named = Some(id),
+                                _ => {}
+                            }
+                        }
+                        match named {
+                            // A name several types of the file have: the one known where the place stands.
+                            Some(id) => self.declares(&id, "", name, file, line, true)?.unwrap_or(Held::Unknown),
+                            None if outside => Held::Outside,
+                            None => Held::Unknown,
+                        }
+                    }
+                }
+            }
+            _ => Held::Unknown,
+        };
+        // What was not read to its end says nothing of what a type lacks.
+        Ok(if held == Held::Outside && self.cut != usize::MAX { Held::Unknown } else { held })
+    }
+
+    /// What declares field `name` of a value of type `of`: its type, or the first it dereferences to that has a field of the name.
+    fn holds(&mut self, of: Ty, name: &str, file: i64, line: i64) -> Read<Held> {
+        let (mut of, _) = projected(referred(of));
+        for _ in 0..8 {
+            let args = match &of {
+                Ty::Named(id @ Id::Repo(..), _) => match self.declares(id, "", name, file, line, false)? {
+                    Some(held) => return Ok(held),
+                    None => None,
+                },
+                Ty::Named(Id::Library(listed), args) if library()[listed].deref.is_empty() => Some(args.clone()),
+                Ty::Named(Id::Library(_), _) => None,
+                Ty::Named(id, args) if id.is_outside() => Some(args.clone()),
+                _ => return Ok(Held::Unknown),
+            };
+            // A type of another crate that is not known to dereference has its own fields, unless it may point to one of its arguments.
+            if let Some(args) = args {
+                return Ok(if self.all_away(&args)? { Held::Outside } else { Held::Unknown });
+            }
+            of = referred(self.part(&of, "Target", Some("Deref"))?);
+        }
+        Ok(Held::Unknown)
+    }
+
+    /// The definitions that write field `name` of the struct or union `id`, or of its variant written `under`. None if no type of that name has such a field.
+    /// `file` and `line` are where the field is named: a type declared in a function is known inside it only. With `here` the place itself writes the name of the type, which means the nearest one.
+    fn declares(&mut self, id: &Id, under: &str, name: &str, file: i64, line: i64, here: bool) -> Read<Option<Held>> {
+        const AROUND: &str = "s.file = v.file AND s.line <= v.line AND s.end_line >= v.line AND substr(s.written, 1, 1) IN ('f', 'i', 't')";
+        let Id::Repo(of_file, of) = id else { return Ok(Some(Held::Unknown)) };
+        // The types of the name in its file: the first line of the function each is declared in (0 for none), its definition, its lines and what it writes.
+        // The methods a macro writes for a type have the lines of its call, so only a type bound in a function is in one.
+        let mut found: Vec<(Option<i64>, i64, i64, i64, String, String)> = self
+            .db
+            .prepare_cached(&format!(
+                "SELECT CASE WHEN v.binding = 'local' THEN (SELECT max(s.line) FROM symbol s WHERE {AROUND}) ELSE 0 END, v.id, v.line, v.end_line, v.written, ifnull(v.container, '') FROM symbol v WHERE v.file = ?1 AND v.name = ?2 AND substr(v.written, 1, 1) = 'S'"
+            ))?
+            .query_map(params![of_file, &**of], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?)))?
+            .collect::<Result<_, _>>()?;
+        let all = found.len();
+        found.retain(|(.., written, _)| split(written, '|').get(2).is_some_and(|fields| split(fields, ';').iter().any(|field| field.strip_prefix(under).and_then(|field| field.strip_prefix(name)).is_some_and(|rest| rest.starts_with(':')))));
+        // A type a macro writes, or one that `cfg` leaves out: its fields are not known.
+        if found.is_empty() {
+            return Ok(if all == 0 { Some(Held::Unknown) } else { None });
+        }
+        // A value of one of the name that lacks the field has it only through what it dereferences to.
+        if found.len() < all && !here && self.impls(id, false)?.iter().any(|one| one.of.as_ref().is_some_and(|of| last(of.id.own()) == "Deref")) {
+            return Ok(Some(Held::Unknown));
+        }
+        let around: Vec<i64> = self
+            .db
+            .prepare_cached("SELECT line FROM symbol WHERE file = ?1 AND ?1 = ?3 AND line <= ?2 AND end_line >= ?2 AND substr(written, 1, 1) IN ('f', 'i', 't')")?
+            .query_map(params![file, line, of_file], |row| row.get(0))?
+            .collect::<Result<_, _>>()?;
+        // One declared in a block outside every function is known in that block only, which is not read.
+        if found.iter().any(|(inside, ..)| inside.is_none()) {
+            return Ok(Some(Held::Unknown));
+        }
+        found.retain(|(inside, ..)| *inside == Some(0) || inside.is_some_and(|inside| around.contains(&inside)));
+        if here {
+            let nearest = found.iter().map(|(inside, ..)| *inside).max();
+            found.retain(|(inside, ..)| Some(*inside) == nearest);
+        }
+        if here && found.len() > 1 {
+            // Several outside every function, each in a module of the file: a name means the one of the module it is written in, which the free function or the constant around the place tells.
+            // A `use` in a function that gives the name another meaning leaves it unknown before this is asked (`parse`).
+            let module: Option<String> = self
+                .db
+                .prepare_cached("SELECT ifnull(container, '') FROM symbol WHERE file = ?1 AND ?1 = ?3 AND line <= ?2 AND end_line >= ?2 AND binding IN ('module', 'static') AND substr(written, 1, 1) IN ('f', 'C') ORDER BY line LIMIT 1")?
+                .query_row(params![file, line, of_file], |row| row.get(0))
+                .optional()?;
+            if let Some(module) = module {
+                found.retain(|(.., within)| *within == module);
+            }
+        }
+        let [(_, symbol, first, last, ..)] = found[..] else { return Ok(Some(Held::Unknown)) };
+        let Some(variant) = under.strip_suffix('.') else { return Ok(Some(Held::By(vec![symbol]))) };
+        let variants: Vec<i64> = self
+            .db
+            .prepare_cached("SELECT id FROM symbol WHERE file = ?1 AND name = ?2 AND container = ?3 AND kind = 'variable' AND binding = 'static' AND line BETWEEN ?4 AND ?5")?
+            .query_map(params![of_file, variant, &**of, first, last], |row| row.get(0))?
+            .collect::<Result<_, _>>()?;
+        Ok(Some(if let [only] = variants[..] { Held::By(vec![only]) } else { Held::Unknown }))
     }
 
     /// What call `call` is made on: a type of its own runs the method the call is linked to, and `dyn T`, `impl T` or a type parameter may run any other of the trait.
@@ -2321,6 +2465,23 @@ impl<'a> Rules<'a> {
         Ok(found.and_then(|(file, name)| name.rsplit_once("::").map(|(of, name)| (Id::Repo(file, last(of).into()), format!("{name}.")))))
     }
 
+    /// The type a struct expression or pattern names with `path` for a value of type `of`, and what its fields are written under.
+    fn shaped(&mut self, of: &Ty, path: &str, row: &Row) -> Read<Option<(Id, String)>> {
+        let scope = self.scope(row)?;
+        let known = match of {
+            // `Alone(x)` after `use Local::*`: a pattern names a variant of the type it is matched with.
+            Ty::Named(id, _) if !path.contains("::") => {
+                let under = format!("{path}.");
+                self.info(id)?.filter(|info| info.kind == 'S' && split(&info.parts[0], ';').iter().any(|field| field.starts_with(&under))).map(|_| (id.clone(), under))
+            }
+            _ => None,
+        };
+        match known {
+            Some(known) => Ok(Some(known)),
+            None => self.variant(path, &scope),
+        }
+    }
+
     /// The type of field `name` of a value.
     fn field(&mut self, of: &Ty, name: &str) -> Read<Ty> {
         let (mut of, projected) = projected(of.clone());
@@ -2442,21 +2603,7 @@ impl<'a> Rules<'a> {
                     return Ok(Ty::Unknown);
                 }
                 let (of, projected) = projected(of);
-                let scope = self.scope(row)?;
-                let known = match &of {
-                    // `Alone(x)` after `use Local::*`: a pattern names a variant of the type it is matched with.
-                    Ty::Named(id, _) if !parts[1].contains("::") => {
-                        let under = format!("{}.", parts[1]);
-                        self.info(id)?.filter(|info| info.kind == 'S' && split(&info.parts[0], ';').iter().any(|field| field.starts_with(&under))).map(|_| (id.clone(), under))
-                    }
-                    _ => None,
-                };
-                let Some((id, under)) = (match known {
-                    Some(known) => Some(known),
-                    None => self.variant(parts[1], &scope)?,
-                }) else {
-                    return Ok(Ty::Unknown);
-                };
+                let Some((id, under)) = self.shaped(&of, parts[1], row)? else { return Ok(Ty::Unknown) };
                 let args = match of {
                     Ty::Named(known, args) if known == id => args,
                     _ => Rc::new([]),

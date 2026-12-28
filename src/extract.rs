@@ -918,7 +918,7 @@ impl Extractor {
             crate::rust::keep_uses(&mut read.uses, &opened);
             crate::rust::place_bases(&mut read.bases, &read.bases_at, &opened);
             let facts = Facts { unreadable: read.broken, symbols: read.symbols, calls: read.calls, typed: read.typed, uses: uses::grouped(read.uses), bases: read.bases, ..Facts::default() };
-            return crate::rust::enrich(facts, read.called, &read.named, &opened, source);
+            return crate::rust::enrich(facts, read.called, &read.named, &opened, source, self.member.as_deref());
         }
         let Some(tree) = parser.parse(source, None) else {
             return Facts { unreadable: true, ..Facts::default() };

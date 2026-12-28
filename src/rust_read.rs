@@ -17,6 +17,9 @@
 //! - `d(E)` `*E` (`*self` of a `&self` is `s()`), `r(E)` `&*E`, `q(E)` `E?`, `w(E)` `E.await`, `o(E)` what calling E gives, `a(Type;E)` E where a type with open parts (`Vec<_>`) is asked for, `b(E;E)` branches of one type, `l(COUNT;E)` a closure and its value, `p(N;I;J)` parameter J of the closure that is argument I of call N, `n(N;I)` what call N asks for as argument I, `j(E;J)` parameter J of the function E, and nothing for what is not read
 //!
 //! A last piece `>E` is the type asked for where the call stands.
+//!
+//! Where a field is asked for (`Reader::member`), each place that names it gets what it is a field of: `f(E;name)` for `E.name`, `v(E;PATH;name)` for a field of a struct expression or pattern of PATH,
+//! and nothing for the name of a method call. The rows are the same with and without it.
 use std::collections::{BTreeSet, HashMap};
 use std::rc::Rc;
 use std::sync::LazyLock;
@@ -101,6 +104,10 @@ struct Reader<'a, 't> {
     call_at: &'a HashMap<usize, usize>,
     symbol_at: &'a HashMap<(usize, usize, String), Vec<usize>>,
     block_uses: &'a [BlockUse],
+    /// A field whose places are asked for (`Facts::places`).
+    member: Option<&'a str>,
+    /// Where it is named, and what it is a field of there.
+    places: Vec<(usize, String)>,
     locals: Vec<(&'t str, Rc<str>)>,
     /// The first five parts of a function's text, of the `impl` or `trait` around.
     header: Option<String>,
@@ -128,7 +135,8 @@ struct Reader<'a, 't> {
     cursor: TreeCursor<'t>,
 }
 
-/// Fills `Symbol::written` and `Call::expr`. Returns the `impl` rows and the type names and paths they write.
+/// Fills `Symbol::written` and `Call::expr`. Returns the `impl` rows, the type names and paths they write, and the places of `member`.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn read(
     root: Node,
     text: &str,
@@ -138,8 +146,9 @@ pub(crate) fn read(
     symbols: &mut [Symbol],
     calls: &mut [Call],
     block_uses: &[BlockUse],
-) -> (Vec<Typed>, BTreeSet<String>) {
-    let mut reader = Reader { text, original, call_at, symbol_at, block_uses, locals: Vec::new(), header: None, borrowed: false, this: "s()".to_string(), returned: Vec::new(), broken: Vec::new(), asked: String::new(), gives: String::new(), asking: BTreeSet::new(), lets: Vec::new(), rooted: HashMap::new(), written: Vec::new(), exprs: Vec::new(), impls: Vec::new(), wanted: BTreeSet::new(), depth: 0, cursor: root.walk() };
+    member: Option<&str>,
+) -> (Vec<Typed>, BTreeSet<String>, Vec<(usize, String)>) {
+    let mut reader = Reader { text, original, call_at, symbol_at, block_uses, member, places: Vec::new(), locals: Vec::new(), header: None, borrowed: false, this: "s()".to_string(), returned: Vec::new(), broken: Vec::new(), asked: String::new(), gives: String::new(), asking: BTreeSet::new(), lets: Vec::new(), rooted: HashMap::new(), written: Vec::new(), exprs: Vec::new(), impls: Vec::new(), wanted: BTreeSet::new(), depth: 0, cursor: root.walk() };
     reader.all(root);
     for (at, written) in reader.written {
         symbols[at].written = Some(written);
@@ -157,7 +166,7 @@ pub(crate) fn read(
         call.expr = Some(call.field.iter().flat_map(|path| path.split('.')).fold(on, |on, name| format!("f({on};{name})")));
     }
     let lets = reader.lets.into_iter().enumerate().map(|(at, of)| Typed { holder: at.to_string(), name: LET.to_string(), of, rank: 0 });
-    (reader.impls.into_iter().chain(lets).collect(), reader.wanted)
+    (reader.impls.into_iter().chain(lets).collect(), reader.wanted, reader.places)
 }
 
 impl<'t> Reader<'_, 't> {
@@ -285,6 +294,13 @@ impl<'t> Reader<'_, 't> {
     fn all(&mut self, node: Node<'t>) {
         for child in self.children(node) {
             self.value(child);
+        }
+    }
+
+    /// Notes what the field asked for is a field of where `name` names it. '' says that it is none.
+    fn seen(&mut self, name: Option<Node<'t>>, of: impl FnOnce() -> String) {
+        if let Some(name) = name.filter(|name| self.member == Some(&self.text[name.byte_range()])) {
+            self.places.push((name.start_byte(), of()));
         }
     }
 
@@ -569,6 +585,7 @@ impl<'t> Reader<'_, 't> {
             "field_expression" => {
                 let of = field(FIELDS.value).map_or(NONE.to_string(), |value| self.value(value));
                 let name = field(FIELDS.field).map_or("", |name| self.text(name));
+                self.seen(field(FIELDS.field), || format!("f({of};{name})"));
                 if of == NONE { of } else { format!("f({of};{name})") }
             }
             "parenthesized_expression" => self.children(node).first().map_or(NONE.to_string(), |inner| self.asking(*inner, asked)),
@@ -629,6 +646,15 @@ impl<'t> Reader<'_, 't> {
                         Some(name) => format!("v(;{of};{})", self.text(name)),
                         None => format!("t({of})"),
                     };
+                    if self.member.is_some() {
+                        // `S { name }` gives the field of the name its value.
+                        let name = part.child_by_field_id(FIELDS.field).or_else(|| self.children(part).first().copied().filter(|_| part.kind() == "shorthand_field_initializer"));
+                        let written = name.map_or("", |name| self.text(name));
+                        // Outside a function no row says what `Self` is: the `impl` around does.
+                        let this = self.header.as_deref().and_then(|header| header.split('|').nth(3)).filter(|_| of == "Self" || of.starts_with("Self::"));
+                        let of = this.map_or(of.clone(), |this| format!("{this}{}", &of[4..]));
+                        self.seen(name, || format!("v(;{of};{written})"));
+                    }
                     self.asking(part, asked);
                 }
                 format!("t({of})")
@@ -829,7 +855,11 @@ impl<'t> Reader<'_, 't> {
             func = func.child_by_field_id(FIELDS.function).unwrap_or(func);
         }
         let (on, name) = match func.kind() {
-            "field_expression" => (func.child_by_field_id(FIELDS.value).map_or(NONE.to_string(), |value| self.value(value)), func.child_by_field_id(FIELDS.field)),
+            "field_expression" => {
+                // `x.name()` calls a method, whatever fields x has.
+                self.seen(func.child_by_field_id(FIELDS.field), String::new);
+                (func.child_by_field_id(FIELDS.value).map_or(NONE.to_string(), |value| self.value(value)), func.child_by_field_id(FIELDS.field))
+            }
             "identifier" if !self.locals.iter().any(|(of, _)| *of == self.text(func)) => (format!("P({})", self.used(func)), Some(func)),
             "scoped_identifier" => {
                 let path = self.part(Some(func));
@@ -935,7 +965,16 @@ impl<'t> Reader<'_, 't> {
             "mut_pattern" | "ref_pattern" | "reference_pattern" => self.children(pattern).into_iter().filter(|inner| inner.kind() != "mutable_specifier").for_each(|inner| self.bind(inner, of)),
             "captured_pattern" => self.children(pattern).into_iter().for_each(|inner| self.bind(inner, of)),
             // The names of each side are the same names.
-            "or_pattern" => self.children(pattern).first().map(|first| self.bind(*first, of)).unwrap_or(()),
+            "or_pattern" => {
+                let sides = self.children(pattern);
+                sides.first().map(|first| self.bind(*first, of)).unwrap_or(());
+                // The other sides are read only for the fields they name.
+                for side in sides.into_iter().skip(if self.member.is_some() { 1 } else { usize::MAX }) {
+                    let mark = self.locals.len();
+                    self.bind(side, of);
+                    self.locals.truncate(mark);
+                }
+            }
             "tuple_pattern" | "slice_pattern" => {
                 let mut after = false;
                 for (nth, inner) in self.listed(pattern) {
@@ -959,6 +998,7 @@ impl<'t> Reader<'_, 't> {
                     if inner.kind() == "field_pattern" {
                         let name = inner.child_by_field_id(FIELDS.name);
                         let part = format!("v({of};{path};{})", name.map_or("", |name| self.text(name)));
+                        self.seen(name, || part.clone());
                         if let Some(inner) = inner.child_by_field_id(FIELDS.pattern).or(name) {
                             self.bind(inner, &part);
                         }

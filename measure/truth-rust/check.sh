@@ -15,10 +15,12 @@ TRUTH_RUST_CONFIGS=aarch64-apple-darwin,test sh "$here/../truth-rust.sh" "$here/
 diff "$here/fixture/expected.one.jsonl" "$out/one.truth.jsonl"
 diff "$here/fixture/expected.one.imports.jsonl" "$out/one.imports.jsonl"
 diff "$here/fixture/expected.one.files.jsonl" "$out/one.files.jsonl"
+diff "$here/fixture/expected.one.fields.jsonl" "$out/one.fields.jsonl"
 (unset TRUTH_RUST_CONFIGS; sh "$here/../truth-rust.sh" "$here/fixture" "$out/fixture")
 diff "$here/fixture/expected.jsonl" "$out/fixture.truth.jsonl"
 diff "$here/fixture/expected.imports.jsonl" "$out/fixture.imports.jsonl"
 diff "$here/fixture/expected.files.jsonl" "$out/fixture.files.jsonl"
+diff "$here/fixture/expected.fields.jsonl" "$out/fixture.fields.jsonl"
 
 # Checks that the traps are live: running cargo metadata unguarded inside a copy of fixture must call the wrapper the repository chose.
 # If it is not called, the absence of .cargo/ran above proves nothing. rustup is not involved.
@@ -29,4 +31,4 @@ bin=$(dirname "$cargo")
 (cd "$out/unguarded" && env -i HOME="$out" PATH="$bin:/usr/bin:/bin" CARGO_HOME="$out/cargo-home" \
   "$cargo" metadata --format-version 1 --offline --filter-platform "$("$bin/rustc" -vV | sed -n 's/^host: //p')" > /dev/null 2>&1) || :
 if [ ! -s "$out/unguarded/.cargo/ran" ]; then echo "trap did not fire: unguarded cargo did not call the repository's wrapper" >&2; exit 1; fi
-echo "same: call sites $(wc -l < "$here/fixture/expected.jsonl" | tr -d ' ') lines, imports $(wc -l < "$here/fixture/expected.imports.jsonl" | tr -d ' ') lines, files $(wc -l < "$here/fixture/expected.files.jsonl" | tr -d ' ') lines (both single and default configurations). Unguarded cargo called the wrapper $(wc -l < "$out/unguarded/.cargo/ran" | tr -d ' ') times"
+echo "same: call sites $(wc -l < "$here/fixture/expected.jsonl" | tr -d ' ') lines, imports $(wc -l < "$here/fixture/expected.imports.jsonl" | tr -d ' ') lines, files $(wc -l < "$here/fixture/expected.files.jsonl" | tr -d ' ') lines, field places $(wc -l < "$here/fixture/expected.fields.jsonl" | tr -d ' ') lines (both single and default configurations). Unguarded cargo called the wrapper $(wc -l < "$out/unguarded/.cargo/ran" | tr -d ' ') times"

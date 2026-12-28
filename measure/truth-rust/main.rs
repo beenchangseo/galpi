@@ -11,6 +11,12 @@
 //	    target is null if outside the repository or unresolved. m and u are written as for calls.
 //	<prefix>.files.jsonl    one line per .rs file on disk: package folder (project), file (file), crate (crate), target kind (target),
 //	    number of items not enabled in any config (off), why the analyzer did not read it (why, "" if read).
+//	<prefix>.fields.jsonl   one line per place a named field is named, in the form measure/properties-compare.mjs reads: file, line, name,
+//	    what the place is (k: `use` for x.name, `key` for a field of a struct expression or struct pattern, shorthand too),
+//	    the declarations [file, line of the declared name] in the repository (d), whether one is outside it (o). Neither if the analyzer resolved it in no config.
+//	    Tuple fields (x.0) are not written. A place in a macro expansion is written only if the name stands in the file's own text,
+//	    and not where that name is the one that declares the field (what pin_project! makes of a struct names each field with the name the struct gives it).
+//	    A field a macro declares has the line its name is written on, or else the first line of the macro call.
 //	stderr: summary, resolved sites after adding each config, unresolved sites per reason and the five cfg conditions that disabled the most,
 //	    unread files per reason, workspaces that could not be loaded.
 //
@@ -198,6 +204,8 @@ struct Truth {
     bare: BTreeMap<String, String>,     // folder of a Cargo.toml loaded without dependency crates → error
     covered: HashSet<String>,           // folders of packages in loaded workspaces
     sites: BTreeMap<(String, u32, String, u8), Site>,
+    // Places a named field is named: (file, line, name, is a key) → declarations in the repository, and whether one is outside it.
+    fields: BTreeMap<(String, u32, String, bool), (BTreeSet<(String, u32)>, bool)>,
     links: BTreeMap<(String, String), Link>,
     owners: BTreeMap<String, Owner>,
     out_dir: HashSet<String>, // crates (root files) that could not include! files from OUT_DIR
@@ -355,6 +363,43 @@ impl<'db> Walk<'_, 'db> {
         }
     }
 
+    // One place a named field is named. `find` gives the field the analyzer resolved it to; it is not asked about code that is off.
+    fn field(&mut self, src: Src, token: Option<SyntaxToken>, key: bool, find: impl FnOnce(&Self) -> Option<hir::Field>, off: bool) {
+        let Some(token) = token.filter(|it| it.kind() == SyntaxKind::IDENT) else { return };
+        let Some((file, at, _)) = self.spot(src, &token) else { return };
+        let Some((_, line, _)) = self.place(src, &token) else { return };
+        let declared = if off { None } else { find(self).and_then(|it| self.declared(it)) };
+        // What a macro makes of a declaration names the field with the declaration's own name: that is no other place.
+        if matches!(&declared, Some(Some((of, _, name))) if *of == file && *name == Some(at)) {
+            return;
+        }
+        let row = self.t.fields.entry((file, line, plain(token.text()), key)).or_default();
+        match declared {
+            Some(Some((file, line, _))) => drop(row.0.insert((file, line))),
+            Some(None) => row.1 = true,
+            None => {}
+        }
+    }
+
+    // Where a field is declared: file and line of its name, and where the name is written if the file writes it.
+    // Outer None for a field without a name; inner None means outside the repository.
+    fn declared(&mut self, field: hir::Field) -> Option<Option<(String, u32, Option<TextSize>)>> {
+        let db = self.db;
+        let found = field.source(db)?;
+        let hir::FieldSource::Named(node) = &found.value else { return None };
+        if self.rel(found.file_id.original_file(db).file_id(db)).is_none() {
+            return Some(None);
+        }
+        let token = node.name()?.syntax().first_token()?;
+        let written = self.written(found.file_id, &token);
+        let (id, at) = written.unwrap_or_else(|| {
+            let range = InFile::new(found.file_id, node.syntax().text_range()).original_node_file_range_with_macro_call_input(db);
+            (range.file_id.file_id(db), range.range.start())
+        });
+        let Some(rel) = self.rel(id) else { return Some(None) };
+        Some(Some((rel, self.line(id, at), written.map(|(_, at)| at))))
+    }
+
     // One import line. Outer None for target means unresolved; inner empty means outside the repository.
     fn link(&mut self, src: Src, token: &SyntaxToken, spec: String, target: Option<BTreeSet<String>>, off: bool) {
         let Some((file, _, in_macro)) = self.place(src, token) else { return };
@@ -408,6 +453,24 @@ impl<'db> Walk<'_, 'db> {
             match child.kind() {
                 SyntaxKind::CALL_EXPR => self.call(src, ast::CallExpr::cast(child.clone()).unwrap(), off),
                 SyntaxKind::METHOD_CALL_EXPR => self.method(src, ast::MethodCallExpr::cast(child.clone()).unwrap(), off),
+                SyntaxKind::FIELD_EXPR => {
+                    let node = ast::FieldExpr::cast(child.clone()).unwrap();
+                    let token = node.name_ref().and_then(|it| it.syntax().first_token());
+                    self.field(src, token, false, |walk| walk.sema.resolve_field(&node)?.left(), off);
+                }
+                SyntaxKind::RECORD_EXPR_FIELD => {
+                    let node = ast::RecordExprField::cast(child.clone()).unwrap();
+                    let token = node.field_name().and_then(|it| it.syntax().first_token());
+                    self.field(src, token, true, |walk| Some(walk.sema.resolve_record_field(&node)?.0), off);
+                }
+                SyntaxKind::RECORD_PAT_FIELD => {
+                    let node = ast::RecordPatField::cast(child.clone()).unwrap();
+                    let token = node.field_name().and_then(|it| match it {
+                        ast::NameOrNameRef::Name(it) => it.syntax().first_token(),
+                        ast::NameOrNameRef::NameRef(it) => it.syntax().first_token(),
+                    });
+                    self.field(src, token, true, |walk| Some(walk.sema.resolve_record_pat_field(&node)?.0), off);
+                }
                 SyntaxKind::MACRO_CALL => {
                     self.macro_call(src, ast::MacroCall::cast(child).unwrap(), off);
                     continue;
@@ -1070,6 +1133,7 @@ fn run(repo: &str, prefix: &str, sysroot: &str, configs: &str) -> Result<(), Str
         bare: BTreeMap::new(),
         covered: HashSet::new(),
         sites: BTreeMap::new(),
+        fields: BTreeMap::new(),
         links: BTreeMap::new(),
         owners: BTreeMap::new(),
         out_dir: HashSet::new(),
@@ -1145,6 +1209,15 @@ fn run(repo: &str, prefix: &str, sysroot: &str, configs: &str) -> Result<(), Str
         rows.push_str("}\n");
     }
     std::fs::write(format!("{prefix}.truth.jsonl"), rows).map_err(io)?;
+
+    let mut rows = String::new();
+    for ((file, line, name, key), (declared, outside)) in &t.fields {
+        let (file, name, k) = (quote(file), quote(name), if *key { "key" } else { "use" });
+        let d: Vec<String> = declared.iter().map(|(file, line)| format!("[{},{line}]", quote(file))).collect();
+        writeln!(rows, r#"{{"file":{file},"line":{line},"name":{name},"k":"{k}","d":[{}],"o":{outside}}}"#, d.join(",")).unwrap();
+    }
+    std::fs::write(format!("{prefix}.fields.jsonl"), rows).map_err(io)?;
+    let field_places = (t.fields.len(), t.fields.values().filter(|it| !it.0.is_empty()).count(), t.fields.values().filter(|it| it.0.is_empty() && !it.1).count());
 
     // The package folder a file belongs to: the folder of the nearest Cargo.toml.
     let project = |file: &str| {
@@ -1226,7 +1299,7 @@ fn run(repo: &str, prefix: &str, sysroot: &str, configs: &str) -> Result<(), Str
     let pinned = include_str!("Cargo.lock").split("name = \"ra_ap_hir\"\nversion = \"").nth(1);
     let analyzer = pinned.and_then(|it| it.split('"').next()).unwrap_or("?");
     eprintln!(
-        "{name}: {} workspaces, {} crates, {} files on disk, {read} files read, {} call expressions, {} call sites ({inside} in repository, {outside} outside, {} unresolved), {} imports ({linked} in repository, {unlinked} unresolved) (ra_ap {}, configs {}, debug_assertions on, standard library {}, peak memory {peak}MB)",
+        "{name}: {} workspaces, {} crates, {} files on disk, {read} files read, {} call expressions, {} call sites ({inside} in repository, {outside} outside, {} unresolved), {} imports ({linked} in repository, {unlinked} unresolved), {} field places ({} in repository, {} unresolved) (ra_ap {}, configs {}, debug_assertions on, standard library {}, peak memory {peak}MB)",
         t.workspaces,
         t.crates,
         t.disk.len(),
@@ -1234,6 +1307,9 @@ fn run(repo: &str, prefix: &str, sysroot: &str, configs: &str) -> Result<(), Str
         sites,
         unresolved.values().sum::<usize>(),
         t.links.len(),
+        field_places.0,
+        field_places.1,
+        field_places.2,
         analyzer,
         configs.iter().map(|it| it.name.as_str()).collect::<Vec<_>>().join(" "),
         t.std,

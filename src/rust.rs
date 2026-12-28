@@ -351,8 +351,8 @@ pub(crate) fn place_bases(bases: &mut [Ancestor], at: &[usize], opened: &Opened)
 
 /// Enriches generic tree-sitter `Facts` with Rust-specific AST structure (`use`, `pub use`, `mod`, `#[path]`,
 /// `impl`/`trait`, `Self`, `<T as Tr>::f`, raw identifiers, macro-argument calls, and empty-spec scope rows).
-/// `called` is where the name of each call starts, `named` that of each definition. `source` is the file itself.
-pub(crate) fn enrich(mut facts: Facts, called: Vec<usize>, named: &[usize], opened: &Opened, source: &str) -> Facts {
+/// `called` is where the name of each call starts, `named` that of each definition. `source` is the file itself. `member` is a field whose places are asked for (`Facts::places`).
+pub(crate) fn enrich(mut facts: Facts, called: Vec<usize>, named: &[usize], opened: &Opened, source: &str, member: Option<&str>) -> Facts {
     let grown = opened.grown.as_ref();
     // The text before macros of other files were opened, of equal length.
     let (source, original) = (opened.text.as_str(), grown.map_or(source, |grown| grown.text.as_str()));
@@ -630,7 +630,15 @@ pub(crate) fn enrich(mut facts: Facts, called: Vec<usize>, named: &[usize], open
     }
 
     // What `rust_types.rs` reads. The names it writes get a row where the ones above left them out.
-    let (impls, wanted) = crate::rust_read::read(root, source, original, &sym_by_span_name, &call_at, &mut facts.symbols, &mut facts.calls, &block_uses);
+    let (impls, wanted, places) = crate::rust_read::read(root, source, original, &sym_by_span_name, &call_at, &mut facts.symbols, &mut facts.calls, &block_uses, member);
+    // A place is known by where the file writes it; what the rule of a macro writes is none. Its line goes before what it is a field of: it tells the function it stands in (`rust_types::Rules::member`).
+    facts.places = places
+        .into_iter()
+        .filter_map(|(at, of)| {
+            let (at, line) = grown.map_or_else(|| Some((at, source[..at].matches('\n').count() + 1)), |grown| Some((grown.written(at)?, grown.line(at)?)))?;
+            Some((at, if of.is_empty() { of } else { format!("{line};{of}") }))
+        })
+        .collect();
     facts.typed.extend(impls);
     for idx in types_left_out {
         facts.symbols[idx].written = None;

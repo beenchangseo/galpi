@@ -1,7 +1,7 @@
 #!/bin/sh
-# Builds the truth for one Rust repository: call sites, imports, and the files the analyzer read (format and counting contract are at the top of measure/truth-rust/main.rs).
+# Builds the truth for one Rust repository: call sites, imports, the files the analyzer read, and the places fields are named (format and counting contract are at the top of measure/truth-rust/main.rs).
 # Usage: measure/truth-rust.sh <repository folder> <output prefix>
-#   Writes: <prefix>.truth.jsonl, <prefix>.imports.jsonl, <prefix>.files.jsonl, a summary on stderr
+#   Writes: <prefix>.truth.jsonl, <prefix>.imports.jsonl, <prefix>.files.jsonl, <prefix>.fields.jsonl, a summary on stderr
 #           <prefix>.cargo.log lists every cargo, rustc and rustup command called during fetch and analysis.
 # Needs: a Rust toolchain installed with rustup, curl, shasum. The toolchain is not modified (the rust-src component is not installed either).
 # The cache lives in TRUTH_RUST_CACHE (default target/truth-rust): the truth tool's build output, downloaded crate sources, standard library sources, Cargo.lock copies.

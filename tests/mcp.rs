@@ -3303,6 +3303,64 @@ fn fields_of_other_languages_are_answered_by_the_type_that_declares_them() {
     let _ = fs::remove_dir_all(dir);
 }
 
+/// Fields of Rust structs, of variants written with braces and of unions (`rules/members/rust.scm`).
+#[test]
+fn fields_of_rust_are_answered_by_the_struct_that_declares_them() {
+    let dir = scratch("rust-fields");
+    committed(
+        &dir,
+        &[
+            ("Cargo.toml", "[package]\nname = \"shop\"\nversion = \"0.1.0\"\nedition = \"2021\"\n"),
+            (
+                "src/lib.rs",
+                "mod more;\n\npub struct Order {\n    pub count: u32,\n    pub next: Vec<u32>,\n    pub run: fn(u32) -> u32,\n}\n\npub struct Desk {\n    pub count: u32,\n}\n\npub enum Step {\n    Wait { count: u32 },\n    Done,\n}\n\npub union Bits {\n    pub count: u32,\n    pub raw: [u8; 4],\n}\n\nimpl Order {\n    pub fn new(count: u32) -> Self {\n        Self { count, next: Vec::new(), run: |n| n }\n    }\n    pub fn add(&mut self) {\n        self.count += 1;\n    }\n    pub fn ran(&self) -> u32 {\n        (self.run)(self.count)\n    }\n}\n",
+            ),
+            (
+                "src/more.rs",
+                "use crate::{Bits, Desk, Order, Step};\nuse std::rc::Rc;\n\npub fn total(order: Rc<Order>, desk: &Desk, step: Step) -> u32 {\n    let Desk { count } = desk;\n    let waited = match step {\n        Step::Wait { count: n } => n,\n        Step::Done => 0,\n    };\n    assert_eq!(order.count, order.next.iter().count() as u32);\n    order.count + count + waited + lost().count\n}\n\npub fn bits() -> Bits {\n    Bits { count: 1 }\n}\n",
+            ),
+        ],
+    );
+    let mut client = Client::handshake(&dir, &[]);
+    let mut ask = |arguments: Value| client.find_settled(arguments);
+    // Each struct, variant and union has its own places: `Self { count, .. }` writes the field of the `impl`'s type, a pattern reads it, `Rc<Order>` is looked through, and a macro's arguments are read.
+    // The method `count()` of an iterator is no field, and what `lost()` gives is not known (it is defined nowhere).
+    let count = ask(json!({ "name": "count" }));
+    assert_eq!(
+        body(&count),
+        [
+            "property count; declared in 4 places; 3 writes, 5 reads; 1 read of a type that is not known",
+            "  Order.count src/lib.rs:4: 2 writes, 3 reads | pub count: u32,",
+            "src/lib.rs",
+            "  25 write Order.new | Self { count, next: Vec::new(), run: |n| n }",
+            "  28 write Order.add | self.count += 1;",
+            "  31 read Order.ran | (self.run)(self.count)",
+            "src/more.rs",
+            "  10 read total | assert_eq!(order.count, order.next.iter().count() as u32);",
+            "  11 read total | order.count + count + waited + lost().count",
+            "  Desk.count src/lib.rs:10: 1 read | pub count: u32,",
+            "src/more.rs",
+            "  5 read total | let Desk { count } = desk;",
+            "  Wait.count src/lib.rs:14: 1 read | Wait { count: u32 },",
+            "src/more.rs",
+            "  7 read total | Step::Wait { count: n } => n,",
+            "  Bits.count src/lib.rs:19: 1 write | pub count: u32,",
+            "src/more.rs",
+            "  15 write bits | Bits { count: 1 }",
+            "src/more.rs (of a type that is not known)",
+            "  11 read total | order.count + count + waited + lost().count",
+        ],
+        "{count}"
+    );
+    let one = ask(json!({ "name": "Wait.count" }));
+    assert!(body(&one)[0].starts_with("property Wait.count; declared in 1 place; 1 read"), "{one}");
+    // A field that holds a function is called with parentheses around it.
+    let run = ask(json!({ "name": "run" }));
+    assert_eq!(body(&run)[..2], ["property run; declared in 1 place; 1 write, 1 call", "  Order.run src/lib.rs:6: 1 write, 1 call | pub run: fn(u32) -> u32,"], "{run}");
+    assert!(body(&run).contains(&"  31 call Order.ran | (self.run)(self.count)"), "{run}");
+    let _ = fs::remove_dir_all(dir);
+}
+
 #[test]
 fn a_property_in_too_many_files_says_what_was_not_read() {
     let dir = scratch("many-files");

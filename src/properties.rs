@@ -2,7 +2,7 @@
 //!
 //! Nothing is stored for them. A question reads the files that have the name again, all of them. Rows of other files come from the index, so only files that are as they were indexed are read.
 //! - TypeScript and JavaScript: `ts_read.rs` numbers the declarations of the name in the rows it writes and says what each place is a property of, and `ts_types.rs` finds the declaration by the type of that.
-//! - Go: a rule file (`rules/members/`) says which names declare a field and which read, write or call one. The language's reader says what each of those is selected from (`Facts::places`),
+//! - Go and Rust: a rule file (`rules/members/`) says which names declare a field and which read, write or call one. The language's reader says what each of those is selected from (`Facts::places`),
 //!   and its type rules name the type that declares it (`Held`).
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
@@ -22,7 +22,8 @@ use crate::{
     links::full,
     list::{Item, List},
     query::unchanged,
-    ts_read,
+    rust_shared::Shared,
+    rust_types, ts_read,
     ts_types::{self, Again, Property},
 };
 
@@ -127,7 +128,17 @@ fn members(grammar: &'static Grammar) -> &'static Query {
 
 /// A file of a language whose rule file says where members are declared and used.
 fn told(extractor: &mut Extractor, parser: &mut Parser, grammar: &'static Grammar, file: i64, path: &str, text: &str, name: &str) -> Option<Told> {
-    let tree = parser.parse(text, None)?;
+    // Rust is read with its macros opened, as its reader reads it (`rust::open_macros`): `place` says where the file writes what stands at a node, its byte and line. What the rule of a macro writes has no place.
+    let opened = if lang::of(path)?.resolver == Resolver::Rust { Some(crate::rust::open_macros(parser, text, &extractor.given)?) } else { None };
+    let tree = match &opened {
+        Some(opened) => opened.tree.clone(),
+        None => parser.parse(text, None)?,
+    };
+    let (source, text, grown) = opened.as_ref().map_or((text, text, None), |opened| (text, opened.text.as_str(), opened.grown.as_ref()));
+    let place = |node: Node| match grown {
+        Some(grown) => Some((grown.written(node.start_byte())?, grown.line(node.start_byte())?)),
+        None => Some((node.start_byte(), node.start_position().row + 1)),
+    };
     let rules = members(grammar);
     let roles = rules.capture_names();
     // Where a declaration of the name starts: its line and what writes it. Where a use starts: its line and the use.
@@ -141,7 +152,7 @@ fn told(extractor: &mut Extractor, parser: &mut Parser, grammar: &'static Gramma
         for capture in one.captures() {
             let node = capture.node;
             match roles[capture.index as usize] {
-                "holder" => holder = Some((text[node.byte_range()].to_string(), node.start_position().row + 1)),
+                "holder" => holder = place(node).map(|(_, line)| (text[node.byte_range()].to_string(), line)),
                 "scope" => scope = Some(node.byte_range()),
                 "written" => written = Some(node.start_byte()),
                 role if text[node.byte_range()] == *name => said.push((node, role)),
@@ -152,7 +163,7 @@ fn told(extractor: &mut Extractor, parser: &mut Parser, grammar: &'static Gramma
             scopes.push((scope.clone(), holder.clone()));
         }
         for (node, role) in said {
-            let (at, line) = (node.start_byte(), node.start_position().row + 1);
+            let Some((at, line)) = place(node) else { continue };
             // A use the rule file is not sure of counts only where the reader says what it is a member of.
             let (sure, role) = role.strip_prefix("maybe.").map_or((true, role), |role| (false, role));
             let how = match role {
@@ -177,7 +188,7 @@ fn told(extractor: &mut Extractor, parser: &mut Parser, grammar: &'static Gramma
         return None;
     }
     extractor.member = Some(name.to_string());
-    let mut of: HashMap<usize, String> = extractor.extract(Path::new(path), text).places.into_iter().collect();
+    let mut of: HashMap<usize, String> = extractor.extract(Path::new(path), source).places.into_iter().collect();
     let mut found = Told { file, path: path.to_string(), declared: Vec::new(), holders: Vec::new(), written: Vec::new(), places: Vec::new() };
     for (at, (line, holder, written)) in declared {
         let holder = holder.or_else(|| scopes.iter().filter(|(scope, _)| scope.contains(&at)).min_by_key(|(scope, _)| scope.len()).map(|(_, holder)| holder.clone()));
@@ -197,12 +208,14 @@ fn told(extractor: &mut Extractor, parser: &mut Parser, grammar: &'static Gramma
 struct Rules<'a> {
     db: &'a Connection,
     go_rules: Option<go_types::Rules<'a>>,
+    rust_rules: Option<rust_types::Rules<'a>>,
 }
 
 impl<'a> Rules<'a> {
     fn held(&mut self, path: &str, file: i64, expr: &str, name: &str) -> rusqlite::Result<Held> {
         match lang::of(path).map(|lang| lang.resolver) {
             Some(Resolver::Go) => self.go_rules.get_or_insert_with(|| go_types::Rules::new(self.db)).member(file, expr, name),
+            Some(Resolver::Rust) => self.rust_rules.get_or_insert_with(|| rust_types::Rules::new(self.db)).member(file, expr),
             _ => Ok(Held::Unknown),
         }
     }
@@ -412,6 +425,9 @@ pub fn find(db: &Connection, root: &Path, name: &str, owner: Option<&str>) -> ru
         texts.sort_by_cached_key(|(_, text)| !text.as_deref().is_some_and(|text| has(text, owner)));
     }
     texts.truncate(MOST);
+    // A Rust file is read with the macros other files give it, as when it was indexed: its calls have the numbers of its rows only then.
+    let rusted = |path: &str| lang::of(path).is_some_and(|lang| lang.resolver == Resolver::Rust);
+    let macros = if texts.iter().any(|(at, _)| rusted(&files[*at].1)) { Some(Shared::load(db)?) } else { None };
     let next = AtomicUsize::new(0);
     let mut reads: Vec<(usize, File)> = std::thread::scope(|scope| {
         let look = || {
@@ -426,6 +442,9 @@ pub fn find(db: &Connection, root: &Path, name: &str, owner: Option<&str>) -> ru
                             parser.set_language(&(grammar.language)()).expect("grammar version does not match");
                             parser
                         });
+                        if let Some(macros) = macros.as_ref().filter(|_| rusted(path)) {
+                            extractor.given = macros.given(path, text).0;
+                        }
                         told(&mut extractor, parser, grammar, *id, path, text, name).map(File::Told)
                     }
                     None => read(&mut parsers, *id, path, text, name).map(File::Script),
@@ -473,7 +492,7 @@ pub fn find(db: &Connection, root: &Path, name: &str, owner: Option<&str>) -> ru
             found.places.push(Place { path: path.clone(), line, how, of, outside, own });
         }
     }
-    let mut rules = Rules { db, go_rules: None };
+    let mut rules = Rules { db, go_rules: None, rust_rules: None };
     // Which of `declared` a definition writes: the one whose holder has its name, in its file and lines.
     let mut written: HashMap<i64, Vec<usize>> = HashMap::new();
     let mut writes = |symbol: i64| -> rusqlite::Result<Vec<usize>> {
