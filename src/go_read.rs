@@ -4,7 +4,8 @@
 //!
 //! Types are Go source without spaces, parameter names, tags and array lengths:
 //! - `*T`, `[]T` (arrays too), `map[K]V`, `<-T` a channel, `func(P,P)R` or `func(P)(R,R)`, `&T` a variadic parameter, `T[A,B]`, `p.T`, `!PATH.T` a name of `rules/go-library.txt`, `~T`, `A|B`, `?` a type not read
-//! - `struct{a,b T;*E;}` with embedded types without a name, `interface{.M#N(P)R;E;}` where method M is the file's Nth definition of that name
+//! - `struct{a,b T;*E;}` with embedded types without a name, `interface{.M#N(P)R;E;}` where method M is the file's Nth definition of that name.
+//!   `struct{@N;a T;}` is the struct written at byte N of the file, where a member is asked for
 //! - `%N` is the Nth type parameter of a type (in a method, of its receiver's type), `^N` of a function. In an expression they carry their constraint, `^N{T}`, or the type that declares it, `%N{@T}`
 //! - `=T` is a type declared in a function as T: T's fields, not its methods
 //!
@@ -73,6 +74,8 @@ struct Reader<'a, 't> {
     call_at: &'a HashMap<usize, usize>,
     symbols: &'a [Symbol],
     calls: &'a [Call],
+    /// A field whose places are asked for (`Found::places`).
+    member: Option<&'a str>,
     locals: Vec<Local<'t>>,
     /// Where the innermost scope starts in `locals`.
     scope: usize,
@@ -89,6 +92,8 @@ pub(crate) struct Found {
     exprs: Vec<(usize, String)>,
     /// Names whose definition other files may have: `T`, `p.T`.
     pub wanted: BTreeSet<String>,
+    /// Where the member asked for is selected or is a key of a literal: where its name starts, and the expression it is selected from. '' for a name of a package.
+    pub places: Vec<(usize, String)>,
 }
 
 /// The named parts without comments. An error counts as one, so that what stands around it is not taken for the whole.
@@ -119,8 +124,9 @@ fn declares(node: Node) -> bool {
 }
 
 /// Fills `Symbol::written` and `Call::expr`. `symbol_at` and `call_at` give a definition and a call by where its name starts.
-pub(crate) fn read(root: Node, text: &str, named: &HashMap<String, String>, symbol_at: &HashMap<usize, usize>, call_at: &HashMap<usize, usize>, symbols: &mut [Symbol], calls: &mut [Call]) -> Found {
-    let mut reader = Reader { text, named, symbol_at, call_at, symbols, calls, locals: Vec::new(), scope: 0, inside: 0, found: Found::default(), depth: 0 };
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn read(root: Node, text: &str, named: &HashMap<String, String>, symbol_at: &HashMap<usize, usize>, call_at: &HashMap<usize, usize>, symbols: &mut [Symbol], calls: &mut [Call], member: Option<&str>) -> Found {
+    let mut reader = Reader { text, named, symbol_at, call_at, symbols, calls, member, locals: Vec::new(), scope: 0, inside: 0, found: Found::default(), depth: 0 };
     reader.visit(root);
     let mut found = reader.found;
     for (at, written) in found.written.drain(..) {
@@ -237,6 +243,10 @@ impl<'t> Reader<'_, 't> {
             }
             "struct_type" => {
                 out.push_str("struct{");
+                // Where it is written tells a struct without a name from another with the same fields (`Held::At`). Rows that are kept do not have it.
+                if self.member.is_some() {
+                    out.push_str(&format!("@{};", node.start_byte()));
+                }
                 for part in children(node).into_iter().flat_map(children).filter(|part| part.kind() == "field_declaration") {
                     let names = fields(part, "name");
                     for (at, name) in names.iter().enumerate() {
@@ -909,6 +919,33 @@ impl<'t> Reader<'_, 't> {
         }
     }
 
+    /// Notes what the member asked for is selected from.
+    fn place(&mut self, of: Node<'t>, name: Node<'t>) {
+        if self.member != Some(self.text(name)) {
+            return;
+        }
+        let sees = self.locals.len();
+        let package = matches!(of.kind(), "identifier" | "package_identifier") && self.named.contains_key(self.text(of)) && self.find(self.text(of), sees).is_none();
+        let expr = if package { String::new() } else { self.value(of, sees) };
+        self.found.places.push((name.start_byte(), expr));
+    }
+
+    /// The value the braces of a literal make: of its written type, or an element of the literal around where none is written (`[]T{{..}}`).
+    fn literal(&mut self, braces: Node<'t>, sees: usize) -> String {
+        let Some(holder) = braces.parent() else { return NONE.to_string() };
+        if holder.kind() == "composite_literal" {
+            return self.value(holder, sees);
+        }
+        // An element is `literal_element` in `literal_value`, or the value of a `keyed_element` in one. A key that is a literal has the type of the keys, which is not read.
+        let around = holder.parent().filter(|_| holder.kind() == "literal_element");
+        let outer = match around {
+            Some(list) if list.kind() == "literal_value" => Some(list),
+            Some(pair) if pair.kind() == "keyed_element" && field(pair, "value") == Some(holder) => pair.parent(),
+            _ => None,
+        };
+        outer.filter(|list| list.kind() == "literal_value").map_or(NONE.to_string(), |list| format!("e({})", self.literal(list, sees)))
+    }
+
     fn visit(&mut self, node: Node<'t>) {
         if self.depth > DEEPEST {
             return;
@@ -987,7 +1024,24 @@ impl<'t> Reader<'_, 't> {
             "qualified_type" => {
                 if let (Some(of), Some(name)) = (field(node, "package"), field(node, "name")) {
                     self.made_on(of, name);
+                    // `c.handlers[c.index](c)` is read as a conversion to the type `c.handlers` with the type argument `c.index`.
+                    self.place(of, name);
                 }
+            }
+            "selector_expression" if self.member.is_some() => {
+                if let (Some(of), Some(name)) = (field(node, "operand"), field(node, "field")) {
+                    self.place(of, name);
+                }
+                self.all(node);
+            }
+            "keyed_element" if self.member.is_some() => {
+                let key = field(node, "key").and_then(|key| children(key).first().copied()).filter(|key| key.kind() == "identifier" && self.member == Some(self.text(*key)));
+                if let (Some(key), Some(braces)) = (key, node.parent()) {
+                    let sees = self.locals.len();
+                    let of = self.literal(braces, sees);
+                    self.found.places.push((key.start_byte(), of));
+                }
+                self.all(node);
             }
             _ => self.all(node),
         }

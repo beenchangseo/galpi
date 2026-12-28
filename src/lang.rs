@@ -203,6 +203,8 @@ pub struct Grammar {
     pub uses: &'static [Rule],
     /// The rules for lists of parameters and arguments (`change.rs`), compiled when something is changed.
     pub lists: &'static [Rule],
+    /// The rules for fields and enum values (`properties.rs`), compiled when one is asked for. None for the grammars `properties.rs` reads itself.
+    pub members: &'static [Rule],
 }
 
 /// (name, content) of one rule. The name is used to report a broken rule.
@@ -288,15 +290,16 @@ const PYTHON_LISTS: Rule = rule!("lists/python.scm");
 const GO_LISTS: Rule = rule!("lists/go.scm");
 const JAVA_LISTS: Rule = rule!("lists/java.scm");
 const RUST_LISTS: Rule = rule!("lists/rust.scm");
+const GO_MEMBERS: Rule = rule!("members/go.scm");
 
 pub static LANGS: &[Lang] = &[
     // JavaScript and TypeScript. They import each other and resolve with the same config, so they are one language. Only the grammar differs by extension.
     Lang {
         grammars: &[
             // Component files are read as the TypeScript they stand for (`components.rs`).
-            Grammar { extensions: &["ts", "mts", "cts", "svelte", "vue", "astro"], language: || ts::LANGUAGE_TYPESCRIPT.into(), rules: &[JS_LOCALS, TS_LOCALS, JS_TAGS, TS_TAGS, SHARED, TYPESCRIPT], uses: &[SHARED_USES, TYPESCRIPT_USES], lists: &[SHARED_LISTS, TYPESCRIPT_LISTS] },
-            Grammar { extensions: &["tsx"], language: || ts::LANGUAGE_TSX.into(), rules: &[JS_LOCALS, TS_LOCALS, JS_TAGS, TS_TAGS, SHARED, TYPESCRIPT, JSX], uses: &[SHARED_USES, TYPESCRIPT_USES, JSX_USES], lists: &[SHARED_LISTS, TYPESCRIPT_LISTS] },
-            Grammar { extensions: &["js", "jsx", "mjs", "cjs"], language: || js::LANGUAGE.into(), rules: &[JS_LOCALS, JS_TAGS, SHARED, JAVASCRIPT, JSX], uses: &[SHARED_USES, JAVASCRIPT_USES, JSX_USES], lists: &[SHARED_LISTS, JAVASCRIPT_LISTS] },
+            Grammar { extensions: &["ts", "mts", "cts", "svelte", "vue", "astro"], language: || ts::LANGUAGE_TYPESCRIPT.into(), rules: &[JS_LOCALS, TS_LOCALS, JS_TAGS, TS_TAGS, SHARED, TYPESCRIPT], uses: &[SHARED_USES, TYPESCRIPT_USES], lists: &[SHARED_LISTS, TYPESCRIPT_LISTS], members: &[] },
+            Grammar { extensions: &["tsx"], language: || ts::LANGUAGE_TSX.into(), rules: &[JS_LOCALS, TS_LOCALS, JS_TAGS, TS_TAGS, SHARED, TYPESCRIPT, JSX], uses: &[SHARED_USES, TYPESCRIPT_USES, JSX_USES], lists: &[SHARED_LISTS, TYPESCRIPT_LISTS], members: &[] },
+            Grammar { extensions: &["js", "jsx", "mjs", "cjs"], language: || js::LANGUAGE.into(), rules: &[JS_LOCALS, JS_TAGS, SHARED, JAVASCRIPT, JSX], uses: &[SHARED_USES, JAVASCRIPT_USES, JSX_USES], lists: &[SHARED_LISTS, JAVASCRIPT_LISTS], members: &[] },
         ],
         skip_suffixes: &[".d.ts", ".d.mts", ".d.cts"],
         skip_dirs: &["node_modules"],
@@ -314,7 +317,7 @@ pub static LANGS: &[Lang] = &[
     },
     // Python.
     Lang {
-        grammars: &[Grammar { extensions: &["py"], language: || tree_sitter_python::LANGUAGE.into(), rules: &[PYTHON], uses: &[PYTHON_USES], lists: &[PYTHON_LISTS] }],
+        grammars: &[Grammar { extensions: &["py"], language: || tree_sitter_python::LANGUAGE.into(), rules: &[PYTHON], uses: &[PYTHON_USES], lists: &[PYTHON_LISTS], members: &[] }],
         skip_suffixes: &[],
         skip_dirs: &[],
         config: &[],
@@ -333,7 +336,7 @@ pub static LANGS: &[Lang] = &[
     // Go. Reads definitions, call sites and import statements, and resolves imports to folders in the repository. Names bind only within a file. Across files, links go only through package top-level names (`scope` in `index.rs`). Method calls are linked by the types written on receivers, parameters and variables declared inside functions, and by the type of the first value a call returns (SIBLING in `query.rs`).
     Lang {
         // The rules shipped with the grammar library (tags.scm) are not used. They count differently from the call-site contract (measure/truth-go/main.go).
-        grammars: &[Grammar { extensions: &["go"], language: || tree_sitter_go::LANGUAGE.into(), rules: &[GO], uses: &[GO_USES], lists: &[GO_LISTS] }],
+        grammars: &[Grammar { extensions: &["go"], language: || tree_sitter_go::LANGUAGE.into(), rules: &[GO], uses: &[GO_USES], lists: &[GO_LISTS], members: &[GO_MEMBERS] }],
         skip_suffixes: &[],
         // vendor is not listed. Skipped folders apply to every language, so other languages' vendor folders would drop out of the index too.
         skip_dirs: &[],
@@ -376,7 +379,7 @@ pub static LANGS: &[Lang] = &[
     // Java. Reads definitions, call sites, package and import statements, and resolves imports to the repository file that declares the type, or to a package (`JavaTypes` in `index.rs`). Calls link to enclosing types, ancestors, type names, the written types of receivers and static imports; the argument count picks among same-named methods (`rules/java.scm`).
     Lang {
         // The rules shipped with the grammar library (tags.scm) are not used. They count differently from the call-site contract (measure/truth-java/Truth.java).
-        grammars: &[Grammar { extensions: &["java"], language: || tree_sitter_java::LANGUAGE.into(), rules: &[JAVA], uses: &[JAVA_USES], lists: &[JAVA_LISTS] }],
+        grammars: &[Grammar { extensions: &["java"], language: || tree_sitter_java::LANGUAGE.into(), rules: &[JAVA], uses: &[JAVA_USES], lists: &[JAVA_LISTS], members: &[] }],
         skip_suffixes: &[],
         skip_dirs: &[],
         // Build files (pom.xml, build.gradle) are not read. Source roots and packages are found from the package clause each file declares.
@@ -419,7 +422,7 @@ pub static LANGS: &[Lang] = &[
     // Rust. Reads definitions, call sites (including calls inside macro arguments), `mod`/`#[path]`/`use`/`pub use` trees, `impl` blocks, traits, and types.
     // Resolves imports through Cargo.toml workspaces, crate roots, module trees, and `pub use` re-exports (`rust.rs`).
     Lang {
-        grammars: &[Grammar { extensions: &["rs"], language: || tree_sitter_rust::LANGUAGE.into(), rules: &[RUST], uses: &[RUST_USES], lists: &[RUST_LISTS] }],
+        grammars: &[Grammar { extensions: &["rs"], language: || tree_sitter_rust::LANGUAGE.into(), rules: &[RUST], uses: &[RUST_USES], lists: &[RUST_LISTS], members: &[] }],
         skip_suffixes: &[],
         skip_dirs: &[],
         config: &["Cargo.toml"],

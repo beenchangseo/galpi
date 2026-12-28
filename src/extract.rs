@@ -37,6 +37,8 @@ pub struct Facts {
     pub bases: Vec<Ancestor>,
     /// What methods take and give, by definition (Go, `go_sets.rs`).
     pub signatures: Vec<(usize, String)>,
+    /// Where the member asked for (`Extractor::member`) is named: the byte its name starts at, and what it is a member of as the language's reader writes expressions. '' where it is no member.
+    pub places: Vec<(usize, String)>,
 }
 
 /// Imports (string, name) that do not load the other file when this one loads. What is not listed does.
@@ -873,6 +875,8 @@ pub struct Extractor {
     parsers: Vec<(&'static Grammar, Parser)>,
     /// The macros of other files that the next Rust file calls.
     pub(crate) given: crate::rust_shared::Macros,
+    /// A field or enum value whose places are asked for (`Facts::places`). Not set while indexing.
+    pub(crate) member: Option<String>,
 }
 
 impl Extractor {
@@ -933,10 +937,11 @@ impl Extractor {
                 let file = path.file_name().and_then(|file| file.to_str()).unwrap_or_default();
                 let aside = lang.build.as_ref().is_some_and(|build| build.excludes(file, source, read.imports.iter().map(|import| import.module.as_str())));
                 let named = package_names(&read.imports);
-                let found = crate::go_read::read(tree.root_node(), source, &named, &read.named_at.0, &read.named_at.1, &mut read.symbols, &mut read.calls);
+                let mut found = crate::go_read::read(tree.root_node(), source, &named, &read.named_at.0, &read.named_at.1, &mut read.symbols, &mut read.calls, self.member.as_deref());
+                let places = std::mem::take(&mut found.places);
                 let signatures = if aside { Vec::new() } else { crate::go_sets::read(tree.root_node(), source, &read.named_at.0) };
                 let library = lang.build.as_ref().map_or(&[][..], |build| build.library);
-                return Facts { signatures, ..package_facts(read, aside, crate::walk::is_test(file, None), library, found) };
+                return Facts { signatures, places, ..package_facts(read, aside, crate::walk::is_test(file, None), library, found) };
             }
             Imports::Types => {
                 let written = crate::java::read(tree.root_node(), source, &read.named_at.0, &read.named_at.1, &mut read.symbols, &mut read.calls);
@@ -1041,7 +1046,7 @@ impl Extractor {
             exports.dedup();
         }
         late.retain(|_, how| *how < LOADED);
-        Facts { unreadable, symbols, calls, typed, imports, exports, typing: written.rows, uses: uses::grouped(uses), late, bases, signatures: Vec::new() }
+        Facts { unreadable, symbols, calls, typed, imports, exports, typing: written.rows, uses: uses::grouped(uses), late, bases, signatures: Vec::new(), places: Vec::new() }
     }
 }
 
@@ -5304,7 +5309,7 @@ func more(c *Box[int], i int) {
         const TYPO: lang::Rule = ("rules/typo.scm", "(class_definition name: (identifier) @name) @definiton.class");
         // Names used only in predicates just need to start with `_`.
         const ONLY: lang::Rule = ("rules/only.scm", "((identifier) @_which (#eq? @_which \"x\"))");
-        let python = |rules| Grammar { extensions: &[], language: || tree_sitter_python::LANGUAGE.into(), rules, uses: &[], lists: &[] };
+        let python = |rules| Grammar { extensions: &[], language: || tree_sitter_python::LANGUAGE.into(), rules, uses: &[], lists: &[], members: &[] };
         let error = Rules::new(&python(&[GOOD, TYPO])).err().expect("a misspelled role name was accepted");
         assert!(error.starts_with("rules/typo.scm: ") && error.contains("@definiton.class"), "reports only the wrong name and its file: {error}");
         assert!(Rules::new(&python(&[GOOD, ONLY])).is_ok());

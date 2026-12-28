@@ -1,7 +1,7 @@
 #!/bin/sh
 # Builds the truth for one Go repository: call sites, imports, and the files the type checker read (format and counting contract are at the top of measure/truth-go/main.go).
 # Usage: measure/truth-go.sh <repository folder> <output prefix>
-#   Writes: <prefix>.truth.jsonl, <prefix>.imports.jsonl, <prefix>.files.jsonl, a summary on stderr
+#   Writes: <prefix>.truth.jsonl, <prefix>.imports.jsonl, <prefix>.files.jsonl, <prefix>.fields.jsonl (struct fields, for properties-compare.mjs), a summary on stderr
 #           <prefix>.go.log lists every go command the truth tool ran during analysis.
 # Needs: docker and the golang:1 image. The host does not need Go.
 # The module cache and build cache live in TRUTH_GO_CACHE (default target/truth-go).

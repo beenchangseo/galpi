@@ -185,7 +185,7 @@ impl Bound {
             pending: Arc::new(Mutex::new(Pending { all: true, ..Pending::default() })),
         };
         let pending = bound.pending.clone();
-        std::thread::spawn(move || keep_fresh(index, pending));
+        std::thread::Builder::new().stack_size(crate::DEEP).spawn(move || keep_fresh(index, pending))?;
         Ok(bound)
     }
 

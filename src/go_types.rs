@@ -14,10 +14,13 @@ use rusqlite::{params, Connection, OptionalExtension};
 
 use crate::hierarchy::On;
 use crate::go_read::PREDECLARED;
+use crate::properties::Held;
 
 const LIBRARY: &str = include_str!("../rules/go-library.txt");
 /// The file of what the list has. No file of an index has this id.
 const LISTED: i64 = 0;
+/// The name of what says where a struct without a name is written, among its fields.
+const WRITTEN: &str = "@";
 /// How many readings may be inside one another. A type or value that goes deeper is not read, nor one that depends on itself.
 const DEEPEST: usize = 200;
 
@@ -290,6 +293,8 @@ fn body(text: &str, of: Option<Id>) -> Body {
         let mut fields = Vec::new();
         for part in pieces(list) {
             match split(part, ' ')[..] {
+                // Where the struct is written (`go_read.rs`): no field has this name.
+                [at] if at.starts_with('@') => fields.push(Field { name: WRITTEN.into(), of: at[1..].into(), embedded: false }),
                 [names, of] => fields.extend(names.split(',').map(|name| Field { name: name.into(), of: of.into(), embedded: false })),
                 _ => {
                     let name = part.trim_start_matches('*').split('[').next().unwrap_or("");
@@ -366,6 +371,50 @@ impl<'a> Rules<'a> {
             Some((Member::Outside, _)) => Some(None),
             _ => None,
         })
+    }
+
+    /// The type that declares the field `name` of what `expr` is in `file`.
+    pub(crate) fn member(&mut self, file: i64, expr: &str, name: &str) -> Read<Held> {
+        self.cut = false;
+        let (mut of, _) = self.eval(file, expr)?;
+        let found = self.select_at(&of, name)?;
+        Ok(match found {
+            _ if self.cut => Held::Unknown,
+            Some((Member::Here(_), ..)) => Held::Not,
+            Some((Member::Outside, ..)) => Held::Outside,
+            // A struct without a name, written in the file itself.
+            Some((Member::Other, _, Ty::Struct(fields, scope))) => {
+                let at = fields.iter().find(|field| *field.name == *WRITTEN).filter(|_| scope.file == file).and_then(|field| field.of.parse().ok());
+                at.map_or(Held::Unknown, Held::At)
+            }
+            Some((Member::Other, _, at)) => self.declares(at, name)?.map_or(Held::Unknown, |symbol| Held::By(vec![symbol])),
+            None => {
+                while let Ty::Pointer(inner) = of {
+                    of = (*inner).clone();
+                }
+                // `map[string]int{name: 1}`: the key of a literal that is no struct is a value.
+                match self.underlying(&of)? {
+                    // A type of the list: its fields are not in it.
+                    _ if matches!(of, Ty::Named(Id::Library(_), _)) => Held::Outside,
+                    Ty::Map(_) | Ty::Slice(_) | Ty::Predeclared(_) | Ty::Channel(_) | Ty::Function(_) => Held::Not,
+                    _ => Held::Unknown,
+                }
+            }
+        })
+    }
+
+    /// The type of the repository whose own struct writes the field `name`, starting from the type that has it at its own depth: `type A B` has the fields B writes.
+    fn declares(&mut self, mut of: Ty, name: &str) -> Read<Option<i64>> {
+        for _ in 0..DEEPEST {
+            let Ty::Named(id, args) = of else { break };
+            let Some(info) = self.info(id)? else { break };
+            match (&info.body, id) {
+                (Body::Struct(fields), Id::Repo(_, symbol)) if fields.iter().any(|field| *field.name == *name) => return Ok(Some(symbol)),
+                (Body::Other, _) => of = self.parse(&Scope { file: info.file, class: args, own: none() }, &info.text)?,
+                _ => break,
+            }
+        }
+        Ok(None)
     }
 
     /// What a call made in `file` on `expr` is made on.
@@ -741,6 +790,11 @@ impl<'a> Rules<'a> {
 
     /// The field or method `name` of a value, and its type. A name that nothing read has is of the type outside that is embedded, if there is one: the code compiles.
     fn select(&mut self, of: &Ty, name: &str) -> Read<Option<(Member, Ty)>> {
+        Ok(self.select_at(of, name)?.map(|(member, of, _)| (member, of)))
+    }
+
+    /// What `select` gives, and the type at whose own depth it was found.
+    fn select_at(&mut self, of: &Ty, name: &str) -> Read<Option<(Member, Ty, Ty)>> {
         // A pointer to an interface has no methods, and one to a pointer has nothing.
         let start = match of {
             Ty::Pointer(to) => match &**to {
@@ -753,13 +807,13 @@ impl<'a> Rules<'a> {
         let mut level = vec![(start, false)];
         let mut outside = None;
         while !level.is_empty() {
-            let (mut found, mut below): (Option<(Member, Ty)>, Vec<(Ty, bool)>) = (None, Vec::new());
+            let (mut found, mut below): (Option<(Member, Ty, Ty)>, Vec<(Ty, bool)>) = (None, Vec::new());
             for (at, twice) in &level {
                 match self.own(at, name, &mut HashSet::new())? {
-                    Own::Outside => outside = Some((Member::Outside, given(at))),
+                    Own::Outside => outside = Some((Member::Outside, given(at), at.clone())),
                     Own::Twice | Own::Unread => return Ok(None),
                     Own::Is(..) if *twice || found.is_some() => return Ok(None),
-                    Own::Is(symbol, of) => found = Some((symbol, of)),
+                    Own::Is(symbol, of) => found = Some((symbol, of, at.clone())),
                     Own::Lacks(embedded) => {
                         for of in embedded {
                             let of = if let Ty::Pointer(to) = &of { (**to).clone() } else { of };

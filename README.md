@@ -71,7 +71,7 @@ The [reference](docs/reference.md#questions) lists all questions and what galpi 
 
 ## Change a signature everywhere
 
-`change_signature`, or `galpi change` in the terminal, adds or removes a parameter in one step. It edits the definition, what overrides or implements it, and every call the graph confirms. Calls it cannot be sure of are listed and left alone, and nothing is written if a file would no longer parse.
+`change_signature`, or `galpi change` in the terminal, adds or removes a parameter in one step. It edits the definition, what overrides or implements it, and every call the graph confirms. Calls it cannot be sure of are listed and left alone, and nothing is written if a file would no longer parse. It is the only galpi tool that writes: if your agent may use the whole galpi server without asking, [it may now edit files without asking](docs/installation.md#agent-configuration).
 
 ```sh
 galpi change Greeter.greet --parameter "origin: string" --argument "'web'" --position 0

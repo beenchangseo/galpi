@@ -1,3 +1,8 @@
+/// The stack of every thread that reads code or follows types: functions that call themselves take one frame for each call of a chain and each `else if`, and a thread has 2 MB otherwise.
+/// Only what is used is taken from memory.
+// shortcut: 20,000 nested calls or `else if` are read with it, code nested much deeper still ends the process; count the depth of the tree and leave such a file unread if one turns up.
+pub const DEEP: usize = 64 << 20;
+
 pub mod change;
 mod components;
 mod cycles;

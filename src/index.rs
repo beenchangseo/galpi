@@ -740,7 +740,7 @@ impl Index {
         let parts = std::thread::available_parallelism().map_or(1, |cores| cores.get());
         let (files, path) = (&files, &path);
         let typed: Vec<rusqlite::Result<Vec<Confirmed>>> = std::thread::scope(|scope| {
-            let running: Vec<_> = (0..parts).map(|part| scope.spawn(move || in_chunks(&reader(path)?, files.iter().skip(part).step_by(parts), typed_links))).collect();
+            let running: Vec<_> = (0..parts).map(|part| deep(scope, move || in_chunks(&reader(path)?, files.iter().skip(part).step_by(parts), typed_links))).collect();
             running.into_iter().map(|worker| worker.join().expect("a worker died")).collect()
         });
         confirmed_with(&self.db, typed.into_iter().collect::<Result<Vec<_>, _>>()?.into_iter().flatten().collect())
@@ -2004,7 +2004,7 @@ fn settle_some(tx: &Connection, calls: usize, share: usize) -> rusqlite::Result<
                 }
                 Ok(db)
             };
-            let running: Vec<_> = (0..parts).map(|part| scope.spawn(move || judge_anew(&worker(path)?, files.iter().skip(part).step_by(parts)))).collect();
+            let running: Vec<_> = (0..parts).map(|part| deep(scope, move || judge_anew(&worker(path)?, files.iter().skip(part).step_by(parts)))).collect();
             running.into_iter().map(|worker| worker.join().expect("a sorting worker died")).collect()
         }),
     };
@@ -2145,13 +2145,17 @@ fn read_all<T: Send>(extractors: &mut Vec<Extractor>, files: &[&String], read: &
         .collect::<Vec<_>>()
     };
     let mut found: Vec<(usize, T)> = std::thread::scope(|scope| {
-        // Deeply nested code needs the stack a main thread has.
-        let start = |extractor| std::thread::Builder::new().stack_size(8 << 20).spawn_scoped(scope, || work(extractor)).expect("a thread to read files");
+        let start = |extractor| deep(scope, || work(extractor));
         let threads: Vec<_> = extractors[..threads].iter_mut().map(start).collect();
         threads.into_iter().flat_map(|thread| thread.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic))).collect()
     });
     found.sort_unstable_by_key(|(at, _)| *at);
     found.into_iter().map(|(_, one)| one).collect()
+}
+
+/// A thread for work that follows code as deep as it is nested (`DEEP`).
+pub(crate) fn deep<'scope, T: Send + 'scope>(scope: &'scope std::thread::Scope<'scope, '_>, work: impl FnOnce() -> T + Send + 'scope) -> std::thread::ScopedJoinHandle<'scope, T> {
+    std::thread::Builder::new().stack_size(crate::DEEP).spawn_scoped(scope, work).expect("a thread can start")
 }
 
 pub(crate) fn file_id(db: &Connection, rel: &str) -> rusqlite::Result<Option<i64>> {

@@ -110,6 +110,8 @@ Continue a paginated reply with its `cursor` and the same `name`. The file may b
 
 `change_signature` adds or removes a parameter and writes the files. In the terminal it is `galpi change`.
 
+It is the only galpi tool that writes. If your agent may use the whole galpi server without asking, as with the rule `mcp__galpi__*` in Claude Code, that now covers a tool that edits files. Allow `mcp__galpi__find_symbol` alone to be asked before each change.
+
 | Argument | Type | Purpose |
 | --- | --- | --- |
 | `name` | string | Function or method, optionally qualified as `Owner.name`. |

@@ -412,7 +412,8 @@ fn main() -> ExitCode {
     // Settle workers compile and run their queries on several connections at once. With memory statistics on, SQLite takes one process-wide lock on every allocation, and nothing here reads them.
     // It must be set before SQLite initializes, so before any connection opens.
     unsafe { rusqlite::ffi::sqlite3_config(rusqlite::ffi::SQLITE_CONFIG_MEMSTATUS, 0) };
-    match run() {
+    let done = std::thread::Builder::new().stack_size(galpi::DEEP).spawn(run).expect("a thread can start").join();
+    match done.unwrap_or_else(|panic| std::panic::resume_unwind(panic)) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             eprintln!("{error}");

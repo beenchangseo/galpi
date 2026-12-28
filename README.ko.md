@@ -71,7 +71,7 @@ Before you search or read code files, use galpi's `find_symbol` tool, or `galpi 
 
 ## 매개변수를 한 번에 바꾸기
 
-`change_signature`(터미널에서는 `galpi change`)는 매개변수 하나를 한 번에 더하거나 뺍니다. 정의, 그것을 재정의하거나 구현한 곳, 그래프가 확정한 호출을 모두 고칩니다. 확신할 수 없는 호출은 고치지 않고 알려 주며, 고친 파일이 문법에 맞지 않게 되면 아무것도 쓰지 않습니다.
+`change_signature`(터미널에서는 `galpi change`)는 매개변수 하나를 한 번에 더하거나 뺍니다. 정의, 그것을 재정의하거나 구현한 곳, 그래프가 확정한 호출을 모두 고칩니다. 확신할 수 없는 호출은 고치지 않고 알려 주며, 고친 파일이 문법에 맞지 않게 되면 아무것도 쓰지 않습니다. galpi에서 파일을 쓰는 도구는 이것 하나입니다. 에이전트가 galpi 서버 전체를 묻지 않고 쓰게 해 두었다면 [이제 파일도 묻지 않고 고칩니다(영문)](docs/installation.md#agent-configuration).
 
 ```sh
 galpi change Greeter.greet --parameter "origin: string" --argument "'web'" --position 0

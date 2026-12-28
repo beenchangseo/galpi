@@ -1,10 +1,10 @@
 # galpi
 
-A local tool that gives AI coding agents the structure of a codebase: a Rust MCP server and code-graph engine, plus an installer that registers it with agents. TypeScript/JavaScript, Python, Go and Java are indexed and their imports and calls are linked.
+A local tool that gives AI coding agents the structure of a codebase: a Rust MCP server and code-graph engine, plus an installer that registers it with agents. TypeScript/JavaScript, Python, Go, Java and Rust are indexed and their imports and calls are linked.
 
 - If you changed the engine (`src/`, `rules/`), `cargo test --release` must pass
     - If you changed the refresh rules (`src/index.rs`), also run `tests/sync.rs` several times with different `SYNC_SEED` values (`SYNC_STEPS` sets the number of steps)
-    - If you changed the rules that read definitions, calls and scopes (`rules/`, `src/extract.rs`), measure call links again with `measure/calls.sh`. Set `PYTHON=1` for Python, `GO=1` for Go, `JAVA=1` for Java
+    - If you changed the rules that read definitions, calls and scopes (`rules/`, `src/extract.rs`), measure call links again with `measure/calls.sh`. Set `PYTHON=1` for Python, `GO=1` for Go, `JAVA=1` for Java, `RUST=1` for Rust
     - If you changed the installer (`src/install.rs`, `install.sh`), run `measure/install.sh`. During development, never read or write real agent configs
 - Language-specific rules go in the rule files under `rules/`, not in Rust code. Type inference that a rule file cannot express is the exception (`src/java_types.rs`, `src/rust.rs`)
 - Do not copy code from other tools (Madar, CodeGraph, Gortex). Write implementations from scratch

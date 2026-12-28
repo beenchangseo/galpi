@@ -3246,6 +3246,63 @@ fn code_around_calls_close_together_has_no_gap() {
 }
 
 /// More files have the name than one question reads. The answer says so instead of "not defined" or "not used".
+/// Fields of the languages whose rule files say where one is declared and used (`rules/members/`).
+#[test]
+fn fields_of_other_languages_are_answered_by_the_type_that_declares_them() {
+    let dir = scratch("fields");
+    committed(
+        &dir,
+        &[
+            ("go.mod", "module example.com/shop\n\ngo 1.22\n"),
+            (
+                "shop/order.go",
+                "package shop\n\ntype Base struct{ ID int }\n\ntype Order struct {\n\tBase\n\tcount int\n\tnext  []func(*Order)\n\tat    int\n}\n\ntype Desk struct{ count int }\n\nfunc (o *Order) Add() { o.count++ }\nfunc New() Order { return Order{count: 1} }\nfunc Total(o Order, d Desk) int { return o.count + d.count + o.ID }\n",
+            ),
+            (
+                "shop/more.go",
+                "package shop\n\nimport \"strings\"\n\nfunc Sum(orders []Order, byName map[string]*Order) int {\n\ttotal := 0\n\tfor _, o := range orders {\n\t\ttotal += o.count\n\t}\n\tbyName[\"a\"].count = 2\n\trows := []struct{ count int }{{count: 3}}\n\tkeys := map[string]int{strings.ToUpper(\"count\"): rows[0].count}\n\t_ = lost().count\n\t_ = keys\n\treturn total\n}\n\nfunc (o *Order) Run() {\n\to.next[o.at](o)\n}\n",
+            ),
+        ],
+    );
+    let mut client = Client::handshake(&dir, &[]);
+    let mut ask = |arguments: Value| client.find_settled(arguments);
+    // Each struct has its own places: a struct without a name too, and what is not known is counted apart (`lost` is defined nowhere). A key of a map is no field.
+    let count = ask(json!({ "name": "count" }));
+    assert_eq!(
+        body(&count),
+        [
+            "property count; declared in 3 places; 4 writes, 4 reads; 1 read of a type that is not known",
+            "  count shop/more.go:11: 1 write, 1 read | rows := []struct{ count int }{{count: 3}}",
+            "shop/more.go",
+            "  11 write Sum | rows := []struct{ count int }{{count: 3}}",
+            "  12 read Sum | keys := map[string]int{strings.ToUpper(\"count\"): rows[0].count}",
+            "  Order.count shop/order.go:7: 3 writes, 2 reads | count int",
+            "shop/more.go",
+            "  8 read Sum | total += o.count",
+            "  10 write Sum | byName[\"a\"].count = 2",
+            "shop/order.go",
+            "  14 write Order.Add | func (o *Order) Add() { o.count++ }",
+            "  15 write New | func New() Order { return Order{count: 1} }",
+            "  16 read Total | func Total(o Order, d Desk) int { return o.count + d.count + o.ID }",
+            "  Desk.count shop/order.go:12: 1 read | type Desk struct{ count int }",
+            "shop/order.go",
+            "  16 read Total | func Total(o Order, d Desk) int { return o.count + d.count + o.ID }",
+            "shop/more.go (of a type that is not known)",
+            "  13 read Sum | _ = lost().count",
+        ],
+        "{count}"
+    );
+    let one = ask(json!({ "name": "Desk.count" }));
+    assert!(body(&one)[0].starts_with("property Desk.count; declared in 1 place; 1 read"), "{one}");
+    // A field of an embedded struct is found through the struct that embeds it, and the embedded type is a field of its own name.
+    let id = ask(json!({ "name": "ID" }));
+    assert_eq!(body(&id)[..2], ["property ID; declared in 1 place; 1 read", "  Base.ID shop/order.go:3: 1 read | type Base struct{ ID int }"], "{id}");
+    // `o.next[o.at](o)` is read by the grammar as a conversion to a type with a type argument.
+    let at = ask(json!({ "name": "Order.at" }));
+    assert!(body(&at).contains(&"  19 read Order.Run | o.next[o.at](o)"), "{at}");
+    let _ = fs::remove_dir_all(dir);
+}
+
 #[test]
 fn a_property_in_too_many_files_says_what_was_not_read() {
     let dir = scratch("many-files");
@@ -3285,6 +3342,26 @@ fn a_parameter_is_added_everywhere_and_the_next_answer_shows_it() {
     let began = Instant::now();
     while !client.find_settled(json!({ "name": "target" })).contains("target(7)") {
         assert!(began.elapsed() < WAIT, "the change was not indexed");
+    }
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn code_nested_thousands_deep_is_indexed_and_answered() {
+    let dir = scratch("deep");
+    // Each of these takes one frame for each step in a function that calls itself: a chain of calls, calls in arguments, `else if`.
+    let (chain, nested, branches) = (".m()".repeat(5000), ("m(".repeat(5000), ")".repeat(5000)), "if (m(a)) {} else ".repeat(5000));
+    committed(&dir, &[
+        ("Cargo.toml", "[package]\nname = \"deep\"\nversion = \"0.1.0\"\nedition = \"2021\"\n"),
+        ("src/lib.rs", &format!("pub struct S;\nimpl S {{ pub fn m(self) -> S {{ self }} }}\npub fn chain() {{ S{chain}; }}\npub fn one(a: u8) -> u8 {{ a }}\npub fn nested() {{ {}1{}; }}\n", nested.0.replace("m(", "one("), nested.1)),
+        ("a.ts", &format!("export function m(a: any) {{ return a }}\nexport const nested = {}1{}\nexport function branches(a: any) {{ {branches}{{}} }}\n", nested.0, nested.1)),
+        ("a.py", &format!("def m(a):\n    return a\nx = {}1{}\n", nested.0, nested.1)),
+    ]);
+    let mut client = Client::handshake(&dir, &[]);
+    // Calls on one line count once.
+    for (file, name, lines) in [("src/lib.rs", "one", 1), ("src/lib.rs", "m", 1), ("a.ts", "m", 2), ("a.py", "m", 1)] {
+        let (confirmed, unconfirmed) = totals(&client.find_settled(json!({ "name": name, "file": file, "source": false, "limit": 20 })));
+        assert_eq!(confirmed + unconfirmed, lines, "{file}");
     }
     let _ = fs::remove_dir_all(dir);
 }

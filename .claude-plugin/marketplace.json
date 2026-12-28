@@ -6,7 +6,7 @@
     {
       "name": "galpi",
       "source": "./plugin",
-      "description": "See who calls a function, what a change could affect, and which tests reach it, from a local index of your Git worktree. Needs the galpi binary on your PATH."
+      "description": "See who calls a function, what a change could affect, and which tests reach it, from a local index of your Git worktree. Add or remove a parameter in a definition and all its calls in one step. Needs the galpi binary on your PATH."
     }
   ]
 }
