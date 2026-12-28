@@ -1026,12 +1026,23 @@ impl<'a> Kin<'a> {
         Ok(!calls.is_empty())
     }
 
+    /// The overload that `call` names, where the arguments tell.
+    pub fn overload(&mut self, call: i64) -> rusqlite::Result<Option<i64>> {
+        let (db, Typed { java, .. }) = (self.db, &mut self.typed);
+        java.get_or_insert_with(|| java_types::Rules::new(db)).chosen(call)
+    }
+
     /// The other overloads of a Java method.
-    pub fn overloads(&self, of: &Def) -> rusqlite::Result<HashSet<i64>> {
+    fn overloads(&self, of: &Def) -> rusqlite::Result<HashSet<i64>> {
         if of.resolver() != Some(Resolver::Java) {
             return Ok(HashSet::new());
         }
-        Ok(defs(self.db, "WHERE s.file = ?1 AND +s.name = ?2 AND s.container IS ?3 AND s.id <> ?4", params![of.file, of.name, of.container, of.id])?.into_iter().map(|def| def.id).collect())
+        Ok(self.alike(of)?.into_iter().map(|def| def.id).collect())
+    }
+
+    /// The other definitions of the file with the name and the holder of this one. A link that goes by those is of all of them.
+    pub fn alike(&self, of: &Def) -> rusqlite::Result<Vec<Def>> {
+        defs(self.db, "WHERE s.file = ?1 AND +s.name = ?2 AND s.container IS ?3 AND s.id <> ?4", params![of.file, of.name, of.container, of.id])
     }
 
     /// Whether an object may be both: one type is the other or below it, or a type is below both.

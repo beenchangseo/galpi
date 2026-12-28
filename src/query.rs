@@ -1520,6 +1520,11 @@ pub(crate) fn judge(db: &Connection) -> rusqlite::Result<Vec<Judged>> {
     Ok(judged)
 }
 
+/// Each call in the files of the chunk that following types leads to a definition: call, definition, calling file and line. `judge` keeps one of those on a line.
+pub(crate) fn each(db: &Connection) -> rusqlite::Result<Vec<(i64, i64, i64, usize)>> {
+    Ok(through_type(db, Scope::Chunk, &mut HashSet::new())?.into_iter().map(|(call, symbol, _, _, (_, line, ..), file, _)| (call, symbol, file, line)).collect())
+}
+
 /// One call site: calling file, line, and (holder, name) of the enclosing definition.
 pub(crate) type Caller = (String, usize, Option<String>, Option<String>);
 

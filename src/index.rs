@@ -24,7 +24,7 @@ use crate::{
     lang::{self, Lang},
     node_packages::NodePackages,
     python_refresh,
-    query::{Confirmed, Judged, Of, confirmed_with, judge, typed_links},
+    query::{Confirmed, Judged, Of, confirmed_with, each, judge, typed_links},
     rust_read::{IMPL, LET},
     rust_shared::{self, Shared},
     rust::RustWorkspace,
@@ -2475,6 +2475,11 @@ const JUDGE_CACHE: &str = "PRAGMA cache_size = -16384;";
 /// Sorts out the calls of a few files.
 pub(crate) fn judge_some<'a>(db: &Connection, files: impl Iterator<Item = &'a i64>) -> rusqlite::Result<Vec<Judged>> {
     in_chunks(db, files, judge)
+}
+
+/// Each call of a few files that following types leads to a definition (`query::each`).
+pub(crate) fn each_of<'a>(db: &Connection, files: impl Iterator<Item = &'a i64>) -> rusqlite::Result<Vec<(i64, i64, i64, usize)>> {
+    in_chunks(db, files, each)
 }
 
 /// Sorts out the calls of a few files and gives back those files whose sorted rows are to be written: most files sorted again come out as they were, and one connection writes.

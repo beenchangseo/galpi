@@ -15,3 +15,5 @@
 (parameters (positional_separator) @apart)
 
 (string (interpolation)) @text
+
+[(module) (block)] @scope

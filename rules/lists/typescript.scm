@@ -7,3 +7,5 @@
 (formal_parameters (required_parameter pattern: (rest_pattern)) @rest)
 (formal_parameters (required_parameter value: (_)) @optional)
 (formal_parameters (optional_parameter) @optional)
+
+[(interface_body) (object_type)] @scope

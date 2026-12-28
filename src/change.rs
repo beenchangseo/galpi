@@ -15,7 +15,7 @@ use tree_sitter::{Node, Parser, Query, QueryCursor, StreamingIterator, Tree};
 use crate::{
     diff::count,
     hierarchy::{Def, Kin},
-    index::{View, view},
+    index::{View, each_of, view},
     lang::{self, Grammar, Resolver},
     links::{Callers, full},
     mentions::{self, Given},
@@ -29,6 +29,9 @@ const SHOWN: usize = 120;
 const ROOM: usize = 60;
 /// Lines for what the text search finds besides.
 const MENTIONED: usize = 20;
+
+/// Methods that are called by the name of their class.
+const CONSTRUCTORS: [&str; 3] = [lang::PYTHON_CONSTRUCTOR, "__new__", "constructor"];
 
 pub struct Change {
     pub name: String,
@@ -76,6 +79,8 @@ struct List {
     marks: u16,
     /// What a method is called on, as written.
     of: Option<Range<usize>>,
+    /// Where the scope around it starts. None in languages where definitions of one name are never one function.
+    scope: Option<usize>,
 }
 
 fn rules(grammar: &'static Grammar) -> &'static Query {
@@ -110,7 +115,7 @@ fn lists(path: &str, source: &str) -> Option<(Vec<List>, Vec<Range<usize>>)> {
     let rules = rules(grammar);
     let names = rules.capture_names();
     let (mut found, mut marks): (Vec<(Node, Node, bool, u16, Option<Range<usize>>)>, HashMap<usize, u16>) = Default::default();
-    let mut texts = Vec::new();
+    let (mut texts, mut scopes) = (Vec::new(), Vec::<Range<usize>>::new());
     let mut cursor = QueryCursor::new();
     let mut matches = cursor.matches(rules, tree.root_node(), source.as_bytes());
     while let Some(one) = matches.next() {
@@ -122,6 +127,7 @@ fn lists(path: &str, source: &str) -> Option<(Vec<List>, Vec<Range<usize>>)> {
                 "taken" => list = Some((capture.node, false)),
                 "of" => of = Some(capture.node.byte_range()),
                 "text" => texts.push(capture.node.byte_range()),
+                "scope" => scopes.push(capture.node.byte_range()),
                 other => {
                     if let Some(mark) = MARKS.iter().position(|mark| *mark == other) {
                         on |= 1 << mark;
@@ -145,6 +151,7 @@ fn lists(path: &str, source: &str) -> Option<(Vec<List>, Vec<Range<usize>>)> {
             entries: list.named_children(&mut list.walk()).filter(|node| !node.is_extra()).map(entry).filter(|entry| entry.marks & APART == 0).collect(),
             marks: on | marks.get(&list.id()).copied().unwrap_or(0),
             of,
+            scope: if passed { None } else { scopes.iter().filter(|scope| scope.contains(&name.start_byte())).map(|scope| scope.start).max() },
         })
         .collect();
     lists.sort_by_key(|list| (list.name.start, list.inside.start));
@@ -220,6 +227,17 @@ impl List {
     }
 }
 
+/// The names of what is written as one parameter, or as several.
+fn own_names(parameter: &str, resolver: Option<Resolver>) -> impl Iterator<Item = &str> {
+    let word = |c: char| c.is_alphanumeric() || c == '_' || c == '$';
+    parameter.split(',').filter_map(move |one| {
+        let one = one.split([':', '=']).next()?;
+        let mut words = one.split(|c| !word(c)).filter(|text| !text.is_empty() && *text != "mut");
+        // Java writes the type first. A type alone (Go) is no name.
+        if resolver == Some(Resolver::Java) { words.last() } else if resolver == Some(Resolver::Go) && !one.trim().contains(' ') && !parameter.contains(',') { None } else { words.next() }
+    })
+}
+
 /// The name a parameter starts with.
 fn named(parameter: &str) -> &str {
     let end = parameter.find(|c: char| !(c.is_alphanumeric() || c == '_' || c == '$')).unwrap_or(parameter.len());
@@ -245,6 +263,11 @@ struct File {
 }
 
 impl File {
+    /// The scope of the definition of `name` on these lines.
+    fn scope(&self, line: usize, end: usize, name: &str) -> Option<usize> {
+        self.lists.iter().find(|list| !list.passed && (line..=end).contains(&list.line) && self.source[list.name.clone()] == *name)?.scope
+    }
+
     /// `argument` as it can be written at byte `at`: inside a string (`f"{area("x")}"`) with other quotes. None if that takes more than to swap them.
     fn quoted(&self, at: usize, argument: &str) -> Option<String> {
         let around = self.texts.iter().filter(|text| text.contains(&at)).filter_map(|text| {
@@ -277,19 +300,24 @@ impl File {
         let mut places = Vec::new();
         for ((range, new), name) in &self.edits {
             text.push_str(&self.source[from..range.start]);
-            places.push((name.start, text.len() + new.len() - new.trim_start_matches([',', ' ', '\t', '\r', '\n']).len()));
+            let gone = &self.source[range.clone()];
+            places.push((name.start, gone.contains('(').then(|| clip(gone.trim_matches([',', ' ', '\n']))), text.len() + new.len() - new.trim_start_matches([',', ' ', '\t', '\r', '\n']).len()));
             text.push_str(new);
             from = range.end;
         }
         text.push_str(&self.source[from..]);
         let lines: Vec<&str> = text.lines().collect();
         let mut shown: Vec<(usize, String)> = Vec::new();
-        for (name, new) in places {
+        for (name, gone, new) in places {
             let line = self.source[..name].matches('\n').count().saturating_add_signed(self.moved(name));
             let beside = text[..new.min(text.len())].matches('\n').count();
             let mut told = clip(lines.get(line).unwrap_or(&""));
             if beside != line {
                 told.push_str(&format!(" … {}", clip(lines.get(beside).unwrap_or(&""))));
+            }
+            // What an argument does when it is run is gone with it.
+            if let Some(gone) = gone {
+                told.push_str(&format!("   (took out `{gone}`)"));
             }
             if shown.last() != Some(&(line + 1, told.clone())) {
                 shown.push((line + 1, told));
@@ -325,7 +353,8 @@ type Outcome = Result<String, String>;
 /// Makes the change in the worktree at `root` and says what was changed and what was not. The error says why nothing was.
 pub fn change(db: &Connection, root: &Path, asked: &Change) -> rusqlite::Result<Outcome> {
     let View::Mine(tx) = view(db, root)? else { return Ok(Err("The index of this worktree is not ready. Nothing was written. Ask again.".to_string())) };
-    let found = match chosen(&tx, asked)? {
+    let mut files = Files { db: &tx, root, read: BTreeMap::new() };
+    let found = match chosen(&tx, &mut files, asked)? {
         Ok(found) => found,
         Err(why) => return Ok(Err(why)),
     };
@@ -334,14 +363,32 @@ pub fn change(db: &Connection, root: &Path, asked: &Change) -> rusqlite::Result<
     let (_, name) = split_owner(&asked.name);
     let title = full(found[0].4.as_deref(), name);
     let mut kin = Kin::new(&tx);
-    let Some(family) = kin.family(&found)? else { return Ok(Err(format!("Too many types may override {title} to know them all. Nothing was written."))) };
-    let ids: HashSet<i64> = family.defs.iter().map(|def| def.id).collect();
-    let mut files = Files { db: &tx, root, read: BTreeMap::new() };
+    let Some(mut family) = kin.family(&found)? else { return Ok(Err(format!("Too many types may override {title} to know them all. Nothing was written."))) };
+    let mut ids: HashSet<i64> = family.defs.iter().map(|def| def.id).collect();
+    // Definitions a link may be of as well, by the one of the family it is of.
+    let mut others: HashMap<i64, HashSet<i64>> = HashMap::new();
+    for def in family.defs.clone() {
+        for other in kin.alike(&def)? {
+            let file = match files.get(def.file)? {
+                Ok(file) => file,
+                Err(why) => return Ok(Err(why)),
+            };
+            let scope = file.scope(def.line, def.end, &def.name);
+            if scope.is_some() && scope == file.scope(other.line, other.end, &other.name) {
+                if ids.insert(other.id) {
+                    family.defs.push(other);
+                }
+            } else {
+                others.entry(def.id).or_default().insert(other.id);
+            }
+        }
+    }
+    others.values_mut().for_each(|others| others.retain(|id| !ids.contains(id)));
     // Places that are not changed though they may have to be, each with the reason.
     let mut left: BTreeMap<(String, usize), &str> = BTreeMap::new();
 
     let mut position = None;
-    let (mut takes_self, mut parameter) = (false, String::new());
+    let (mut takes_self, mut parameter, mut exactly) = (false, String::new(), None);
     let mut taken: HashSet<(i64, usize)> = HashSet::new();
     for def in &family.defs {
         let own = found.iter().any(|row| row.0 == def.id);
@@ -369,6 +416,13 @@ pub fn change(db: &Connection, root: &Path, asked: &Change) -> rusqlite::Result<
             continue;
         };
         let edit = match &asked.what {
+            What::Add { parameter: new, .. } if list.entries.iter().any(|entry| own_names(&file.source[entry.at.clone()], resolver).any(|name| own_names(new, resolver).any(|new| new == name))) => {
+                if own {
+                    return Ok(Err(format!("{title} at {}:{} has a parameter of that name already. Nothing was written.", def.path, list.line)));
+                }
+                left.insert((def.path.clone(), list.line), "a definition that has a parameter of that name already");
+                continue;
+            }
             What::Add { parameter: new, .. } => {
                 let optional = |text: &str| text.contains('=') || text.split(':').next().is_some_and(|name| name.trim_end().ends_with('?'));
                 if own && !optional(new) && list.entries[..at].iter().any(|entry| entry.marks & OPTIONAL != 0) {
@@ -380,7 +434,9 @@ pub fn change(db: &Connection, root: &Path, asked: &Change) -> rusqlite::Result<
             What::Remove => list.remove(&file.source, at),
         };
         if own {
-            takes_self = list.entries[..first].iter().any(|entry| entry.marks & SELF != 0);
+            // Go writes the receiver before the name.
+            takes_self = list.entries[..first].iter().any(|entry| entry.marks & SELF != 0) || resolver == Some(Resolver::Go) && def.container.is_some();
+            exactly = list.entries.iter().all(|entry| entry.marks & REST == 0).then(|| list.entries[first..].iter().map(|entry| entry.names).sum::<usize>());
             parameter = named(match &asked.what {
                 What::Add { parameter, .. } => parameter,
                 What::Remove => &file.source[list.entries[at].at.clone()],
@@ -403,21 +459,48 @@ pub fn change(db: &Connection, root: &Path, asked: &Change) -> rusqlite::Result<
         if !callers.unsorted.is_empty() {
             return Ok(Err("The index is still sorting out calls after the last edits. Nothing was written. Ask again.".to_string()));
         }
-        let mut overloads: HashMap<i64, HashSet<i64>> = HashMap::new();
-        for def in &family.defs {
-            overloads.insert(def.id, kin.overloads(def)?.into_iter().filter(|id| !ids.contains(id)).collect());
-        }
-        let mut confirmed: BTreeMap<(i64, usize), HashSet<i64>> = BTreeMap::new();
-        for site in sites {
-            let others = overloads.get(&site.symbol).filter(|others| !others.is_empty());
-            if others.is_none_or(|others| !kin.names_others(site.file, site.line, name, others).unwrap_or(false)) {
-                confirmed.entry((site.file, site.line)).or_default().insert(site.call);
+        let mut alike: HashMap<i64, i64> = others.iter().flat_map(|(&def, others)| others.iter().map(move |&other| (other, def))).collect();
+        alike.extend(ids.iter().map(|&id| (id, id)));
+        let mut written = tx.prepare_cached("SELECT id, CASE WHEN length(via) > 1 AND substr(via, 1, 1) = '=' THEN substr(via, 2) ELSE name END FROM call WHERE file = ?1 AND line = ?2 ORDER BY id")?;
+        let mut on_line = |file: i64, line: usize| written.query_map(params![file, line], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)))?.collect::<Result<Vec<_>, _>>();
+        let mut calls: BTreeMap<i64, (i64, i64, usize)> = sites.iter().map(|site| (site.call, (site.symbol, site.file, site.line))).collect();
+        // Of several calls on one line the index may have one.
+        let mut crowded = BTreeSet::new();
+        for site in &sites {
+            let here = on_line(site.file, site.line)?;
+            let name = here.iter().find(|(call, _)| *call == site.call).map(|(_, name)| name);
+            if here.iter().any(|(call, other)| Some(other) == name && !calls.contains_key(call)) {
+                crowded.insert(site.file);
             }
         }
+        let places: HashSet<(i64, usize)> = calls.values().map(|(_, file, line)| (*file, *line)).collect();
+        for (call, symbol, file, line) in each_of(&tx, crowded.iter())? {
+            if let Some(&def) = alike.get(&symbol).filter(|_| places.contains(&(file, line))) {
+                calls.entry(call).or_insert((def, file, line));
+            }
+        }
+        let mut confirmed: BTreeMap<(i64, usize), HashSet<i64>> = BTreeMap::new();
+        for (call, (symbol, file, line)) in calls {
+            if let Some(others) = others.get(&symbol).filter(|others| !others.is_empty()) {
+                let chosen = match resolver {
+                    Some(Resolver::Java) => kin.overload(call)?,
+                    _ => tx.prepare_cached("SELECT target FROM call WHERE id = ?1")?.query_row([call], |row| row.get(0))?,
+                };
+                match chosen {
+                    Some(chosen) if others.contains(&chosen) => continue,
+                    Some(_) => {}
+                    None => {
+                        let path = tx.prepare_cached("SELECT path FROM file WHERE id = ?1")?.query_row([file], |row| row.get(0))?;
+                        left.insert((path, line), "a call that may be of another definition with that name there");
+                        continue;
+                    }
+                }
+            }
+            confirmed.entry((file, line)).or_default().insert(call);
+        }
         let holders: HashSet<&str> = family.defs.iter().filter_map(|def| def.container.as_deref()).collect();
-        let mut written = tx.prepare_cached("SELECT id, CASE WHEN length(via) > 1 AND substr(via, 1, 1) = '=' THEN substr(via, 2) ELSE name END FROM call WHERE file = ?1 AND line = ?2")?;
         for ((id, line), calls) in confirmed {
-            let rows = written.query_map(params![id, line], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)))?.collect::<Result<Vec<_>, _>>()?;
+            let rows = on_line(id, line)?;
             let names: BTreeSet<&str> = rows.iter().filter(|(call, _)| calls.contains(call)).map(|(_, name)| name.as_str()).collect();
             let file = match files.get(id)? {
                 Ok(file) => file,
@@ -425,7 +508,9 @@ pub fn change(db: &Connection, root: &Path, asked: &Change) -> rusqlite::Result<
             };
             for name in names {
                 let here: Vec<&List> = file.lists.iter().filter(|list| list.passed && list.line == line && file.source[list.name.clone()].trim_start_matches('#') == name.trim_start_matches('#')).collect();
-                let all = rows.iter().filter(|(_, other)| other == name).all(|(call, _)| calls.contains(call));
+                // Both are in the order of the names.
+                let of: Vec<bool> = rows.iter().filter(|(_, other)| other == name).map(|(call, _)| calls.contains(call)).collect();
+                let all = of.iter().all(|own| *own);
                 let mut skip = |why| {
                     left.insert((file.path.clone(), line), why);
                 };
@@ -433,15 +518,18 @@ pub fn change(db: &Connection, root: &Path, asked: &Change) -> rusqlite::Result<
                     skip("a call in a form this tool does not change");
                     continue;
                 }
-                if !all && here.len() > 1 {
+                if !all && here.len() != of.len() {
                     skip("only some of the calls on this line are of it");
                     continue;
                 }
                 let mut edits = Vec::new();
-                for list in here {
-                    // `Shape::area(&circle)` and `Shape.area(circle)` pass what the method is called on.
-                    let of = list.of.clone().map(|of| file.source[of].rsplit('.').next().unwrap_or_default());
-                    let explicit = takes_self && (list.marks & PATH != 0 || of.is_some_and(|of| holders.contains(of)));
+                for (_, list) in here.into_iter().enumerate().filter(|(at, _)| all || of[*at]) {
+                    // `Shape::area(&circle)`, `Shape.area(circle)` and `(*Shape).Area(circle)` pass what the method is called on.
+                    let of = list.of.clone().map(|of| &file.source[of]).map(|of| of.strip_prefix("(*").and_then(|of| of.strip_suffix(')')).unwrap_or(of));
+                    let typed = of.is_some_and(|of| holders.contains(of.rsplit('.').next().unwrap_or_default()));
+                    // Go names variables and fields like their types. One more argument than there are parameters tells.
+                    let more = resolver != Some(Resolver::Go) || exactly.is_some_and(|taken| list.entries.len() == taken + 1);
+                    let explicit = takes_self && (list.marks & PATH != 0 || typed && more);
                     let Some(argument) = argument.map(|argument| file.quoted(list.name.start, argument)).unwrap_or_default() else {
                         skip("a call inside a string with the quotes of the argument");
                         continue;
@@ -512,6 +600,9 @@ pub fn change(db: &Connection, root: &Path, asked: &Change) -> rusqlite::Result<
         lines.push(format!("{title} may be one of {}, not in the index, which would have to stay as it is", family.outside.iter().cloned().collect::<Vec<_>>().join(", ")));
     }
     let note = mentions::note(&tx, root, name, &found, &given, MENTIONED, &moved)?;
+    if let Some(file) = read.iter().find(|file| fs::read_to_string(root.join(&file.path)).ok().as_ref() != Some(&file.source)) {
+        return Ok(Err(format!("{} was changed just now. Nothing was written. Ask again.", file.path)));
+    }
     for (file, text) in read.iter().zip(&texts) {
         if let Err(error) = fs::write(root.join(&file.path), text) {
             return Ok(Err(format!("{} cannot be written: {error}. `git diff` shows what was written before it.", file.path)));
@@ -568,16 +659,27 @@ fn passed(list: &List, source: &str, position: usize, argument: Option<&str>, pa
 }
 
 /// The definitions of the one function or method that is asked for: overloads are several.
-fn chosen(db: &Connection, asked: &Change) -> rusqlite::Result<Result<Vec<Found>, String>> {
+fn chosen(db: &Connection, files: &mut Files, asked: &Change) -> rusqlite::Result<Result<Vec<Found>, String>> {
     let (file, line) = match asked.file.as_deref().and_then(|file| file.rsplit_once(':')).and_then(|(file, line)| Some((file, line.parse::<usize>().ok()?))) {
         Some((file, line)) => (Some(file), Some(line)),
         None => (asked.file.as_deref(), None),
     };
     let named = definitions(db, &asked.name, file)?;
-    // Overloads in TypeScript and Python are one function.
-    let one = |a: &Found, b: &Found| a.0 == b.0 || a.1 == b.1 && a.4 == b.4 && lang::of(&a.2).is_some_and(|lang| matches!(lang.resolver, Resolver::Oxc | Resolver::Python));
+    // Overloads in TypeScript and Python are one function. Functions of one name in two blocks are not.
+    let mut scopes: HashMap<i64, usize> = HashMap::new();
+    for row in named.iter().filter(|row| matches!(row.3.as_str(), "function" | "method")) {
+        let file = match files.get(row.1)? {
+            Ok(file) => file,
+            Err(why) => return Ok(Err(why)),
+        };
+        scopes.extend(file.scope(row.6, row.7, split_owner(&asked.name).1).map(|scope| (row.0, scope)));
+    }
+    let one = |a: &Found, b: &Found| a.0 == b.0 || a.1 == b.1 && a.4 == b.4 && scopes.get(&a.0).is_some_and(|scope| scopes.get(&b.0) == Some(scope));
+    if CONSTRUCTORS.contains(&split_owner(&asked.name).1) {
+        return Ok(Err("This tool changes functions and methods, no constructors: calls name the class. Nothing was written.".to_string()));
+    }
     let around = named.iter().filter(|row| line.is_none_or(|line| (row.6..=row.7).contains(&line)));
-    let mut found: Vec<&Found> = around.filter(|row| matches!(row.3.as_str(), "function" | "method" | "variable")).collect();
+    let mut found: Vec<&Found> = around.filter(|row| matches!(row.3.as_str(), "function" | "method" | "variable" | "constant")).collect();
     if found.is_empty() {
         return Ok(Err(match named.first() {
             Some(row) if line.is_none() => format!("{} is a {}. This tool changes functions and methods, no constructors. Nothing was written.", asked.name, row.3),
