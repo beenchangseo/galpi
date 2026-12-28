@@ -18,6 +18,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::hierarchy::On;
 use crate::lang::JAVA_BOXES;
+use crate::properties::Held;
 
 const LIBRARY: &str = include_str!("../rules/java-library.txt");
 const KINDS: &str = "('class', 'interface', 'enum', 'record', 'annotation')";
@@ -576,6 +577,137 @@ impl<'a> Rules<'a> {
         };
         let Some(Id::Repo(file, key)) = of else { return Ok(On::Unknown) };
         Ok(On::Types(self.types(file)?.iter().filter(|of| of.key == key).map(|of| of.id).collect()))
+    }
+
+    /// What declares the field or enum constant `name` at a place of `file`. `java.rs` says how a place is written.
+    /// `hidden` has the file and the line of the name of each class that declares `name` as private (true) or without an access modifier (false).
+    pub(crate) fn member(&mut self, file: i64, place: &str, name: &str, hidden: &[(i64, i64, bool)]) -> Read<Held> {
+        self.cut = false;
+        let at = place.find(['.', ':', '?']).unwrap_or(place.len());
+        let (Ok(line), rest) = (place[..at].parse::<i64>(), place.get(at + 1..).unwrap_or("")) else { return Ok(Held::Unknown) };
+        let within = self.types(file)?.iter().rev().find(|of| holds(of.lines, (line, line))).map(|of| of.key.clone());
+        let row = Row { file, name: name.to_string(), target: None, expr: None, within };
+        let (first, second) = rest.split_once(' ').unwrap_or((rest, ""));
+        let found = match place[at..].chars().next() {
+            Some('.') => {
+                let mut of = self.eval(&row, first, Reading::Alone)?.0;
+                if of == Ty::Unknown && !second.is_empty() {
+                    of = self.eval(&row, second, Reading::Alone)?.0;
+                }
+                self.selected(&row, &of, name, hidden)?
+            }
+            Some('?') => match self.eval(&row, first, Reading::Alone)?.0 {
+                Ty::Class(id, _) => match self.info(&id)? {
+                    Some(info) if info.kind == "enum" => self.declares(&row, &id, name, hidden, true)?.unwrap_or(Held::Unknown),
+                    // A string or a boxed number: the label is a constant like any other.
+                    Some(_) => self.alone(&row, second, name, hidden)?,
+                    // Only an enum outside has constants to switch on.
+                    None if matches!(id, Id::Outside(_)) => Held::Outside,
+                    None => Held::Unknown,
+                },
+                Ty::Primitive(_) => self.alone(&row, second, name, hidden)?,
+                _ => Held::Unknown,
+            },
+            _ => self.alone(&row, rest, name, hidden)?,
+        };
+        Ok(if self.cut { Held::Unknown } else { found })
+    }
+
+    /// What declares field `name` of a value of type `of`, or of the type itself. What no type read has is a field of an ancestor outside the repository, if there is one: the code compiles.
+    fn selected(&mut self, row: &Row, of: &Ty, name: &str, hidden: &[(i64, i64, bool)]) -> Read<Held> {
+        if let (Ty::Array(_), "length") = (of, name) {
+            return Ok(Held::Outside);
+        }
+        let Some((id, _)) = self.instance(of) else { return Ok(Held::Unknown) };
+        if let Some(found) = self.declares(row, &id, name, hidden, true)? {
+            return Ok(found);
+        }
+        let lineage = self.lineage(&id)?;
+        Ok(if lineage.unread_here {
+            Held::Unknown
+        } else if lineage.unread_class || lineage.unread_interface {
+            Held::Outside
+        } else {
+            Held::Not
+        })
+    }
+
+    /// What declares field `name` of a type, for the code of `row`: itself or the first ancestor it inherits the field from. None when none that was read has it.
+    /// A private field is not inherited, and one without an access modifier only where the code and every class down to the type are in its package (JLS 6.6.1, 8.2).
+    /// `own` is false for a class without a name that extends the type.
+    fn declares(&mut self, row: &Row, id: &Id, name: &str, hidden: &[(i64, i64, bool)], own: bool) -> Read<Option<Held>> {
+        let lineage = self.lineage(id)?;
+        let mut lost = false;
+        for (nth, (at, _)) in lineage.chain.iter().chain(&lineage.interfaces).enumerate() {
+            if !self.info(at)?.is_some_and(|of| of.fields.contains_key(name)) {
+                continue;
+            }
+            // A field that is not inherited hides those above it. Which class brought an interface is not kept: it may be one above the field.
+            if lost {
+                return Ok(Some(Held::Unknown));
+            }
+            let Id::Repo(file, key) = at else { return Ok(Some(Held::Outside)) };
+            let types = self.types(*file)?;
+            let holder = |line: i64| types.iter().rev().find(|of| holds(of.lines, (line, line))).is_some_and(|of| of.key == *key);
+            lost = match hidden.iter().find(|(there, line, _)| there == file && holder(*line)) {
+                Some((.., true)) => nth > 0 || !own,
+                Some(_) => {
+                    let home = self.package(*file)?;
+                    let mut apart = self.package(row.file)? != home;
+                    for (between, _) in lineage.chain.iter().take(nth) {
+                        apart |= !matches!(between, Id::Repo(file, _) if self.package(*file)? == home);
+                    }
+                    apart
+                }
+                None => false,
+            };
+            if !lost {
+                return Ok(Some(types.iter().find(|of| of.key == *key).map_or(Held::Unknown, |of| Held::By(vec![of.id]))));
+            }
+        }
+        Ok(None)
+    }
+
+    /// What declares field `name` where it is written alone and the classes around are `items`: the innermost of them that inherits or declares it, else what a static import brings.
+    /// A class with an ancestor that was not read may inherit it: then it is not known, whatever a class further out has.
+    fn alone(&mut self, row: &Row, items: &str, name: &str, hidden: &[(i64, i64, bool)]) -> Read<Held> {
+        let scope = Scope::File(row.file, row.within.clone());
+        for item in items.split(';').filter(|item| !item.is_empty()) {
+            let of = match item.get(..2) {
+                Some("C:") => self.parse(&scope, &format!("{}<@>", &item[2..]), false)?,
+                Some("A:") => self.parse(&scope, &item[2..], false)?,
+                // The class that declares it, by where its body starts, or a local.
+                _ => return Ok(item.strip_prefix('@').and_then(|at| at.parse().ok()).map_or(Held::Not, Held::At)),
+            };
+            let Some((id, _)) = self.instance(&of) else { return Ok(Held::Unknown) };
+            if let Some(found) = self.declares(row, &id, name, hidden, !item.starts_with("A:"))? {
+                return Ok(found);
+            }
+            let lineage = self.lineage(&id)?;
+            if lineage.unread_class || lineage.unread_interface || lineage.unread_here {
+                return Ok(Held::Unknown);
+            }
+        }
+        let imports: Vec<(String, bool)> = self
+            .db
+            .prepare_cached("SELECT spec, target IS NOT NULL FROM import WHERE file = ?1 AND spec LIKE 'static %' AND (name = ?2 OR name = '*') ORDER BY name = '*'")?
+            .query_map(params![row.file, name], |row| Ok((row.get(0)?, row.get(1)?)))?
+            .collect::<Result<_, _>>()?;
+        // A type that was not read may bring the name before a later import does.
+        let mut unread = false;
+        for (spec, linked) in &imports {
+            let Some((holder, _)) = spec["static ".len()..].rsplit_once('.') else { continue };
+            let Some(id) = self.imported(holder, *linked)? else {
+                unread = true;
+                continue;
+            };
+            if let Some(found) = self.declares(row, &id, name, hidden, true)? {
+                return Ok(if unread { Held::Unknown } else { found });
+            }
+            let lineage = self.lineage(&id)?;
+            unread |= lineage.unread_class || lineage.unread_interface || lineage.unread_here;
+        }
+        Ok(if unread { Held::Unknown } else { Held::Not })
     }
 
     /// Whether the repository has a type of this name: no other `new T()` can link.

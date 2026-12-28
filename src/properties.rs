@@ -4,6 +4,7 @@
 //! - TypeScript and JavaScript: `ts_read.rs` numbers the declarations of the name in the rows it writes and says what each place is a property of, and `ts_types.rs` finds the declaration by the type of that.
 //! - Go and Rust: a rule file (`rules/members/`) says which names declare a field and which read, write or call one. The language's reader says what each of those is selected from (`Facts::places`),
 //!   and its type rules name the type that declares it (`Held`).
+//! - Java: the same for fields, record components and enum constants. `java.rs` says what each name is selected from or which classes are around a name written alone.
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
     path::Path,
@@ -17,7 +18,7 @@ use crate::{
     components,
     diff::{count, some},
     extract::Extractor,
-    go_types,
+    go_types, java_types,
     lang::{self, Grammar, Resolver},
     links::full,
     list::{Item, List},
@@ -108,6 +109,8 @@ struct Told {
     holders: Vec<Option<(String, usize)>>,
     /// Where what writes each of `declared` starts, if the rule file says.
     written: Vec<Option<usize>>,
+    /// Which of `declared` what inherits from what writes it may not have: nowhere (true, `@private` in the rule file) or outside its package (false, `@package`).
+    hidden: Vec<Option<bool>>,
     /// Line and use of each place, which of `declared` it is itself, and what the reader says it is a member of.
     places: Vec<(usize, How, Option<usize>, Option<String>)>,
 }
@@ -145,6 +148,7 @@ fn told(extractor: &mut Extractor, parser: &mut Parser, grammar: &'static Gramma
     let (mut declared, mut uses): (BTreeMap<usize, (usize, Option<(String, usize)>, Option<usize>)>, BTreeMap<usize, (usize, How, bool)>) = Default::default();
     // What is declared anywhere inside belongs to the holder, unless a scope further in has it.
     let mut scopes: Vec<(std::ops::Range<usize>, (String, usize))> = Vec::new();
+    let mut hidden: BTreeMap<usize, bool> = BTreeMap::new();
     let mut cursor = QueryCursor::new();
     let mut matches = cursor.matches(rules, tree.root_node(), text.as_bytes());
     while let Some(one) = matches.next() {
@@ -173,6 +177,10 @@ fn told(extractor: &mut Extractor, parser: &mut Parser, grammar: &'static Gramma
                     known.2 = known.2.or(written);
                     continue;
                 }
+                "private" | "package" => {
+                    hidden.insert(at, role == "private");
+                    continue;
+                }
                 "write" => How::Write,
                 "call" => How::Call,
                 "read" => How::Read,
@@ -189,16 +197,17 @@ fn told(extractor: &mut Extractor, parser: &mut Parser, grammar: &'static Gramma
     }
     extractor.member = Some(name.to_string());
     let mut of: HashMap<usize, String> = extractor.extract(Path::new(path), source).places.into_iter().collect();
-    let mut found = Told { file, path: path.to_string(), declared: Vec::new(), holders: Vec::new(), written: Vec::new(), places: Vec::new() };
+    let mut found = Told { file, path: path.to_string(), declared: Vec::new(), holders: Vec::new(), written: Vec::new(), hidden: Vec::new(), places: Vec::new() };
     for (at, (line, holder, written)) in declared {
         let holder = holder.or_else(|| scopes.iter().filter(|(scope, _)| scope.contains(&at)).min_by_key(|(scope, _)| scope.len()).map(|(_, holder)| holder.clone()));
         // A declaration that gives a value writes the field.
-        if let Some((_, how, _)) = uses.remove(&at) {
+        if let Some((_, how, true)) = uses.remove(&at) {
             found.places.push((line, how, Some(found.declared.len()), None));
         }
         found.declared.push(Declared { path: path.to_string(), line, owner: holder.as_ref().map(|(name, _)| name.clone()).unwrap_or_default(), literal: false });
         found.holders.push(holder);
         found.written.push(written);
+        found.hidden.push(hidden.get(&at).copied());
     }
     found.places.extend(uses.into_iter().map(|(at, (line, how, sure))| (line, how, sure, of.remove(&at))).filter(|(.., sure, of)| *sure || of.is_some()).map(|(line, how, _, of)| (line, how, None, of)));
     Some(found)
@@ -207,7 +216,10 @@ fn told(extractor: &mut Extractor, parser: &mut Parser, grammar: &'static Gramma
 /// The type rules of each language, made when a file of it is read.
 struct Rules<'a> {
     db: &'a Connection,
+    /// The file and the line of the holder's name, of each declaration that is not inherited everywhere, and whether nowhere (`Told::hidden`).
+    hidden: Vec<(i64, i64, bool)>,
     go_rules: Option<go_types::Rules<'a>>,
+    java_rules: Option<java_types::Rules<'a>>,
     rust_rules: Option<rust_types::Rules<'a>>,
 }
 
@@ -215,6 +227,7 @@ impl<'a> Rules<'a> {
     fn held(&mut self, path: &str, file: i64, expr: &str, name: &str) -> rusqlite::Result<Held> {
         match lang::of(path).map(|lang| lang.resolver) {
             Some(Resolver::Go) => self.go_rules.get_or_insert_with(|| go_types::Rules::new(self.db)).member(file, expr, name),
+            Some(Resolver::Java) => self.java_rules.get_or_insert_with(|| java_types::Rules::new(self.db)).member(file, expr, name, &self.hidden),
             Some(Resolver::Rust) => self.rust_rules.get_or_insert_with(|| rust_types::Rules::new(self.db)).member(file, expr),
             _ => Ok(Held::Unknown),
         }
@@ -460,6 +473,7 @@ pub fn find(db: &Connection, root: &Path, name: &str, owner: Option<&str>) -> ru
 
     let (mut again, mut rest, mut first) = (Vec::new(), Vec::new(), HashMap::new());
     let (mut others, mut holders): (Vec<(usize, Told)>, HashMap<(String, String), Vec<(usize, usize)>>) = Default::default();
+    let mut hidden = Vec::new();
     for (_, read) in reads {
         match read {
             File::Script(read) => {
@@ -471,6 +485,9 @@ pub fn find(db: &Connection, root: &Path, name: &str, owner: Option<&str>) -> ru
             File::Told(mut told) => {
                 for (nth, (name, line)) in std::mem::take(&mut told.holders).into_iter().enumerate().filter_map(|(nth, holder)| Some((nth, holder?))) {
                     holders.entry((told.path.clone(), name)).or_default().push((line, found.declared.len() + nth));
+                    if let Some(nowhere) = told.hidden[nth] {
+                        hidden.push((told.file, line as i64, nowhere));
+                    }
                 }
                 let from = found.declared.len();
                 found.declared.append(&mut told.declared);
@@ -492,7 +509,7 @@ pub fn find(db: &Connection, root: &Path, name: &str, owner: Option<&str>) -> ru
             found.places.push(Place { path: path.clone(), line, how, of, outside, own });
         }
     }
-    let mut rules = Rules { db, go_rules: None, rust_rules: None };
+    let mut rules = Rules { db, hidden, go_rules: None, java_rules: None, rust_rules: None };
     // Which of `declared` a definition writes: the one whose holder has its name, in its file and lines.
     let mut written: HashMap<i64, Vec<usize>> = HashMap::new();
     let mut writes = |symbol: i64| -> rusqlite::Result<Vec<usize>> {

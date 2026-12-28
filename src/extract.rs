@@ -944,13 +944,13 @@ impl Extractor {
                 return Facts { signatures, places, ..package_facts(read, aside, crate::walk::is_test(file, None), library, found) };
             }
             Imports::Types => {
-                let written = crate::java::read(tree.root_node(), source, &read.named_at.0, &read.named_at.1, &mut read.symbols, &mut read.calls);
+                let (written, places) = crate::java::read(tree.root_node(), source, &read.named_at.0, &read.named_at.1, &mut read.symbols, &mut read.calls, self.member.as_deref());
                 let declared: HashSet<&str> = read.symbols.iter().filter(|symbol| matches!(symbol.kind.as_str(), "class" | "interface" | "enum" | "record" | "annotation")).map(|symbol| symbol.name.as_str()).collect();
                 // A name written with its package gets no import row. A `NAMED` row keeps the file findable by it.
                 let typed = |name: &&String| name.rsplit_once('.').is_some_and(|(_, last)| last.starts_with(|c: char| c.is_ascii_uppercase()));
                 read.typed.extend(written.iter().filter(typed).map(|name| Typed { holder: NAMED.to_string(), name: String::new(), of: name.clone(), rank: 0 }));
                 read.unbound.extend(written.into_iter().filter(|name| name.starts_with(|c: char| c.is_ascii_uppercase()) && !name.contains('.') && !declared.contains(name.as_str())));
-                return type_facts(read);
+                return Facts { places, ..type_facts(read) };
             }
             Imports::Rust | Imports::ModuleRecord => read,
         };

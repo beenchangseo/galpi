@@ -292,6 +292,7 @@ const JAVA_LISTS: Rule = rule!("lists/java.scm");
 const RUST_LISTS: Rule = rule!("lists/rust.scm");
 const GO_MEMBERS: Rule = rule!("members/go.scm");
 const RUST_MEMBERS: Rule = rule!("members/rust.scm");
+const JAVA_MEMBERS: Rule = rule!("members/java.scm");
 
 pub static LANGS: &[Lang] = &[
     // JavaScript and TypeScript. They import each other and resolve with the same config, so they are one language. Only the grammar differs by extension.
@@ -380,7 +381,7 @@ pub static LANGS: &[Lang] = &[
     // Java. Reads definitions, call sites, package and import statements, and resolves imports to the repository file that declares the type, or to a package (`JavaTypes` in `index.rs`). Calls link to enclosing types, ancestors, type names, the written types of receivers and static imports; the argument count picks among same-named methods (`rules/java.scm`).
     Lang {
         // The rules shipped with the grammar library (tags.scm) are not used. They count differently from the call-site contract (measure/truth-java/Truth.java).
-        grammars: &[Grammar { extensions: &["java"], language: || tree_sitter_java::LANGUAGE.into(), rules: &[JAVA], uses: &[JAVA_USES], lists: &[JAVA_LISTS], members: &[] }],
+        grammars: &[Grammar { extensions: &["java"], language: || tree_sitter_java::LANGUAGE.into(), rules: &[JAVA], uses: &[JAVA_USES], lists: &[JAVA_LISTS], members: &[JAVA_MEMBERS] }],
         skip_suffixes: &[],
         skip_dirs: &[],
         // Build files (pom.xml, build.gradle) are not read. Source roots and packages are found from the package clause each file declares.

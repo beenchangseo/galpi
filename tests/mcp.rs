@@ -3303,6 +3303,81 @@ fn fields_of_other_languages_are_answered_by_the_type_that_declares_them() {
     let _ = fs::remove_dir_all(dir);
 }
 
+/// Fields, record components and enum constants of Java, by the class that declares them (`rules/members/java.scm`).
+#[test]
+fn fields_of_java_are_answered_by_the_class_that_declares_them() {
+    let dir = scratch("java-fields");
+    committed(
+        &dir,
+        &[
+            ("shop/Order.java", "package shop;\n\nimport static shop.Color.GREEN;\n\npublic class Order extends Base {\n    private int count;\n    Order next;\n    Color color = Color.RED;\n\n    void add(int by) {\n        count += by;\n        this.count++;\n        next.count = id;\n    }\n\n    int total(Desk desk, Order[] all) {\n        int count = 0;\n        for (Order one : all) {\n            count += one.count + desk.count;\n        }\n        return count + lost().count + all.length;\n    }\n\n    boolean green() {\n        switch (color) {\n            case RED:\n                return false;\n            default:\n                return color == GREEN;\n        }\n    }\n\n    Runnable later() {\n        return new Runnable() {\n            int count;\n\n            public void run() {\n                count++;\n                Order.this.count--;\n            }\n        };\n    }\n}\n"),
+            ("shop/Base.java", "package shop;\n\npublic class Base {\n    protected int id;\n    private int seen;\n}\n"),
+            ("away/Far.java", "package away;\n\nimport shop.Order;\n\nclass Far {\n    Order next;\n\n    Order made() {\n        return new Order() {\n            Order own() {\n                return next;\n            }\n        };\n    }\n}\n"),
+            ("shop/Log.java", "package shop;\n\nclass Log {\n    private int seen;\n\n    class Entry extends Base {\n        int next() {\n            return seen++;\n        }\n    }\n\n    int kept(int kind) {\n        switch (kind) {\n            case 0:\n                int seen = 0;\n            default:\n                seen = 1;\n                return seen;\n        }\n    }\n\n    Base made(int seen) {\n        return new Base() {\n            int own() {\n                return seen;\n            }\n        };\n    }\n}\n"),
+            ("shop/Color.java", "package shop;\n\npublic enum Color {\n    RED, GREEN\n}\n"),
+            ("shop/Desk.java", "package shop;\n\nimport org.away.Thing;\n\nclass Desk extends Thing {\n    int count = 1;\n\n    int left(Thing thing) {\n        return size + thing.count;\n    }\n}\n\nrecord Point(int x, int y) {\n    Point {\n        if (x < 0) throw new IllegalArgumentException();\n    }\n\n    int sum() {\n        return x + this.y;\n    }\n}\n"),
+        ],
+    );
+    let mut client = Client::handshake(&dir, &[]);
+    let mut ask = |arguments: Value| client.find_settled(arguments);
+    // Each class has its own places: a class without a name too. A local of the name is no field (`total`), a declaration that gives a value writes it,
+    // and what is not known is counted apart (`lost` is defined nowhere), as is a field of a type outside the repository (`thing.count`).
+    let count = ask(json!({ "name": "count" }));
+    assert_eq!(
+        body(&count),
+        [
+            "property count; declared in 3 places; 6 writes, 2 reads; 1 read of a type that is not known; 1 read on library types",
+            "  Desk.count shop/Desk.java:6: 1 write, 1 read | int count = 1;",
+            "shop/Desk.java",
+            "  6 write Desk | int count = 1;",
+            "shop/Order.java",
+            "  19 read Order.total | count += one.count + desk.count;",
+            "  Order.count shop/Order.java:6: 4 writes, 1 read | private int count;",
+            "shop/Order.java",
+            "  11 write Order.add | count += by;",
+            "  12 write Order.add | this.count++;",
+            "  13 write Order.add | next.count = id;",
+            "  19 read Order.total | count += one.count + desk.count;",
+            "  39 write later.run | Order.this.count--;",
+            "  count shop/Order.java:35: 1 write | int count;",
+            "shop/Order.java",
+            "  38 write later.run | count++;",
+            "shop/Order.java (of a type that is not known)",
+            "  21 read Order.total | return count + lost().count + all.length;",
+        ],
+        "{count}"
+    );
+    let one = ask(json!({ "name": "Desk.count" }));
+    assert!(body(&one)[0].starts_with("property Desk.count; declared in 1 place; 1 write, 1 read"), "{one}");
+    // An inherited field is found through the class that inherits it, by a name written alone.
+    let id = ask(json!({ "name": "id" }));
+    assert_eq!(body(&id)[..2], ["property id; declared in 1 place; 1 read", "  Base.id shop/Base.java:4: 1 read | protected int id;"], "{id}");
+    // A private field is not inherited: the name in a class that extends its class is the field of the class around, and in a class without a name the parameter around.
+    // A local of one group of `case`s is that local in the groups after it (`kept`).
+    let seen = ask(json!({ "name": "seen" }));
+    assert_eq!(
+        body(&seen),
+        ["property seen; declared in 2 places; 1 write", "  Base.seen shop/Base.java:5: not used | private int seen;", "  Log.seen shop/Log.java:4: 1 write | private int seen;", "shop/Log.java", "  8 write Entry.next | return seen++;"],
+        "{seen}"
+    );
+    // A field without an access modifier is not inherited outside its package: in `away` the name is the field of the class around.
+    let far = ask(json!({ "name": "Far.next" }));
+    assert_eq!(body(&far), ["property Far.next; declared in 1 place; 1 read", "  Far.next away/Far.java:6: 1 read | Order next;", "away/Far.java", "  11 read made.own | return next;"], "{far}");
+    // An enum constant: selected from the enum, a `case` label of a switch on it, and a name a static import brings.
+    let red = ask(json!({ "name": "RED" }));
+    assert_eq!(body(&red)[..2], ["property RED; declared in 1 place; 2 reads", "  Color.RED shop/Color.java:4: 2 reads | RED, GREEN"], "{red}");
+    assert!(body(&red).contains(&"  26 read Order.green | case RED:"), "{red}");
+    let green = ask(json!({ "name": "GREEN" }));
+    assert!(body(&green).contains(&"  29 read Order.green | return color == GREEN;"), "{green}");
+    // A record component is a field of the record. In a compact constructor its name is the parameter.
+    let x = ask(json!({ "name": "x" }));
+    assert_eq!(body(&x), ["property x; declared in 1 place; 1 read", "  Point.x shop/Desk.java:13: 1 read | record Point(int x, int y) {", "shop/Desk.java", "  19 read Point.sum | return x + this.y;"], "{x}");
+    // A class with an ancestor outside the repository may inherit the name: nothing is confirmed.
+    let size = ask(json!({ "name": "size" }));
+    assert_eq!(body(&size)[0], "property size; not declared by a type here; 1 read of a type that is not known", "{size}");
+    let _ = fs::remove_dir_all(dir);
+}
+
 /// Fields of Rust structs, of variants written with braces and of unions (`rules/members/rust.scm`).
 #[test]
 fn fields_of_rust_are_answered_by_the_struct_that_declares_them() {
