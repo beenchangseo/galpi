@@ -25,6 +25,12 @@ const FIELDS: [&str; 13] = [
     "dependencies", "devDependencies", "optionalDependencies", "peerDependencies",
 ];
 
+/// Names a framework gives to folders in a tsconfig it writes when it runs, so a fresh checkout has them nowhere: the framework's config file, how the import begins, and where the folder is, seen from that file.
+/// SvelteKit: https://svelte.dev/docs/kit/$lib. Nuxt: https://nuxt.com/docs/api/nuxt-config#alias, where the sources are in `app` or, before version 4, at the top.
+// shortcut: a config file that sets other folders (`kit.files.lib`, `srcDir`) is not read. If one is met, take the folder from it.
+const GIVEN: [(&str, &str, &[&str]); 5] =
+    [("svelte.config.", "$lib", &["src/lib"]), ("nuxt.config.", "~~", &[""]), ("nuxt.config.", "@@", &[""]), ("nuxt.config.", "~", &["app", ""]), ("nuxt.config.", "@", &["app", ""])];
+
 struct Workspace {
     /// Folders of the packages the workspace lists.
     members: BTreeSet<String>,
@@ -45,6 +51,8 @@ pub(super) struct NodePackages {
     workspaces: HashMap<String, Workspace>,
     /// Config files (`tsconfig*.json`), sorted.
     configs: Vec<String>,
+    /// The config files `GIVEN` names.
+    frameworks: Vec<String>,
     ignored: RefCell<IncrementalIgnore>,
     /// (package folder, subpath) -> its source. Used only within one refresh.
     solved: RefCell<HashMap<(String, String), Option<String>>>,
@@ -58,7 +66,7 @@ impl NodePackages {
         let mut manifests: BTreeMap<String, Value> = BTreeMap::new();
         // Workspace folder -> its patterns, and if pnpm installs it, whether `linkWorkspacePackages` is on.
         let mut listed: BTreeMap<String, (Vec<String>, Option<bool>)> = BTreeMap::new();
-        let mut tsconfigs = Vec::new();
+        let (mut tsconfigs, mut frameworks) = (Vec::new(), Vec::new());
         for path in configs {
             let folder = parent(path).to_string();
             let (patterns, pnpm) = match path.rsplit('/').next().unwrap_or(path) {
@@ -80,6 +88,8 @@ impl NodePackages {
                 name => {
                     if name.starts_with("tsconfig") {
                         tsconfigs.push(path.clone());
+                    } else if GIVEN.iter().any(|(config, ..)| name.starts_with(config)) {
+                        frameworks.push(path.clone());
                     }
                     continue;
                 }
@@ -104,7 +114,7 @@ impl NodePackages {
                 (top, Workspace { members, hoists, ranges: pnpm != Some(false) })
             })
             .collect();
-        NodePackages { root: root.to_path_buf(), manifests, names, workspaces, configs: tsconfigs, ignored: RefCell::new(ignore_matcher(root)), solved: RefCell::default() }
+        NodePackages { root: root.to_path_buf(), manifests, names, workspaces, configs: tsconfigs, frameworks, ignored: RefCell::new(ignore_matcher(root)), solved: RefCell::default() }
     }
 
     pub(super) fn begin(&self) {
@@ -127,7 +137,10 @@ impl NodePackages {
         let at = spec.match_indices('/').nth(spec.starts_with('@') as usize).map_or(spec.len(), |(at, _)| at);
         let name = &spec[..at];
         if !self.names.contains_key(name) {
-            return Ok(found);
+            return Ok(match found {
+                None => self.given(from, spec, indexed)?.map(|path| self.root.join(path)),
+                found => found,
+            });
         }
         let Some(from) = from.strip_prefix(&self.root).ok().and_then(Path::to_str) else { return Ok(found) };
         let inside = found.as_ref().and_then(|path| path.strip_prefix(&self.root).ok()).and_then(Path::to_str).filter(|rel| !rel.split('/').any(lang::skips));
@@ -168,6 +181,23 @@ impl NodePackages {
             }
             (!fits.is_empty()).then_some((top, workspace, fits))
         })
+    }
+
+    /// The file an import by one of the names in `GIVEN` means.
+    fn given(&self, from: &Path, spec: &str, indexed: Indexed) -> rusqlite::Result<Option<String>> {
+        let Some(from) = from.strip_prefix(&self.root).ok().and_then(Path::to_str) else { return Ok(None) };
+        for (config, name, folders) in GIVEN {
+            let Some(rest) = spec.strip_prefix(name).filter(|rest| rest.is_empty() || rest.starts_with('/')) else { continue };
+            let Some(top) = above(parent(from)).find(|top| self.frameworks.iter().any(|path| parent(path) == *top && path[top.len()..].trim_start_matches('/').starts_with(config))) else { continue };
+            for folder in folders {
+                if let Some(path) = within(top, &format!("./{folder}{rest}"))
+                    && let Some(file) = self.read_as(&path, indexed)?
+                {
+                    return Ok(Some(file));
+                }
+            }
+        }
+        Ok(None)
     }
 
     /// The folder of the package `name` means to files in `folder`, and whether it can only be the one in this repository (`workspace:`, a folder, a link, its own name).
@@ -238,6 +268,9 @@ impl NodePackages {
     /// The written file the compiler reads for a path in package.json. TypeScript comes before the JavaScript the path names, and the path may leave out the extension or name a folder.
     fn read_as(&self, path: &str, indexed: Indexed) -> rusqlite::Result<Option<String>> {
         let (stem, extension) = cut(path);
+        if lang::is_component(path) && self.written(path, indexed)? {
+            return Ok(Some(path.to_string()));
+        }
         let declared = TS_DECLARATIONS.contains(&extension);
         let beside = |extensions: &[&str], used: bool| extensions.iter().filter(|_| used).map(|extension| format!("{stem}.{extension}")).collect::<Vec<_>>();
         // A declaration file that is not there may be generated from the JavaScript next to it.

@@ -68,7 +68,7 @@ impl Bench {
         assert_eq!(unsettled, both_ways(index, what), "{what}: answers before judging again differ from answers after");
         let (got, want) = (index.dump().unwrap(), self.rebuilt());
         // If the fingerprints of the index state are equal the graphs are equal, and if the graph changed the fingerprint changed too.
-        assert_eq!(before.0 != fingerprint(index.db()).unwrap(), before.1 != got, "{what}: fingerprint and graph changed separately");
+        assert_eq!(before.0 != fingerprint(index.db()).unwrap(), before.1 != got, "{what}: fingerprint and graph changed separately: {report:?}");
         if got != want {
             let only = |a: &[String], b: &[String]| a.iter().filter(|line| !b.contains(line)).cloned().collect::<Vec<_>>().join("\n  ");
             panic!("{what}: graphs differ\nonly in the refreshed one:\n  {}\nonly in the re-indexed one:\n  {}", only(&got, &want), only(&want, &got));
@@ -206,15 +206,13 @@ fn a_graph_that_applied_set_edits_equals_the_reindexed_graph() {
     fs::remove_file(&data).unwrap();
     bench.check(&mut index, &[data], "unindexed file deleted");
 
-    // Of the files that are not read but use definitions, the index keeps which there are.
+    // A component file is indexed like any other.
     let page = bench.write("app/page.vue", "<script>\nimport { work } from '../lib';\n</script>\n");
-    assert!(bench.check(&mut index, &[page.clone()], "template added").changed);
-    bench.write("app/page.vue", "<p></p>\n");
-    assert!(!bench.check(&mut index, &[page.clone()], "template edited").changed);
+    assert!(bench.check(&mut index, &[page.clone()], "component added").structural);
+    bench.write("app/page.vue", "<script>\nimport { work } from '../lib';\nwork();\n</script>\n<template><p @click=\"work()\" /></template>\n");
+    assert!(bench.check(&mut index, &[page.clone()], "component edited").changed);
     fs::remove_file(&page).unwrap();
-    assert!(bench.check(&mut index, &[page], "template deleted").changed);
-    let page = bench.write("app/page.vue", "<p></p>\n");
-    bench.check(&mut index, &[page], "template added again");
+    assert_eq!(bench.check(&mut index, &[page], "component deleted").removed, 1);
 
     fs::remove_file(&later).unwrap();
     let report = bench.check(&mut index, &[later], "file deleted");
@@ -356,6 +354,79 @@ fn uses_that_are_not_calls_follow_a_definition_that_moves_to_another_file() {
     bench.check(&mut index, &[&go[..], &java[..]].concat(), "definitions moved within a package");
     assert_eq!(uses_of(&index, "Limit", "base/b.go"), ["base/use.go:3 read", "use.go:5 read"]);
     assert_eq!(uses_of(&index, "Shape", "java/base/B.java"), ["java/base/Circle.java:3 implements"]);
+}
+
+/// What a definition extends, implements and overrides and what does so to it: "word: path name", one step away.
+fn kin_of(index: &Index, name: &str, file: &str) -> Vec<String> {
+    let request = Request { name: Some(name.to_string()), file: Some(file.to_string()), limit: 100, show: Show::Hierarchy, snippets: false, ..Default::default() };
+    let answer = find(index.db(), index.root(), &request, &Pending::default(), || {}).unwrap();
+    let (mut word, mut path, mut kin) = (String::new(), "", Vec::new());
+    for line in answer["lines"].as_array().map_or(&[][..], |lines| lines).iter().skip(1).map(|line| line.as_str().unwrap()) {
+        match line.strip_prefix("  ").map(|of| of.split_once(':').unwrap_or((of, ""))) {
+            Some((file, of)) => {
+                path = if file.is_empty() { path } else { file };
+                kin.push(format!("{word}: {path} {}", of.split(' ').skip(1).collect::<Vec<_>>().join(" ")).trim_end().to_string());
+            }
+            None => word = line.to_string(),
+        }
+    }
+    kin
+}
+
+/// The file with the class is never edited: what its ancestors are, and with them what its methods override, changes in other files.
+#[test]
+fn ancestors_and_overrides_follow_an_edit_of_another_file() {
+    let mut bench = Bench::new("kin-move");
+    let shape = |value: &str| format!("export interface Shape {{ area(): {value} }}\n");
+    let ts = bench.write("ts/index.ts", "export { Shape } from './a';\n");
+    bench.write("ts/a.ts", &shape("number"));
+    bench.write("ts/b.ts", &shape("string"));
+    bench.write("ts/circle.ts", "import { Shape } from './index';\nexport class Circle implements Shape { area(): any { return 1; } }\nexport const other = class extends Circle { area() { return 2; } };\n");
+    bench.write("ts/use.ts", "import { Shape } from './b';\nexport function use(shape: Shape) { return shape.area(); }\n");
+    let python = bench.write("pkg/__init__.py", "from .a import Shape\n");
+    let class = "class Shape:\n    def area(self):\n        pass\n";
+    bench.write("pkg/a.py", class);
+    bench.write("pkg/b.py", class);
+    bench.write("circle.py", "from pkg import Shape\n\n\nclass Circle(Shape):\n    def area(self):\n        pass\n");
+    let java = [bench.write("java/p/A.java", "package p;\npublic interface Shape { int area(); }\n"), bench.write("java/p/B.java", "package p;\n")];
+    bench.write("java/p/Circle.java", "package p;\nclass Circle implements Shape { public int area() { return 1; } }\n");
+    bench.write("Cargo.toml", "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n");
+    let rust = bench.write("src/lib.rs", "pub mod a;\npub mod b;\npub mod circle;\npub use a::Shape;\n");
+    bench.write("src/a.rs", "pub trait Shape { fn area(&self) -> u8; }\n");
+    bench.write("src/b.rs", "pub trait Shape { fn area(&self) -> u8; }\n");
+    bench.write("src/circle.rs", "use crate::Shape;\npub struct Circle;\nimpl Shape for Circle { fn area(&self) -> u8 { 1 } }\n");
+    bench.write("go.mod", "module example.com/app\n");
+    let go = [bench.write("api/api.go", "package api\n\ntype Shape interface{ Area(by int) int }\n"), bench.write("srv/more.go", "package srv\n")];
+    bench.write("srv/srv.go", "package srv\n\ntype Circle struct{}\n\nfunc (c *Circle) Area(by int) int { return 1 }\n");
+    let mut index = bench.open();
+    for (name, file, of) in [("Circle", "ts/circle.ts", "ts/a.ts Shape"), ("Circle", "circle.py", "pkg/a.py Shape"), ("Circle", "java/p/Circle.java", "java/p/A.java Shape"), ("Circle", "src/circle.rs", "src/a.rs Shape"), ("Circle", "srv/srv.go", "api/api.go Shape")] {
+        assert!(kin_of(&index, name, file)[0].ends_with(of), "{file}: {:?}", kin_of(&index, name, file));
+    }
+    assert_eq!(kin_of(&index, "area", "ts/a.ts"), ["implemented by: ts/circle.ts Circle.area", "implemented by: ts/circle.ts other.area"]);
+    assert_eq!(kin_of(&index, "area", "ts/b.ts"), [] as [&str; 0]);
+    assert_eq!(kin_of(&index, "area", "circle.py"), ["overrides: pkg/a.py Shape.area"]);
+    assert_eq!(kin_of(&index, "Area", "api/api.go"), ["implemented by: srv/srv.go Circle.Area"]);
+
+    fs::write(&ts, "export { Shape } from './b';\n").unwrap();
+    fs::write(&python, "from .b import Shape\n").unwrap();
+    fs::write(&java[0], "package p;\n").unwrap();
+    fs::write(&java[1], "package p;\npublic interface Shape { int area(); }\n").unwrap();
+    fs::write(&rust, "pub mod a;\npub mod b;\npub mod circle;\npub use b::Shape;\n").unwrap();
+    // Another method to have, in the package of the type and not in its file.
+    fs::write(&go[0], "package api\n\ntype Shape interface{ Area(by int) int; Name() string }\n").unwrap();
+    bench.check(&mut index, &[&[ts, python, rust][..], &java[..], &go[..1]].concat(), "ancestors moved to other files");
+    for (file, of) in [("ts/circle.ts", "ts/b.ts Shape"), ("circle.py", "pkg/b.py Shape"), ("java/p/Circle.java", "java/p/B.java Shape"), ("src/circle.rs", "src/b.rs Shape")] {
+        assert!(kin_of(&index, "Circle", file)[0].ends_with(of), "{file}: {:?}", kin_of(&index, "Circle", file));
+    }
+    assert_eq!(kin_of(&index, "area", "ts/a.ts"), [] as [&str; 0]);
+    assert_eq!(kin_of(&index, "area", "ts/b.ts"), ["implemented by: ts/circle.ts Circle.area", "implemented by: ts/circle.ts other.area"]);
+    assert_eq!(kin_of(&index, "area", "java/p/Circle.java"), ["implements: java/p/B.java Shape.area"]);
+    assert_eq!(kin_of(&index, "area", "src/b.rs"), ["implemented by: src/circle.rs Circle.area"]);
+    assert_eq!(kin_of(&index, "Circle", "srv/srv.go"), [] as [&str; 0]);
+
+    fs::write(&go[1], "package srv\n\nfunc (c *Circle) Name() string { return \"\" }\n").unwrap();
+    bench.check(&mut index, &go[1..], "a method added in another file of the package");
+    assert_eq!(kin_of(&index, "Circle", "srv/srv.go"), ["implements: api/api.go Shape"]);
 }
 
 /// A file whose body alone changed has only its own calls judged again. With few calls it is judged inside the refresh, and no files to judge again remain when the refresh ends.
@@ -3260,6 +3331,10 @@ fn content(dice: &mut Dice) -> String {
         1 => format!("../{}/m{}", dice.pick(&FOLDERS), dice.roll(6)),
         _ => format!("@lib/m{}", dice.roll(6)),
     };
+    if dice.roll(4) == 0 {
+        lines.push(format!("import Data from '../{}/data.vue';", dice.pick(&FOLDERS)));
+        callable.push("Data".to_string());
+    }
     for n in 0..dice.roll(4) {
         let (name, from) = (*dice.pick(&NAMES), module(dice));
         match dice.roll(5) {
@@ -3329,6 +3404,8 @@ fn content(dice: &mut Dice) -> String {
     lines.push("export function inst<T>(key: T): InstanceType<T> { return null as any; }\nexport class Held<S> { held: InstanceType<S>; constructor(made: S) {} }\nexport class Of extends H9<typeof C9> {}".to_string());
     lines.push("export const give = <S>(made: S) => { const h = new Held(made); return { held: h.held, own: in9(C9) }; };".to_string());
     lines.push("export function given() { in9(C9).alpha(); new Of().held.beta(); gv9(C9).held.gamma(); give(C9).own.alpha(); in9(k9).beta(); }".to_string());
+    // Ancestors in other files, of a class with a name and of one without. Written without a roll too.
+    lines.push("export class Both extends C9 implements C9, H9<C9> { alpha() { return null as any; } }\nexport const nameless = () => class extends C9 { beta() { return super.beta(); } };".to_string());
     let base = dice.pick(&kinds);
     lines.push(format!(
         "export class K extends {base} {{ x: C9; y: () => C9; go(a: C9) {{ this.x.{}(); a.{}(); super.{}(); this.{}(); new C9().{}(); this.y().{}(); C9.{}(); same9(a).{}(); }} }}",
@@ -4869,6 +4946,8 @@ fn content_rust(dice: &mut Dice) -> String {
         "pub struct K {{ pub x: C9 }}\nimpl Base for K {{}}\nimpl K {{ pub fn go(&self, a: C9) {{ self.x.{}(); a.{}(); self.{}(); C9::{}(); }} }}",
         name(dice), name(dice), name(dice), name(dice)
     ));
+    // A trait of one file implemented for a type of another. Written without a roll, so the seeds keep the files they had.
+    lines.push("use crate::a::m1::Base as Base9;\nimpl Base9 for C9 { fn alpha(&self) -> C9 { todo!() } }\nimpl<T: Base9> Base9 for Vec<T> { fn beta(&self) -> C9 { todo!() } }".to_string());
     lines.push(format!(
         "pub fn chain() {{ mk9().{}(); let v = mk9(); v.{}(); maker().{}(); mk9().{}().{}(); }}",
         name(dice), name(dice), name(dice), name(dice), name(dice)
@@ -5053,6 +5132,66 @@ fn random_rust_line_edits_leave_a_graph_equal_to_the_reindexed_graph() {
         index.sync(Scan::Paths(&[path.clone()])).unwrap();
         settle(&mut index);
         assert_same(&index.dump().unwrap(), &bench.rebuilt(), &format!("seed {seed} step {step}"));
+    }
+}
+
+/// One line of a file of two crates that call each other's macros. The names are few, so most lines meet another of the same name.
+fn rust_macro_line(dice: &mut Dice) -> String {
+    let name = |dice: &mut Dice| format!("m{}", dice.roll(3));
+    let from = |dice: &mut Dice| *dice.pick(&["", "", "crate::", "round::", "shape::", "super::", "other::"]);
+    let module = *dice.pick(&["a", "b"]);
+    match dice.roll(12) {
+        0 | 1 => format!("{}macro_rules! {} {{ () => {{ $crate::f{}() }}; }}", dice.pick(&["#[macro_export] ", "#[macro_export] ", "", "#[cfg(windows)] "]), name(dice), dice.roll(2)),
+        2 => format!("#[macro_export] macro_rules! {} {{ () => {{ {}{}!() }}; }}", name(dice), dice.pick(&["$crate::", ""]), name(dice)),
+        3 => format!("{}macro_rules! {} {{ () => {{ pub fn made() -> $crate::T{} {{ $crate::f1() }} }}; }}", dice.pick(&["#[macro_export] ", ""]), name(dice), dice.roll(2)),
+        4 => format!("{}{}!();", from(dice), name(dice)),
+        5..=7 => format!("fn call{}() {{ let one = {}{}!(); one.go(); made().go(); }}", dice.roll(4), from(dice), name(dice)),
+        8 => format!("use {}::{}{};", dice.pick(&["crate", "round", "shape"]), name(dice), dice.pick(&["", " as m0", " as _"])),
+        9 => format!("{}use {} as {};", dice.pick(&["pub(crate) ", ""]), name(dice), name(dice)),
+        10 => format!("{} mod {module};", dice.pick(&["#[macro_use]", "#[macro_use]", "", "#[cfg(windows)] #[macro_use]"])),
+        _ => dice.pick(&["use round::*;", "#[macro_use] extern crate round;", "#[macro_use] extern crate shape;", "use shape::*;", "#[macro_use] mod inside { macro_rules! m1 { () => { crate::f0() }; } }"]).to_string(),
+    }
+}
+
+/// What a file holds hangs on macros of other files: which one a call means, and what that one calls.
+#[test]
+fn random_rust_macro_edits_leave_a_graph_equal_to_the_reindexed_graph() {
+    let (seed, steps) = seed_and_steps();
+    let mut dice = Dice(seed);
+    let mut bench = Bench::new("random-rust-macros");
+    bench.write("Cargo.toml", "[workspace]\nmembers = [\"shape\", \"app\"]\n");
+    bench.write("shape/Cargo.toml", "[package]\nname = \"shape\"\nversion = \"0.1.0\"\nedition = \"2021\"\n");
+    let manifest = |name: &str| format!("[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[dependencies]\n{name} = {{ package = \"shape\", path = \"../shape\" }}\n");
+    let app = bench.write("app/Cargo.toml", &manifest("round"));
+    let first = "pub struct T0; impl T0 { pub fn go(&self) {} }\npub struct T1; impl T1 { pub fn go(&self) {} }\npub fn f0() -> T0 { T0 }\npub fn f1() -> T1 { T1 }";
+    let mut files: Vec<(PathBuf, Vec<String>)> = Vec::new();
+    for path in ["shape/src/lib.rs", "shape/src/a.rs", "shape/src/b.rs", "app/src/lib.rs", "app/src/a.rs", "app/src/a/b.rs"] {
+        let mut lines: Vec<String> = (0..5).map(|_| rust_macro_line(&mut dice)).collect();
+        if path.ends_with("lib.rs") {
+            lines.splice(0..0, [first.to_string(), "#[macro_use] mod a;".to_string(), "mod b;".to_string()]);
+        }
+        files.push((bench.write(path, &lines.join("\n")), lines));
+    }
+    let mut index = bench.open();
+    for step in 0..steps {
+        let mut events = Vec::new();
+        for _ in 0..=dice.roll(2) {
+            let (path, lines) = &mut files[dice.roll(6)];
+            let (at, line) = (dice.roll(lines.len()), rust_macro_line(&mut dice));
+            match dice.roll(3) {
+                0 if lines.len() > 4 => drop(lines.remove(at)),
+                1 => lines[at] = line,
+                _ => lines.insert(at, line),
+            }
+            // A file goes for a step now and then.
+            if dice.roll(12) == 0 { fs::remove_file(&path).unwrap_or(()) } else { fs::write(&path, lines.join("\n")).unwrap() }
+            events.push(path.clone());
+        }
+        if dice.roll(10) == 0 {
+            fs::write(&app, manifest(dice.pick(&["round", "shape"]))).unwrap();
+            events.push(app.clone());
+        }
+        bench.check(&mut index, &events, &format!("seed {seed} step {step}"));
     }
 }
 
@@ -5540,10 +5679,12 @@ fn random_edit(dice: &mut Dice, flavor: &Flavor, repo: &Path) -> Option<(&'stati
         6 => ("config file changed", vec![(flavor.config)(dice, repo)]),
         7 => {
             let data = repo.join(format!("{}/{}", dice.pick(&FOLDERS), (flavor.other)(dice)));
+            // A component file is read, and has calls in its script and its markup.
+            let text = if data.extension().is_some_and(|ext| ext == "vue") { format!("<template><p @click=\"in0()\">{{{{ alpha() }}}}</p></template>\n<script setup lang=\"ts\">\n{}</script>\n", content(dice)) } else { "{}".to_string() };
             if fs::remove_file(&data).is_err() && data.parent().unwrap().is_dir() {
-                fs::write(&data, "{}").unwrap();
+                fs::write(&data, text).unwrap();
             }
-            ("unindexed file created or deleted", vec![data])
+            ("other file created or deleted", vec![data])
         }
         8 => {
             let (from, to) = (repo.join(dice.pick(&FOLDERS)), repo.join(dice.pick(&FOLDERS)));
@@ -6405,11 +6546,10 @@ fn a_name_in_a_few_files_is_answered_per_file_and_in_many_files_asks_to_pick() {
             "more: 1 omitted; file b.ts",
         ]
     );
-    // Sending a branch's marker with its file continues what the branch did not list. Sent without the file, that marker cannot be used.
+    // Sending a branch's marker with its file continues what the branch did not list. So does sending it without.
     let cursor = several.lines().find_map(|line| line.strip_prefix("more: 1 omitted; file a.ts cursor ")).unwrap();
     assert_eq!(places(&query("run", Some("a.ts"), Some(cursor))), ["c.ts:3 unconfirmed"]);
-    let refused = query("run", None, Some(cursor));
-    assert_eq!(refused["error"], "bad_cursor", "{refused}");
+    assert_eq!(places(&query("run", None, Some(cursor))), ["c.ts:3 unconfirmed"]);
 
     // Up to four files it answers per file; beyond that it gives only the list of definitions to pick from.
     let four = render(&query("hop", None, None));
@@ -6629,6 +6769,106 @@ fn calls_on_what_is_from_outside_are_counted_and_not_listed() {
     let far = bench.write("app/a.ts", "import { far } from './far';\nfar.toBe(3);\n");
     bench.check(&mut index, &[far], "the import leads to a file that is not there");
     at(&index, &["app/a.ts:2 unconfirmed", "app/b.ts:4 unconfirmed"], 1);
+}
+
+/// The same in Go, whose packages outside the repository are those of no module it has. What a type from outside gives back of a type argument may be of the repository.
+#[test]
+fn go_calls_on_what_is_from_outside_are_counted_and_not_listed() {
+    let mut bench = Bench::new("outside-go");
+    bench.write("go.mod", "module example.com/app\n\ngo 1.22\n");
+    bench.write("set.go", "package app\n\ntype Set struct{}\n\nfunc (s *Set) Add(n int) {}\n");
+    bench.write(
+        "use.go",
+        "package app\n\nimport (\n\t\"sync\"\n\n\t\"example.com/far\"\n)\n\ntype Group struct{ sync.WaitGroup }\n\n\
+         func use(w *sync.WaitGroup, s *Set, f far.Thing, g Group, p *far.Held[Set]) {\n\tw.Add(1)\n\ts.Add(2)\n\tf.Add(3)\n\tfar.Add(4)\n\tg.Add(5)\n\tp.Get().Add(6)\n}\n",
+    );
+    let mut index = bench.open();
+    let at = |index: &Index, wanted: &[&str], outside: u64| {
+        assert_eq!((callers_of(index, "Add", "set.go"), outside_calls(index, "Add", "set.go")), (wanted.iter().map(|line| line.to_string()).collect(), outside));
+    };
+    at(&index, &["use.go:13 confirmed", "use.go:17 unconfirmed"], 4);
+    let module = bench.write("far/go.mod", "module example.com/far\n");
+    let far = bench.write("far/far.go", "package far\n\ntype Thing struct{}\n");
+    bench.check(&mut index, &[module, far], "the repository has that module, which the build does not take from here");
+    at(&index, &["use.go:13 confirmed", "use.go:14 unconfirmed", "use.go:15 unconfirmed", "use.go:17 unconfirmed"], 2);
+}
+
+/// The same in Java, where a type of a package the repository does not have is from outside.
+#[test]
+fn java_calls_on_what_is_from_outside_are_counted_and_not_listed() {
+    let mut bench = Bench::new("outside-java");
+    bench.write("lib/Line.java", "package lib;\npublic class Line { public void add(int x) {} }\n");
+    bench.write(
+        "app/Use.java",
+        "package app;\nimport far.Box;\nimport java.util.List;\nimport lib.Line;\nclass Use extends Box {\n    void run(Line line, Box box, List<Integer> list, Use use) {\n        \
+         line.add(1);\n        box.add(2);\n        list.add(3);\n        use.add(4);\n        box.line().add(5);\n    }\n}\n",
+    );
+    let mut index = bench.open();
+    let at = |index: &Index, wanted: &[&str], outside: u64| {
+        assert_eq!((callers_of(index, "add", "lib/Line.java"), outside_calls(index, "add", "lib/Line.java")), (wanted.iter().map(|line| line.to_string()).collect(), outside));
+    };
+    at(&index, &["app/Use.java:7 confirmed", "app/Use.java:11 unconfirmed"], 3);
+    let far = bench.write("far/Box.java", "package far;\npublic class Box extends Missing { }\n");
+    bench.check(&mut index, &[far], "the repository has that type, below one that is not here");
+    at(&index, &["app/Use.java:7 confirmed", "app/Use.java:11 unconfirmed"], 3);
+}
+
+/// The same in Rust. Only what `Cargo.toml` says is another crate is from outside, and a trait of the repository may give its methods to any type.
+#[test]
+fn rust_calls_on_what_is_from_outside_are_counted_and_not_listed() {
+    let mut bench = Bench::new("outside-rust");
+    let manifest = "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\n";
+    bench.write("Cargo.toml", &format!("{manifest}bytes = \"1\"\n"));
+    bench.write("src/lib.rs", "mod line;\nmod run;\nmod more;\n");
+    bench.write("src/more.rs", "\n");
+    bench.write("src/line.rs", "pub struct Line;\nimpl Line {\n    pub fn push(&mut self, n: u8) {}\n    pub fn new() -> Line { Line }\n}\n");
+    bench.write(
+        "src/run.rs",
+        "use crate::line::Line;\nuse bytes::BytesMut;\nfn run(line: &mut Line, vec: &mut Vec<u8>, bytes: &mut BytesMut, held: &mut bytes::Held<Line>, other: &mut Other) {\n    \
+         line.push(1);\n    vec.push(2);\n    bytes.push(3);\n    held.get().push(4);\n    other.push(5);\n    let more = BytesMut::new();\n    let own = Line::new();\n}\n",
+    );
+    let mut index = bench.open();
+    let at = |index: &Index, wanted: &[&str], outside: u64| {
+        assert_eq!((callers_of(index, "push", "src/line.rs"), outside_calls(index, "push", "src/line.rs")), (wanted.iter().map(|line| line.to_string()).collect(), outside));
+    };
+    at(&index, &["src/run.rs:4 confirmed", "src/run.rs:7 unconfirmed", "src/run.rs:8 unconfirmed"], 2);
+    assert_eq!((callers_of(&index, "new", "src/line.rs"), outside_calls(&index, "new", "src/line.rs")), (vec!["src/run.rs:10 confirmed".to_string()], 1));
+    let more = bench.write("src/more.rs", "pub trait Pushes { fn push(&mut self, n: u8); }\n");
+    bench.check(&mut index, &[more.clone()], "a trait may give the method to a type of another crate");
+    at(&index, &["src/run.rs:4 confirmed", "src/run.rs:6 unconfirmed", "src/run.rs:7 unconfirmed", "src/run.rs:8 unconfirmed"], 1);
+    bench.write("src/more.rs", "\n");
+    bench.check(&mut index, &[more], "the trait is gone");
+    at(&index, &["src/run.rs:4 confirmed", "src/run.rs:7 unconfirmed", "src/run.rs:8 unconfirmed"], 2);
+    bench.write("Cargo.toml", manifest);
+    let manifest = bench.repo.join("Cargo.toml");
+    bench.check(&mut index, &[manifest], "no dependency says what the crate is");
+    at(&index, &["src/run.rs:4 confirmed", "src/run.rs:6 unconfirmed", "src/run.rs:7 unconfirmed", "src/run.rs:8 unconfirmed"], 1);
+}
+
+/// The same in Python: what `rules/python-library.txt` lists, and modules no file or folder here is named like.
+#[test]
+fn python_calls_on_what_is_from_outside_are_counted_and_not_listed() {
+    let mut bench = Bench::new("outside-python");
+    bench.write("lib/line.py", "class Line:\n    def append(self, x): ...\n");
+    bench.write(
+        "app/use.py",
+        "import far\nimport near.deep as near\nfrom far import sub\nfrom .gone import here\nfrom lib.line import Line\n\n\ndef run(line: Line, items: list, other, maybe: list | None):\n    \
+         line.append(1)\n    far.append(2)\n    sub.deep.append(3)\n    items.append(4)\n    other.append(5)\n    far.make().append(6)\n    here.append(7)\n    near.append(8)\n    maybe.append(9)\n",
+    );
+    bench.write("tools/near/other.py", "");
+    let mut index = bench.open();
+    let at = |index: &Index, wanted: &[&str], outside: u64| {
+        let mut all = vec!["app/use.py:9 confirmed".to_string()];
+        all.extend(wanted.iter().map(|line| format!("app/use.py:{line} unconfirmed")));
+        assert_eq!((callers_of(index, "append", "lib/line.py"), outside_calls(index, "append", "lib/line.py")), (all, outside));
+    };
+    at(&index, &["13", "14", "15", "16"], 4);
+    let far = bench.write("tools/scripts/far.py", "def other(): ...\n");
+    bench.check(&mut index, &[far.clone()], "a script here is named like the module");
+    at(&index, &["10", "11", "13", "14", "15", "16"], 2);
+    fs::remove_file(&far).unwrap();
+    bench.check(&mut index, &[far], "it is gone");
+    at(&index, &["13", "14", "15", "16"], 4);
 }
 
 /// The measurement (`measure/calls.sh`) extracts confirmed calls all at once and compares them with the compiler's answer. If the extract differs from the query's answer, the measurement measures the wrong thing.
@@ -8832,8 +9072,26 @@ fn a_rust_path_through_a_module_name_bound_differently_in_a_function_links_by_it
          fn hold(tx: mpsc::Sender<u8>) {\n    tx.send(1).unwrap();\n}\n",
     );
     let index = bench.open();
-    assert_eq!(callers_of(&index, "channel", "src/lib.rs"), ["tests/t.rs:7 confirmed", "tests/t.rs:3 unconfirmed"]);
-    assert_eq!(callers_of(&index, "send", "src/lib.rs"), ["tests/t.rs:10 unconfirmed"]);
+    assert_eq!(callers_of(&index, "channel", "src/lib.rs"), ["tests/t.rs:7 confirmed"]);
+    assert_eq!(outside_calls(&index, "channel", "src/lib.rs"), 1);
+    assert_eq!((callers_of(&index, "send", "src/lib.rs"), outside_calls(&index, "send", "src/lib.rs")), (vec![], 1));
+}
+
+/// A file that no `mod` names can still name what its package can: its library and its dependencies. `automod::dir!` names the files of a folder so.
+#[test]
+fn a_rust_file_no_module_names_links_through_its_packages_crates() {
+    let mut bench = Bench::new("rust-no-module");
+    let manifest = "[package]\nname = \"tool\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dev-dependencies]\nautomod = \"1\"\n";
+    bench.write("Cargo.toml", manifest);
+    bench.write("src/lib.rs", "pub struct Command;\nimpl Command {\n    pub fn new() -> Command { Command }\n    pub fn arg(self) -> Command { self }\n}\n");
+    bench.write("tests/builder/main.rs", "automod::dir!(\"tests/builder\");\n");
+    bench.write("tests/builder/help.rs", "use tool::Command;\nfn setup() {\n    Command::new().arg();\n}\n");
+    let mut index = bench.open();
+    assert_eq!(callers_of(&index, "new", "src/lib.rs"), ["tests/builder/help.rs:3 confirmed"]);
+    assert_eq!(callers_of(&index, "arg", "src/lib.rs"), ["tests/builder/help.rs:3 confirmed"]);
+    let manifest = bench.write("Cargo.toml", &manifest.replace("\"tool\"", "\"other\""));
+    bench.check(&mut index, &[manifest], "the library is called something else");
+    assert_eq!(callers_of(&index, "new", "src/lib.rs"), ["tests/builder/help.rs:3 unconfirmed"]);
 }
 
 /// A path whose first name a `use` binds (`use std::io; io::stderr()`) does not start at the crate's own module of that name.
@@ -8845,7 +9103,7 @@ fn a_rust_path_through_a_used_name_does_not_fall_back_to_the_crates_module() {
     bench.write("src/io/mod.rs", "pub fn stderr() -> u8 {\n    1\n}\n");
     bench.write("src/out.rs", "use std::io;\npub fn print() {\n    let _ = io::stderr();\n}\n");
     let index = bench.open();
-    assert_eq!(callers_of(&index, "stderr", "src/io/mod.rs"), ["src/out.rs:3 unconfirmed"]);
+    assert_eq!(callers_of(&index, "stderr", "src/io/mod.rs"), Vec::<String>::new());
 }
 
 /// A path ending in a name a module re-exports from a child module of the same name (`mod canonicalize; pub use self::canonicalize::canonicalize;`) is the item.
@@ -9194,7 +9452,8 @@ fn rust_option_map_hands_the_value_to_its_closure() {
     );
     let index = bench.open();
     assert_eq!(callers_of(&index, "radius", "src/shape.rs"), ["src/lib.rs:5 confirmed"]);
-    assert_eq!(callers_of(&index, "side", "src/shape.rs"), ["src/lib.rs:4 unconfirmed"]);
+    // `own` is a u8.
+    assert_eq!((callers_of(&index, "side", "src/shape.rs"), outside_calls(&index, "side", "src/shape.rs")), (vec![], 1));
 }
 
 /// Names bound by variants with several or named fields, by a struct pattern and by a variant named alone have the written field types.
@@ -9275,6 +9534,44 @@ fn rust_bounds_of_an_impl_type_generic_fields_and_dereferenced_self() {
     assert_eq!(callers_of(&index, "area", "src/shape.rs"), ["src/lib.rs:9 confirmed", "src/shape.rs:5 confirmed"]);
 }
 
+/// `where P::Target: Reads` and `I: Iterator<Item = T>, T: Make` bound what an associated type gives, and the types of the library that wrap an iterator or a value are read as written.
+#[test]
+fn rust_bounds_of_associated_types_and_library_types_around_a_value() {
+    let bench = Bench::new("rust-bounds-items");
+    bench.write("Cargo.toml", "[package]\nname = \"p\"\nversion = \"0.1.0\"\nedition = \"2021\"\n");
+    bench.write(
+        "src/lib.rs",
+        "use std::ops::{Deref, DerefMut};\n\
+         use std::pin::Pin;\n\
+         pub trait Reads { fn poll_read(self: Pin<&mut Self>, n: usize) -> usize; }\n\
+         pub trait Make { fn make(n: usize) -> Self; fn show(&self) -> usize; }\n\
+         pub trait Owns { type Owned; }\n\
+         impl<P> Reads for Pin<P> where P: DerefMut, P::Target: Reads {\n\
+         \x20   fn poll_read(self: Pin<&mut Self>, n: usize) -> usize { self.as_deref_mut().poll_read(n) }\n\
+         }\n\
+         pub fn owned<T: Owns>(n: usize) -> T::Owned where T::Owned: Make { T::Owned::make(n) }\n\
+         pub fn items<I, T>(mut i: I) -> usize where I: Iterator<Item = T>, T: Make {\n\
+         \x20   match i.next() { Some(one) => one.show(), None => 0 }\n\
+         }\n\
+         pub fn own<I>(mut i: I) -> usize where I: Iterator, I::Item: Make {\n\
+         \x20   match i.next() { Some(one) => one.show(), None => 0 }\n\
+         }\n\
+         pub struct Held<I: Iterator> { one: std::iter::Fuse<I>, two: std::iter::Peekable<I>, three: std::num::Wrapping<Real> }\n\
+         pub struct Real;\n\
+         impl Real { pub fn go(&self) {} }\n\
+         impl<I: Iterator<Item = Real>> Held<I> {\n\
+         \x20   pub fn run(&mut self) { if let Some(a) = self.one.next() { a.go(); } if let Some(b) = self.two.peek() { b.go(); } self.three.0.go(); }\n\
+         }\n\
+         pub fn chain(all: Vec<Real>) { for (_, x) in all.iter().peekable().enumerate() { x.go(); } let mut p = all.iter().peekable(); while let Some(y) = p.next() { y.go(); p.peek().unwrap().go(); } }\n",
+    );
+    let index = bench.open();
+    let lines = |name: &str| -> Vec<String> { callers_of(&index, name, "src/lib.rs").into_iter().filter(|caller| caller.ends_with(" confirmed")).collect() };
+    assert_eq!(lines("poll_read"), ["src/lib.rs:7 confirmed"]);
+    assert_eq!(lines("make"), ["src/lib.rs:9 confirmed"]);
+    assert_eq!(lines("show"), ["src/lib.rs:11 confirmed", "src/lib.rs:14 confirmed"]);
+    assert_eq!(lines("go"), ["src/lib.rs:20 confirmed", "src/lib.rs:22 confirmed"]);
+}
+
 /// Elements of a returned `Vec` and of a constant slice, `super::` in an inline module and functions called through a type alias link.
 #[test]
 fn rust_elements_super_paths_and_aliases_link() {
@@ -9312,7 +9609,8 @@ fn rust_elements_super_paths_and_aliases_link() {
     let index = bench.open();
     assert_eq!(callers_of(&index, "radius", "src/shape.rs"), ["src/lib.rs:7 confirmed"]);
     assert_eq!(callers_of(&index, "label", "src/shape.rs"), ["src/lib.rs:5 confirmed"]);
-    assert_eq!(callers_of(&index, "new", "src/shape.rs"), ["src/lib.rs:6 confirmed", "src/shape.rs:11 unconfirmed"]);
+    assert_eq!(callers_of(&index, "new", "src/shape.rs"), ["src/lib.rs:6 confirmed"]);
+    assert_eq!(outside_calls(&index, "new", "src/shape.rs"), 1);
     assert_eq!(callers_of(&index, "helper", "src/lib.rs"), ["src/lib.rs:11 confirmed"]);
 }
 
@@ -10250,10 +10548,11 @@ fn rust_macros_of_the_same_file_are_written_out() {
 fn rust_macros_written_out_keep_their_own_names() {
     let mut bench = Bench::new("rust-macros-own-names");
     bench.write("Cargo.toml", "[package]\nname = \"p\"\nversion = \"0.1.0\"\nedition = \"2021\"\n");
+    // Without `#[macro_use]` the module keeps its macro.
     bench.write("src/elsewhere.rs", "macro_rules! grown { ($name:ident) => { impl $name { pub fn grown(&self) {} } }; }\n");
     let lib = bench.write(
         "src/lib.rs",
-        "#[macro_use] mod elsewhere;\n\
+        "mod elsewhere;\n\
          struct Circle;\n\
          impl Circle { fn area(&self) {} fn edge(&self) {} }\n\
          struct Square;\n\
@@ -10299,6 +10598,110 @@ fn rust_macros_written_out_keep_their_own_names() {
     fs::write(&lib, text.replace("grown!(Circle);", "macro_rules! grown { ($name:ident) => { impl $name { fn grown(&self) {} } }; }\ngrown!(Circle);")).unwrap();
     bench.check(&mut index, &[lib], "the file has the macro itself");
     assert!(found(&index).contains(&link(29, "grown", 28)));
+}
+
+/// A macro of another file is read where the code says which one is meant: by path, by `use`, from a module above that takes them with `#[macro_use]`. What calls it is read again when it changes.
+#[test]
+fn rust_macros_of_other_files_are_written_out_and_refresh() {
+    let mut bench = Bench::new("rust-macros-of-other-files");
+    bench.write("Cargo.toml", "[workspace]\nmembers = [\"shape\", \"app\"]\n");
+    bench.write("shape/Cargo.toml", "[package]\nname = \"shape\"\nversion = \"0.1.0\"\nedition = \"2021\"\n");
+    let manifest = "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[dependencies]\nround = { package = \"shape\", path = \"../shape\" }\n";
+    let app = bench.write("app/Cargo.toml", manifest);
+    let shape = "#[macro_use] mod macros;\nmod inner;\n\
+         pub struct Circle;\nimpl Circle { pub fn area(&self) {} }\n\
+         pub struct Square;\nimpl Square { pub fn area(&self) {} }\n\
+         pub fn circle() -> Circle { Circle }\npub fn square() -> Square { Square }\n";
+    let lib = bench.write("shape/src/lib.rs", shape);
+    let rules = "#[macro_export] macro_rules! pick { () => { $crate::pick_one!() }; }\n\
+         #[macro_export] macro_rules! pick_one { () => { $crate::circle() }; }\n\
+         macro_rules! local { () => { crate::circle() }; }\n";
+    let macros = bench.write("shape/src/macros.rs", rules);
+    bench.write("shape/src/inner.rs", "fn above() { let one = local!(); one.area(); }\nfn by_path() { let one = crate::pick!(); one.area(); }\n");
+    bench.write(
+        "app/src/lib.rs",
+        "mod far;\nmod star;\nuse round::pick;\n\
+         fn by_use() { let one = pick!(); one.area(); }\n\
+         fn by_path() { let one = round::pick!(); one.area(); }\n\
+         fn another() { let one = other::pick!(); one.area(); }\n\
+         fn not_handed_out() { let one = local!(); one.area(); }\n",
+    );
+    // The `use` of the crate root gives this file nothing.
+    bench.write("app/src/far.rs", "fn far() { let one = pick!(); one.area(); }\n");
+    bench.write("app/src/star.rs", "use round::*;\nfn star() { let one = pick!(); one.area(); }\n");
+    let mut index = bench.open();
+    settle(&mut index);
+    // The callers of `area` of the circle and of the square.
+    let callers = |index: &Index| {
+        let of = |line: usize| -> Vec<String> {
+            let mut found: Vec<String> = confirmed(index.db()).unwrap().into_iter().filter(|(_, _, name, _, to, _, at)| name == "area" && to == "shape/src/lib.rs" && at.as_ref().is_some_and(|at| at.0 == line)).map(|(file, at, ..)| format!("{file}:{at}")).collect();
+            found.sort();
+            found
+        };
+        (of(4), of(6))
+    };
+    let in_app = ["app/src/lib.rs:4", "app/src/lib.rs:5", "app/src/star.rs:2"].map(String::from);
+    let in_shape = ["shape/src/inner.rs:1", "shape/src/inner.rs:2"].map(String::from);
+    let all = [&in_app[..], &in_shape[..]].concat();
+    assert_eq!(callers(&index), (all.clone(), vec![]));
+
+    fs::write(&macros, rules.replace("$crate::circle()", "$crate::square()")).unwrap();
+    bench.check(&mut index, &[macros.clone()], "a macro that the called one calls changes");
+    assert_eq!(callers(&index), (in_shape[..1].to_vec(), [&in_app[..], &in_shape[1..]].concat()));
+    fs::write(&macros, rules).unwrap();
+    bench.check(&mut index, &[macros.clone()], "and changes back");
+    assert_eq!(callers(&index), (all.clone(), vec![]));
+
+    fs::write(&lib, shape.replace("#[macro_use] ", "")).unwrap();
+    bench.check(&mut index, &[lib.clone()], "the module no longer hands its macros on");
+    assert_eq!(callers(&index).0, [&in_app[..], &in_shape[1..]].concat());
+    fs::write(&lib, shape).unwrap();
+    bench.check(&mut index, &[lib], "and does again");
+
+    fs::remove_file(&macros).unwrap();
+    bench.check(&mut index, &[macros.clone()], "the macros are gone");
+    assert_eq!(callers(&index), (vec![], vec![]));
+    fs::write(&macros, rules).unwrap();
+    bench.check(&mut index, &[macros], "and back");
+    assert_eq!(callers(&index), (all.clone(), vec![]));
+
+    fs::write(&app, manifest.replace("round =", "shape =")).unwrap();
+    bench.check(&mut index, &[app.clone()], "the crate has another name");
+    assert_eq!(callers(&index).0, in_shape);
+    fs::write(&app, manifest).unwrap();
+    bench.check(&mut index, &[app], "and its old one");
+
+    let twin = bench.write("shape/src/twin.rs", "#[macro_export] macro_rules! pick { () => { $crate::square() }; }\n");
+    bench.check(&mut index, &[twin.clone()], "two macros of one name");
+    assert_eq!(callers(&index), (in_shape[..1].to_vec(), vec![]));
+    fs::remove_file(&twin).unwrap();
+    bench.check(&mut index, &[twin], "one again");
+    assert_eq!(callers(&index), (all, vec![]));
+}
+
+/// On a reference, a trait's method that takes `&self` comes before the type's own that takes `self`, and what a trait of another crate has is not known.
+#[test]
+fn rust_methods_by_value_yield_to_unknown_traits_on_a_reference() {
+    let bench = Bench::new("rust-by-value-on-a-reference");
+    bench.write("Cargo.toml", "[package]\nname = \"p\"\nversion = \"0.1.0\"\nedition = \"2021\"\n");
+    bench.write(
+        "src/lib.rs",
+        "pub struct Arg;\n\
+         impl other::Arg for Arg {}\n\
+         impl Arg { pub fn take(self) {} pub fn see(&self) {} }\n\
+         pub struct Plain;\n\
+         impl std::ops::Neg for Plain {}\n\
+         impl Plain { pub fn take(self) {} }\n\
+         fn value(arg: Arg) { arg.take(); }\n\
+         fn reference(arg: &Arg) { arg.take(); }\n\
+         fn sees(arg: &Arg) { arg.see(); }\n\
+         fn listed(plain: &Plain) { plain.take(); }\n\
+         fn slice(args: &[Arg]) { if let [one, ..] = args { one.take(); } }\n",
+    );
+    let index = bench.open();
+    let mut found: Vec<(i64, usize)> = confirmed(index.db()).unwrap().into_iter().map(|(_, line, _, _, _, _, at)| (line as i64, at.unwrap().0)).collect();
+    found.sort();
+    assert_eq!(found, [(7, 3), (9, 3), (10, 6)]);
 }
 
 #[test]
@@ -11305,4 +11708,415 @@ fn rust_features_and_the_machine_say_which_of_two_is_meant() {
     fs::write(&lib, text.replace("wasm32", "x86_64").replace("\"64\"", "\"32\"").replace("feature = \"std\"", "windows")).unwrap();
     bench.check(&mut index, &[lib], "the other ones are built");
     assert_eq!(found(&index), [of(9, "make", 9), of(11, "make", 11), of(18, "at", 9), of(19, "find", 9), of(21, "custom", 6)]);
+}
+
+#[test]
+fn rust_constants_of_a_block_a_module_and_a_thread_have_types() {
+    let mut bench = Bench::new("rust-constants");
+    bench.write("Cargo.toml", "[package]\nname = \"p\"\nversion = \"0.1.0\"\nedition = \"2021\"\n");
+    let lib = bench.write(
+        "src/lib.rs",
+        "pub struct Slot;\n\
+         impl Slot { const fn new() -> Slot { Slot } fn show(&self) {} fn with(&self, _: impl Fn(&Slot)) {} }\n\
+         pub struct Other;\n\
+         impl Other { fn show(&self) {} }\n\
+         fn block() {\n\
+         \x20   ONCE.show();\n\
+         \x20   static ONCE: Slot = Slot::new();\n\
+         \x20   fn inner() { ONCE.show(); }\n\
+         \x20   { const ONCE: Other = Other; ONCE.show(); }\n\
+         \x20   ONCE.with(|slot| slot.show());\n\
+         }\n\
+         mod inside {\n\
+         \x20   use super::Other;\n\
+         \x20   static ONCE: Other = Other;\n\
+         \x20   fn run() { ONCE.show(); }\n\
+         }\n\
+         fn outside() { ONCE.show(); }\n\
+         thread_local! {\n\
+         \x20   static HERE: Slot = const { Slot::new() };\n\
+         \x20   static THERE: Other = Other;\n\
+         }\n\
+         fn threads() {\n\
+         \x20   HERE.with(|slot| slot.show());\n\
+         \x20   THERE.with(|other| other.show());\n\
+         }\n",
+    );
+    let mut index = bench.open();
+    settle(&mut index);
+    // (line of the call, name, line of the definition)
+    let found = |index: &Index| -> Vec<(usize, String, usize)> {
+        let mut found: Vec<_> = confirmed(index.db()).unwrap().into_iter().filter(|(_, _, name, ..)| name == "show" || name == "with").filter_map(|(_, line, name, .., at)| Some((line, name, at?.0))).collect();
+        found.sort();
+        found
+    };
+    let of = |line, name: &str, at| (line, name.to_string(), at);
+    // `HERE.with(..)` is the thread's own, not that of `Slot`.
+    let expected = [of(6, "show", 2), of(8, "show", 2), of(9, "show", 4), of(10, "show", 2), of(10, "with", 2), of(15, "show", 4), of(23, "show", 2), of(24, "show", 4)];
+    assert_eq!(found(&index), expected);
+    let text = fs::read_to_string(&lib).unwrap();
+    fs::write(&lib, text.replace("static HERE: Slot", "static HERE: Other")).unwrap();
+    bench.check(&mut index, &[lib], "the thread holds another type");
+    assert_eq!(found(&index)[6..], [of(23, "show", 4), of(24, "show", 4)]);
+}
+
+#[test]
+fn rust_a_type_of_an_inline_module_beside_a_use_of_its_name() {
+    let mut bench = Bench::new("rust-inline-name");
+    bench.write("Cargo.toml", "[package]\nname = \"p\"\nversion = \"0.1.0\"\nedition = \"2021\"\n");
+    bench.write("src/ser.rs", "pub trait Map { fn entry(&self) {} }\npub struct Cell;\nimpl Cell { pub fn entry(&self) {} }\n");
+    let lib = bench.write(
+        "src/lib.rs",
+        "pub mod ser;\n\
+         use crate::ser::{Cell, Map};\n\
+         mod content {\n\
+         \x20   pub struct Map;\n\
+         \x20   impl Map { pub fn entry(&self) {} }\n\
+         \x20   fn inside(map: &Map) { map.entry(); }\n\
+         }\n\
+         fn bound<M: Map>(map: &M) { map.entry(); }\n\
+         fn path(map: &content::Map, cell: &Cell) {\n\
+         \x20   map.entry();\n\
+         \x20   cell.entry();\n\
+         }\n",
+    );
+    let mut index = bench.open();
+    settle(&mut index);
+    // (line of the call, file and line of the definition)
+    let found = |index: &Index| -> Vec<(usize, String, usize)> {
+        let mut found: Vec<_> = confirmed(index.db()).unwrap().into_iter().filter(|(_, _, name, ..)| name == "entry").filter_map(|(_, line, _, _, to, _, at)| Some((line, to, at?.0))).collect();
+        found.sort();
+        found
+    };
+    let of = |line, file: &str, at| (line, file.to_string(), at);
+    assert_eq!(found(&index), [of(6, "src/lib.rs", 5), of(8, "src/ser.rs", 1), of(10, "src/lib.rs", 5), of(11, "src/ser.rs", 3)]);
+    // Without the `use`, the name means nothing outside the module.
+    let text = fs::read_to_string(&lib).unwrap();
+    fs::write(&lib, text.replace("use crate::ser::{Cell, Map};", "use crate::ser::Cell;")).unwrap();
+    bench.check(&mut index, &[lib], "one use less");
+    assert_eq!(found(&index), [of(6, "src/lib.rs", 5), of(10, "src/lib.rs", 5), of(11, "src/ser.rs", 3)]);
+}
+
+#[test]
+fn rust_a_trait_beside_the_macro_that_derives_it() {
+    let mut bench = Bench::new("rust-derive-name");
+    let package = |name: &str, more: &str| format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2021\"\n{more}");
+    bench.write("Cargo.toml", "[workspace]\nmembers = [\"made\", \"base\", \"app\"]\n");
+    bench.write("made/Cargo.toml", &package("made", "[lib]\nproc-macro = true\n"));
+    bench.write("made/src/lib.rs", "#[proc_macro_derive(Shown)]\npub fn derive_shown(input: TokenStream) -> TokenStream { input }\n");
+    bench.write("base/Cargo.toml", &package("base", ""));
+    let base = bench.write(
+        "base/src/lib.rs",
+        "pub trait Shown {\n\
+         \x20   fn show(&self) {}\n\
+         \x20   #[cfg(windows)]\n\
+         \x20   fn place(&self);\n\
+         \x20   #[cfg(not(windows))]\n\
+         \x20   fn place(&self) {}\n\
+         }\n",
+    );
+    bench.write("app/Cargo.toml", &package("app", "[dependencies]\nmade = { path = \"../made\" }\nbase = { path = \"../base\" }\n"));
+    bench.write("app/src/lib.rs", "use base::Shown;\nuse made::Shown;\nfn run<T: Shown>(it: &T) {\n    it.show();\n    it.place();\n}\n");
+    let mut index = bench.open();
+    settle(&mut index);
+    // (line of the call, file and line of the definition)
+    let found = |index: &Index| -> Vec<(usize, String, usize)> {
+        let mut found: Vec<_> = confirmed(index.db()).unwrap().into_iter().filter_map(|(_, line, _, _, to, _, at)| Some((line, to, at?.0))).collect();
+        found.sort();
+        found
+    };
+    let of = |line, at| (line, "base/src/lib.rs".to_string(), at);
+    assert_eq!(found(&index), [of(4, 2), of(5, 6)]);
+    // Two traits of one name say nothing.
+    let text = fs::read_to_string(&base).unwrap();
+    let made = bench.write("made/src/lib.rs", "pub trait Shown { fn show(&self) {} }\n");
+    bench.check(&mut index, &[made], "a trait instead of the macro");
+    assert_eq!(found(&index), []);
+    fs::write(&base, text.replace("windows", "unix")).unwrap();
+    let made = bench.write("made/src/lib.rs", "#[proc_macro_derive(Shown)]\npub fn derive_shown(input: TokenStream) -> TokenStream { input }\n");
+    bench.check(&mut index, &[base, made], "the macro again, and the other method is built");
+    assert_eq!(found(&index), [of(4, 2), of(5, 4)]);
+    // One crate gives both: `use all::Shown` brings the macro it names and the trait of its star.
+    bench.write("all/Cargo.toml", &package("all", "[dependencies]\nmade = { path = \"../made\" }\nbase = { path = \"../base\" }\n"));
+    let all = bench.write("all/src/lib.rs", "pub use base::*;\npub use made::{self, Shown};\n");
+    let app = bench.write("app/Cargo.toml", &package("app", "[dependencies]\nall = { path = \"../all\" }\n"));
+    let user = bench.write("app/src/lib.rs", "use all::Shown;\nstruct It;\nimpl Shown for It {}\nfn run<T: Shown>(it: &T) {\n    it.show();\n}\n");
+    bench.check(&mut index, &[all, app, user], "a crate that exports both again");
+    assert_eq!(found(&index), [of(5, 2)]);
+    let made = bench.write("made/src/lib.rs", "pub fn derive_shown(input: TokenStream) -> TokenStream { input }\npub struct Shown;\n");
+    bench.check(&mut index, &[made], "a struct has the name now, which hides the star's");
+    assert_eq!(found(&index), []);
+}
+
+#[test]
+fn rust_what_iterators_and_paths_give() {
+    let mut bench = Bench::new("rust-iterators-paths");
+    bench.write("Cargo.toml", "[package]\nname = \"p\"\nversion = \"0.1.0\"\nedition = \"2021\"\n");
+    bench.write(
+        "src/name.rs",
+        "use proc_macro2::Ident;\n\
+         use syn::LitStr;\n\
+         pub struct Name;\n\
+         impl From<&Ident> for Name { fn from(_: &Ident) -> Name { Name } }\n\
+         impl From<&LitStr> for Name { fn from(_: &LitStr) -> Name { Name } }\n",
+    );
+    let lib = bench.write(
+        "src/lib.rs",
+        "pub mod name;\n\
+         use crate::name::Name;\n\
+         use syn::Ident;\n\
+         pub trait Shown { fn show(&self); }\n\
+         impl Shown for str { fn show(&self) {} }\n\
+         impl Shown for std::path::Path { fn show(&self) {} }\n\
+         pub struct Leaf;\n\
+         impl Leaf { fn show(&self) {} }\n\
+         fn calls(leaves: &[Leaf], path: &std::path::PathBuf, name: Ident) {\n\
+         \x20   let all = leaves.iter().enumerate();\n\
+         \x20   all.clone().for_each(|(_, leaf)| leaf.show());\n\
+         \x20   path.file_name().unwrap().to_str().unwrap().show();\n\
+         \x20   path.as_path().show();\n\
+         \x20   path.elsewhere().show();\n\
+         \x20   Name::from(&name);\n\
+         }\n",
+    );
+    let mut index = bench.open();
+    settle(&mut index);
+    // (line of the call, line of the definition)
+    let found = |index: &Index| -> Vec<(usize, usize)> {
+        let mut found: Vec<_> = confirmed(index.db()).unwrap().into_iter().filter(|(_, _, name, ..)| name == "show" || name == "from").filter_map(|(_, line, .., at)| Some((line, at?.0))).collect();
+        found.sort();
+        found
+    };
+    assert_eq!(found(&index), [(11, 8), (12, 5), (13, 6), (15, 4)]);
+    let text = fs::read_to_string(&lib).unwrap();
+    fs::write(&lib, text.replace("use syn::Ident;", "use syn::LitStr as Ident;")).unwrap();
+    bench.check(&mut index, &[lib], "another type of that crate");
+    assert_eq!(found(&index), [(11, 8), (12, 5), (13, 6), (15, 5)]);
+}
+
+#[test]
+fn rust_constants_of_an_impl_have_the_type_written_for_them() {
+    let mut bench = Bench::new("rust-impl-constants");
+    bench.write("Cargo.toml", "[package]\nname = \"p\"\nversion = \"0.1.0\"\nedition = \"2021\"\n");
+    let kind = bench.write(
+        "src/kind.rs",
+        "pub struct Leaf;\n\
+         impl Leaf { pub fn show(&self) {} }\n\
+         pub enum Kind { One, Two }\n\
+         impl Kind {\n\
+         \x20   pub const ALL: &'static [Kind] = &[Kind::One, Kind::Two];\n\
+         \x20   pub const LEAF: Leaf = Leaf;\n\
+         \x20   pub fn show(&self) {}\n\
+         }\n\
+         pub trait Held { const HELD: Leaf; }\n\
+         impl Held for Kind { const HELD: Leaf = Leaf; }\n",
+    );
+    bench.write(
+        "src/lib.rs",
+        "pub mod kind;\n\
+         use crate::kind::{Held, Kind};\n\
+         fn calls() {\n\
+         \x20   for kind in Kind::ALL { kind.show(); }\n\
+         \x20   Kind::LEAF.show();\n\
+         \x20   Kind::HELD.show();\n\
+         \x20   Kind::ALL.show();\n\
+         \x20   Kind::One.show();\n\
+         }\n",
+    );
+    let mut index = bench.open();
+    settle(&mut index);
+    // (line of the call, line of the definition)
+    let found = |index: &Index| -> Vec<(usize, usize)> {
+        let mut found: Vec<_> = confirmed(index.db()).unwrap().into_iter().filter(|(_, _, name, ..)| name == "show").filter_map(|(_, line, .., at)| Some((line, at?.0))).collect();
+        found.sort();
+        found
+    };
+    // A slice has no `show`: `ALL` is no value of `Kind` itself.
+    assert_eq!(found(&index), [(4, 7), (5, 2), (6, 2), (8, 7)]);
+    let text = fs::read_to_string(&kind).unwrap();
+    fs::write(&kind, text.replace("LEAF: Leaf = Leaf", "LEAF: Kind = Kind::One")).unwrap();
+    bench.check(&mut index, &[kind], "a constant of another type");
+    assert_eq!(found(&index), [(4, 7), (5, 7), (6, 2), (8, 7)]);
+}
+
+#[test]
+fn rust_a_private_method_counts_where_its_module_reaches() {
+    let mut bench = Bench::new("rust-private-methods");
+    bench.write("Cargo.toml", "[package]\nname = \"p\"\nversion = \"0.1.0\"\nedition = \"2021\"\n");
+    bench.write("src/lib.rs", "pub mod a;\nmod far;\n");
+    let calls = "fn calls(leaf: &Leaf) {\n    leaf.own();\n    leaf.near();\n    leaf.within();\n    leaf.open();\n}\n";
+    bench.write("src/a.rs", &format!("pub mod types;\nmod beside;\nuse types::{{Leaf, Shown}};\n{calls}"));
+    let types = bench.write(
+        "src/a/types.rs",
+        "mod inner;\n\
+         pub struct Leaf;\n\
+         impl Leaf {\n\
+         \x20   fn own(&self) {}\n\
+         \x20   pub(super) fn near(&self) {}\n\
+         \x20   pub(in crate::a) fn within(&self) {}\n\
+         \x20   pub(crate) fn open(&self) {}\n\
+         }\n\
+         pub trait Shown {\n\
+         \x20   fn own(&self) {}\n\
+         \x20   fn near(&self) {}\n\
+         \x20   fn within(&self) {}\n\
+         \x20   fn open(&self) {}\n\
+         }\n\
+         impl Shown for Leaf {}\n",
+    );
+    bench.write("src/a/types/inner.rs", &format!("use super::{{Leaf, Shown}};\n{calls}"));
+    bench.write("src/a/beside.rs", &format!("use super::types::{{Leaf, Shown}};\n{calls}"));
+    bench.write("src/far.rs", &format!("use crate::a::types::{{Leaf, Shown}};\n{calls}"));
+    // Another crate of the package.
+    bench.write("tests/outside.rs", &format!("use p::a::types::{{Leaf, Shown}};\n{calls}"));
+    let mut index = bench.open();
+    settle(&mut index);
+    // Per file, the line of the definition for each name.
+    let found = |index: &Index| -> Vec<(String, String)> {
+        let mut found: std::collections::BTreeMap<String, Vec<String>> = Default::default();
+        for (from, _, name, _, _, _, at) in confirmed(index.db()).unwrap() {
+            if let Some(at) = at {
+                found.entry(from).or_default().push(format!("{name} {}", at.0));
+            }
+        }
+        found.into_iter().map(|(from, mut names)| { names.sort(); (from, names.join(", ")) }).collect()
+    };
+    let of = |from: &str, names: &str| (from.to_string(), names.to_string());
+    assert_eq!(
+        found(&index),
+        [
+            of("src/a.rs", "near 5, open 7, own 10"),
+            of("src/a/beside.rs", "near 5, open 7, own 10"),
+            of("src/a/types/inner.rs", "near 5, open 7, own 4"),
+            of("src/far.rs", "near 11, open 7, own 10"),
+            of("tests/outside.rs", "near 11, open 7, own 10"),
+        ]
+    );
+    let text = fs::read_to_string(&types).unwrap();
+    fs::write(&types, text.replace("    fn own(&self) {}\n    pub(super)", "    pub fn own(&self) {}\n    pub(super)")).unwrap();
+    bench.check(&mut index, &[types], "a method made public");
+    assert_eq!(found(&index)[3], of("src/far.rs", "near 11, open 7, own 4"));
+}
+
+#[test]
+fn rust_an_empty_vec_is_filled_by_what_is_pushed() {
+    let mut bench = Bench::new("rust-empty-vec");
+    bench.write("Cargo.toml", "[package]\nname = \"p\"\nversion = \"0.1.0\"\nedition = \"2021\"\n");
+    let lib = bench.write(
+        "src/lib.rs",
+        "use smallvec::{SmallVec, smallvec};\n\
+         pub struct Leaf;\n\
+         impl Leaf { pub fn show(&self) {} }\n\
+         pub struct Other;\n\
+         impl Other { pub fn show(&self) {} }\n\
+         pub trait Held { fn hold(&self); }\n\
+         impl Held for Vec<Leaf> { fn hold(&self) {} }\n\
+         impl Held for SmallVec<[Leaf; 2]> { fn hold(&self) {} }\n\
+         fn calls(leaf: Leaf, other: Other) {\n\
+         \x20   let mut plain = vec![];\n\
+         \x20   plain.push(leaf);\n\
+         \x20   plain[0].show();\n\
+         \x20   let mut stack: Vec<(_, SmallVec<[_; 2]>)> = vec![];\n\
+         \x20   stack.push((1, smallvec![other]));\n\
+         \x20   while let Some((_, ref mut few)) = stack.pop() {\n\
+         \x20       few.pop().unwrap().show();\n\
+         \x20   }\n\
+         \x20   let unknown = vec![];\n\
+         \x20   unknown[0].show();\n\
+         \x20   vec![Leaf].hold();\n\
+         \x20   smallvec![Leaf].hold();\n\
+         }\n",
+    );
+    let mut index = bench.open();
+    settle(&mut index);
+    // (line of the call, line of the definition)
+    let found = |index: &Index| -> Vec<(usize, usize)> {
+        let mut found: Vec<_> = confirmed(index.db()).unwrap().into_iter().filter(|(_, _, name, ..)| name == "show" || name == "hold").filter_map(|(_, line, .., at)| Some((line, at?.0))).collect();
+        found.sort();
+        found
+    };
+    assert_eq!(found(&index), [(12, 3), (16, 5), (20, 7), (21, 8)]);
+    let text = fs::read_to_string(&lib).unwrap();
+    fs::write(&lib, text.replace("plain.push(leaf)", "plain.push(other)").replace("smallvec![other]", "smallvec![leaf]")).unwrap();
+    bench.check(&mut index, &[lib], "other values pushed");
+    assert_eq!(found(&index), [(12, 5), (16, 3), (20, 7), (21, 8)]);
+}
+
+#[test]
+fn rust_a_function_given_by_its_path_returns_for_what_it_is_handed() {
+    let mut bench = Bench::new("rust-function-values");
+    bench.write("Cargo.toml", "[package]\nname = \"p\"\nversion = \"0.1.0\"\nedition = \"2021\"\n");
+    let lib = bench.write(
+        "src/lib.rs",
+        "use either::Either;\n\
+         pub struct Leaf;\n\
+         impl Leaf { pub fn show(&self) {} }\n\
+         pub struct Twig;\n\
+         impl Twig { pub fn show(&self) {} }\n\
+         pub struct Pair<T>(T, u32);\n\
+         impl<T> Pair<T> { pub fn first(self) -> T { self.0 } }\n\
+         pub enum Kind<T> { One(T), None }\n\
+         fn calls(leaf: Option<Leaf>, twig: Option<Twig>, pair: Option<Pair<Twig>>, other: Option<Leaf>) {\n\
+         \x20   match leaf.map(Either::Left).or_else(|| twig.map(Either::Right)).unwrap() {\n\
+         \x20       Either::Left(one) => one.show(),\n\
+         \x20       Either::Right(two) => two.show(),\n\
+         \x20   }\n\
+         \x20   pair.map(Pair::first).unwrap().show();\n\
+         \x20   if let Some(Kind::One(one)) = other.map(Kind::One) { one.show(); }\n\
+         \x20   other.map(elsewhere::made).unwrap().show();\n\
+         }\n",
+    );
+    let mut index = bench.open();
+    settle(&mut index);
+    // (line of the call, line of the definition)
+    let found = |index: &Index| -> Vec<(usize, usize)> {
+        let mut found: Vec<_> = confirmed(index.db()).unwrap().into_iter().filter(|(_, _, name, ..)| name == "show").filter_map(|(_, line, .., at)| Some((line, at?.0))).collect();
+        found.sort();
+        found
+    };
+    assert_eq!(found(&index), [(11, 3), (12, 5), (14, 5), (15, 3)]);
+    let text = fs::read_to_string(&lib).unwrap();
+    fs::write(&lib, text.replace("Option<Pair<Twig>>", "Option<Pair<Leaf>>").replace("other: Option<Leaf>", "other: Option<Twig>")).unwrap();
+    bench.check(&mut index, &[lib], "other types handed");
+    assert_eq!(found(&index), [(11, 3), (12, 5), (14, 3), (15, 5)]);
+}
+
+#[test]
+fn rust_an_iterator_of_the_repository_has_what_crates_add_to_all() {
+    let mut bench = Bench::new("rust-added-iterator-methods");
+    bench.write("Cargo.toml", "[package]\nname = \"p\"\nversion = \"0.1.0\"\nedition = \"2021\"\n");
+    bench.write(
+        "src/rows.rs",
+        "pub struct Leaf;\n\
+         impl Leaf { pub fn show(&self) {} }\n\
+         pub struct Twig;\n\
+         impl Twig { pub fn show(&self) {} }\n\
+         pub struct Rows;\n\
+         impl Iterator for Rows { type Item = Leaf; fn next(&mut self) -> Option<Leaf> { None } }\n\
+         pub trait Few { fn unique(&self) -> Twig { Twig } }\n\
+         impl Few for Rows {}\n",
+    );
+    let calls = "fn calls(rows: Rows, all: impl Iterator<Item = Leaf>) {\n\
+         \x20   for row in rows.sorted_by(|a, b| a.cmp(b)) { row.show(); }\n\
+         \x20   let (one, _) = rows.collect_tuple().unwrap();\n\
+         \x20   one.show();\n\
+         \x20   let [_, two] = all.collect_array().unwrap();\n\
+         \x20   two.show();\n\
+         \x20   rows.unique().next().unwrap().show();\n\
+         \x20   rows.unique().show();\n\
+         }\n";
+    let lib = bench.write("src/lib.rs", &format!("pub mod rows;\nuse rows::*;\n{calls}"));
+    let mut index = bench.open();
+    settle(&mut index);
+    // (line of the call, line of the definition)
+    let found = |index: &Index| -> Vec<(usize, usize)> {
+        let mut found: Vec<_> = confirmed(index.db()).unwrap().into_iter().filter(|(_, _, name, ..)| name == "show").filter_map(|(_, line, .., at)| Some((line, at?.0))).collect();
+        found.sort();
+        found
+    };
+    // The trait of the repository is in scope and comes first.
+    assert_eq!(found(&index), [(4, 2), (6, 2), (8, 2), (10, 4)]);
+    fs::write(&lib, format!("pub mod rows;\nuse rows::{{Leaf, Rows}};\n{calls}")).unwrap();
+    bench.check(&mut index, &[lib], "without the trait");
+    assert_eq!(found(&index), [(4, 2), (6, 2), (8, 2), (9, 2)]);
 }

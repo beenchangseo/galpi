@@ -7,6 +7,7 @@ use std::{
 };
 
 use galpi::{
+    change, hierarchy,
     index::{self, Error, Index, Scan, default_db},
     install, properties,
     query::{self, Pending},
@@ -22,10 +23,12 @@ const USAGE: &str = "usage:
   galpi serve [--root <dir>] [--db <file>] [--limit <n>]   MCP server on stdin/stdout
   galpi index [--root <dir>] [--db <file>]         build or refresh the index
   galpi find [<name>] [--file <path>] [--show <what>] [--diff <commit>] [--limit <n>] [--cursor <c>] [--no-source] [--no-snippets] [--root <dir>] [--db <file>]
+  galpi change <name> [--file <path>] (--parameter <text> [--argument <code>] | --remove) [--position <n>] [--root <dir>] [--db <file>]   add or remove a parameter, in the definition, what overrides it and every call
   galpi status [--root <dir>] [--db <file>] [--json] show index and agent registration status without modifying anything
   galpi edges [--root <dir>] [--db <file>]         print each file's import edges, one JSON object per line
   galpi calls [--root <dir>] [--db <file>]         print each file's definitions and calls, one JSON object per line
   galpi uses [--root <dir>] [--db <file>]          print each linked use that is not a call, one JSON array per line
+  galpi hierarchy [--root <dir>] [--db <file>]     print each type with its ancestors and each method with those it overrides, one JSON array per line
   galpi install [--agent <name>[,<name>]] [--instructions]   register this server with the agents found here, then ask it a first query. --instructions also tells Claude Code and Codex when to use it, without asking you first
   galpi uninstall [--agent <name>[,<name>]]        remove that registration and those instructions
   galpi upgrade [--check]                          replace this binary with the newest release; --check only tells if there is one
@@ -105,7 +108,7 @@ fn run() -> Result<(), Error> {
         }
         return upgrade::run(check);
     }
-    if !matches!(command.as_str(), "index" | "find" | "edges" | "calls" | "uses" | "properties") {
+    if !matches!(command.as_str(), "index" | "find" | "change" | "edges" | "calls" | "uses" | "properties" | "hierarchy") {
         return Err(usage());
     }
     // If the folder to bind to is unknown, do not guess.
@@ -161,9 +164,32 @@ fn run() -> Result<(), Error> {
             let answer = query::find(index.db(), index.root(), &serve::request(&arguments, None)?, &Pending::default(), || {})?;
             print!("{}", query::render(&answer));
         }
+        "change" => {
+            let mut arguments = serde_json::Map::new();
+            for key in ["file", "parameter", "argument"] {
+                arguments.extend(option(&mut args, &format!("--{key}"))?.map(|value| (key.to_string(), value.into())));
+            }
+            if let Some(position) = option(&mut args, "--position")? {
+                arguments.insert("position".into(), position.parse::<u64>().map_err(|_| "--position needs a number")?.into());
+            }
+            if let Some(at) = args.iter().position(|arg| arg == "--remove") {
+                args.remove(at);
+                arguments.insert("remove".into(), true.into());
+            }
+            if args.len() != 1 || args[0].starts_with("--") {
+                return Err(usage());
+            }
+            arguments.extend(args.pop().map(|name| ("name".to_string(), name.into())));
+            index.settle_all()?;
+            println!("{}", change::change(index.db(), index.root(), &serve::asked_change(&arguments)?)??);
+        }
         "edges" if args.is_empty() => print_edges(&index)?,
         "calls" if args.is_empty() => print_calls(&index)?,
         "uses" if args.is_empty() => print_uses(&index)?,
+        "hierarchy" if args.is_empty() => {
+            index.settle_all()?;
+            hierarchy::dump(index.db(), |line| println!("{line}"))?
+        }
         "properties" => print_properties(&index, &args)?,
         _ => return Err(usage()),
     }
@@ -386,7 +412,8 @@ fn main() -> ExitCode {
     // Settle workers compile and run their queries on several connections at once. With memory statistics on, SQLite takes one process-wide lock on every allocation, and nothing here reads them.
     // It must be set before SQLite initializes, so before any connection opens.
     unsafe { rusqlite::ffi::sqlite3_config(rusqlite::ffi::SQLITE_CONFIG_MEMSTATUS, 0) };
-    match run() {
+    let done = std::thread::Builder::new().stack_size(galpi::DEEP).spawn(run).expect("a thread can start").join();
+    match done.unwrap_or_else(|panic| std::panic::resume_unwind(panic)) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             eprintln!("{error}");

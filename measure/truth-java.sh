@@ -1,7 +1,7 @@
 #!/bin/sh
 # Builds the truth for one Java repository: call sites, imports, and the files javac read (the shape and counting contract are at the top of measure/truth-java/Truth.java).
 # Usage: measure/truth-java.sh <repository folder> <output prefix>
-#   Writes: <prefix>.truth.jsonl, <prefix>.imports.jsonl, <prefix>.files.jsonl, and a summary on stderr
+#   Writes: <prefix>.truth.jsonl, <prefix>.imports.jsonl, <prefix>.files.jsonl, <prefix>.fields.jsonl (fields and enum constants, for properties-compare.mjs), and a summary on stderr
 # Needs: docker and the eclipse-temurin:21-jdk image. The host does not need Java.
 # TRUTH_JAVA_JARS is a folder of library jars (measure/truth-java/jars.mjs downloads them). If given, those jars go on the class path; otherwise only the JDK is used.
 #

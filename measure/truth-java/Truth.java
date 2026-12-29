@@ -1,5 +1,5 @@
-// Truth side (Java): for each call, which declaration javac resolved the called name to, and for each import,
-// which file or folder javac resolved it to.
+// Truth side (Java): for each call, which declaration javac resolved the called name to, for each import,
+// which file or folder javac resolved it to, and for each place a field is named, where javac says that field is declared.
 // Usage: java Truth <repository folder> <output prefix> [class path]     measure/truth-java.sh runs it inside a container.
 //
 //	<prefix>.truth.jsonl    One line per call site. Same form as truth-go, so calls-compare.mjs reads it as is.
@@ -10,6 +10,10 @@
 //	        When the name points to a type, the target is the file declaring that type (import a.b.C, import static a.B.m, import static a.B.*, import a.B.*).
 //	        When it points to a package (import a.b.*), it is the folder holding read files of that package. With several folders there is one line per folder. Outside the repository it is null.
 //	<prefix>.files.jsonl    One line per .java file on disk: source root (project, null if not determined), file (file), why javac did not read it (why, "" if read).
+//	<prefix>.fields.jsonl   One line per place a field or an enum constant is named, in the form measure/properties-compare.mjs reads: file, line of the name, name,
+//	        always `use` (k), the declaration [file, line of the declared name] if it is in the repository (d), whether it is outside it (o). A record component is a field of the record.
+//	        A place is one name (x, RED, a case label, a value of an annotation) or the last name of a selection (a.x, this.x, T.RED). Declarations and import statements are not places.
+//	        d is empty and o false where javac's answer cannot be trusted, by the same tests as for a call: the type the name is selected from (doubt), or for one name the classes around and the static imports (reach).
 //	standard error: a summary, counts of unread files per reason, and counts of sites without an answer per reason and per package that brought in the unknown type.
 //
 // All paths are relative to the repository folder, and the repository folder itself is ".". Lines count only newline characters (\n).
@@ -161,6 +165,9 @@ public final class Truth {
     // One call expression, and whether it was called bare.
     record Call(TreePath path, boolean lexical) {}
 
+    // One place a field is named.
+    record Place(String file, int line, String name, Answer answer) {}
+
     // One overload candidate: parameter count, whether the last parameter is an array (it may be varargs), and the package that brought in a parameter of unknown type if any ("" means it could not be traced).
     record Candidate(int parameters, boolean spread, String lost) {}
 
@@ -240,6 +247,7 @@ public final class Truth {
     final Map<Element, TreePath> inferred = new HashMap<>();
     final Map<TypeElement, Optional<String>> ancestors = new HashMap<>();
     final Map<Key, List<Answer>> sites = new HashMap<>();
+    final List<Place> fields = new ArrayList<>();
     final Set<Link> links = new TreeSet<>(Comparator.comparing(Link::file).thenComparing(Link::spec)
         .thenComparing(Link::target, Comparator.nullsFirst(Comparator.naturalOrder())));
     final Set<URI> refused = new HashSet<>();
@@ -402,6 +410,43 @@ public final class Truth {
             }.scan(unit.tree, null);
         }
         calls.forEach((unit, found) -> found.forEach(call -> site(unit, call.path(), call.lexical())));
+        calls.keySet().forEach(this::places);
+    }
+
+    // Write every place of a file where a field or an enum constant is named. Imports are not looked at.
+    void places(Unit unit) {
+        for (Tree type : unit.tree.getTypeDecls()) {
+            new TreePathScanner<Void, Void>() {
+                @Override
+                public Void visitIdentifier(IdentifierTree named, Void none) {
+                    place(unit, getCurrentPath(), named.getName().toString(), positions.getStartPosition(unit.tree, named));
+                    return null;
+                }
+
+                @Override
+                public Void visitMemberSelect(MemberSelectTree select, Void none) {
+                    String name = select.getIdentifier().toString();
+                    place(unit, getCurrentPath(), name, positions.getEndPosition(unit.tree, select) - name.length());
+                    return super.visitMemberSelect(select, none);
+                }
+            }.scan(new TreePath(new TreePath(unit.tree), type), null);
+        }
+    }
+
+    void place(Unit unit, TreePath path, String name, long at) {
+        // To javac this, super and class are fields too.
+        if (!(element(path) instanceof VariableElement field) || !field.getKind().isField() || Set.of("this", "super", "class").contains(name)) return;
+        // What javac wrote itself (the assignments it adds to a record's constructor) does not have the name at its place.
+        if (at < 0 || at + name.length() > unit.text.length() || !name.contentEquals(unit.text.subSequence((int) at, (int) at + name.length()))) return;
+        Answer answer = judge(unit, field);
+        String lost = unit.shadowed;
+        if (lost == null && path.getLeaf() instanceof MemberSelectTree select) {
+            TreePath before = new TreePath(path, select.getExpression());
+            if (!(element(before) instanceof TypeElement) && !(element(before) instanceof PackageElement)) lost = doubt(unit, before);
+        } else if (lost == null && field.getEnclosingElement() instanceof TypeElement owner && reach(unit, path, owner, name) instanceof None none) {
+            lost = none.lost() == null ? "" : none.lost();
+        }
+        fields.add(new Place(unit.source.file, unit.line(at), name, lost == null ? answer : new None("field cannot be trusted", lost)));
     }
 
     Element element(TreePath path) {
@@ -839,6 +884,8 @@ public final class Truth {
                     }
                 }
             }
+        } else if (chosen.getKind().isField() && written != null && written.getLeaf() instanceof VariableTree) {
+            answer = row(written, chosen.getSimpleName().toString(), "Field", false);
         } else if (TYPES.contains(chosen.getKind()) && written != null) {
             answer = row(written, chosen.getSimpleName().toString(), KINDS.get(chosen.getKind()), true);
         } else {
@@ -996,6 +1043,12 @@ public final class Truth {
         write(prefix + ".files.jsonl", sources.stream().map(source -> "{\"project\":" + quote(source.project) + ",\"file\":" + quote(source.file)
             + ",\"why\":" + quote(source.why) + "}").toList());
 
+        fields.sort(Comparator.comparing(Place::file).thenComparing(Place::line).thenComparing(Place::name));
+        write(prefix + ".fields.jsonl", fields.stream().map(place -> "{\"file\":" + quote(place.file()) + ",\"line\":" + place.line() + ",\"name\":" + quote(place.name()) + ",\"k\":\"use\",\"d\":["
+            + (place.answer() instanceof Declared written ? "[" + quote(written.decl().file()) + "," + written.decl().line() + "]" : "") + "],\"o\":" + (place.answer() == Elsewhere.OUTSIDE) + "}").toList());
+        long known = fields.stream().filter(place -> place.answer() instanceof Declared).count();
+        long beyond = fields.stream().filter(place -> place.answer() == Elsewhere.OUTSIDE).count();
+
         // The most memory this process used. Linux gives it in KB.
         long peak = 0;
         for (String line : Files.readAllLines(Path.of("/proc/self/status"))) {
@@ -1007,6 +1060,7 @@ public final class Truth {
             Path.of(prefix).getFileName(), projects.size(), sources.size(), units.size() - refused.size(), expressions, rows.size(), inside, outside, unwritten, unresolved,
             links.size(), linked, System.getProperty("java.version"), SourceVersion.latest(),
             classpath.stream().filter(path -> path.toString().endsWith(".jar")).count(), errors, peak);
+        err.printf("  %d places of fields (in repo %d, outside %d, not trusted %d)%n", fields.size(), known, beyond, fields.size() - known - beyond);
         skipped.forEach((why, files) -> err.printf("  unread files (%s): %d%n", why, files));
         whys.forEach((why, found) -> err.printf("  unresolved sites (%s): %d%n", why, found));
         if (unresolved > 0) err.printf("  unknown types behind unresolved sites: outside packages %d, inside packages %d, untraceable %d%n", lostOutside, lostInside, lostNowhere);

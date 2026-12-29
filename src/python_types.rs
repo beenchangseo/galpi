@@ -15,6 +15,8 @@ use std::sync::OnceLock;
 
 use rusqlite::{Connection, OptionalExtension, params};
 
+use crate::hierarchy::On;
+use crate::properties::Held;
 use crate::python_read::{self, enclosed, split};
 use crate::{index, lang};
 
@@ -215,6 +217,8 @@ enum Place {
     Set(i64, Rc<[(u32, Name)]>),
     Module(i64),
     Space(Name),
+    /// Something of a module outside the repository that is not listed, or the module.
+    Outside,
 }
 
 struct Info {
@@ -344,7 +348,7 @@ fn library_read(file: i64) -> &'static python_read::Read {
         let text = library().values().find(|(at, _)| *at == file).map_or("", |(_, text)| text);
         let mut parser = tree_sitter::Parser::new();
         parser.set_language(&tree_sitter_python::LANGUAGE.into()).expect("the grammar loads");
-        parser.parse(text, None).map(|tree| python_read::read(tree.root_node(), text, &HashMap::new())).unwrap_or_default()
+        parser.parse(text, None).map(|tree| python_read::read(tree.root_node(), text, &HashMap::new(), None)).unwrap_or_default()
     })
 }
 
@@ -579,18 +583,18 @@ impl<'a> Rules<'a> {
         }
     }
 
-    /// The definitions call `call` of `name` refers to.
-    pub(crate) fn link(&mut self, call: i64, name: &str) -> Read<Vec<i64>> {
+    /// The definitions call `call` of `name` refers to. With none, whether it is of something outside the repository.
+    pub(crate) fn link(&mut self, call: i64, name: &str) -> Read<(Vec<i64>, bool)> {
         let row: Option<(i64, Option<String>, Option<String>)> = self
             .db
             .prepare_cached("SELECT file, expr, CASE WHEN lexical THEN COALESCE(receiver, name) END FROM call WHERE id = ?1")?
             .query_row([call], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
             .optional()?;
-        let Some((file, Some(expr), refers)) = row else { return Ok(Vec::new()) };
+        let Some((file, Some(expr), refers)) = row else { return Ok(Default::default()) };
         let at = self.outside(file)?;
         self.steps = 0;
         let (of, _) = halves(&expr);
-        let mut out = Vec::new();
+        let (mut out, mut outside) = (Vec::new(), false);
         match of.strip_suffix(name).and_then(|rest| rest.strip_suffix('.')) {
             Some(of) => {
                 let value = self.value(of, &at)?;
@@ -600,12 +604,210 @@ impl<'a> Rules<'a> {
                         self.targets(&module, name, &mut out)?;
                     }
                 }
+                outside = out.is_empty() && (self.is_outside(&value, name)? || value == Ty::Unknown && self.names_outside(of, &at)?);
             }
             None => self.named_targets(refers.as_deref().filter(|refers| !refers.is_empty()).unwrap_or(of), name, &at, &mut out)?,
         }
         out.sort();
         out.dedup();
-        Ok(out)
+        Ok((out, outside))
+    }
+
+    /// Whether member `name` of a value is one a class or module of `LIBRARY` has, whatever the value may be.
+    fn is_outside(&mut self, of: &Ty, name: &str) -> Read<bool> {
+        let slot = match of {
+            Ty::Str(_) | Ty::Int(_) | Ty::Bool(_) => {
+                let of = self.wide(of)?;
+                return self.is_outside(&of, name);
+            }
+            Ty::Tuple(_) => {
+                let of = self.builtin("tuple", Vec::new())?;
+                return self.is_outside(&of, name);
+            }
+            Ty::Var(var) => {
+                let of = self.bound(var)?;
+                return self.is_outside(&of, name);
+            }
+            Ty::Union(parts) => {
+                let mut any = false;
+                for part in parts.iter().filter(|part| **part != Ty::None) {
+                    if !self.is_outside(part, name)? {
+                        return Ok(false);
+                    }
+                    any = true;
+                }
+                return Ok(any);
+            }
+            Ty::Module(file) => return Ok(*file < 0),
+            Ty::Inst(class, _) => self.slot(*class, name, None)?,
+            Ty::Super(class, after, _) => self.slot(*class, name, Some(*after))?,
+            Ty::Type(inner) => match &**inner {
+                Ty::Inst(class, _) => self.slot(*class, name, None)?,
+                _ => return Ok(false),
+            },
+            _ => return Ok(false),
+        };
+        Ok(matches!(slot, Slot::At { of, near, .. } if of.0 < 0 && near.as_ref().is_none_or(|(near, _)| near.0 < 0)))
+    }
+
+    /// Whether `text` names something of a module outside the repository that is not listed, or the module: `np.linalg` after `import numpy as np`.
+    fn names_outside(&mut self, text: &str, at: &At) -> Read<bool> {
+        let path = |rest: &str| rest.chars().all(|c| c == '.' || c == '_' || c.is_alphanumeric());
+        let place = match text.strip_prefix('&').and_then(|text| text.split_once(':')) {
+            Some((spec, rest)) => {
+                let end = if rest.starts_with('*') { 1 } else { word(rest) };
+                if !path(&rest[end..]) {
+                    return Ok(false);
+                }
+                self.local_import(at.file, spec, &rest[..end])?
+            }
+            None => {
+                let end = word(text);
+                if end == 0 || !path(&text[end..]) {
+                    return Ok(false);
+                }
+                match self.whole(at.file, &text[..end], &text[end..])? {
+                    Some((place, _)) => Some(place),
+                    None => self.place(at.file, &text[..end])?,
+                }
+            }
+        };
+        Ok(matches!(place, Some(Place::Outside)))
+    }
+
+    /// What call `call` of the method `name` is made on.
+    pub(crate) fn made_on(&mut self, call: i64, name: &str) -> Read<On> {
+        let row: Option<(i64, Option<String>)> = self.db.prepare_cached("SELECT file, expr FROM call WHERE id = ?1")?.query_row([call], |row| Ok((row.get(0)?, row.get(1)?))).optional()?;
+        let Some((file, Some(expr))) = row else { return Ok(On::Unknown) };
+        let Some(of) = halves(&expr).0.strip_suffix(name).and_then(|rest| rest.strip_suffix('.')) else { return Ok(On::Unknown) };
+        let at = self.outside(file)?;
+        self.steps = 0;
+        // `A().f()`
+        if let Some(made) = of.strip_prefix('#').and_then(|number| at.calls.get(number.parse::<usize>().ok()?).cloned()) {
+            if self.names_class(halves(&made).0, &at)? {
+                return Ok(On::Itself);
+            }
+        }
+        let value = self.value(of, &at)?;
+        if matches!(value, Ty::Super(..)) || self.names_class(of, &at)? {
+            return Ok(On::Itself);
+        }
+        let mut types = Vec::new();
+        let mut parts = vec![value];
+        while let Some(part) = parts.pop() {
+            match part {
+                Ty::Inst((file, def), _) => types.push(self.file(file)?.defs[def as usize].id),
+                Ty::Union(of) => parts.extend(of.iter().cloned()),
+                Ty::Var(var) => parts.push(self.bound(&var)?),
+                Ty::Type(of) => parts.push((*of).clone()),
+                Ty::None => {}
+                _ => return Ok(On::Unknown),
+            }
+        }
+        Ok(On::Types(types))
+    }
+
+    /// The class that declares attribute `name` of what `expr` is in `file`, as type checkers name it:
+    /// the first in the order of ancestors that writes a type for it, or else the first that gives it a value.
+    pub(crate) fn attribute(&mut self, file: i64, expr: &str, name: &str) -> Read<Held> {
+        let at = self.outside(file)?;
+        self.steps = 0;
+        let of = self.value(expr, &at)?;
+        self.held(&of, name)
+    }
+
+    fn held(&mut self, of: &Ty, name: &str) -> Read<Held> {
+        let slot = match of {
+            // A value of several types has the attribute of each. Parts nothing is known of are left out, and None has no attributes.
+            Ty::Union(parts) => {
+                let mut all = None;
+                for part in parts.iter().filter(|part| **part != Ty::None) {
+                    all = Some(match (all, self.held(part, name)?) {
+                        (Some(Held::By(mut by)), Held::By(more)) => {
+                            by.extend(more);
+                            Held::By(by)
+                        }
+                        (Some(Held::By(by)), _) | (_, Held::By(by)) => Held::By(by),
+                        (Some(Held::Outside), _) | (_, Held::Outside) => Held::Outside,
+                        (Some(Held::Not) | None, Held::Not) => Held::Not,
+                        _ => Held::Unknown,
+                    });
+                }
+                return Ok(all.unwrap_or(Held::Unknown));
+            }
+            Ty::Inst(class, _) => {
+                let slot = self.slot(*class, name, None)?;
+                // A name in `__slots__` declares the attribute for its class, where no class writes a type for it and none nearer gives it a value.
+                // shortcut: the names are read from the value the class row keeps, and only a tuple or one string is whole there (a list keeps four); write them down as fields when the rows are written anew.
+                let until = match &slot {
+                    Slot::At { of, defs, .. } if defs.is_empty() && self.info(*of)?.is_some_and(|info| info.fields.get(name).is_some_and(|field| field.declared.is_none())) => Some(Some(*of)),
+                    Slot::Absent => Some(None),
+                    _ => None,
+                };
+                let listed = format!("\"{name}\"");
+                let info = self.info(*class)?;
+                for (of, _) in info.iter().flat_map(|info| info.order.iter().flatten()).take_while(|(of, _)| until.is_some_and(|until| until != Some(*of))) {
+                    let above = self.info(*of)?;
+                    let Some(slots) = above.as_ref().and_then(|info| info.fields.get("__slots__")) else { continue };
+                    if slots.values.iter().any(|value| value.starts_with(['(', '[', '"']) && value.contains(&listed)) {
+                        return Ok(if of.0 < 0 { Held::Outside } else { Held::By(vec![self.file(of.0)?.defs[of.1 as usize].id]) });
+                    }
+                    // What may name it and is not read whole leaves it not known.
+                    if slots.values.iter().any(|value| !value.starts_with(['(', '"'])) {
+                        return Ok(Held::Unknown);
+                    }
+                }
+                slot
+            }
+            Ty::Super(class, after, _) => self.slot(*class, name, Some(*after))?,
+            // A class has what its instances have.
+            Ty::Type(inner) => return self.held(inner, name),
+            Ty::Var(var) => {
+                let of = self.bound(var)?;
+                return self.held(&of, name);
+            }
+            Ty::Str(_) | Ty::Int(_) | Ty::Bool(_) => {
+                let of = self.wide(of)?;
+                return self.held(&of, name);
+            }
+            Ty::Both(parts) => match self.holder(parts, name)? {
+                Some(part) => return self.held(&part, name),
+                None => return Ok(Held::Unknown),
+            },
+            Ty::Module(_) | Ty::Space(_) => return Ok(Held::Not),
+            Ty::Tuple(_) | Ty::Func(_) | Ty::Callable(..) | Ty::Lambda(_) => return Ok(Held::Outside),
+            _ => return Ok(Held::Unknown),
+        };
+        Ok(match slot {
+            // A method, a property or a class inside.
+            Slot::At { defs, .. } if !defs.is_empty() => Held::Not,
+            Slot::At { of, .. } if of.0 < 0 => Held::Outside,
+            Slot::At { of, .. } => Held::By(vec![self.file(of.0)?.defs[of.1 as usize].id]),
+            Slot::Absent | Slot::Unknown => Held::Unknown,
+        })
+    }
+
+    /// Whether the class a file calls `name` may have `member`: not if it is one of the library that is listed without it.
+    pub(crate) fn may_have(&mut self, file: i64, name: &str, member: &str) -> Read<bool> {
+        let at = self.outside(file)?;
+        self.steps = 0;
+        Ok(match self.value(name, &at)? {
+            Ty::Form(_) => false,
+            Ty::Type(of) => match &*of {
+                Ty::Inst(class, _) => !matches!(self.slot(*class, member, None)?, Slot::Absent),
+                _ => true,
+            },
+            _ => true,
+        })
+    }
+
+    /// Whether `text` is the name of a class. What an attribute or a variable holds may be a class below the one it is known to be.
+    fn names_class(&mut self, text: &str, at: &At) -> Read<bool> {
+        let Ty::Type(of) = self.value(text, at)? else { return Ok(false) };
+        let Ty::Inst(class, _) = &*of else { return Ok(false) };
+        let text = text.split('[').next().unwrap_or(text);
+        let last = text.rsplit(['.', '/']).next().unwrap_or(text);
+        Ok(*last == *self.name(*class)? || matches!(self.place(at.file, text)?, Some(Place::Defs(file, defs)) if file == class.0 && defs.contains(&class.1)))
     }
 
     /// `from . import x` brings module x as long as the package has not given x another value. A member that value does not have is the module's.
@@ -746,7 +948,7 @@ impl<'a> Rules<'a> {
         match row {
             Some((Some(local), ..)) => return self.own_place(file, &local),
             Some((None, Some(_), Some(from), _, Some(there))) if from == file && there == name => return self.beside(file, name),
-            Some((None, Some(spec), from, other, Some(there))) => return self.brought(&spec, from, other.as_deref(), &there),
+            Some((None, Some(spec), from, other, Some(there))) => return self.brought(file, &spec, from, other.as_deref(), &there),
             _ => {}
         }
         if let Some(own) = self.own_place(file, name)? {
@@ -760,7 +962,7 @@ impl<'a> Rules<'a> {
                     (None, Some(spec)) => self.outer(&spec, name)?,
                     _ => None,
                 };
-                if found.is_some() {
+                if found.as_ref().is_some_and(|found| !matches!(found, Place::Outside)) {
                     return Ok(found);
                 }
             }
@@ -782,16 +984,21 @@ impl<'a> Rules<'a> {
     }
 
     /// What `from spec import name` brings, `spec` leading to a file, a folder or outside the repository.
-    fn brought(&mut self, spec: &str, file: Option<i64>, folder: Option<&str>, name: &str) -> Read<Option<Place>> {
+    fn brought(&mut self, by: i64, spec: &str, file: Option<i64>, folder: Option<&str>, name: &str) -> Read<Option<Place>> {
+        const OUTSIDE: &str = "SELECT EXISTS (SELECT 1 FROM import WHERE file = ?1 AND +spec = ?2 AND target IS NULL AND def_file IS NULL AND def_name IS NOT NULL)";
         match (file, folder) {
             (Some(file), _) if name == "*" || name.is_empty() => Ok(Some(Place::Module(file))),
             (Some(file), _) => match self.place(file, name)? {
+                Some(Place::Outside) => Ok(self.beside(file, name)?.or(Some(Place::Outside))),
                 Some(found) => Ok(Some(found)),
                 None => self.beside(file, name),
             },
             (None, Some(folder)) if name == "*" || name.is_empty() => Ok(Some(Place::Space(folder.into()))),
             (None, Some(folder)) => self.below(folder, name),
-            (None, None) => self.outer(spec, name),
+            (None, None) => match self.outer(spec, name)? {
+                None if self.db.prepare_cached(OUTSIDE)?.query_row(params![by, spec], |row| row.get(0))? => Ok(Some(Place::Outside)),
+                found => Ok(found),
+            },
         }
     }
 
@@ -835,6 +1042,7 @@ impl<'a> Rules<'a> {
             }
             Place::Module(file) => Ok(Ty::Module(*file)),
             Place::Space(folder) => Ok(Ty::Space(folder.clone())),
+            Place::Outside => Ok(Ty::Unknown),
         }
     }
 
@@ -1772,7 +1980,7 @@ impl Rules<'_> {
             },
             [first, ..] if first.is_ascii_alphabetic() || *first == b'_' => match self.place(at.file, of)? {
                 // An import of what is not here leaves what the file has for it.
-                None => Some(Place::Defs(at.file, self.inside(at.file, None, of)?.into())),
+                None | Some(Place::Outside) => Some(Place::Defs(at.file, self.inside(at.file, None, of)?.into())),
                 found => found,
             },
             _ => None,
@@ -1813,7 +2021,7 @@ impl Rules<'_> {
             // The `+` keeps SQLite from preparing this again for every value, to see whether the index of empty specs fits.
             self.db.prepare_cached("SELECT target, other FROM import WHERE file = ?1 AND +spec = ?2 AND name = ?3")?.query_row(params![file, spec, name], |row| Ok((row.get(0)?, row.get(1)?))).optional()?;
         match row {
-            Some((target, other)) => self.brought(spec, target, other.as_deref(), name),
+            Some((target, other)) => self.brought(file, spec, target, other.as_deref(), name),
             None => self.outer(spec, name),
         }
     }
@@ -2007,7 +2215,7 @@ impl Rules<'_> {
                 .query_map([file], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)))?
                 .collect::<Result<_, _>>()?;
             for (local, spec, target, other) in rows {
-                out.extend(self.brought(&spec, target, other.as_deref(), "*")?.map(|place| (local.into(), place)));
+                out.extend(self.brought(file, &spec, target, other.as_deref(), "*")?.map(|place| (local.into(), place)));
             }
         }
         let out: Rc<[(Name, Place)]> = out.into();
@@ -2509,6 +2717,7 @@ impl Rules<'_> {
             }
             Ty::Module(file) => {
                 let found = match self.place(*file, name)? {
+                    Some(Place::Outside) => self.beside(*file, name)?.or(Some(Place::Outside)),
                     Some(found) => Some(found),
                     None if *file > 0 => self.beside(*file, name)?,
                     None => {

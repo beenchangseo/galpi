@@ -12,5 +12,6 @@ for size in 40 1; do
   diff "$here/fixture/expected.jsonl" "$out/fixture.truth.jsonl"
   diff "$here/fixture/expected.imports.jsonl" "$out/fixture.imports.jsonl"
   diff "$here/fixture/expected.files.jsonl" "$out/fixture.files.jsonl"
+  diff "$here/fixture/expected.fields.jsonl" "$out/fixture.fields.jsonl"
 done
-echo "same: call sites $(wc -l < "$here/fixture/expected.jsonl" | tr -d ' ') lines, imports $(wc -l < "$here/fixture/expected.imports.jsonl" | tr -d ' ') lines, files $(wc -l < "$here/fixture/expected.files.jsonl" | tr -d ' ') lines"
+echo "same: call sites $(wc -l < "$here/fixture/expected.jsonl" | tr -d ' ') lines, imports $(wc -l < "$here/fixture/expected.imports.jsonl" | tr -d ' ') lines, files $(wc -l < "$here/fixture/expected.files.jsonl" | tr -d ' ') lines, fields $(wc -l < "$here/fixture/expected.fields.jsonl" | tr -d ' ') lines"

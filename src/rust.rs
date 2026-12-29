@@ -13,7 +13,8 @@ use crate::{
     extract::{Binding, Call, Export, Facts, Import, Typed},
     lang::{RUST_BUILD, RUST_EXT, RUST_LIB, RUST_MAIN, RUST_MAIN_FILE, RUST_MOD},
     rust_macros::Grown,
-    uses::Kind,
+    rust_shared::Macros,
+    uses::{Ancestor, Kind},
 };
 
 /// Drops a Rust raw identifier prefix (`r#match` -> `match`).
@@ -80,18 +81,19 @@ pub(crate) struct Opened {
 }
 
 /// The source with macro calls opened, so the rules read what they hold as ordinary code.
-/// - Calls of macros the file defines itself are written out (`rust_macros::write_out`). All else only replaces bytes with spaces, so lines and byte positions stay.
+/// - Calls of macros the file defines itself or another file gives are written out (`rust_macros::write_out`). All else only replaces bytes with spaces, so lines and byte positions stay.
 /// - Item-level macros whose braced body is items (`cfg_rt! { pub fn spawn() {} }`) open first (`open_item_macros`): their items are read where the macro stands.
 /// - Expression-position macros (`assert_eq!(a.f(), 1)` becomes `assert_eq (a.f(), 1)`, `vec![x.g()]` becomes `     [x.g()]`). Macros inside macro arguments (`assert!(matches!(..))`) open with the outer one.
 ///   `name! { x.f() }` becomes a block. A macro whose opened text does not parse as one call, array or block (a pattern, a DSL) is left as written, and `scan_token_tree` reads its arguments as before.
 /// None if the source does not parse.
-pub(crate) fn open_macros(parser: &mut Parser, source: &str) -> Option<Opened> {
-    let own = crate::rust_macros::defined(source);
+pub(crate) fn open_macros(parser: &mut Parser, source: &str, given: &Macros) -> Option<Opened> {
+    let mut own = crate::rust_macros::defined(source);
+    own.extend(given.keys().map(|path| path.rsplit("::").next().unwrap_or(path)));
     let tree = parser.parse(source, None)?;
     let (mut text, mut original) = open_item_macros(parser, source.to_string(), tree, &own);
     let mut grown = None;
     if !own.is_empty() {
-        if let Some((written, tree)) = crate::rust_macros::write_out(parser, &text, &original) {
+        if let Some((written, tree)) = crate::rust_macros::write_out(parser, &text, &original, given) {
             (text, original) = (written.text.clone(), tree);
             grown = Some(written);
         }
@@ -341,10 +343,16 @@ pub(crate) fn keep_uses(uses: &mut Vec<(String, Option<usize>, (usize, usize), K
     uses.retain_mut(|(_, _, (line, at), _)| grown.line(*at).map(|own| *line = own).is_some());
 }
 
+/// Gives what types implement the lines it has in the file. `at` is where each trait is named.
+pub(crate) fn place_bases(bases: &mut [Ancestor], at: &[usize], opened: &Opened) {
+    let Some(grown) = &opened.grown else { return };
+    bases.iter_mut().zip(at).for_each(|(base, at)| base.lines = grown.lines(*at, base.lines.0, base.lines.1));
+}
+
 /// Enriches generic tree-sitter `Facts` with Rust-specific AST structure (`use`, `pub use`, `mod`, `#[path]`,
 /// `impl`/`trait`, `Self`, `<T as Tr>::f`, raw identifiers, macro-argument calls, and empty-spec scope rows).
-/// `called` is where the name of each call starts, `named` that of each definition. `source` is the file itself.
-pub(crate) fn enrich(mut facts: Facts, called: Vec<usize>, named: &[usize], opened: &Opened, source: &str) -> Facts {
+/// `called` is where the name of each call starts, `named` that of each definition. `source` is the file itself. `member` is a field whose places are asked for (`Facts::places`).
+pub(crate) fn enrich(mut facts: Facts, called: Vec<usize>, named: &[usize], opened: &Opened, source: &str, member: Option<&str>) -> Facts {
     let grown = opened.grown.as_ref();
     // The text before macros of other files were opened, of equal length.
     let (source, original) = (opened.text.as_str(), grown.map_or(source, |grown| grown.text.as_str()));
@@ -622,7 +630,15 @@ pub(crate) fn enrich(mut facts: Facts, called: Vec<usize>, named: &[usize], open
     }
 
     // What `rust_types.rs` reads. The names it writes get a row where the ones above left them out.
-    let (impls, wanted) = crate::rust_read::read(root, source, original, &sym_by_span_name, &call_at, &mut facts.symbols, &mut facts.calls, &block_uses);
+    let (impls, wanted, places) = crate::rust_read::read(root, source, original, &sym_by_span_name, &call_at, &mut facts.symbols, &mut facts.calls, &block_uses, member);
+    // A place is known by where the file writes it; what the rule of a macro writes is none. Its line goes before what it is a field of: it tells the function it stands in (`rust_types::Rules::member`).
+    facts.places = places
+        .into_iter()
+        .filter_map(|(at, of)| {
+            let (at, line) = grown.map_or_else(|| Some((at, source[..at].matches('\n').count() + 1)), |grown| Some((grown.written(at)?, grown.line(at)?)))?;
+            Some((at, if of.is_empty() { of } else { format!("{line};{of}") }))
+        })
+        .collect();
     facts.typed.extend(impls);
     for idx in types_left_out {
         facts.symbols[idx].written = None;
@@ -649,6 +665,7 @@ pub(crate) fn enrich(mut facts: Facts, called: Vec<usize>, named: &[usize], open
         imports.push(Import { spec: String::new(), name: found.name.rsplit("::").next().unwrap_or(&found.name).to_string(), local: found.name.clone() });
         true
     });
+    facts.bases.iter_mut().for_each(|base| base.name = strip_raw(&base.name).to_string());
 
     // Keep explicit imports before empty-spec scope rows (so `put_imports` sees explicit/glob rows first, matching Go/Java).
     imports.sort_by(|a, b| a.spec.is_empty().cmp(&b.spec.is_empty()).then_with(|| a.cmp(b)));
@@ -788,7 +805,7 @@ struct WalkCtx<'a> {
     on_self: HashSet<usize>,
 }
 
-/// A `use` inside a block or an inline module: the name it binds, the path, and the lines of the block.
+/// A `use` inside a block or an inline module, or a type of an inline module: the name it binds, the path, and the lines of the block.
 pub(crate) struct BlockUse {
     pub(crate) local: String,
     pub(crate) spec: String,
@@ -797,7 +814,7 @@ pub(crate) struct BlockUse {
     pub(crate) clear: bool,
     /// The name of its export row.
     row: String,
-    /// An inline module's own `use`, which other modules can reach. It counts here only where the name means something else in the rest of the file.
+    /// An inline module's own `use` or type, which other modules can reach. It counts here only where the name means something else in the rest of the file.
     module: bool,
 }
 
@@ -1162,7 +1179,7 @@ impl<'a> WalkCtx<'a> {
             self.record_zero_arg_macro(node);
             return;
         }
-        if matches!(kind, "function_item" | "struct_item" | "enum_item" | "trait_item" | "type_item" | "const_item" | "static_item") && self.cfg_off() {
+        if matches!(kind, "function_item" | "function_signature_item" | "struct_item" | "enum_item" | "trait_item" | "type_item" | "const_item" | "static_item") && self.cfg_off() {
             self.left_out.extend(self.symbols_of(node));
             if kind == "trait_item" {
                 self.leave_out_items(node);
@@ -1353,6 +1370,7 @@ impl<'a> WalkCtx<'a> {
                     let ident: String = inner.trim_start().chars().take_while(|c| c.is_alphanumeric() || *c == '_').collect();
                     if !ident.is_empty() {
                         let exp = if self.mod_stack.is_empty() { ident } else { format!("{}::{ident}", self.mod_stack.join("::")) };
+                        self.exports.push(Export { name: format!("@derive:{exp}"), local: None, from: None });
                         self.exports.push(Export { name: exp.clone(), local: Some(exp), from: None });
                     }
                 }
@@ -1796,6 +1814,10 @@ impl<'a> WalkCtx<'a> {
         self.exports.push(Export { name: full.clone(), local: Some(full.clone()), from: None });
         // Members and written types of a type are held by its bare name, so a second row leads there.
         if matches!(item.kind(), "struct_item" | "enum_item" | "trait_item" | "type_item" | "union_item") {
+            if let Some(body) = item.parent() {
+                let lines = (body.start_position().row + 1, body.end_position().row + 1);
+                self.block_uses.push(BlockUse { local: name.clone(), spec: format!("self::{full}"), lines, clear: true, row: String::new(), module: true });
+            }
             self.exports.push(Export { name: full, local: Some(name), from: None });
         }
     }
@@ -1816,7 +1838,7 @@ impl<'a> WalkCtx<'a> {
         self.record_use_leaves(leaves, leading_colons, is_pub);
     }
 
-    /// `use`s that `#[cfg]` leaves out of the build: they bind only the names no other `use` in the same module binds, and star imports only beside no other star under a `#[cfg]`.
+    /// `use`s that `#[cfg]` leaves out of the build: they bind only the names no other `use` in the same module binds (a `mod` may have the name of a function), and star imports only beside no other star under a `#[cfg]`.
     fn record_left_out_uses(&mut self) {
         for (leaves, leading_colons, is_pub, stack) in std::mem::take(&mut self.left_out_uses) {
             let scope = stack.join("::");
@@ -1825,7 +1847,7 @@ impl<'a> WalkCtx<'a> {
                 let local = alias.as_ref().or(segments.last()).cloned().unwrap_or_default();
                 let scoped = if scope.is_empty() { local.clone() } else { format!("{scope}::{local}") };
                 let private = format!("@use:{scoped}");
-                let bound = if glob { self.built_globs.contains(&scope) } else { self.exports.iter().any(|e| e.name == private || e.name == scoped && e.from.is_some()) };
+                let bound = if glob { self.built_globs.contains(&scope) } else { self.exports.iter().any(|e| e.name == private || e.name == scoped && e.from.as_ref().is_some_and(|(from, _)| !from.starts_with("mod "))) };
                 if !bound {
                     self.record_use_leaves(vec![(segments, alias, glob)], leading_colons, is_pub);
                 } else if let Some(last) = segments.last() {
@@ -3334,7 +3356,7 @@ impl<'a> WalkCtx<'a> {
     }
 }
 
-fn is_rust_primitive(s: &str) -> bool {
+pub(crate) fn is_rust_primitive(s: &str) -> bool {
     matches!(s, "bool" | "char" | "str" | "u8" | "u16" | "u32" | "u64" | "u128" | "usize" | "i8" | "i16" | "i32" | "i64" | "i128" | "isize" | "f32" | "f64")
 }
 
@@ -3418,12 +3440,14 @@ fn flatten_use_bytes(node: Node, bytes: &[u8], mut prefix: Vec<String>, out: &mu
 // ============================================================================
 
 /// One Cargo crate target (lib, bin, test, bench, example, or build script).
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 struct CrateInfo {
     /// Normalized crate name (`-` replaced with `_`). Empty for a target no path can name: in `tests/task.rs`, `task::f()` is not the test itself.
     name: String,
     /// Extern crate name (normalized) -> lib root path of the dependency crate inside the repository.
     deps: HashMap<String, String>,
+    /// Extern crate names of the dependencies that are not in the repository.
+    others: HashSet<String>,
 }
 
 /// Resolved module-tree metadata for one indexed `.rs` file.
@@ -3446,6 +3470,8 @@ struct FileExports {
     direct: HashMap<String, String>,
     /// Macro-generated types inferred from top-level inherent `impl Type { ... }` blocks.
     impl_types: HashSet<String>,
+    /// Derive macros this file defines (`@derive:<name>`). A trait may have the same name.
+    derives: HashSet<String>,
     /// Re-exports (`pub use` / `pub mod` / `pub extern crate`): exported name -> from_spec. `#[cfg]` alternatives give a name several.
     reexports: HashMap<String, Vec<String>>,
     /// Non-pub `use` / `extern crate` bindings in this file (`@use:<local>` -> spec).
@@ -3487,7 +3513,7 @@ pub(crate) fn fingerprint(manifests: &[(String, String)]) -> String {
 pub(crate) fn named(row: &str) -> Option<&str> {
     let name = match row.strip_prefix('@').map(|row| row.split_once(':')) {
         None => row,
-        Some(Some(("use" | "block_use" | "impl_type" | "pub_extern" | "macro_export", name))) => name,
+        Some(Some(("use" | "block_use" | "impl_type" | "derive" | "pub_extern" | "macro_export", name))) => name,
         Some(_) => return None,
     };
     name.rsplit("::").next().filter(|name| *name != "*")
@@ -3534,6 +3560,8 @@ pub(crate) struct RustWorkspace {
     crate_macros: HashMap<String, HashMap<String, String>>,
     /// All known crate lib roots by normalized package name.
     lib_by_name: HashMap<String, String>,
+    /// What the targets of a package other than its library can name, by the package's folder.
+    packages: HashMap<String, CrateInfo>,
     /// SQLite file id -> file path.
     id_to_path: HashMap<i64, String>,
     /// Names already looked up from a crate root (`resolve_scope`), by crate root and name. Most names no `use` brings in repeat across the files of a crate.
@@ -3555,189 +3583,7 @@ impl RustWorkspace {
         rs_files: &HashMap<String, i64>,
         raw_exports: &HashMap<String, Vec<(String, Option<String>, Option<String>, Option<String>)>>,
     ) -> RustWorkspace {
-        let mut ws = RustWorkspace { path_to_id: rs_files.clone(), id_to_path: rs_files.iter().map(|(path, id)| (*id, path.clone())).collect(), ..Default::default() };
-
-        // 1. Parse every Cargo.toml in the repository.
-        let manifests: BTreeMap<String, DocumentMut> = configs.iter().filter_map(|(path, text)| Some((parent_dir(path).to_string(), text.parse().ok()?))).collect();
-        // Collect `[workspace.dependencies]` and `[patch.crates-io]` per workspace dir.
-        let mut ws_deps: HashMap<String, HashMap<String, (String, Option<String>)>> = HashMap::new();
-        let mut ws_patches: HashMap<String, HashMap<String, String>> = HashMap::new();
-        for (dir, doc) in &manifests {
-            if let Some(table) = doc.get("workspace").and_then(Item::as_table_like) {
-                if let Some(deps) = table.get("dependencies").and_then(Item::as_table_like) {
-                    let mut map = HashMap::new();
-                    for (k, v) in deps.iter() {
-                        if let Some((pkg, rel_path)) = read_dep_entry(k, v) {
-                            let resolved = rel_path.and_then(|p| join_rel(dir, &p));
-                            map.insert(k.to_string(), (pkg, resolved));
-                        }
-                    }
-                    ws_deps.insert(dir.clone(), map);
-                }
-            }
-            if let Some(patch) = doc.get("patch").and_then(Item::as_table_like) {
-                if let Some(crates_io) = patch.get("crates-io").and_then(Item::as_table_like) {
-                    let mut map = HashMap::new();
-                    for (k, v) in crates_io.iter() {
-                        if let Some((pkg, Some(rel_path))) = read_dep_entry(k, v) {
-                            if let Some(resolved) = join_rel(dir, &rel_path) {
-                                map.insert(pkg.replace('-', "_"), resolved.clone());
-                                map.insert(k.replace('-', "_"), resolved);
-                            }
-                        }
-                    }
-                    ws_patches.insert(dir.clone(), map);
-                }
-            }
-        }
-
-        // First pass: discover every `[package]` directory -> (pkg_name, lib_root_path).
-        let mut pkg_libs: HashMap<String, (String, Option<String>)> = HashMap::new();
-        for (dir, doc) in &manifests {
-            let Some(pkg) = doc.get("package").and_then(Item::as_table_like) else { continue };
-            let Some(pkg_name) = pkg.get("name").and_then(Item::as_str) else { continue };
-            let norm_name = pkg_name.replace('-', "_");
-            let lib_table = doc.get("lib").and_then(Item::as_table_like);
-            let lib_name = lib_table.and_then(|t| t.get("name")).and_then(Item::as_str).map(|s| s.replace('-', "_")).unwrap_or_else(|| norm_name.clone());
-            let lib_path = lib_table
-                .and_then(|t| t.get("path"))
-                .and_then(Item::as_str)
-                .and_then(|p| join_rel(dir, p))
-                .or_else(|| join_rel(dir, RUST_LIB));
-            let lib_root = lib_path.filter(|p| rs_files.contains_key(p));
-            if let Some(ref lr) = lib_root {
-                ws.lib_by_name.entry(lib_name.clone()).or_insert_with(|| lr.clone());
-            }
-            pkg_libs.insert(dir.clone(), (lib_name, lib_root));
-        }
-
-        // Second pass: build CrateInfo for every target of every package.
-        for (dir, doc) in &manifests {
-            let Some(pkg) = doc.get("package").and_then(Item::as_table_like) else { continue };
-            let Some(pkg_name) = pkg.get("name").and_then(Item::as_str) else { continue };
-            let norm_pkg = pkg_name.replace('-', "_");
-            let (lib_name, lib_root) = pkg_libs.get(dir).cloned().unwrap_or((norm_pkg.clone(), None));
-
-            // Find enclosing workspace's `[workspace.dependencies]` and `[patch.crates-io]` if any.
-            let enclosing_ws = ancestors(dir).find_map(|d| ws_deps.get(d));
-            let enclosing_patch = ancestors(dir).find_map(|d| ws_patches.get(d));
-
-            let mut deps: HashMap<String, String> = HashMap::new();
-            let mut collect_deps = |table: &dyn TableLike| {
-                for (dep_key, dep_val) in table.iter() {
-                    let alias = dep_key.replace('-', "_");
-                    // Code names a dependency by its library (`[lib] name`), or by the key if `package` renames it.
-                    let named = |package: &str, lib: &String| if package == dep_key { lib.clone() } else { alias.clone() };
-                    // Check `workspace = true`
-                    let is_ws = dep_val.as_table_like().and_then(|t| t.get("workspace")).and_then(Item::as_bool).unwrap_or(false);
-                    if is_ws {
-                        let lookup_key = dep_val.as_table_like().and_then(|t| t.get("package")).and_then(Item::as_str).unwrap_or(dep_key);
-                        if let Some((pkg, Some(target_dir))) = enclosing_ws.and_then(|m| m.get(lookup_key)) {
-                            if let Some((lib, Some(lr))) = pkg_libs.get(target_dir) {
-                                deps.insert(named(pkg, lib), lr.clone());
-                                continue;
-                            }
-                        }
-                        if let Some(target_dir) = enclosing_patch.and_then(|m| m.get(&lookup_key.replace('-', "_"))) {
-                            if let Some((lib, Some(lr))) = pkg_libs.get(target_dir) {
-                                deps.insert(named(lookup_key, lib), lr.clone());
-                            }
-                        }
-                        continue;
-                    }
-                    let (real_pkg, rel_path) = read_dep_entry(dep_key, dep_val).unwrap_or_else(|| (dep_key.to_string(), None));
-                    if let Some(target_dir) = rel_path.as_deref().and_then(|p| join_rel(dir, p)) {
-                        if let Some((lib, Some(lr))) = pkg_libs.get(&target_dir) {
-                            deps.insert(named(&real_pkg, lib), lr.clone());
-                            continue;
-                        }
-                    }
-                    let real_norm = real_pkg.replace('-', "_");
-                    if let Some(target_dir) = enclosing_patch.and_then(|m| m.get(&real_norm)) {
-                        if let Some((lib, Some(lr))) = pkg_libs.get(target_dir) {
-                            deps.insert(named(&real_pkg, lib), lr.clone());
-                            continue;
-                        }
-                    }
-                    if rel_path.is_some() {
-                        if let Some(lr) = ws.lib_by_name.get(&real_norm) {
-                            deps.insert(alias, lr.clone());
-                        }
-                    }
-                }
-            };
-            for section in ["dependencies", "dev-dependencies", "build-dependencies"] {
-                if let Some(t) = doc.get(section).and_then(Item::as_table_like) {
-                    collect_deps(t);
-                }
-            }
-            if let Some(targets) = doc.get("target").and_then(Item::as_table_like) {
-                for (_, target_cfg) in targets.iter() {
-                    if let Some(tt) = target_cfg.as_table_like() {
-                        for section in ["dependencies", "dev-dependencies", "build-dependencies"] {
-                            if let Some(t) = tt.get(section).and_then(Item::as_table_like) {
-                                collect_deps(t);
-                            }
-                        }
-                    }
-                }
-            }
-
-            // Register lib crate.
-            if let Some(ref lr) = lib_root {
-                ws.crates.insert(lr.clone(), CrateInfo { name: lib_name.clone(), deps: deps.clone() });
-            }
-
-            // Non-lib targets (bin, test, bench, example) can import their own package's lib crate.
-            let mut target_deps = deps.clone();
-            if let Some(ref lr) = lib_root {
-                target_deps.insert(lib_name.clone(), lr.clone());
-            }
-
-            // Explicit targets (`[[bin]]`, `[[test]]`, `[[bench]]`, `[[example]]`) + auto-discovery honoring `auto* = false`.
-            let mut target_roots: Vec<String> = Vec::new();
-            for (kind, default_dir, auto_key) in [
-                ("bin", "src/bin", "autobins"),
-                ("test", "tests", "autotests"),
-                ("bench", "benches", "autobenches"),
-                ("example", "examples", "autoexamples"),
-            ] {
-                if let Some(arr) = doc.get(kind).and_then(Item::as_array_of_tables) {
-                    for entry in arr.iter() {
-                        let tname = entry.get("name").and_then(Item::as_str).unwrap_or(pkg_name).replace('-', "_");
-                        let explicit = entry.get("path").and_then(Item::as_str).and_then(|p| join_rel(dir, p));
-                        let candidate = explicit
-                            .or_else(|| join_rel(dir, &format!("{default_dir}/{tname}{RUST_EXT}")))
-                            .or_else(|| join_rel(dir, &format!("{default_dir}/{tname}/{RUST_MAIN_FILE}")));
-                        if let Some(p) = candidate.filter(|p| rs_files.contains_key(p)) {
-                            target_roots.push(p);
-                        }
-                    }
-                }
-                let auto_enabled = pkg.get(auto_key).and_then(Item::as_bool).unwrap_or(true);
-                if auto_enabled {
-                    let prefix = if dir.is_empty() { format!("{default_dir}/") } else { format!("{dir}/{default_dir}/") };
-                    let main_suffix = format!("/{RUST_MAIN_FILE}");
-                    for path in rs_files.keys() {
-                        if let Some(rest) = path.strip_prefix(&prefix) {
-                            if [RUST_EXT, &main_suffix].iter().any(|end| rest.strip_suffix(*end).is_some_and(|stem| !stem.contains('/'))) {
-                                target_roots.push(path.clone());
-                            }
-                        }
-                    }
-                }
-            }
-            if let Some(main_rs) = join_rel(dir, RUST_MAIN).filter(|p| rs_files.contains_key(p)) {
-                target_roots.push(main_rs);
-            }
-            if let Some(build_rs) = join_rel(dir, RUST_BUILD).filter(|p| rs_files.contains_key(p)) {
-                target_roots.push(build_rs);
-            }
-            for troot in target_roots {
-                ws.crates.entry(troot).or_insert_with(|| CrateInfo { name: String::new(), deps: target_deps.clone() });
-            }
-        }
-
+        let mut ws = RustWorkspace::of_manifests(configs, rs_files);
         // 2. Organize per-file export/mod tables.
         for (path, rows) in raw_exports {
             let entry = ws.exports.entry(path.clone()).or_default();
@@ -3769,6 +3615,8 @@ impl RustWorkspace {
                     }
                 } else if let Some(ty) = name.strip_prefix("@impl_type:") {
                     entry.impl_types.insert(ty.to_string());
+                } else if let Some(derive) = name.strip_prefix("@derive:") {
+                    entry.derives.insert(derive.to_string());
                 } else if let Some(ext_local) = name.strip_prefix("@pub_extern:") {
                     if let Some(crate_name) = local {
                         entry.reexports.entry(ext_local.to_string()).or_default().push(crate_name.clone());
@@ -3879,12 +3727,14 @@ impl RustWorkspace {
         for crate_root in roots {
             ws.walk_module_tree(&crate_root, &crate_root, None, None);
         }
-        // Fallback for standalone `.rs` files without a Cargo.toml (e.g. unit tests / scratch repos).
+        // Files that no module names: without a Cargo.toml, or named by a macro that is not read (`automod::dir!`). They can name what their package can.
         let mut remaining: Vec<String> = rs_files.keys().filter(|p| !ws.files.contains_key(*p)).cloned().collect();
         remaining.sort();
         for path in remaining {
             if !ws.files.contains_key(&path) {
-                ws.crates.entry(path.clone()).or_insert_with(|| CrateInfo { name: stem_of(&path).replace('-', "_"), deps: HashMap::new() });
+                let mut of = ancestors(parent_dir(&path)).find_map(|dir| ws.packages.get(dir)).cloned().unwrap_or_default();
+                of.name = stem_of(&path).replace('-', "_");
+                ws.crates.entry(path.clone()).or_insert(of);
                 ws.walk_module_tree(&path, &path, None, None);
             }
         }
@@ -3897,6 +3747,205 @@ impl RustWorkspace {
             }
         }
         ws.settle_stars();
+        ws
+    }
+
+    /// The crates by their root files: the name of each, and the root files of those it depends on by the names it gives them.
+    pub(crate) fn crates(configs: &[(String, String)], rs_files: &HashMap<String, i64>) -> BTreeMap<String, (String, BTreeMap<String, String>)> {
+        RustWorkspace::of_manifests(configs, rs_files).crates.into_iter().map(|(root, of)| (root, (of.name, of.deps.into_iter().collect()))).collect()
+    }
+
+    /// Only the crates the manifests name.
+    fn of_manifests(configs: &[(String, String)], rs_files: &HashMap<String, i64>) -> RustWorkspace {
+        let mut ws = RustWorkspace { path_to_id: rs_files.clone(), id_to_path: rs_files.iter().map(|(path, id)| (*id, path.clone())).collect(), ..Default::default() };
+
+        // 1. Parse every Cargo.toml in the repository.
+        let manifests: BTreeMap<String, DocumentMut> = configs.iter().filter_map(|(path, text)| Some((parent_dir(path).to_string(), text.parse().ok()?))).collect();
+        // Collect `[workspace.dependencies]` and `[patch.crates-io]` per workspace dir.
+        let mut ws_deps: HashMap<String, HashMap<String, (String, Option<String>)>> = HashMap::new();
+        let mut ws_patches: HashMap<String, HashMap<String, String>> = HashMap::new();
+        for (dir, doc) in &manifests {
+            if let Some(table) = doc.get("workspace").and_then(Item::as_table_like) {
+                if let Some(deps) = table.get("dependencies").and_then(Item::as_table_like) {
+                    let mut map = HashMap::new();
+                    for (k, v) in deps.iter() {
+                        if let Some((pkg, rel_path)) = read_dep_entry(k, v) {
+                            let resolved = rel_path.and_then(|p| join_rel(dir, &p));
+                            map.insert(k.to_string(), (pkg, resolved));
+                        }
+                    }
+                    ws_deps.insert(dir.clone(), map);
+                }
+            }
+            if let Some(patch) = doc.get("patch").and_then(Item::as_table_like) {
+                if let Some(crates_io) = patch.get("crates-io").and_then(Item::as_table_like) {
+                    let mut map = HashMap::new();
+                    for (k, v) in crates_io.iter() {
+                        if let Some((pkg, Some(rel_path))) = read_dep_entry(k, v) {
+                            if let Some(resolved) = join_rel(dir, &rel_path) {
+                                map.insert(pkg.replace('-', "_"), resolved.clone());
+                                map.insert(k.replace('-', "_"), resolved);
+                            }
+                        }
+                    }
+                    ws_patches.insert(dir.clone(), map);
+                }
+            }
+        }
+
+        // First pass: discover every `[package]` directory -> (pkg_name, lib_root_path).
+        let mut pkg_libs: HashMap<String, (String, Option<String>)> = HashMap::new();
+        for (dir, doc) in &manifests {
+            let Some(pkg) = doc.get("package").and_then(Item::as_table_like) else { continue };
+            let Some(pkg_name) = pkg.get("name").and_then(Item::as_str) else { continue };
+            let norm_name = pkg_name.replace('-', "_");
+            let lib_table = doc.get("lib").and_then(Item::as_table_like);
+            let lib_name = lib_table.and_then(|t| t.get("name")).and_then(Item::as_str).map(|s| s.replace('-', "_")).unwrap_or_else(|| norm_name.clone());
+            let lib_path = lib_table
+                .and_then(|t| t.get("path"))
+                .and_then(Item::as_str)
+                .and_then(|p| join_rel(dir, p))
+                .or_else(|| join_rel(dir, RUST_LIB));
+            let lib_root = lib_path.filter(|p| rs_files.contains_key(p));
+            if let Some(ref lr) = lib_root {
+                ws.lib_by_name.entry(lib_name.clone()).or_insert_with(|| lr.clone());
+            }
+            pkg_libs.insert(dir.clone(), (lib_name, lib_root));
+        }
+
+        // Second pass: build CrateInfo for every target of every package.
+        for (dir, doc) in &manifests {
+            let Some(pkg) = doc.get("package").and_then(Item::as_table_like) else { continue };
+            let Some(pkg_name) = pkg.get("name").and_then(Item::as_str) else { continue };
+            let norm_pkg = pkg_name.replace('-', "_");
+            let (lib_name, lib_root) = pkg_libs.get(dir).cloned().unwrap_or((norm_pkg.clone(), None));
+
+            // Find enclosing workspace's `[workspace.dependencies]` and `[patch.crates-io]` if any.
+            let enclosing_ws = ancestors(dir).find_map(|d| ws_deps.get(d));
+            let enclosing_patch = ancestors(dir).find_map(|d| ws_patches.get(d));
+
+            let mut deps: HashMap<String, String> = HashMap::new();
+            let mut others: HashSet<String> = HashSet::new();
+            let mut collect_deps = |table: &dyn TableLike| {
+                for (dep_key, dep_val) in table.iter() {
+                    let alias = dep_key.replace('-', "_");
+                    let real = |from: &dyn TableLike| from.get("package").and_then(Item::as_str).unwrap_or(dep_key).replace('-', "_");
+                    if !ws.lib_by_name.contains_key(&dep_val.as_table_like().map_or(alias.clone(), real)) {
+                        others.insert(alias.clone());
+                    }
+                    // Code names a dependency by its library (`[lib] name`), or by the key if `package` renames it.
+                    let named = |package: &str, lib: &String| if package == dep_key { lib.clone() } else { alias.clone() };
+                    // Check `workspace = true`
+                    let is_ws = dep_val.as_table_like().and_then(|t| t.get("workspace")).and_then(Item::as_bool).unwrap_or(false);
+                    if is_ws {
+                        let lookup_key = dep_val.as_table_like().and_then(|t| t.get("package")).and_then(Item::as_str).unwrap_or(dep_key);
+                        if let Some((pkg, Some(target_dir))) = enclosing_ws.and_then(|m| m.get(lookup_key)) {
+                            if let Some((lib, Some(lr))) = pkg_libs.get(target_dir) {
+                                deps.insert(named(pkg, lib), lr.clone());
+                                continue;
+                            }
+                        }
+                        if let Some(target_dir) = enclosing_patch.and_then(|m| m.get(&lookup_key.replace('-', "_"))) {
+                            if let Some((lib, Some(lr))) = pkg_libs.get(target_dir) {
+                                deps.insert(named(lookup_key, lib), lr.clone());
+                            }
+                        }
+                        continue;
+                    }
+                    let (real_pkg, rel_path) = read_dep_entry(dep_key, dep_val).unwrap_or_else(|| (dep_key.to_string(), None));
+                    if let Some(target_dir) = rel_path.as_deref().and_then(|p| join_rel(dir, p)) {
+                        if let Some((lib, Some(lr))) = pkg_libs.get(&target_dir) {
+                            deps.insert(named(&real_pkg, lib), lr.clone());
+                            continue;
+                        }
+                    }
+                    let real_norm = real_pkg.replace('-', "_");
+                    if let Some(target_dir) = enclosing_patch.and_then(|m| m.get(&real_norm)) {
+                        if let Some((lib, Some(lr))) = pkg_libs.get(target_dir) {
+                            deps.insert(named(&real_pkg, lib), lr.clone());
+                            continue;
+                        }
+                    }
+                    if rel_path.is_some() {
+                        if let Some(lr) = ws.lib_by_name.get(&real_norm) {
+                            deps.insert(alias, lr.clone());
+                        }
+                    }
+                }
+            };
+            for section in ["dependencies", "dev-dependencies", "build-dependencies"] {
+                if let Some(t) = doc.get(section).and_then(Item::as_table_like) {
+                    collect_deps(t);
+                }
+            }
+            if let Some(targets) = doc.get("target").and_then(Item::as_table_like) {
+                for (_, target_cfg) in targets.iter() {
+                    if let Some(tt) = target_cfg.as_table_like() {
+                        for section in ["dependencies", "dev-dependencies", "build-dependencies"] {
+                            if let Some(t) = tt.get(section).and_then(Item::as_table_like) {
+                                collect_deps(t);
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Register lib crate.
+            if let Some(ref lr) = lib_root {
+                ws.crates.insert(lr.clone(), CrateInfo { name: lib_name.clone(), deps: deps.clone(), others: others.clone() });
+            }
+
+            // Non-lib targets (bin, test, bench, example) can import their own package's lib crate.
+            let mut target_deps = deps.clone();
+            if let Some(ref lr) = lib_root {
+                target_deps.insert(lib_name.clone(), lr.clone());
+            }
+
+            // Explicit targets (`[[bin]]`, `[[test]]`, `[[bench]]`, `[[example]]`) + auto-discovery honoring `auto* = false`.
+            let mut target_roots: Vec<String> = Vec::new();
+            for (kind, default_dir, auto_key) in [
+                ("bin", "src/bin", "autobins"),
+                ("test", "tests", "autotests"),
+                ("bench", "benches", "autobenches"),
+                ("example", "examples", "autoexamples"),
+            ] {
+                if let Some(arr) = doc.get(kind).and_then(Item::as_array_of_tables) {
+                    for entry in arr.iter() {
+                        let tname = entry.get("name").and_then(Item::as_str).unwrap_or(pkg_name).replace('-', "_");
+                        let explicit = entry.get("path").and_then(Item::as_str).and_then(|p| join_rel(dir, p));
+                        let candidate = explicit
+                            .or_else(|| join_rel(dir, &format!("{default_dir}/{tname}{RUST_EXT}")))
+                            .or_else(|| join_rel(dir, &format!("{default_dir}/{tname}/{RUST_MAIN_FILE}")));
+                        if let Some(p) = candidate.filter(|p| rs_files.contains_key(p)) {
+                            target_roots.push(p);
+                        }
+                    }
+                }
+                let auto_enabled = pkg.get(auto_key).and_then(Item::as_bool).unwrap_or(true);
+                if auto_enabled {
+                    let prefix = if dir.is_empty() { format!("{default_dir}/") } else { format!("{dir}/{default_dir}/") };
+                    let main_suffix = format!("/{RUST_MAIN_FILE}");
+                    for path in rs_files.keys() {
+                        if let Some(rest) = path.strip_prefix(&prefix) {
+                            if [RUST_EXT, &main_suffix].iter().any(|end| rest.strip_suffix(*end).is_some_and(|stem| !stem.contains('/'))) {
+                                target_roots.push(path.clone());
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some(main_rs) = join_rel(dir, RUST_MAIN).filter(|p| rs_files.contains_key(p)) {
+                target_roots.push(main_rs);
+            }
+            if let Some(build_rs) = join_rel(dir, RUST_BUILD).filter(|p| rs_files.contains_key(p)) {
+                target_roots.push(build_rs);
+            }
+            let target = CrateInfo { name: String::new(), deps: target_deps, others };
+            for troot in target_roots {
+                ws.crates.entry(troot).or_insert_with(|| target.clone());
+            }
+            ws.packages.insert(dir.clone(), target);
+        }
         ws
     }
 
@@ -4015,6 +4064,22 @@ impl RustWorkspace {
     pub(crate) fn resolve_full(&self, from: &str, spec: &str) -> Option<(i64, Option<String>)> {
         self.outside.take();
         self.resolve_inner_opt(from, spec, &[], 0, &mut Steps::new())
+    }
+
+    /// The path (`::tokio::time::sleep`) that `path`, written in `from`, has outside the repository: it starts at a crate of the standard library or at a dependency that is not here, maybe through a `use`.
+    pub(crate) fn beyond(&self, from: &str, path: &str, uses: &[(String, String, String)]) -> Option<String> {
+        let path = path.strip_prefix("::").unwrap_or(path);
+        let segs = segments(path);
+        let head = *segs.first()?;
+        if let Some((spec, ..)) = uses.iter().find(|(_, name, local)| local == head && name != "*") {
+            // `use tokio::time; use time::sleep;`: the second is read without the first being asked for itself.
+            let uses: Vec<_> = uses.iter().filter(|(.., local)| local != head).cloned().collect();
+            let whole = self.beyond(from, spec, &uses)?;
+            return Some(segs[1..].iter().fold(whole, |whole, seg| whole + "::" + seg));
+        }
+        let of = self.crates.get(&self.files.get(from)?.crate_root)?;
+        let known = matches!(head, "std" | "core" | "alloc" | "proc_macro") || of.others.contains(head);
+        (known && self.start_file(from, path, &segs, &[], None).is_none()).then(|| format!("::{path}"))
     }
 
     /// The columns `def_file` and `def_name` of an import: a definition of the repository, or only the path that a name re-exported here has outside.
@@ -4144,10 +4209,21 @@ impl RustWorkspace {
                 Some(specs) => specs,
                 None => e.private_uses.get(&mod_key).filter(|_| can_see_private).map_or(&[], std::slice::from_ref),
             });
+            // A derive macro leaves room for the trait of its name: `pub use clap_builder::*; pub use clap_derive::Parser;` brings both.
+            let mut derive = None;
             if !re_specs.is_empty() {
                 let left = self.outside.borrow().is_some();
                 // Of `#[cfg]` alternatives, one the repository defines comes first.
-                if let Some(target) = re_specs.iter().rev().find_map(|re_spec| self.resolve_place(&cur_file, re_spec, &[], depth + 1, visited)) {
+                let target = re_specs.iter().rev().find_map(|re_spec| {
+                    let target = self.resolve_place(&cur_file, re_spec, &[], depth + 1, visited)?;
+                    let is_derive = is_last && target.inside.as_ref().is_some_and(|name| self.exports.get(&target.file).is_some_and(|exports| exports.derives.contains(name)));
+                    if is_derive {
+                        derive = Some(target);
+                        return None;
+                    }
+                    Some(target)
+                });
+                if let Some(target) = target {
                     if is_last && !is_glob {
                         return Some(target);
                     }
@@ -4156,12 +4232,12 @@ impl RustWorkspace {
                     idx += 1;
                     continue;
                 }
-                if let ([re_spec], false, false) = (re_specs, left, is_glob) {
+                if let ([re_spec], None, false, false) = (re_specs, &derive, left, is_glob) {
                     let mut outside = self.outside.borrow_mut();
                     if outside.is_none() {
                         let re_spec = re_spec.trim_start_matches("::");
                         let starts_here = self.start_file(&cur_file, re_spec, &re_spec.split("::").collect::<Vec<_>>(), &[], None).is_some();
-                        *outside = (!starts_here).then(|| (re_spec.to_string(), true));
+                        *outside = (!starts_here).then(|| (self.beyond(&cur_file, re_spec, &[]).unwrap_or_else(|| re_spec.to_string()), true));
                     }
                     if let Some((path, itself)) = outside.as_mut() {
                         segs[idx + 1..].iter().for_each(|seg| path.extend(["::", seg]));
@@ -4183,7 +4259,7 @@ impl RustWorkspace {
                     continue;
                 }
                 // A name that a `use` writes comes through no star import. Following one all the same goes round where the star is of that name (`use outside::Kind; use Kind::*;`).
-                if !re_specs.is_empty() {
+                if !re_specs.is_empty() && derive.is_none() {
                     return None;
                 }
                 // 6. Check glob re-exports (`pub use sub::*;`) and (when visible) private globs (`use sub::*;`) in `cur_file`.
@@ -4200,7 +4276,7 @@ impl RustWorkspace {
                     return Some(Place { file: mac_file.clone(), inside: Some(mod_key), item: true });
                 }
             }
-            return None;
+            return derive;
         }
         // Ended on a module file (e.g. `use shape::solid;` or `use shape::solid::*;` or `mod tests { use super::*; }`).
         Some(Place { file: cur_file, inside: inline_prefix, item: false })

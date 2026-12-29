@@ -14,7 +14,7 @@ type NonNullable<T> = T & {};
 type Parameters<T> = T extends (...args: infer P) => any ? P : never;
 type ConstructorParameters<T> = T extends abstract new (...args: infer P) => any ? P : never;
 type ReturnType<T> = T extends (...args: any) => infer R ? R : any;
-type InstanceType<T> = T extends abstract new (...args: any) => infer R ? R : any;
+type InstanceType<T> = T extends abstract new (...args: any) => infer R ? R : T extends () => Promise<infer E> ? pinia$Kept<E> : any;
 type Awaited<T> = T extends PromiseLike<infer U> ? Awaited<U> : T;
 type ThisType<T> = {};
 type NoInfer<T> = T;
@@ -413,3 +413,57 @@ declare function decodeURIComponent(s: string): string;
 declare function encodeURI(s: string): string;
 declare function decodeURI(s: string): string;
 declare function structuredClone<T>(value: T, options?: any): T;
+
+// Of packages from outside, what gives back the types it is given. `vue$ref` is what a file imports as `ref` from "vue", if the repository has no such package itself.
+// Written from the documentation of Vue (https://vuejs.org/api/) and Pinia (https://pinia.vuejs.org/core-concepts/). `defineProps` and `withDefaults` are there without an import, and so are Svelte's runes (https://svelte.dev/docs/svelte/what-are-runes).
+declare function defineProps<T>(props?: any): T;
+declare function withDefaults<T>(props: T, defaults: any): T;
+// A template has what a ref holds without writing `.value`.
+interface vue$Holds<T> { value: T; readonly __v_isRef: true }
+interface vue$Ref<T> extends vue$Holds<T>, T {}
+interface vue$ShallowRef<T> extends vue$Ref<T> {}
+interface vue$ComputedRef<T> extends vue$Ref<T> {}
+interface vue$WritableComputedRef<T> extends vue$Ref<T> {}
+type vue$MaybeRef<T> = T | vue$Ref<T>;
+type vue$MaybeRefOrGetter<T> = T | vue$Ref<T> | (() => T);
+type vue$UnwrapRef<T> = T extends vue$Holds<infer V> ? V : T;
+type vue$PropType<T> = new (...args: any[]) => T;
+interface vue$InjectionKey<T> { readonly of: T }
+declare function vue$ref<T>(value: vue$Holds<T>): vue$Ref<T>;
+declare function vue$ref<T>(value: T): vue$Ref<T>;
+declare function vue$ref<T>(): vue$Ref<T | undefined>;
+declare function vue$shallowRef<T>(value: T): vue$Ref<T>;
+declare function vue$shallowRef<T>(): vue$Ref<T | undefined>;
+declare function vue$useTemplateRef<T>(name: string): vue$Ref<T | null>;
+declare function vue$computed<T>(get: (old?: T) => T, options?: any): vue$Ref<T>;
+declare function vue$computed<T>(both: { get: (old?: T) => T; set: (value: T) => void }, options?: any): vue$Ref<T>;
+declare function vue$reactive<T>(target: T): T;
+declare function vue$shallowReactive<T>(target: T): T;
+declare function vue$readonly<T>(target: T): T;
+declare function vue$shallowReadonly<T>(target: T): T;
+declare function vue$toRaw<T>(value: T): T;
+declare function vue$markRaw<T>(value: T): T;
+declare function vue$unref<T>(value: vue$Holds<T>): T;
+declare function vue$unref<T>(value: T): vue$UnwrapRef<T>;
+declare function vue$toValue<T>(value: vue$Holds<T>): T;
+declare function vue$toValue<T>(value: () => T): T;
+declare function vue$toValue<T>(value: T): vue$UnwrapRef<T>;
+declare function vue$toRef<T, K extends keyof T>(object: T, key: K): vue$Ref<T[K]>;
+declare function vue$toRef<T>(get: () => T): vue$Ref<T>;
+declare function vue$toRefs<T>(object: T): { [K in keyof T]: vue$Ref<T[K]> };
+declare function vue$inject<T>(key: vue$InjectionKey<T>, other?: any): T;
+declare function vue$inject<T>(key: string, other?: T): T;
+declare function vue$watch<T>(source: vue$Holds<T>, then: (value: T, old: T, clean: any) => any, options?: any): any;
+declare function vue$watch<T>(source: () => T, then: (value: T, old: T, clean: any) => any, options?: any): any;
+type pinia$Kept<T> = { [K in keyof T]: vue$UnwrapRef<T[K]> };
+type pinia$Got<T> = { [K in keyof T]: T[K] extends (...args: any[]) => infer V ? V : any };
+declare function pinia$defineStore<T>(id: string, setup: () => T, options?: any): () => pinia$Kept<T>;
+declare function pinia$defineStore<S, G, A>(id: string, options: { state?: () => S; getters?: G; actions?: A }): () => S & pinia$Got<G> & A;
+declare function pinia$defineStore<S, G, A>(options: { id: string; state?: () => S; getters?: G; actions?: A }): () => S & pinia$Got<G> & A;
+type pinia$StoreGeneric = any;
+declare function pinia$storeToRefs<T>(store: T): { [K in keyof T]: vue$Ref<T[K]> };
+declare function $state<T>(value: T): T;
+declare function $state<T>(): T | undefined;
+declare function $derived<T>(value: T): T;
+declare function $bindable(): never;
+declare function $bindable<T>(fallback: T): T;

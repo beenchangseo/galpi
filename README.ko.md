@@ -11,7 +11,7 @@ Git 워크트리별 SQLite 색인으로 코딩 에이전트에 답하는 로컬 
 
 `TypeScript` · `JavaScript` · `Python` · `Go` · `Java` · `Rust`
 
-<sub>**단일 Rust 바이너리** · MCP 도구 1개(`find_symbol`) · 에이전트 33종 자동 감지 · 클라우드·API 키 없음</sub>
+<sub>**단일 Rust 바이너리** · MCP 도구 2개(`find_symbol`, `change_signature`) · 에이전트 33종 자동 감지 · 클라우드·API 키 없음</sub>
 
 28개 저장소 중앙값 **누락 0.03% · 오탐 0.04%** &nbsp;·&nbsp; `rg + Read` 대비 **응답 토큰 6.1배 절감** &nbsp;·&nbsp; 호출자 답 **15–130 ms**(글자 검색 포함)<br>
 <sub>컴파일러 5종 대조 ([정확도](measure/README.md#call-links-across-tools)) · 1,153 vs 6,979 토큰, 출력 제한 `rg + Read` 기준 ([토큰](measure/README.md#stratified-100-symbol-response-efficiency)) · 피크 메모리 115–290 MB ([속도](measure/README.md#speed-and-size))</sub>
@@ -49,7 +49,7 @@ codex "Galpi를 사용해 함수 하나의 정의, 확정 호출 위치, 닿는 
 지침에 적혀 있지 않으면 에이전트는 Galpi를 거의 부르지 않습니다. Claude Code와 Codex에는 설치 프로그램이 [지침을 넣을지 묻습니다](docs/installation.md#instructions-for-the-agent). 다른 에이전트에는 `AGENTS.md` 같은 지침 파일에 아래 한 줄을 넣습니다.
 
 ```text
-Before you search or read code files, use galpi's `find_symbol` tool, or `galpi find <name>` in a shell, to find definitions and their callers. The answer includes a text search for the name, so do not grep for it again.
+Before you search or read code files, use galpi's `find_symbol` tool, or `galpi find <name>` in a shell, to find definitions and their callers. The answer includes a text search for the name, so do not grep for it again. To add or remove a parameter, call `change_signature` first: it edits the definition, every override and every call.
 ```
 
 ## 물어볼 수 있는 것
@@ -59,15 +59,25 @@ Before you search or read code files, use galpi's `find_symbol` tool, or `galpi 
 | 알고 싶은 것 | 터미널 명령 |
 | --- | --- |
 | 누가 이 심볼을 호출하는지 | `galpi find Greeter.greet` |
-| 고치면 어디까지 닿는지(호출자의 호출자 포함) | `galpi find Greeter.greet --show impact` |
+| 고치면 어디까지 닿는지(호출자의 호출자 포함) | `galpi find Greeter.greet --show indirect_callers` |
 | 어느 테스트 파일이 여기에 닿는지 | `galpi find Greeter.greet --show tests` |
 | 무엇을 호출하고, 그 정의가 어디 있는지 | `galpi find greetUser --show calls` |
 | 한 심볼에서 다른 심볼로 어떻게 이어지는지 | `galpi find "greetUser -> Greeter.greet"` |
-| 필드나 속성을 어디서 쓰고 어디서 읽는지(TypeScript, JavaScript) | `galpi find Order.status` |
+| 필드나 속성을 어디서 쓰고 어디서 읽는지 | `galpi find Order.status` |
 | 어느 파일이 라이브러리나 그 안의 이름을 쓰는지 | `galpi find lodash` |
 | `main` 이후 바꾼 코드가 어디에 닿는지 | `galpi find --diff main` |
 
 모든 질문과 찾지 못하는 것은 [참고 문서(영문)](docs/reference.md#questions)에 있습니다.
+
+## 매개변수를 한 번에 바꾸기
+
+`change_signature`(터미널에서는 `galpi change`)는 매개변수 하나를 한 번에 더하거나 뺍니다. 정의, 그것을 재정의하거나 구현한 곳, 그래프가 확정한 호출을 모두 고칩니다. 확신할 수 없는 호출은 고치지 않고 알려 주며, 고친 파일이 문법에 맞지 않게 되면 아무것도 쓰지 않습니다. galpi에서 파일을 쓰는 도구는 이것 하나입니다. 에이전트가 galpi 서버 전체를 묻지 않고 쓰게 해 두었다면 [이제 파일도 묻지 않고 고칩니다(영문)](docs/installation.md#agent-configuration).
+
+```sh
+galpi change Greeter.greet --parameter "origin: string" --argument "'web'" --position 0
+```
+
+[어떻게 정하고 무엇을 남기는지](docs/reference.md#change-a-signature)(영어).
 
 ## 핵심 벤치마크 요약
 
@@ -81,7 +91,17 @@ Before you search or read code files, use galpi's `find_symbol` tool, or `galpi 
 
 <sub>2026년 12월 23일 Apple M4(24 GB)에서 컴파일러 5종(`tsc`, `pyright`, `go/types`, `javac`, `rust-analyzer`)과 대조 측정. 28개 저장소 전체 표와 미관측 저장소 5종, 재현 스크립트는 [measure/README.md](measure/README.md)에 있습니다. 0.3.3부터는 호출자를 묻는 답에 글자 검색이 붙어, 파일 645~11,688개인 저장소에서 15~130ms가 더 걸립니다.</sub>
 
-**에이전트 세션에서.** Claude Code로 정의 하나와 그 호출처를 모두 고치는 작업을 공개 저장소 8개의 과제 46개로 쟀습니다. galpi 0.3.3을 붙이면 Opus 5.6에서는 Claude Code만 쓸 때보다 비용이 21%, 시간이 23% 줄었습니다. Haiku 5.5에서는 14%와 15%로, 미리 정한 기준 20%에 못 미쳤습니다. 호출처는 galpi가 있든 없든 모두 찾았습니다. 다른 종류의 작업은 재지 않았습니다. [자세한 값과 한계(영문)](measure/README.md#changing-a-definition-and-all-its-calls).
+**에이전트 세션에서.** 여러 타입이 구현하는 메서드에 매개변수를 더하고, 구현과 호출을 모두 고치는 작업을 Claude Code로 쟀습니다. 과제는 galpi를 시험해 본 적 없는 공개 저장소 20개에서 뽑은 40개, 세션은 1,040개입니다.
+
+| galpi를 견준 상대 | Haiku 5.5: 비용 / 시간 | Opus 5.6: 비용 / 시간 |
+| --- | ---: | ---: |
+| Claude Code만 | **-54% / -66%** | **-34% / -51%** |
+| CodeGraph 1.6.7 | -57% / -64% | -51% / -53% |
+| Gortex 0.64.14 | -84% / -80% | -74% / -79% |
+| Graphify 0.9.133 | -60% / -86% | -40% / -85% |
+| Serena 2.1.0 | -54% / -66% | -38% / -53% |
+
+galpi를 붙인 세션은 97.5%가 모두 맞게 고쳤습니다. Claude Code만 쓰면 Haiku는 85.0%, Opus는 97.5%였습니다. 이 작업은 `change_signature`가 바로 하는 일이고, 세 번째 시도에서 얻은 값입니다. `find_symbol`만 있을 때는 미리 정한 기준 20%에 두 번 못 미쳤습니다. 평소의 세션에서는 아낀 것이 보이지 않았습니다. [자세한 값과 한계(영문)](measure/README.md#adding-a-parameter-to-a-method-that-several-types-implement).
 
 ## 코드 그래프 도구 비교
 
@@ -91,6 +111,20 @@ Before you search or read code files, use galpi's `find_symbol` tool, or `galpi 
 | [CodeGraph](https://github.com/colbymchenry/codegraph#how-it-works) | 로컬 프로젝트의 SQLite | 로컬 프로젝트의 소스, 호출 경로, 변경 영향, 영향받는 테스트를 살펴봅니다. |
 | [Gortex](https://github.com/zzet/gortex) | 로컬 데몬의 SQLite 저장소 (다중 저장소) | 다중 저장소 코드 그래프, 시맨틱 검색, 확장 MCP 도구 모음을 함께 씁니다(LSP 연동 선택). |
 | [SpannerCG](https://github.com/cloudspannerecosystem/spannercg#get-started) | 공유 Cloud Spanner 또는 로컬 Spanner Omni | 색인한 여러 저장소의 호출 경로, 변경 영향, 영향받는 테스트를 조회합니다. |
+| [Graphify](https://github.com/Graphify-Labs/graphify) | 프로젝트 안의 파일, 상주 프로세스 없음 | 코드와 문서, PDF, 그림을 그래프 하나로 봅니다. |
+| [Serena](https://github.com/oraios/serena) | 프로젝트마다 언어 서버 | 언어마다 그 언어 서버로 심볼을 찾고 고칩니다. |
+
+### 다른 도구가 더 맞는 경우
+
+Galpi는 한 번에 저장소 하나만, 위에 적은 언어만 읽고, 고치는 것은 매개변수뿐입니다. 아래가 필요하면 그 도구를 그대로 쓰거나 함께 쓰세요.
+
+- **이름 바꾸기, 매개변수 말고 다른 것 고치기**: Serena 또는 Gortex
+- **저장소 사이의 계약**(HTTP API와 그것을 부르는 쪽 등): Gortex
+- **문서, PDF, 그림**까지 코드와 같은 그래프에서 보기: Graphify
+- **웹 경로**와 그것을 처리하는 함수의 연결: CodeGraph
+- **다른 언어**: CodeGraph, Gortex, Graphify, Serena는 저마다 30개가 넘는 언어를 다룹니다.
+
+Serena와 Graphify는 Galpi와 다른 질문에 답하므로 나란히 써도 됩니다. CodeGraph와 Gortex는 대부분 같은 질문에 답해서, 둘을 함께 두면 에이전트가 골라야 합니다.
 
 ## 플러그인 및 에이전트 확인
 
@@ -144,7 +178,7 @@ src/main.ts
     7| export function greetUnknown(greeter: any) {
     8|   return greeter.greet();
     9| }
-text search for the word greet, already done, finds besides these lines: 1 other definition
+`git grep --untracked -w greet`, already done, finds besides these lines: 1 other definition
 ```
 
 </details>

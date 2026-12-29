@@ -17,8 +17,8 @@
 (augmented_assignment left: (identifier) @use.write)
 (assignment left: (attribute object: [(identifier) (attribute)] @use.of attribute: (identifier) @use.write))
 
-(class_definition superclasses: (argument_list [(identifier) @use.extends (subscript value: (identifier) @use.extends)]))
-(class_definition superclasses: (argument_list [
+(class_definition name: (_) @use.by superclasses: (argument_list [(identifier) @use.extends (subscript value: (identifier) @use.extends)]))
+(class_definition name: (_) @use.by superclasses: (argument_list [
   (attribute object: [(identifier) (attribute)] @use.of attribute: (identifier) @use.extends)
   (subscript value: (attribute object: [(identifier) (attribute)] @use.of attribute: (identifier) @use.extends))
 ]))

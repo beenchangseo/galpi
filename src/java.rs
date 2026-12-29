@@ -16,6 +16,11 @@
 //! - `m(E;name)` a method reference, `q(E;E...)` one of several values (a conditional, a switch, what a multi-catch caught), `w(E)` what a `var` variable holds, `o(+|-;E;E)` an operator, `u()` not read
 //! - What something is made for: `g(N;I)` what argument I of call N is, `y(E)` what a lambda made for E returns, `h(Type;COUNT;I)` argument I of an enum constant with COUNT of them
 //! - A lambda's parameter J: `p(N;I;J)` of argument I of call N, `z(E;J)` of a lambda made for E
+//!
+//! Where a field or enum constant is asked for (`Extractor::member`), `read` also returns each place it is named: the line, then one of
+//! - `.E` selected from E. `.E F` where the names before it are fields (E) or a package and a type (F): F counts when E has no type
+//! - `:ITEMS` a name alone. ITEMS are the classes around that may inherit it, innermost first (`C:Name`, `A:Type`), then `@N` for the class whose body starts at byte N and declares it, or `L` for a local
+//! - `?E ITEMS` a `case` label: a constant of the enum E is, else the name alone
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 use tree_sitter::Node;
@@ -42,6 +47,8 @@ struct Level {
     methods: HashMap<String, String>,
     /// How many local names were in scope where the class starts.
     locals: usize,
+    /// Where its body starts.
+    at: usize,
 }
 
 /// What an expression's value is made for: an argument of a call, the type of an expression, or what a lambda made for something returns.
@@ -81,6 +88,11 @@ struct Reader<'a, 't> {
     wanted: BTreeSet<String>,
     /// The types this file declares or imports by name.
     known: HashSet<String>,
+    /// A field or enum constant whose places are asked for, and the places found.
+    member: Option<&'a str>,
+    places: Vec<(usize, String)>,
+    /// What the switches around are made on, innermost last, where a member is asked for.
+    switched: Vec<String>,
     depth: usize,
 }
 
@@ -107,7 +119,8 @@ fn child<'t>(node: Node<'t>, kind: &str) -> Option<Node<'t>> {
 }
 
 /// Fills `Symbol::written` and `Call::expr`, and returns the type names they write: simple ones, and whole ones that start with a package. `symbol_at` and `call_index` give a definition and a call by where its name starts.
-pub(crate) fn read(root: Node, text: &str, symbol_at: &HashMap<usize, usize>, call_index: &HashMap<usize, usize>, symbols: &mut [Symbol], calls: &mut [Call]) -> BTreeSet<String> {
+/// With `member`, also returns where that field or enum constant is named: the byte its name starts at, and the place as the top of this file writes it.
+pub(crate) fn read(root: Node, text: &str, symbol_at: &HashMap<usize, usize>, call_index: &HashMap<usize, usize>, symbols: &mut [Symbol], calls: &mut [Call], member: Option<&str>) -> (BTreeSet<String>, Vec<(usize, String)>) {
     let imported = children(root).into_iter().filter(|one| one.kind() == "import_declaration").filter_map(|one| child(one, "scoped_identifier")?.child_by_field_name("name"));
     let mut known: HashSet<String> = imported.map(|name| text[name.byte_range()].to_string()).collect();
     known.extend(symbols.iter().filter(|symbol| matches!(symbol.kind.as_str(), "class" | "interface" | "enum" | "record" | "annotation")).map(|symbol| symbol.name.clone()));
@@ -125,6 +138,9 @@ pub(crate) fn read(root: Node, text: &str, symbol_at: &HashMap<usize, usize>, ca
         exprs: Vec::new(),
         wanted: BTreeSet::new(),
         known,
+        member,
+        places: Vec::new(),
+        switched: Vec::new(),
         depth: 0,
     };
     reader.visit(root);
@@ -134,7 +150,7 @@ pub(crate) fn read(root: Node, text: &str, symbol_at: &HashMap<usize, usize>, ca
     for (index, expr) in reader.exprs {
         calls[index].expr = Some(expr).filter(|expr| expr.len() <= LONGEST);
     }
-    reader.wanted
+    (reader.wanted, reader.places)
 }
 
 impl<'t> Reader<'_, 't> {
@@ -309,7 +325,7 @@ impl<'t> Reader<'_, 't> {
             })
             .collect();
         let open = !above.is_empty() || matches!(node.kind(), "enum_declaration" | "record_declaration" | "annotation_type_declaration");
-        self.levels.push(Level { of: named, anonymous: false, open, fields, methods, locals: self.locals.len() });
+        self.levels.push(Level { of: named, anonymous: false, open, fields, methods, locals: self.locals.len(), at: body.map_or(usize::MAX, |body| body.start_byte()) });
         self.body(body);
         self.levels.pop();
         self.generics.truncate(generics);
@@ -372,6 +388,14 @@ impl<'t> Reader<'_, 't> {
         let vars = self.generic(node, '^');
         let body = node.child_by_field_name("body");
         let of = node.child_by_field_name("type");
+        // A compact constructor takes the record's components, which hide its fields there. Only the places of a member tell them apart.
+        if let Some(list) = node.parent().and_then(|body| body.parent()).and_then(|record| record.child_by_field_name("parameters")).filter(|_| self.member.is_some() && node.kind() == "compact_constructor_declaration") {
+            self.parameters(list);
+        }
+        // `Mode mode() default Mode.READ;` names a constant.
+        if let Some(value) = node.child_by_field_name("value").filter(|_| self.member.is_some()) {
+            self.given(value);
+        }
         let mut params: Vec<String> = Vec::new();
         let mut whole = true;
         if let Some(list) = node.child_by_field_name("parameters") {
@@ -402,6 +426,9 @@ impl<'t> Reader<'_, 't> {
         let mut params = Vec::new();
         // Errors count as extras, which `children` leaves out.
         for one in list.named_children(&mut list.walk()) {
+            if self.member.is_some() {
+                child(one, "modifiers").map(children).unwrap_or_default().into_iter().for_each(|one| self.given(one));
+            }
             match one.kind() {
                 "formal_parameter" => {
                     let (Some(of), Some(name)) = (one.child_by_field_name("type"), one.child_by_field_name("name")) else { continue };
@@ -462,7 +489,25 @@ impl<'t> Reader<'_, 't> {
             return;
         }
         self.depth += 1;
+        if self.member.is_some() {
+            // What an annotation is given names constants, in the scope around what it is written on.
+            child(node, "modifiers").map(children).unwrap_or_default().into_iter().for_each(|one| self.given(one));
+        }
         match node.kind() {
+            // `case RED` names a constant of the enum the switch is made on, whatever else has the name.
+            "switch_label" if self.member.is_some() => {
+                for one in children(node) {
+                    if one.kind() == "identifier" && self.asked(one) {
+                        let on = self.switched.last().map_or(NONE, |on| on.as_str());
+                        self.place(one, format!("?{on} {}", self.seen(self.text(one))));
+                    } else {
+                        self.visit(one);
+                    }
+                }
+            }
+            // A label is no name of a value.
+            "labeled_statement" if self.member.is_some() => children(node).into_iter().skip(1).for_each(|one| self.visit(one)),
+            "break_statement" | "continue_statement" if self.member.is_some() => {}
             "class_declaration" | "interface_declaration" | "enum_declaration" | "record_declaration" | "annotation_type_declaration" => self.class(node),
             "method_declaration" | "constructor_declaration" | "compact_constructor_declaration" | "annotation_type_element_declaration" => self.method(node),
             "enum_constant" => {
@@ -489,6 +534,8 @@ impl<'t> Reader<'_, 't> {
                     }
                 }
             }
+            // A local of one group of `case`s is in scope in the groups after it (JLS 6.3). The rows of calls keep the scope they had.
+            "switch_block_statement_group" if self.member.is_some() => children(node).into_iter().for_each(|one| self.visit(one)),
             "for_statement" | "switch_block_statement_group" | "block" | "constructor_body" | "try_statement" => self.scoped(children(node)),
             // case A -> E; gives E.
             "switch_rule" => {
@@ -590,9 +637,70 @@ impl<'t> Reader<'_, 't> {
         let mut fields = Vec::new();
         self.fields(Some(body), "*", &mut fields);
         let methods = self.methods(Some(body));
-        self.levels.push(Level { of, anonymous: true, open: true, fields: fields.into_iter().map(|(name, _, of)| (name, of)).collect(), methods, locals: self.locals.len() });
+        self.levels.push(Level { of, anonymous: true, open: true, fields: fields.into_iter().map(|(name, _, of)| (name, of)).collect(), methods, locals: self.locals.len(), at: body.start_byte() });
         self.body(Some(body));
         self.levels.pop();
+    }
+
+    fn asked(&self, name: Node<'t>) -> bool {
+        self.member == Some(self.text(name))
+    }
+
+    /// Notes a place of the member asked for: its line and what it is a member of there.
+    fn place(&mut self, name: Node<'t>, of: String) {
+        self.places.push((name.start_byte(), format!("{}{of}", name.start_position().row + 1)));
+    }
+
+    /// Where a name written alone may be declared, as the ITEMS of a place. It follows `name`.
+    fn seen(&self, name: &str) -> String {
+        let mut until = self.locals.len();
+        let mut items: Vec<String> = Vec::new();
+        for level in self.levels.iter().rev() {
+            if self.locals[level.locals.min(until)..until].iter().any(|(local, _)| *local == name) {
+                items.push("L".to_string());
+                break;
+            }
+            until = level.locals.min(until);
+            if level.fields.contains_key(name) {
+                items.push(format!("@{}", level.at));
+                break;
+            }
+            if level.open {
+                items.push(format!("{}:{}", if level.anonymous { 'A' } else { 'C' }, level.of));
+            }
+        }
+        items.join(";")
+    }
+
+    /// Notes the member asked for where it is written as a name alone.
+    fn alone(&mut self, node: Node<'t>) {
+        if self.asked(node) {
+            self.place(node, format!(":{}", self.seen(self.text(node))));
+        }
+    }
+
+    /// Notes the member asked for among the names of `a.b.c`, which are read as a package and a type: each may be a field of the one before. Returns the value they have as fields.
+    fn chained(&mut self, node: Node<'t>) -> String {
+        let (Some(object), Some(name)) = (node.child_by_field_name("object"), node.child_by_field_name("field")) else {
+            self.alone(node);
+            return self.name(self.text(node));
+        };
+        let of = self.chained(object);
+        if self.asked(name) {
+            self.place(name, format!(".{of} s({})", self.dotted(object).unwrap_or_default()));
+        }
+        format!("f({of};{})", self.text(name))
+    }
+
+    /// Reads what an annotation is given: an expression, a list of them, or another annotation.
+    fn given(&mut self, value: Node<'t>) {
+        match value.kind() {
+            "annotation" => value.child_by_field_name("arguments").into_iter().for_each(|one| self.given(one)),
+            "annotation_argument_list" | "element_value_array_initializer" => children(value).into_iter().for_each(|one| self.given(one)),
+            "element_value_pair" => value.child_by_field_name("value").into_iter().for_each(|one| self.given(one)),
+            "marker_annotation" => {}
+            _ => drop(self.expr(value, None)),
+        }
     }
 
     /// The instance `this` of the innermost class, or of the class around named `of`.
@@ -664,7 +772,10 @@ impl<'t> Reader<'_, 't> {
                 let boxed = crate::lang::JAVA_BOXES.iter().find(|(primitive, _)| *primitive == of).map(|(_, boxed)| boxed.to_string());
                 format!("t(java.lang.Class<{}>)", boxed.unwrap_or(of))
             }
-            "identifier" => self.name(self.text(node)),
+            "identifier" => {
+                self.alone(node);
+                self.name(self.text(node))
+            }
             "this" => self.this(None).map_or_else(|| NONE.to_string(), |of| format!("t({of})")),
             "field_access" => {
                 let (Some(object), Some(name)) = (field("object"), field("field")) else { return NONE.to_string() };
@@ -672,21 +783,39 @@ impl<'t> Reader<'_, 't> {
                     return self.this(Some(self.text(object))).map_or_else(|| NONE.to_string(), |of| format!("t({of})"));
                 }
                 let named = self.text(name);
-                if let Some(of) = self.levels.last().filter(|level| level.anonymous && object.kind() == "this").and_then(|level| level.fields.get(named)) {
+                let asked = self.asked(name);
+                if let Some((of, at)) = self.levels.last().filter(|level| level.anonymous && object.kind() == "this").and_then(|level| Some((level.fields.get(named)?.clone(), level.at))) {
+                    if asked {
+                        self.place(name, format!(":@{at}"));
+                    }
                     return format!("t({of})");
                 }
                 if let Some(dotted) = self.dotted(object) {
                     // a.b.C.X: a package-qualified type. No name around is a.
                     let first = dotted.split('.').next().unwrap_or("");
                     if first.starts_with(|c: char| c.is_ascii_lowercase()) && !self.bound(first) {
+                        if self.member.is_some() {
+                            self.chained(node);
+                        }
                         self.want(&format!("{dotted}.{named}"));
                         return format!("s({dotted}.{named})");
                     }
                 }
                 if object.kind() == "super" {
-                    return self.this(None).map_or_else(|| NONE.to_string(), |of| format!("f(t({of});{named})"));
+                    let this = self.this(None);
+                    if let (true, Some(of)) = (asked, &this) {
+                        // The superclass's field. An anonymous class is known by the type it is written for.
+                        let above = if self.levels.last().is_some_and(|level| level.anonymous) { format!(".t({of})") } else { format!(".x(t({of}))") };
+                        self.place(name, above);
+                    }
+                    return this.map_or_else(|| NONE.to_string(), |of| format!("f(t({of});{named})"));
                 }
+                // `T.super.x` is a field of an ancestor of T, which is not read: no place says of what.
+                let above = children(node).iter().any(|part| part.kind() == "super");
                 let object = self.expr(object, None);
+                if asked && !above {
+                    self.place(name, format!(".{object}"));
+                }
                 match object.strip_prefix("s(").and_then(|of| of.strip_suffix(')')).filter(|of| of.rsplit('.').next().is_some_and(|last| last.starts_with(|c: char| c.is_ascii_lowercase()))) {
                     Some(package) => format!("s({package}.{named})"),
                     None => format!("f({object};{named})"),
@@ -782,7 +911,18 @@ impl<'t> Reader<'_, 't> {
             }
             "switch_expression" => {
                 self.yields.push((Vec::new(), target));
-                children(node).into_iter().for_each(|one| self.visit(one));
+                // What it is made on is kept for its `case` labels where a member is asked for.
+                let on = field("condition").filter(|_| self.member.is_some());
+                if let Some(on) = on {
+                    let on = self.expr(on, None);
+                    self.switched.push(on);
+                }
+                let locals = self.locals.len();
+                children(node).into_iter().filter(|one| Some(*one) != on).for_each(|one| self.visit(one));
+                if on.is_some() {
+                    self.switched.pop();
+                    self.locals.truncate(locals);
+                }
                 self.yields.pop().map_or_else(|| NONE.to_string(), |(values, _)| one_of(values))
             }
             "assignment_expression" => {

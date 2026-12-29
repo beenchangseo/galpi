@@ -1,7 +1,11 @@
-//! Properties, fields and enum members of TypeScript and JavaScript: where one of a name is declared, where it is written and where it is read.
+//! Properties, fields and enum members: where one of a name is declared, where it is written and where it is read.
 //!
-//! Nothing is stored for them. A question reads the files that have the name again, all of them: `ts_read.rs` numbers the declarations of the name in the rows it writes and says what each place is a property of, and `ts_types.rs` finds the
-//! declaration by the type of that. Rows of other files come from the index, so only files that are as they were indexed are read.
+//! Nothing is stored for them. A question reads the files that have the name again, all of them. Rows of other files come from the index, so only files that are as they were indexed are read.
+//! - TypeScript and JavaScript: `ts_read.rs` numbers the declarations of the name in the rows it writes and says what each place is a property of, and `ts_types.rs` finds the declaration by the type of that.
+//! - Go and Rust: a rule file (`rules/members/`) says which names declare a field and which read, write or call one. The language's reader says what each of those is selected from (`Facts::places`),
+//!   and its type rules name the type that declares it (`Held`).
+//! - Java: the same for fields, record components and enum constants. `java.rs` says what each name is selected from or which classes are around a name written alone.
+//! - Python: the same, for the attributes of classes. A class that writes no type for an attribute declares it where it first gives it a value (`@declared.weak` in the rule file).
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
     path::Path,
@@ -9,17 +13,21 @@ use std::{
 };
 
 use rusqlite::{Connection, OptionalExtension, params};
-use tree_sitter::{Node, Parser};
+use tree_sitter::{Node, Parser, Query, QueryCursor, StreamingIterator};
 
 use crate::{
+    components,
     diff::{count, some},
-    lang::{self, Resolver},
+    extract::Extractor,
+    go_types, java_types,
+    lang::{self, Grammar, Resolver},
     links::full,
     list::{Item, List},
+    python_types,
     query::unchanged,
-    ts_read,
+    rust_shared::Shared,
+    rust_types, ts_read,
     ts_types::{self, Again, Property},
-    unread,
 };
 
 /// More declarations than this are listed with their counts alone. One of them is asked for as `Owner.name`.
@@ -78,6 +86,164 @@ pub struct Found {
     pub changed: Vec<String>,
     /// Files that have the name and were not read (`MOST`).
     pub unread: usize,
+}
+
+/// What has the member a place names, as the type rules of a language find it.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub(crate) enum Held {
+    /// The definitions of the repository that write it: types, or what else the rule file names `@holder`.
+    By(Vec<i64>),
+    /// What is written at this byte of the file itself and has no definition: a struct without a name (`@written` in the rule file).
+    At(usize),
+    /// Something outside the repository.
+    Outside,
+    Unknown,
+    /// It is no field: a method, a name of a package, a key of a map.
+    Not,
+}
+
+/// One file read again by the rules of `rules/members/`.
+struct Told {
+    file: i64,
+    path: String,
+    declared: Vec<Declared>,
+    /// What writes each of `declared`: its name and the line of that name.
+    holders: Vec<Option<(String, usize)>>,
+    /// Where what writes each of `declared` starts, if the rule file says.
+    written: Vec<Option<usize>>,
+    /// Which of `declared` what inherits from what writes it may not have: nowhere (true, `@private` in the rule file) or outside its package (false, `@package`).
+    hidden: Vec<Option<bool>>,
+    /// Where a holder gives the name a value without a type (`@declared.weak`): the holder's name, the line of that name, the line of the place.
+    weak: Vec<(String, usize, usize)>,
+    /// Line and use of each place, which of `declared` it is itself, and what the reader says it is a member of.
+    places: Vec<(usize, How, Option<usize>, Option<String>)>,
+}
+
+enum File {
+    Script(Read),
+    Told(Told),
+}
+
+fn members(grammar: &'static Grammar) -> &'static Query {
+    static RULES: [std::sync::OnceLock<Query>; 16] = [const { std::sync::OnceLock::new() }; 16];
+    let at = lang::LANGS.iter().flat_map(|lang| lang.grammars).position(|known| std::ptr::eq(known, grammar)).expect("a grammar of the table");
+    RULES[at].get_or_init(|| {
+        let sources: Vec<&str> = grammar.members.iter().map(|(_, source)| *source).collect();
+        Query::new(&(grammar.language)(), &sources.join("\n")).expect("rule file does not fit the grammar")
+    })
+}
+
+/// A file of a language whose rule file says where members are declared and used.
+fn told(extractor: &mut Extractor, parser: &mut Parser, grammar: &'static Grammar, file: i64, path: &str, text: &str, name: &str) -> Option<Told> {
+    // Rust is read with its macros opened, as its reader reads it (`rust::open_macros`): `place` says where the file writes what stands at a node, its byte and line. What the rule of a macro writes has no place.
+    let opened = if lang::of(path)?.resolver == Resolver::Rust { Some(crate::rust::open_macros(parser, text, &extractor.given)?) } else { None };
+    let tree = match &opened {
+        Some(opened) => opened.tree.clone(),
+        None => parser.parse(text, None)?,
+    };
+    let (source, text, grown) = opened.as_ref().map_or((text, text, None), |opened| (text, opened.text.as_str(), opened.grown.as_ref()));
+    let place = |node: Node| match grown {
+        Some(grown) => Some((grown.written(node.start_byte())?, grown.line(node.start_byte())?)),
+        None => Some((node.start_byte(), node.start_position().row + 1)),
+    };
+    let rules = members(grammar);
+    let roles = rules.capture_names();
+    // Where a declaration of the name starts: its line and what writes it. Where a use starts: its line and the use.
+    let (mut declared, mut uses): (BTreeMap<usize, (usize, Option<(String, usize)>, Option<usize>, bool)>, BTreeMap<usize, (usize, How, bool)>) = Default::default();
+    // What is declared anywhere inside belongs to the holder, unless a scope further in has it.
+    let mut scopes: Vec<(std::ops::Range<usize>, (String, usize))> = Vec::new();
+    let mut hidden: BTreeMap<usize, bool> = BTreeMap::new();
+    let mut cursor = QueryCursor::new();
+    let mut matches = cursor.matches(rules, tree.root_node(), text.as_bytes());
+    while let Some(one) = matches.next() {
+        let (mut holder, mut scope, mut written, mut said) = (None, None, None, Vec::new());
+        for capture in one.captures() {
+            let node = capture.node;
+            match roles[capture.index as usize] {
+                "holder" => holder = place(node).map(|(_, line)| (text[node.byte_range()].to_string(), line)),
+                "scope" => scope = Some(node.byte_range()),
+                "written" => written = Some(node.start_byte()),
+                role if text[node.byte_range()] == *name => said.push((node, role)),
+                _ => {}
+            }
+        }
+        if let (Some(scope), Some(holder)) = (&scope, &holder) {
+            scopes.push((scope.clone(), holder.clone()));
+        }
+        for (node, role) in said {
+            let Some((at, line)) = place(node) else { continue };
+            // A use the rule file is not sure of counts only where the reader says what it is a member of.
+            let (sure, role) = role.strip_prefix("maybe.").map_or((true, role), |role| (false, role));
+            let how = match role {
+                "declared" | "declared.weak" => {
+                    let known = declared.entry(at).or_insert((line, None, None, true));
+                    known.1 = known.1.take().or_else(|| holder.clone().filter(|_| scope.is_none()));
+                    known.2 = known.2.or(written);
+                    known.3 &= role != "declared";
+                    continue;
+                }
+                "private" | "package" => {
+                    hidden.insert(at, role == "private");
+                    continue;
+                }
+                "write" => How::Write,
+                "call" => How::Call,
+                "read" => How::Read,
+                _ => continue,
+            };
+            // Of several on one name: write, then call, then read.
+            let rank = |how: How| [How::Write, How::Call, How::Read].iter().position(|known| *known == how);
+            let known = uses.entry(at).or_insert((line, how, sure));
+            *known = (line, if rank(how) < rank(known.1) { how } else { known.1 }, known.2 || sure);
+        }
+    }
+    if declared.is_empty() && uses.is_empty() {
+        return None;
+    }
+    extractor.member = Some(name.to_string());
+    let mut of: HashMap<usize, String> = extractor.extract(Path::new(path), source).places.into_iter().collect();
+    let mut found = Told { file, path: path.to_string(), declared: Vec::new(), holders: Vec::new(), written: Vec::new(), hidden: Vec::new(), weak: Vec::new(), places: Vec::new() };
+    for (at, (line, holder, written, weak)) in declared {
+        let holder = holder.or_else(|| scopes.iter().filter(|(scope, _)| scope.contains(&at)).min_by_key(|(scope, _)| scope.len()).map(|(_, holder)| holder.clone()));
+        // Whether it declares the name is known when a use is found to be of its holder (`find`). It stays a use itself.
+        if weak {
+            found.weak.extend(holder.map(|(name, at)| (name, at, line)));
+            continue;
+        }
+        // A declaration that gives a value writes the field. A read the rule file is not sure of is the name itself, taken for a name written alone.
+        if let Some((_, how, _)) = uses.remove(&at).filter(|(_, how, sure)| *sure || *how == How::Write) {
+            found.places.push((line, how, Some(found.declared.len()), None));
+        }
+        found.declared.push(Declared { path: path.to_string(), line, owner: holder.as_ref().map(|(name, _)| name.clone()).unwrap_or_default(), literal: false });
+        found.holders.push(holder);
+        found.written.push(written);
+        found.hidden.push(hidden.get(&at).copied());
+    }
+    found.places.extend(uses.into_iter().map(|(at, (line, how, sure))| (line, how, sure, of.remove(&at))).filter(|(.., sure, of)| *sure || of.is_some()).map(|(line, how, _, of)| (line, how, None, of)));
+    Some(found)
+}
+
+/// The type rules of each language, made when a file of it is read.
+struct Rules<'a> {
+    db: &'a Connection,
+    /// The file and the line of the holder's name, of each declaration that is not inherited everywhere, and whether nowhere (`Told::hidden`).
+    hidden: Vec<(i64, i64, bool)>,
+    go_rules: Option<go_types::Rules<'a>>,
+    java_rules: Option<java_types::Rules<'a>>,
+    python_rules: Option<python_types::Rules<'a>>,
+    rust_rules: Option<rust_types::Rules<'a>>,
+}
+
+impl<'a> Rules<'a> {
+    fn held(&mut self, path: &str, file: i64, expr: &str, name: &str) -> rusqlite::Result<Held> {
+        match lang::of(path).map(|lang| lang.resolver) {
+            Some(Resolver::Go) => self.go_rules.get_or_insert_with(|| go_types::Rules::new(self.db)).member(file, expr, name),
+            Some(Resolver::Java) => self.java_rules.get_or_insert_with(|| java_types::Rules::new(self.db)).member(file, expr, name, &self.hidden),
+            Some(Resolver::Python) => self.python_rules.get_or_insert_with(|| python_types::Rules::new(self.db)).attribute(file, expr, name),
+            Some(Resolver::Rust) => self.rust_rules.get_or_insert_with(|| rust_types::Rules::new(self.db)).member(file, expr),
+            _ => Ok(Held::Unknown),
+        }
+    }
 }
 
 /// One file read again.
@@ -194,13 +360,16 @@ fn owner(node: Node, text: &str) -> String {
     names.join(".")
 }
 
-fn read(parsers: &mut HashMap<*const lang::Grammar, Parser>, file: i64, path: &str, text: &str, name: &str) -> Option<Read> {
+fn read(parsers: &mut HashMap<*const Grammar, Parser>, file: i64, path: &str, text: &str, name: &str) -> Option<Read> {
     let grammar = lang::of(path)?.grammar(path)?;
-    let parser = parsers.entry(grammar).or_insert_with(|| {
+    let parser = parsers.entry(grammar as *const Grammar).or_insert_with(|| {
         let mut parser = Parser::new();
         parser.set_language(&(grammar.language)()).expect("grammar version does not match");
         parser
     });
+    // Of a component file its TypeScript is read, which has the same lines.
+    let made = components::typescript(path, text);
+    let text = made.as_deref().unwrap_or(text);
     let tree = parser.parse(text, None)?;
     let root = tree.root_node();
     let (mut declared, mut at, mut uses): (Vec<Declared>, HashMap<usize, usize>, HashMap<usize, (usize, How, Option<usize>)>) = Default::default();
@@ -209,7 +378,7 @@ fn read(parsers: &mut HashMap<*const lang::Grammar, Parser>, file: i64, path: &s
         let line = node.start_position().row + 1;
         let own = if let Is::Declared(literal) = is {
             at.insert(node.start_byte(), declared.len());
-            declared.push(Declared { path: path.to_string(), line, owner: owner(node, text), literal });
+            declared.push(Declared { path: path.to_string(), line, owner: owner(node, text).replace(components::COMPONENT, &components::name(path).unwrap_or_default()), literal });
             Some(declared.len() - 1)
         } else {
             None
@@ -242,17 +411,20 @@ fn read(parsers: &mut HashMap<*const lang::Grammar, Parser>, file: i64, path: &s
 /// Whether a question that does not ask for properties can look for them too: every file is searched for the name.
 // shortcut: in larger repositories (vscode has 17,000 files) that takes seconds, so there only a question for them does it. Lift this once the places are stored.
 pub(crate) fn cheap(db: &Connection) -> rusqlite::Result<bool> {
-    let files: usize = db.prepare_cached(&format!("SELECT COUNT(*) FROM file WHERE {}", lang::sql_like("path", Resolver::Oxc)))?.query_row([], |row| row.get(0))?;
+    let files = db.prepare_cached("SELECT path FROM file")?.query_map([], |row| row.get::<_, String>(0))?.filter(|path| path.as_ref().is_ok_and(|path| readable(path))).count();
     Ok((1..=5000).contains(&files))
+}
+
+/// Whether the properties of a file can be read: its language has rules for them.
+fn readable(path: &str) -> bool {
+    lang::of(path).is_some_and(|lang| lang.resolver == Resolver::Oxc || lang.grammar(path).is_some_and(|grammar| !grammar.members.is_empty()))
 }
 
 /// Every declaration and use of the property `name`. If there are too many files with it, those that have the name `owner` too are read first.
 pub fn find(db: &Connection, root: &Path, name: &str, owner: Option<&str>) -> rusqlite::Result<Found> {
     let mut found = Found::default();
-    let files: Vec<(i64, String, i64)> = db
-        .prepare_cached(&format!("SELECT id, path, hash FROM file WHERE {} ORDER BY path", lang::sql_like("path", Resolver::Oxc)))?
-        .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
-        .collect::<Result<_, _>>()?;
+    let mut files: Vec<(i64, String, i64)> = db.prepare_cached("SELECT id, path, hash FROM file ORDER BY path")?.query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?.collect::<Result<_, _>>()?;
+    files.retain(|(_, path, _)| readable(path));
     let next = AtomicUsize::new(0);
     let threads = std::thread::available_parallelism().map_or(1, |cores| cores.get()).min(files.len().div_ceil(16)).max(1);
     // The text of a file that has the name, or None if it changed since it was indexed.
@@ -278,28 +450,66 @@ pub fn find(db: &Connection, root: &Path, name: &str, owner: Option<&str>) -> ru
         texts.sort_by_cached_key(|(_, text)| !text.as_deref().is_some_and(|text| has(text, owner)));
     }
     texts.truncate(MOST);
+    // A Rust file is read with the macros other files give it, as when it was indexed: its calls have the numbers of its rows only then.
+    let rusted = |path: &str| lang::of(path).is_some_and(|lang| lang.resolver == Resolver::Rust);
+    let macros = if texts.iter().any(|(at, _)| rusted(&files[*at].1)) { Some(Shared::load(db)?) } else { None };
     let next = AtomicUsize::new(0);
-    let mut reads: Vec<(usize, Read)> = std::thread::scope(|scope| {
+    let mut reads: Vec<(usize, File)> = std::thread::scope(|scope| {
         let look = || {
-            let (mut parsers, mut reads) = (HashMap::new(), Vec::new());
+            let (mut parsers, mut extractor, mut reads) = (HashMap::new(), Extractor::default(), Vec::new());
             while let Some((at, text)) = texts.get(next.fetch_add(1, Ordering::Relaxed)) {
                 let (id, path, _) = &files[*at];
-                reads.extend(read(&mut parsers, *id, path, text.as_deref().unwrap_or_default(), name).map(|read| (*at, read)));
+                let text = text.as_deref().unwrap_or_default();
+                let read = match lang::of(path).and_then(|lang| lang.grammar(path)).filter(|grammar| !grammar.members.is_empty()) {
+                    Some(grammar) => {
+                        let parser = parsers.entry(grammar as *const Grammar).or_insert_with(|| {
+                            let mut parser = Parser::new();
+                            parser.set_language(&(grammar.language)()).expect("grammar version does not match");
+                            parser
+                        });
+                        if let Some(macros) = macros.as_ref().filter(|_| rusted(path)) {
+                            extractor.given = macros.given(path, text).0;
+                        }
+                        told(&mut extractor, parser, grammar, *id, path, text, name).map(File::Told)
+                    }
+                    None => read(&mut parsers, *id, path, text, name).map(File::Script),
+                };
+                reads.extend(read.map(|read| (*at, read)));
             }
             reads
         };
-        // Deep code is read by functions that call themselves.
-        let threads: Vec<_> = (0..threads).map(|_| std::thread::Builder::new().stack_size(64 << 20).spawn_scoped(scope, look).expect("a thread can start")).collect();
+        let threads: Vec<_> = (0..threads).map(|_| crate::index::deep(scope, look)).collect();
         threads.into_iter().flat_map(|thread| thread.join().expect("no step panics")).collect()
     });
     reads.sort_unstable_by_key(|(at, _)| *at);
 
     let (mut again, mut rest, mut first) = (Vec::new(), Vec::new(), HashMap::new());
+    type Holders = HashMap<(String, String), Vec<(usize, usize)>>;
+    let (mut others, mut holders, mut weak): (Vec<(usize, Told)>, Holders, Holders) = Default::default();
+    let mut hidden = Vec::new();
     for (_, read) in reads {
-        first.insert(read.again.file, found.declared.len());
-        found.declared.extend(read.declared);
-        rest.push((read.again.file, read.path, read.places));
-        again.push(read.again);
+        match read {
+            File::Script(read) => {
+                first.insert(read.again.file, found.declared.len());
+                found.declared.extend(read.declared);
+                rest.push((read.again.file, read.path, read.places));
+                again.push(read.again);
+            }
+            File::Told(mut told) => {
+                for (nth, (name, line)) in std::mem::take(&mut told.holders).into_iter().enumerate().filter_map(|(nth, holder)| Some((nth, holder?))) {
+                    holders.entry((told.path.clone(), name)).or_default().push((line, found.declared.len() + nth));
+                    if let Some(nowhere) = told.hidden[nth] {
+                        hidden.push((told.file, line as i64, nowhere));
+                    }
+                }
+                for (name, at, line) in std::mem::take(&mut told.weak) {
+                    weak.entry((told.path.clone(), name)).or_default().push((at, line));
+                }
+                let from = found.declared.len();
+                found.declared.append(&mut told.declared);
+                others.push((from, told));
+            }
+        }
     }
     for (properties, (file, path, places)) in ts_types::properties(db, name, again)?.into_iter().zip(rest) {
         for (property, (line, how, own)) in properties.into_iter().zip(places) {
@@ -313,6 +523,61 @@ pub fn find(db: &Connection, root: &Path, name: &str, owner: Option<&str>) -> ru
             let of = of.map(|of| own.filter(|own| of.contains(own)).map_or(of, |own| vec![own]));
             let outside = property == Property::Outside;
             found.places.push(Place { path: path.clone(), line, how, of, outside, own });
+        }
+    }
+    let mut rules = Rules { db, hidden, go_rules: None, java_rules: None, python_rules: None, rust_rules: None };
+    // Which of `declared` a definition writes: the one whose holder has its name, in its file and lines.
+    let mut written: HashMap<i64, Vec<usize>> = HashMap::new();
+    let mut writes = |symbol: i64, declared: &mut Vec<Declared>| -> rusqlite::Result<Vec<usize>> {
+        if let Some(known) = written.get(&symbol) {
+            return Ok(known.clone());
+        }
+        let row: Option<(String, String, usize, usize)> = db
+            .prepare_cached("SELECT f.path, s.name, s.line, s.end_line FROM symbol s JOIN file f ON f.id = s.file WHERE s.id = ?1")?
+            .query_row([symbol], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)))
+            .optional()?;
+        let Some((path, name, line, end)) = row else { return Ok(Vec::new()) };
+        let key = (path, name);
+        let first = |all: &Holders| {
+            let within: Vec<(usize, usize)> = all.get(&key).into_iter().flatten().filter(|(at, _)| (line..=end).contains(at)).copied().collect();
+            // A type of the same name further in has its name on a later line.
+            let first = within.iter().map(|(at, _)| *at).min();
+            within.into_iter().filter(|(at, _)| Some(*at) == first).map(|(_, nth)| nth).collect::<Vec<usize>>()
+        };
+        let mut found = first(&holders);
+        // What declares it nowhere declares it at the first place it gives it a value.
+        if let (true, Some(line)) = (found.is_empty(), first(&weak).into_iter().min()) {
+            found.push(declared.len());
+            declared.push(Declared { path: key.0.clone(), line, owner: key.1.clone(), literal: false });
+        }
+        written.insert(symbol, found.clone());
+        Ok(found)
+    };
+    for (from, told) in others {
+        for (line, how, own, of) in told.places {
+            let own = own.map(|own| from + own);
+            let held = match (own, of) {
+                (Some(own), _) => Some(vec![own]),
+                (None, Some(expr)) if expr.is_empty() => continue,
+                (None, Some(expr)) => match rules.held(&told.path, told.file, &expr, name)? {
+                    Held::Not => continue,
+                    Held::Outside => {
+                        found.places.push(Place { path: told.path.clone(), line, how, of: None, outside: true, own: None });
+                        continue;
+                    }
+                    Held::Unknown => None,
+                    Held::At(byte) => Some((0..told.written.len()).filter(|&nth| told.written[nth] == Some(byte)).map(|nth| from + nth).collect::<Vec<_>>()).filter(|of| !of.is_empty()),
+                    Held::By(symbols) => {
+                        let mut of = Vec::new();
+                        for symbol in symbols {
+                            of.extend(writes(symbol, &mut found.declared)?);
+                        }
+                        Some(of).filter(|of| !of.is_empty())
+                    }
+                },
+                (None, None) => None,
+            };
+            found.places.push(Place { path: told.path.clone(), line, how, of: held, outside: false, own });
         }
     }
     Ok(found)
@@ -376,7 +641,6 @@ pub(crate) fn listing(db: &Connection, root: &Path, owner: Option<&str>, name: &
     also(&outside, "on library types");
     parts.extend((loose > 0).then(|| format!("{} of object literals written for no type", count(loose, "key"))));
     let mut list = List { summary: parts.join("; "), ..List::default() };
-    list.also(unread::of_name(db, root, name)?);
     list.also(missing);
 
     let mut around = db.prepare_cached(

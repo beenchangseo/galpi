@@ -3,7 +3,8 @@
 //! A selector follows the language's rule: the one field or method at the shallowest depth of embedding, or none when that depth has two, or a type that is not read at that depth or above.
 //! A type that is not read does not matter where it cannot have the name: a name of another package that does not start with an uppercase letter is another name,
 //! and a method an interface has from two interfaces it embeds is one method.
-//! A type from outside the repository that the list does not have is not read. Nothing is taken from a name being the only one.
+//! A type from outside the repository that the list does not have is `Outside`: a call on it is of no definition here, and so is one on what it gives.
+//! Nothing is taken from a name being the only one.
 //! Names are looked up through the rows other queries use: a file's own package-level definitions, then its import rows without a path (`scope` in index.rs).
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
@@ -11,11 +12,15 @@ use std::sync::OnceLock;
 
 use rusqlite::{params, Connection, OptionalExtension};
 
+use crate::hierarchy::On;
 use crate::go_read::PREDECLARED;
+use crate::properties::Held;
 
 const LIBRARY: &str = include_str!("../rules/go-library.txt");
 /// The file of what the list has. No file of an index has this id.
 const LISTED: i64 = 0;
+/// The name of what says where a struct without a name is written, among its fields.
+const WRITTEN: &str = "@";
 /// How many readings may be inside one another. A type or value that goes deeper is not read, nor one that depends on itself.
 const DEEPEST: usize = 200;
 
@@ -55,6 +60,20 @@ enum Ty {
     Several(Args),
     /// A function with type parameters not all given.
     Generic(Rc<Callee>),
+    /// Something of a package outside the repository that the list does not have. What it gives is outside too: only its type arguments can bring a type of the repository back.
+    /// True if they may.
+    Outside(bool),
+}
+
+/// What a selected name is.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Member {
+    /// A method of the repository.
+    Here(i64),
+    /// A field, or a method no symbol stands for.
+    Other,
+    /// A method or field of something outside the repository.
+    Outside,
 }
 
 #[derive(Debug)]
@@ -124,6 +143,8 @@ enum Target {
     Function(i64, Rc<str>),
     /// File, symbol and what it writes.
     Variable(i64, i64, Rc<str>),
+    /// A name of a package outside the repository.
+    Outside,
     None,
 }
 
@@ -139,12 +160,14 @@ struct File {
 
 /// What one type itself, without going into embedded structs, says of a name.
 enum Own {
-    /// The method's symbol, if it is a method of the repository, and the type of the field or method.
-    Is(Option<i64>, Ty),
+    /// The type of the field or method.
+    Is(Member, Ty),
     /// The types it embeds.
     Lacks(Vec<Ty>),
     Twice,
     Unread,
+    /// It is outside, or an interface that embeds one that is: it may have any name.
+    Outside,
 }
 
 struct Library {
@@ -270,6 +293,8 @@ fn body(text: &str, of: Option<Id>) -> Body {
         let mut fields = Vec::new();
         for part in pieces(list) {
             match split(part, ' ')[..] {
+                // Where the struct is written (`go_read.rs`): no field has this name.
+                [at] if at.starts_with('@') => fields.push(Field { name: WRITTEN.into(), of: at[1..].into(), embedded: false }),
                 [names, of] => fields.extend(names.split(',').map(|name| Field { name: name.into(), of: of.into(), embedded: false })),
                 _ => {
                     let name = part.trim_start_matches('*').split('[').next().unwrap_or("");
@@ -295,6 +320,11 @@ fn body(text: &str, of: Option<Id>) -> Body {
     Body::Other
 }
 
+/// What something outside gives: a field, a result, an element.
+fn given(of: &Ty) -> Ty {
+    if let Ty::Outside(false) = of { Ty::Outside(false) } else { Ty::Unknown }
+}
+
 fn none() -> Args {
     Rc::new([])
 }
@@ -310,8 +340,6 @@ pub(crate) struct Rules<'a> {
     /// None while it is being read.
     variables: HashMap<i64, Option<Ty>>,
     values: HashMap<i64, HashMap<Box<str>, (Ty, bool)>>,
-    /// Whether the repository has a method of a name: no other call can link.
-    known: HashMap<String, bool>,
     depth: usize,
     /// A reading was stopped (`DEEPEST`): what comes of it is not kept, and not linked.
     cut: bool,
@@ -328,29 +356,75 @@ impl<'a> Rules<'a> {
             aliases: HashMap::new(),
             variables: HashMap::new(),
             values: HashMap::new(),
-            known: HashMap::new(),
             depth: 0,
             cut: false,
         }
     }
 
-    /// The method that a call named `name`, made in `file` on `expr`, refers to.
-    pub(crate) fn link(&mut self, file: i64, expr: &str, name: &str) -> Read<Option<i64>> {
-        let known = match self.known.get(name) {
-            Some(&known) => known,
-            None => {
-                let found = self.db.prepare_cached("SELECT EXISTS (SELECT 1 FROM symbol WHERE name = ?1 AND kind = 'method')")?.query_row([name], |row| row.get(0))?;
-                self.known.insert(name.to_string(), found);
-                found
-            }
-        };
-        if !known {
-            return Ok(None);
-        }
+    /// The method that a call named `name`, made in `file` on `expr`, refers to. Some(None) if it is of something outside the repository.
+    pub(crate) fn link(&mut self, file: i64, expr: &str, name: &str) -> Read<Option<Option<i64>>> {
         self.cut = false;
         let (of, _) = self.eval(file, expr)?;
-        let found = self.select(&of, name)?.and_then(|(symbol, _)| symbol);
-        Ok(found.filter(|_| !self.cut))
+        Ok(match self.select(&of, name)? {
+            _ if self.cut => None,
+            Some((Member::Here(symbol), _)) => Some(Some(symbol)),
+            Some((Member::Outside, _)) => Some(None),
+            _ => None,
+        })
+    }
+
+    /// The type that declares the field `name` of what `expr` is in `file`.
+    pub(crate) fn member(&mut self, file: i64, expr: &str, name: &str) -> Read<Held> {
+        self.cut = false;
+        let (mut of, _) = self.eval(file, expr)?;
+        let found = self.select_at(&of, name)?;
+        Ok(match found {
+            _ if self.cut => Held::Unknown,
+            Some((Member::Here(_), ..)) => Held::Not,
+            Some((Member::Outside, ..)) => Held::Outside,
+            // A struct without a name, written in the file itself.
+            Some((Member::Other, _, Ty::Struct(fields, scope))) => {
+                let at = fields.iter().find(|field| *field.name == *WRITTEN).filter(|_| scope.file == file).and_then(|field| field.of.parse().ok());
+                at.map_or(Held::Unknown, Held::At)
+            }
+            Some((Member::Other, _, at)) => self.declares(at, name)?.map_or(Held::Unknown, |symbol| Held::By(vec![symbol])),
+            None => {
+                while let Ty::Pointer(inner) = of {
+                    of = (*inner).clone();
+                }
+                // `map[string]int{name: 1}`: the key of a literal that is no struct is a value.
+                match self.underlying(&of)? {
+                    // A type of the list: its fields are not in it.
+                    _ if matches!(of, Ty::Named(Id::Library(_), _)) => Held::Outside,
+                    Ty::Map(_) | Ty::Slice(_) | Ty::Predeclared(_) | Ty::Channel(_) | Ty::Function(_) => Held::Not,
+                    _ => Held::Unknown,
+                }
+            }
+        })
+    }
+
+    /// The type of the repository whose own struct writes the field `name`, starting from the type that has it at its own depth: `type A B` has the fields B writes.
+    fn declares(&mut self, mut of: Ty, name: &str) -> Read<Option<i64>> {
+        for _ in 0..DEEPEST {
+            let Ty::Named(id, args) = of else { break };
+            let Some(info) = self.info(id)? else { break };
+            match (&info.body, id) {
+                (Body::Struct(fields), Id::Repo(_, symbol)) if fields.iter().any(|field| *field.name == *name) => return Ok(Some(symbol)),
+                (Body::Other, _) => of = self.parse(&Scope { file: info.file, class: args, own: none() }, &info.text)?,
+                _ => break,
+            }
+        }
+        Ok(None)
+    }
+
+    /// What a call made in `file` on `expr` is made on.
+    pub(crate) fn made_on(&mut self, file: i64, expr: &str) -> Read<On> {
+        self.cut = false;
+        let (mut of, _) = self.eval(file, expr)?;
+        while let Ty::Pointer(inner) = of {
+            of = (*inner).clone();
+        }
+        Ok(if let Ty::Named(Id::Repo(_, symbol), _) = of { On::Types(vec![symbol]) } else { On::Unknown })
     }
 
     // Names.
@@ -418,8 +492,10 @@ impl<'a> Rules<'a> {
         if let Target::None = found {
             let row: Option<(Option<i64>, Option<String>)> =
                 self.db.prepare_cached("SELECT def_file, def_name FROM import WHERE file = ?1 AND local = ?2 AND spec = ''")?.query_row(params![file, name], |row| Ok((row.get(0)?, row.get(1)?))).optional()?;
-            if let Some((Some(there), Some(name))) = row {
-                found = self.declared(there, &name)?;
+            match row {
+                Some((Some(there), Some(name))) => found = self.declared(there, &name)?,
+                Some((None, Some(_))) => found = Target::Outside,
+                _ => {}
             }
             if let (Target::None, Some(methods)) = (&found, self.file(file)?.members.get(name)) {
                 found = Target::Type(Id::Missing(file, methods[0].1));
@@ -573,6 +649,7 @@ impl<'a> Rules<'a> {
                 };
                 match self.target(scope.file, name)? {
                     Target::Type(id) => self.instance(id, args),
+                    Target::Outside => Ok(Ty::Outside(self.brings(&args))),
                     _ => Ok(PREDECLARED.iter().find(|known| **known == name).map_or(Ty::Unknown, |known| Ty::Predeclared(known))),
                 }
             }
@@ -698,8 +775,26 @@ impl<'a> Rules<'a> {
         Ok(found)
     }
 
-    /// The field or method `name` of a value: its symbol if it is a method of the repository, and its type.
-    fn select(&mut self, of: &Ty, name: &str) -> Read<Option<(Option<i64>, Ty)>> {
+    /// Whether something outside the repository that is given these types may give one of the repository back.
+    fn brings(&self, given: &[Ty]) -> bool {
+        given.iter().any(|of| match of {
+            Ty::Predeclared(_) => false,
+            Ty::Named(Id::Library(_), args) => self.brings(args),
+            Ty::Pointer(of) | Ty::Slice(of) | Ty::Channel(of) => self.brings(std::slice::from_ref(of)),
+            Ty::Map(of) => self.brings(&[of.0.clone(), of.1.clone()]),
+            Ty::Function(of) => self.brings(&of.params) || self.brings(&of.results),
+            Ty::Outside(brings) => *brings,
+            _ => true,
+        })
+    }
+
+    /// The field or method `name` of a value, and its type. A name that nothing read has is of the type outside that is embedded, if there is one: the code compiles.
+    fn select(&mut self, of: &Ty, name: &str) -> Read<Option<(Member, Ty)>> {
+        Ok(self.select_at(of, name)?.map(|(member, of, _)| (member, of)))
+    }
+
+    /// What `select` gives, and the type at whose own depth it was found.
+    fn select_at(&mut self, of: &Ty, name: &str) -> Read<Option<(Member, Ty, Ty)>> {
         // A pointer to an interface has no methods, and one to a pointer has nothing.
         let start = match of {
             Ty::Pointer(to) => match &**to {
@@ -710,13 +805,15 @@ impl<'a> Rules<'a> {
         };
         let mut seen: HashSet<Id> = HashSet::new();
         let mut level = vec![(start, false)];
+        let mut outside = None;
         while !level.is_empty() {
-            let (mut found, mut below): (Option<(Option<i64>, Ty)>, Vec<(Ty, bool)>) = (None, Vec::new());
+            let (mut found, mut below): (Option<(Member, Ty, Ty)>, Vec<(Ty, bool)>) = (None, Vec::new());
             for (at, twice) in &level {
                 match self.own(at, name, &mut HashSet::new())? {
+                    Own::Outside => outside = Some((Member::Outside, given(at), at.clone())),
                     Own::Twice | Own::Unread => return Ok(None),
                     Own::Is(..) if *twice || found.is_some() => return Ok(None),
-                    Own::Is(symbol, of) => found = Some((symbol, of)),
+                    Own::Is(symbol, of) => found = Some((symbol, of, at.clone())),
                     Own::Lacks(embedded) => {
                         for of in embedded {
                             let of = if let Ty::Pointer(to) = &of { (**to).clone() } else { of };
@@ -731,14 +828,14 @@ impl<'a> Rules<'a> {
                 }
             }
             if found.is_some() {
-                // Of the types at this depth none is unread: `own` would have said so.
-                return Ok(found);
+                // Of the types at this depth none is unread: `own` would have said so. One outside, here or above, may have the name too.
+                return Ok(found.filter(|_| outside.is_none()));
             }
             seen.extend(level.iter().filter_map(|(of, _)| if let Ty::Named(id, _) = of { Some(*id) } else { None }));
             below.retain(|(of, _)| !matches!(of, Ty::Named(id, _) if seen.contains(id)));
             level = below;
         }
-        Ok(None)
+        Ok(outside)
     }
 
     /// `seen` holds the interfaces looked through on the way: one that is embedded twice counts once.
@@ -751,7 +848,7 @@ impl<'a> Rules<'a> {
             Ty::Named(id, args) => {
                 if let Id::Library(at) = id {
                     if let Some(&method) = library().at.get(format!("{}.{name}", library().lines[*at].0).as_str()) {
-                        return Ok(Own::Is(None, self.callable(&Scope { file: LISTED, class: args.clone(), own: none() }, library().lines[method].1)?));
+                        return Ok(Own::Is(Member::Outside, self.callable(&Scope { file: LISTED, class: args.clone(), own: none() }, library().lines[method].1)?));
                     }
                 }
                 match self.methods(*id)?.get(name).map(|list| &list[..]) {
@@ -761,7 +858,7 @@ impl<'a> Rules<'a> {
                             Some(written) => self.callable(&Scope { file, class: args.clone(), own: none() }, &written)?,
                             None => Ty::Function(Rc::new(Signature { params: Vec::new(), spread: false, results: none() })),
                         };
-                        return Ok(Own::Is(Some(symbol), of));
+                        return Ok(Own::Is(Member::Here(symbol), of));
                     }
                     Some(_) => return Ok(Own::Twice),
                     None => {}
@@ -774,7 +871,7 @@ impl<'a> Rules<'a> {
             Ty::Struct(fields, scope) => {
                 let mut named = fields.iter().filter(|field| *field.name == *name);
                 match (named.next(), named.next()) {
-                    (Some(field), None) => Ok(Own::Is(None, self.parse(scope, &field.of)?)),
+                    (Some(field), None) => Ok(Own::Is(if scope.file == LISTED { Member::Outside } else { Member::Other }, self.parse(scope, &field.of)?)),
                     (Some(_), Some(_)) => Ok(Own::Twice),
                     (None, _) => {
                         let exported = name.starts_with(char::is_uppercase);
@@ -792,9 +889,10 @@ impl<'a> Rules<'a> {
                 }
                 if let Some((_, nth, text)) = methods.own.iter().find(|(own, ..)| **own == *name) {
                     let symbol: Option<i64> = self.db.prepare_cached("SELECT id FROM symbol WHERE file = ?1 AND name = ?2 ORDER BY id LIMIT 1 OFFSET ?3")?.query_row(params![scope.file, name, nth], |row| row.get(0)).optional()?;
-                    return Ok(Own::Is(symbol, self.callable(scope, text)?));
+                    let of = if scope.file == LISTED { Member::Outside } else { symbol.map_or(Member::Other, Member::Here) };
+                    return Ok(Own::Is(of, self.callable(scope, text)?));
                 }
-                let (mut found, mut unread): (Option<(Option<i64>, Ty)>, bool) = (None, false);
+                let (mut found, mut unread, mut outside): (Option<(Member, Ty)>, bool, bool) = (None, false, false);
                 for embed in &methods.embeds {
                     let of = self.parse(scope, embed)?;
                     if matches!(of, Ty::Named(id, _) if !seen.insert(id)) {
@@ -802,22 +900,25 @@ impl<'a> Rules<'a> {
                     }
                     match self.own(&of, name, seen)? {
                         Own::Is(symbol, of) => match &found {
-                            Some((known, _)) if *known != symbol || symbol.is_none() => return Ok(Own::Twice),
+                            Some((known, _)) if *known != symbol || !matches!(symbol, Member::Here(_)) => return Ok(Own::Twice),
                             _ => found = Some((symbol, of)),
                         },
                         Own::Lacks(_) => {}
                         Own::Twice => return Ok(Own::Twice),
                         Own::Unread => unread = true,
+                        Own::Outside => outside = true,
                     }
                 }
                 Ok(match found {
                     Some((symbol, of)) => Own::Is(symbol, of),
                     None if unread => Own::Unread,
+                    None if outside => Own::Outside,
                     None => Own::Lacks(Vec::new()),
                 })
             }
             Ty::Open(bound) => self.own(bound, name, seen),
-            Ty::Predeclared("error") if name == "Error" => Ok(Own::Is(None, Ty::Function(Rc::new(Signature { params: Vec::new(), spread: false, results: Rc::new([Ty::Predeclared("string")]) })))),
+            Ty::Predeclared("error") if name == "Error" => Ok(Own::Is(Member::Outside, Ty::Function(Rc::new(Signature { params: Vec::new(), spread: false, results: Rc::new([Ty::Predeclared("string")]) })))),
+            Ty::Outside(_) => Ok(Own::Outside),
             Ty::Unknown | Ty::Infer(_) | Ty::Several(_) => Ok(Own::Unread),
             _ => Ok(Own::Lacks(Vec::new())),
         }
@@ -873,12 +974,23 @@ impl<'a> Rules<'a> {
                 if is_type {
                     return value(of);
                 }
+                if let Ty::Outside(mut brings) = of {
+                    // A method has no type parameters of its own. A function of a package may: what it is given may come back.
+                    if matches!(opened(parts[0]).0, b'g' | b'j') {
+                        for arg in &parts[1..] {
+                            let of = self.value(file, arg.trim_start_matches('~'))?;
+                            brings |= self.brings(&[of]);
+                        }
+                    }
+                    return value(given(&Ty::Outside(brings)));
+                }
                 value(self.called(file, &of, &parts[1..])?)
             }
             b'r' => {
                 let [of, nth] = split(rest, ';')[..] else { return value(Ty::Unknown) };
                 value(match self.value(file, of)? {
                     Ty::Several(list) => nth.parse::<usize>().ok().and_then(|nth| list.get(nth).cloned()).unwrap_or(Ty::Unknown),
+                    of @ Ty::Outside(_) => given(&of),
                     _ => Ty::Unknown,
                 })
             }
@@ -888,17 +1000,21 @@ impl<'a> Rules<'a> {
                     (b'v' | b'g', name) => self.target(file, name)?,
                     _ => Target::None,
                 };
-                let given = |this: &mut Self| -> Read<Args> { Ok(split(&args, ',').into_iter().map(|arg| this.parse(&scope, arg)).collect::<Read<Vec<_>>>()?.into()) };
+                let written = |this: &mut Self| -> Read<Args> { Ok(split(&args, ',').into_iter().map(|arg| this.parse(&scope, arg)).collect::<Read<Vec<_>>>()?.into()) };
                 match target {
                     Target::Type(id) => {
-                        let args = given(self)?;
+                        let args = written(self)?;
                         Ok((self.instance(id, args)?, true))
                     }
                     Target::Function(at, text) => {
                         let (constraints, text) = generic(&text);
-                        let given = given(self)?;
+                        let given = written(self)?;
                         let callee = Callee { file: at, constraints, text: text.into(), given };
                         value(if callee.given.len() < callee.constraints.len() { Ty::Generic(Rc::new(callee)) } else { self.filled(&callee, &callee.given)? })
+                    }
+                    Target::Outside => {
+                        let given = written(self)?;
+                        value(Ty::Outside(self.brings(&given)))
                     }
                     _ => {
                         let of = self.value(file, of)?;
@@ -916,7 +1032,11 @@ impl<'a> Rules<'a> {
             }
             b's' => {
                 let of = self.value(file, rest)?;
-                value(if let Ty::Channel(of) = self.underlying(&of)? { (*of).clone() } else { Ty::Unknown })
+                value(match self.underlying(&of)? {
+                    Ty::Channel(of) => (*of).clone(),
+                    of @ Ty::Outside(_) => given(&of),
+                    _ => Ty::Unknown,
+                })
             }
             b'a' => value(Ty::Pointer(Rc::new(self.value(file, rest)?))),
             b'd' => {
@@ -924,15 +1044,21 @@ impl<'a> Rules<'a> {
                 if is_type {
                     return Ok((Ty::Pointer(Rc::new(of)), true));
                 }
-                value(if let Ty::Pointer(of) = self.underlying(&of)? { (*of).clone() } else { Ty::Unknown })
+                value(match self.underlying(&of)? {
+                    Ty::Pointer(of) => (*of).clone(),
+                    of @ Ty::Outside(_) => given(&of),
+                    _ => Ty::Unknown,
+                })
             }
             b'o' => {
                 let [left, right] = split(rest, ';')[..] else { return value(Ty::Unknown) };
-                // A constant without a type takes the other one's.
-                match self.value(file, left)? {
-                    Ty::Unknown => value(self.value(file, right)?),
-                    of => value(of),
-                }
+                // A constant without a type takes the other one's. One from outside may be such a constant.
+                let (left, right) = (self.value(file, left)?, self.value(file, right)?);
+                value(match (left, right) {
+                    (Ty::Unknown, Ty::Outside(_)) => Ty::Unknown,
+                    (Ty::Unknown | Ty::Outside(_), of) => of,
+                    (of, _) => of,
+                })
             }
             _ => value(Ty::Unknown),
         }
@@ -963,6 +1089,7 @@ impl<'a> Rules<'a> {
                 }
                 (found, false)
             }
+            Target::Outside => (Ty::Outside(false), false),
             Target::None => (Ty::Unknown, false),
         })
     }
@@ -975,6 +1102,7 @@ impl<'a> Rules<'a> {
         Ok(match of {
             Ty::Slice(of) => (*of).clone(),
             Ty::Map(of) => of.1.clone(),
+            of @ Ty::Outside(_) => given(&of),
             _ => Ty::Unknown,
         })
     }
@@ -990,6 +1118,7 @@ impl<'a> Rules<'a> {
             Ty::Slice(of) => (*of).clone(),
             Ty::Map(of) => if first { &of.0 } else { &of.1 }.clone(),
             Ty::Channel(of) if first => (*of).clone(),
+            of @ Ty::Outside(_) => given(&of),
             // func(yield func(K, V) bool)
             Ty::Function(of) => match of.params.first().map(|given| self.underlying(given)).transpose()? {
                 Some(Ty::Function(given)) => given.params.get(usize::from(!first)).cloned().unwrap_or(Ty::Unknown),

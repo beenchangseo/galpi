@@ -23,16 +23,23 @@
 (struct_expression name: (generic_type_with_turbofish type: (type_identifier) @use.new))
 (struct_expression name: (scoped_type_identifier path: (_) @use.of name: (type_identifier) @use.new))
 
-(impl_item trait: [(type_identifier) @use.implements (generic_type type: (type_identifier) @use.implements)])
-(impl_item trait: [
+(impl_item type: (_) @use.by trait: [(type_identifier) @use.implements (generic_type type: (type_identifier) @use.implements)])
+(impl_item type: (_) @use.by trait: [
   (scoped_type_identifier path: (_) @use.of name: (type_identifier) @use.implements)
   (generic_type type: (scoped_type_identifier path: (_) @use.of name: (type_identifier) @use.implements))
 ])
-(trait_item bounds: (trait_bounds [(type_identifier) @use.extends (generic_type type: (type_identifier) @use.extends)]))
-(trait_item bounds: (trait_bounds [
+; `impl Shape for &Circle` too says what Circle's methods are called through.
+(impl_item type: (reference_type type: (_) @use.by) trait: [(type_identifier) @use.implements (generic_type type: (type_identifier) @use.implements)])
+(impl_item type: (reference_type type: (_) @use.by) trait: [
+  (scoped_type_identifier path: (_) @use.of name: (type_identifier) @use.implements)
+  (generic_type type: (scoped_type_identifier path: (_) @use.of name: (type_identifier) @use.implements))
+])
+(trait_item name: (_) @use.by bounds: (trait_bounds [(type_identifier) @use.extends (generic_type type: (type_identifier) @use.extends)]))
+(trait_item name: (_) @use.by bounds: (trait_bounds [
   (scoped_type_identifier path: (_) @use.of name: (type_identifier) @use.extends)
   (generic_type type: (scoped_type_identifier path: (_) @use.of name: (type_identifier) @use.extends))
 ]))
+(trait_item name: (_) @use.by bounds: (trait_bounds (higher_ranked_trait_bound type: [(type_identifier) @use.extends (generic_type type: (type_identifier) @use.extends)])))
 (type_parameter name: (type_identifier) @use.not)
 (type_binding name: (type_identifier) @use.not)
 (associated_type name: (type_identifier) @use.not)

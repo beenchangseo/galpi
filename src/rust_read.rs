@@ -5,9 +5,10 @@
 //! Types are Rust source without whitespace, comments, lifetimes and array lengths. The parts of a definition are joined with `|`:
 //! - A struct or enum: `S|<T:Bound>|field:Type;Variant.0:Type`. An alias: `A|<T>|Type`. A trait: `T|<T>|Super+Super|Item:Bound=Default;...`. A constant: `C|Type`.
 //! - A function: `KIND|<T:Bound>|Trait|Self type|where|<U:Bound>|self;Param type;...|Return type|where`, the first where and what is before it from the `impl` or `trait` around.
-//!   A `self` by value is written `self:own` and a `self: Pin<..>` `self:Pin`. KIND is `f` (no `impl` around), `i` (in an `impl`), `t` (in a trait), then `p` when an `impl` does not make it `pub` or `pub(crate)`, and `a` when it is async.
+//!   A `self` by value is written `self:own` and a `self: Pin<..>` `self:Pin`. KIND is `f` (no `impl` around), `i` (in an `impl`), `t` (in a trait), then `p` when an `impl` does not make it `pub` or `pub(crate)` (`ps` for `pub(super)`, `po` for `pub(in ..)`), and `a` when it is async.
 //! - A `LET` row: the value, then what the code after it says about the type: `N` for a call N made on it or on what such a call gives, `=E` for an expression of the same type.
-//! - An `impl` row: `<T:Bound>|Trait|Self type|where|Item=Type;...`. Its holder is the type, or for a type parameter (`impl<N: Node> Ext for N`) the trait, with rank 1.
+//! - An `impl` row: `<T:Bound>|Trait|Self type|where|Item=Type;const NAME=Type;...`. Its holder is the type, or for a type parameter (`impl<N: Node> Ext for N`) the trait, with rank 1.
+//!   An `impl` of no trait has one when it declares constants.
 //!
 //! `Call::expr` is what the call is made on, a `<A,B>` piece when type arguments are written, and one piece per argument, joined with `|`. What it is made on is an expression, or `P(path)` for `path(..)`. An expression is one of:
 //! - `u(N)` a local that a `LET` row describes, `t(Type)` a value of a type, `s()` self, `g(path)` a constant, `c(N)` the value of the file's Nth call, `k(path;E...)` a value made by `Some(E)` and the like, `T(E;E)` a tuple, `A(E)` an array
@@ -16,6 +17,9 @@
 //! - `d(E)` `*E` (`*self` of a `&self` is `s()`), `r(E)` `&*E`, `q(E)` `E?`, `w(E)` `E.await`, `o(E)` what calling E gives, `a(Type;E)` E where a type with open parts (`Vec<_>`) is asked for, `b(E;E)` branches of one type, `l(COUNT;E)` a closure and its value, `p(N;I;J)` parameter J of the closure that is argument I of call N, `n(N;I)` what call N asks for as argument I, `j(E;J)` parameter J of the function E, and nothing for what is not read
 //!
 //! A last piece `>E` is the type asked for where the call stands.
+//!
+//! Where a field is asked for (`Reader::member`), each place that names it gets what it is a field of: `f(E;name)` for `E.name`, `v(E;PATH;name)` for a field of a struct expression or pattern of PATH,
+//! and nothing for the name of a method call. The rows are the same with and without it.
 use std::collections::{BTreeSet, HashMap};
 use std::rc::Rc;
 use std::sync::LazyLock;
@@ -100,6 +104,10 @@ struct Reader<'a, 't> {
     call_at: &'a HashMap<usize, usize>,
     symbol_at: &'a HashMap<(usize, usize, String), Vec<usize>>,
     block_uses: &'a [BlockUse],
+    /// A field whose places are asked for (`Facts::places`).
+    member: Option<&'a str>,
+    /// Where it is named, and what it is a field of there.
+    places: Vec<(usize, String)>,
     locals: Vec<(&'t str, Rc<str>)>,
     /// The first five parts of a function's text, of the `impl` or `trait` around.
     header: Option<String>,
@@ -127,7 +135,8 @@ struct Reader<'a, 't> {
     cursor: TreeCursor<'t>,
 }
 
-/// Fills `Symbol::written` and `Call::expr`. Returns the `impl` rows and the type names and paths they write.
+/// Fills `Symbol::written` and `Call::expr`. Returns the `impl` rows, the type names and paths they write, and the places of `member`.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn read(
     root: Node,
     text: &str,
@@ -137,8 +146,9 @@ pub(crate) fn read(
     symbols: &mut [Symbol],
     calls: &mut [Call],
     block_uses: &[BlockUse],
-) -> (Vec<Typed>, BTreeSet<String>) {
-    let mut reader = Reader { text, original, call_at, symbol_at, block_uses, locals: Vec::new(), header: None, borrowed: false, this: "s()".to_string(), returned: Vec::new(), broken: Vec::new(), asked: String::new(), gives: String::new(), asking: BTreeSet::new(), lets: Vec::new(), rooted: HashMap::new(), written: Vec::new(), exprs: Vec::new(), impls: Vec::new(), wanted: BTreeSet::new(), depth: 0, cursor: root.walk() };
+    member: Option<&str>,
+) -> (Vec<Typed>, BTreeSet<String>, Vec<(usize, String)>) {
+    let mut reader = Reader { text, original, call_at, symbol_at, block_uses, member, places: Vec::new(), locals: Vec::new(), header: None, borrowed: false, this: "s()".to_string(), returned: Vec::new(), broken: Vec::new(), asked: String::new(), gives: String::new(), asking: BTreeSet::new(), lets: Vec::new(), rooted: HashMap::new(), written: Vec::new(), exprs: Vec::new(), impls: Vec::new(), wanted: BTreeSet::new(), depth: 0, cursor: root.walk() };
     reader.all(root);
     for (at, written) in reader.written {
         symbols[at].written = Some(written);
@@ -156,7 +166,7 @@ pub(crate) fn read(
         call.expr = Some(call.field.iter().flat_map(|path| path.split('.')).fold(on, |on, name| format!("f({on};{name})")));
     }
     let lets = reader.lets.into_iter().enumerate().map(|(at, of)| Typed { holder: at.to_string(), name: LET.to_string(), of, rank: 0 });
-    (reader.impls.into_iter().chain(lets).collect(), reader.wanted)
+    (reader.impls.into_iter().chain(lets).collect(), reader.wanted, reader.places)
 }
 
 impl<'t> Reader<'_, 't> {
@@ -287,6 +297,13 @@ impl<'t> Reader<'_, 't> {
         }
     }
 
+    /// Notes what the field asked for is a field of where `name` names it. '' says that it is none.
+    fn seen(&mut self, name: Option<Node<'t>>, of: impl FnOnce() -> String) {
+        if let Some(name) = name.filter(|name| self.member == Some(&self.text[name.byte_range()])) {
+            self.places.push((name.start_byte(), of()));
+        }
+    }
+
     /// Reads fields: `name:Type;`, or `0:Type;` where they have no names.
     fn fields(&mut self, body: Option<Node<'t>>, under: &str, out: &mut String) {
         let Some(body) = body else { return };
@@ -307,7 +324,9 @@ impl<'t> Reader<'_, 't> {
     }
 
     fn function(&mut self, node: Node<'t>) {
-        let (around, locals, borrowed, this) = (self.header.take(), std::mem::take(&mut self.locals), self.borrowed, std::mem::replace(&mut self.this, "s()".to_string()));
+        // Of what the function around names, only constants reach into this one.
+        let constants = self.locals.iter().filter(|(name, _)| name.starts_with(|c: char| c.is_ascii_uppercase())).cloned().collect();
+        let (around, locals, borrowed, this) = (self.header.take(), std::mem::replace(&mut self.locals, constants), self.borrowed, std::mem::replace(&mut self.this, "s()".to_string()));
         let head = around.clone().unwrap_or_else(|| "f||||".to_string());
         let generics = self.part(node.child_by_field_id(FIELDS.type_parameters));
         let mut params = Vec::new();
@@ -342,8 +361,14 @@ impl<'t> Reader<'_, 't> {
         let bounds = self.part(part("where_clause"));
         let is_async = part("function_modifiers").is_some_and(|words| self.text(words).contains("async"));
         let (kind, rest) = head.split_at(1);
-        let hidden = kind == "i" && !part("visibility_modifier").is_some_and(|word| matches!(self.text(word), "pub" | "pub(crate)"));
-        self.note(node, format!("{kind}{}{}{rest}|{generics}|{}|{returns}|{bounds}", if hidden { "p" } else { "" }, if is_async { "a" } else { "" }, params.join(";")));
+        let hidden = match part("visibility_modifier").map(|word| self.text(word)) {
+            _ if kind != "i" => "",
+            Some("pub" | "pub(crate)") => "",
+            Some("pub(super)") => "ps",
+            Some(word) if word.starts_with("pub(in") => "po",
+            _ => "p",
+        };
+        self.note(node, format!("{kind}{hidden}{}{rest}|{generics}|{}|{returns}|{bounds}", if is_async { "a" } else { "" }, params.join(";")));
         if let Some(body) = node.child_by_field_id(FIELDS.body) {
             let of = if returns.is_empty() { String::new() } else { format!("t({returns})") };
             let around = (std::mem::take(&mut self.returned), std::mem::replace(&mut self.gives, of.clone()));
@@ -409,10 +434,16 @@ impl<'t> Reader<'_, 't> {
                     let (bounds, of) = (self.part(item.child_by_field_id(FIELDS.bounds)), self.part(item.child_by_field_id(FIELDS.of_type)));
                     types.push_str(&format!("{}{bounds}={of};", self.text(name)));
                 }
+                for item in body.filter(|_| !is_trait).map(|node| self.children(node)).unwrap_or_default().into_iter().filter(|item| item.kind() == "const_item") {
+                    if let Some(name) = item.child_by_field_id(FIELDS.name) {
+                        let of = self.part(item.child_by_field_id(FIELDS.of_type));
+                        types.push_str(&format!("const {}={of};", self.text(name)));
+                    }
+                }
                 if is_trait {
                     let above = self.part(node.child_by_field_id(FIELDS.bounds));
                     self.note(node, format!("T|{generics}|{}|{types}", above.trim_start_matches(':')));
-                } else if !of.is_empty() && !PLAIN.contains(&last(&of)) {
+                } else if if of.is_empty() { !types.is_empty() } else { !PLAIN.contains(&last(&of)) } {
                     let name = this.split('<').next().unwrap_or("").to_string();
                     let own = node.child_by_field_id(FIELDS.type_parameters).map(|node| self.children(node)).unwrap_or_default().into_iter().any(|param| param.child_by_field_id(FIELDS.name).is_some_and(|of| self.text(of) == name));
                     let holder = if own { of.split('<').next().unwrap_or("").to_string() } else { name };
@@ -433,6 +464,16 @@ impl<'t> Reader<'_, 't> {
         true
     }
 
+    /// Names the constants of a block or module: they are there from its start.
+    fn constants(&mut self, items: &[Node<'t>]) {
+        for item in items.iter().filter(|item| matches!(item.kind(), "const_item" | "static_item")) {
+            if let Some(name) = item.child_by_field_id(FIELDS.name) {
+                let of = self.part(item.child_by_field_id(FIELDS.of_type));
+                self.locals.push((self.text(name), format!("t({of})").into()));
+            }
+        }
+    }
+
     /// `value` where the place asks for a type.
     fn asking(&mut self, node: Node<'t>, asked: String) -> String {
         self.asked = if asked.len() > LONGEST / 2 { String::new() } else { asked };
@@ -449,6 +490,7 @@ impl<'t> Reader<'_, 't> {
         match node.kind() {
             "identifier" => self.text(node) == "None",
             "array_expression" => node.named_child_count() == 0,
+            "macro_invocation" => self.empty_vec(node).is_some(),
             "call_expression" => {
                 let of = node.child_by_field_id(FIELDS.function).filter(|of| of.kind() != "field_expression");
                 let given = node.child_by_field_id(FIELDS.arguments).map(|given| self.children(given)).unwrap_or_default();
@@ -456,6 +498,12 @@ impl<'t> Reader<'_, 't> {
             }
             _ => false,
         }
+    }
+
+    /// The macro of `vec![]`: with nothing in it, it is not opened.
+    fn empty_vec(&self, node: Node<'t>) -> Option<&'static str> {
+        let (name, given) = self.text(node).split_once('!')?;
+        vec_word(name.trim_end()).filter(|_| given.chars().all(|c| c.is_whitespace() || "[](){}".contains(c)))
     }
 
     /// The open local that a value is, or is a part of.
@@ -537,6 +585,7 @@ impl<'t> Reader<'_, 't> {
             "field_expression" => {
                 let of = field(FIELDS.value).map_or(NONE.to_string(), |value| self.value(value));
                 let name = field(FIELDS.field).map_or("", |name| self.text(name));
+                self.seen(field(FIELDS.field), || format!("f({of};{name})"));
                 if of == NONE { of } else { format!("f({of};{name})") }
             }
             "parenthesized_expression" => self.children(node).first().map_or(NONE.to_string(), |inner| self.asking(*inner, asked)),
@@ -548,9 +597,12 @@ impl<'t> Reader<'_, 't> {
                 let part = if asked.is_empty() { asked } else { format!("i({asked})") };
                 let of: Vec<String> = self.children(node).into_iter().map(|child| self.asking(child, part.clone())).collect();
                 let of = of.first().map_or(NONE, |first| first);
-                // Opened, `vec![x]` is `[x]`.
-                let is_vec = self.original[..node.start_byte()].trim_end().strip_suffix('!').is_some_and(|before| before.trim_end().ends_with("vec"));
-                if is_vec { format!("k(vec;{of})") } else { format!("A({of})") }
+                // Opened, `vec![x]` is `[x]`. What another macro makes of it is not known.
+                match self.original[..node.start_byte()].trim_end().strip_suffix('!').map(|before| vec_word(before.trim_end())) {
+                    Some(Some(vec)) => format!("k({vec};{of})"),
+                    Some(None) => NONE.to_string(),
+                    None => format!("A({of})"),
+                }
             }
             "reference_expression" => {
                 let of = field(FIELDS.value).map_or(NONE.to_string(), |value| self.asking(value, asked));
@@ -594,6 +646,15 @@ impl<'t> Reader<'_, 't> {
                         Some(name) => format!("v(;{of};{})", self.text(name)),
                         None => format!("t({of})"),
                     };
+                    if self.member.is_some() {
+                        // `S { name }` gives the field of the name its value.
+                        let name = part.child_by_field_id(FIELDS.field).or_else(|| self.children(part).first().copied().filter(|_| part.kind() == "shorthand_field_initializer"));
+                        let written = name.map_or("", |name| self.text(name));
+                        // Outside a function no row says what `Self` is: the `impl` around does.
+                        let this = self.header.as_deref().and_then(|header| header.split('|').nth(3)).filter(|_| of == "Self" || of.starts_with("Self::"));
+                        let of = this.map_or(of.clone(), |this| format!("{this}{}", &of[4..]));
+                        self.seen(name, || format!("v(;{of};{written})"));
+                    }
                     self.asking(part, asked);
                 }
                 format!("t({of})")
@@ -682,12 +743,21 @@ impl<'t> Reader<'_, 't> {
             "block" => {
                 let parts = self.children(node);
                 let ends = parts.last().is_some_and(|last| last.kind() == "expression_statement" && self.text(*last).ends_with(';'));
+                self.constants(&parts);
                 let mut last = NONE.to_string();
                 for (at, part) in parts.iter().enumerate() {
                     last = self.asking(*part, if at + 1 == parts.len() && !ends { asked.clone() } else { String::new() });
                 }
                 self.locals.truncate(mark);
                 if ends { NONE.to_string() } else { last }
+            }
+            // Of an inline module. The constants of the file itself are symbols.
+            "declaration_list" => {
+                let items = self.children(node);
+                self.constants(&items);
+                items.into_iter().for_each(|item| drop(self.value(item)));
+                self.locals.truncate(mark);
+                NONE.to_string()
             }
             "expression_statement" | "unsafe_block" | "const_block" => {
                 let mut last = NONE.to_string();
@@ -724,6 +794,9 @@ impl<'t> Reader<'_, 't> {
                 NONE.to_string()
             }
             "macro_invocation" => {
+                if let Some(vec) = self.empty_vec(node) {
+                    return format!("k({vec};)");
+                }
                 let stands = node.parent().is_some_and(|around| matches!(around.kind(), "expression_statement" | "block"));
                 if let Some((_, given)) = self.text(node).split_once('!').filter(|(name, _)| stands && matches!(last(name), "pin" | "pin_mut")) {
                     self.pin(given);
@@ -782,7 +855,11 @@ impl<'t> Reader<'_, 't> {
             func = func.child_by_field_id(FIELDS.function).unwrap_or(func);
         }
         let (on, name) = match func.kind() {
-            "field_expression" => (func.child_by_field_id(FIELDS.value).map_or(NONE.to_string(), |value| self.value(value)), func.child_by_field_id(FIELDS.field)),
+            "field_expression" => {
+                // `x.name()` calls a method, whatever fields x has.
+                self.seen(func.child_by_field_id(FIELDS.field), String::new);
+                (func.child_by_field_id(FIELDS.value).map_or(NONE.to_string(), |value| self.value(value)), func.child_by_field_id(FIELDS.field))
+            }
             "identifier" if !self.locals.iter().any(|(of, _)| *of == self.text(func)) => (format!("P({})", self.used(func)), Some(func)),
             "scoped_identifier" => {
                 let path = self.part(Some(func));
@@ -888,7 +965,16 @@ impl<'t> Reader<'_, 't> {
             "mut_pattern" | "ref_pattern" | "reference_pattern" => self.children(pattern).into_iter().filter(|inner| inner.kind() != "mutable_specifier").for_each(|inner| self.bind(inner, of)),
             "captured_pattern" => self.children(pattern).into_iter().for_each(|inner| self.bind(inner, of)),
             // The names of each side are the same names.
-            "or_pattern" => self.children(pattern).first().map(|first| self.bind(*first, of)).unwrap_or(()),
+            "or_pattern" => {
+                let sides = self.children(pattern);
+                sides.first().map(|first| self.bind(*first, of)).unwrap_or(());
+                // The other sides are read only for the fields they name.
+                for side in sides.into_iter().skip(if self.member.is_some() { 1 } else { usize::MAX }) {
+                    let mark = self.locals.len();
+                    self.bind(side, of);
+                    self.locals.truncate(mark);
+                }
+            }
             "tuple_pattern" | "slice_pattern" => {
                 let mut after = false;
                 for (nth, inner) in self.listed(pattern) {
@@ -912,6 +998,7 @@ impl<'t> Reader<'_, 't> {
                     if inner.kind() == "field_pattern" {
                         let name = inner.child_by_field_id(FIELDS.name);
                         let part = format!("v({of};{path};{})", name.map_or("", |name| self.text(name)));
+                        self.seen(name, || part.clone());
                         if let Some(inner) = inner.child_by_field_id(FIELDS.pattern).or(name) {
                             self.bind(inner, &part);
                         }
@@ -950,6 +1037,15 @@ pub(crate) fn names(text: &str) -> impl Iterator<Item = &str> {
         (name, rest) = rest.split_at(end);
         Some(name)
     })
+}
+
+/// The function that stands for the macro a text ends with, when it is `vec`, `smallvec` or the like.
+fn vec_word(text: &str) -> Option<&'static str> {
+    match text.rsplit(|c: char| !(c.is_alphanumeric() || c == '_')).next() {
+        Some("smallvec") => Some("smallvec"),
+        Some(word) if word.ends_with("vec") => Some("vec"),
+        _ => None,
+    }
 }
 
 /// Whether a written type leaves a part open (`Vec<_>`).

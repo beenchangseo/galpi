@@ -18,7 +18,7 @@ use crate::{
 };
 
 /// Longest `calls:` line of an answer about something else. Every answer pays for it, so what does not fit is only counted.
-const SUMMARY: usize = 160;
+pub(crate) const SUMMARY: usize = 160;
 
 /// One kind of link kept in tables other than `tied`.
 struct Kind {
@@ -148,6 +148,7 @@ pub(crate) struct Site {
     pub symbol: i64,
     pub file: i64,
     pub line: usize,
+    pub call: i64,
     /// The definition the call is written in. None at the top level of the file.
     pub caller: Option<i64>,
 }
@@ -252,21 +253,21 @@ impl<'a> Callers<'a> {
         // One of each name and holder, for the links that go by them.
         let mut alike = self.db.prepare_cached("SELECT json_group_array(id) FROM (SELECT MIN(s.id) AS id FROM json_each(?1) q CROSS JOIN symbol s WHERE s.id = q.value GROUP BY s.file, s.name, s.container)")?;
         let first: String = alike.query_row([&asked], |row| row.get(0))?;
-        let site = |row: &rusqlite::Row| Ok(Site { symbol: row.get(0)?, file: row.get(1)?, line: row.get(2)?, caller: row.get(3)? });
+        let site = |row: &rusqlite::Row| Ok(Site { symbol: row.get(0)?, file: row.get(1)?, line: row.get(2)?, caller: row.get(3)?, call: row.get(4)? });
         let mut sites: Vec<Site> = Vec::new();
         for Kind { tables, only, alike } in kinds(resolver) {
-            let mut links = self.db.prepare_cached(&format!("SELECT s.id, c.file, c.line, c.caller FROM json_each(?1) q CROSS JOIN {tables} WHERE s.id = q.value AND {only}"))?;
+            let mut links = self.db.prepare_cached(&format!("SELECT s.id, c.file, c.line, c.caller, c.id FROM json_each(?1) q CROSS JOIN {tables} WHERE s.id = q.value AND {only}"))?;
             for found in links.query_map([if alike { &first } else { &asked }], site)? {
                 sites.push(found?);
             }
         }
         if resolver == Some(Resolver::Java) {
-            for found in self.db.prepare_cached(&static_imported("s.id, c.file, c.line, c.caller", ""))?.query_map([&asked], site)? {
+            for found in self.db.prepare_cached(&static_imported("s.id, c.file, c.line, c.caller, c.id", ""))?.query_map([&asked], site)? {
                 sites.push(found?);
             }
         }
         let mut tied = self.db.prepare_cached(
-            "SELECT s.id, c.file, c.line, c.caller FROM json_each(?1) q CROSS JOIN symbol s CROSS JOIN tied h ON h.def = s.file AND h.name = s.name AND h.holder = COALESCE(s.container, '')
+            "SELECT s.id, c.file, c.line, c.caller, c.id FROM json_each(?1) q CROSS JOIN symbol s CROSS JOIN tied h ON h.def = s.file AND h.name = s.name AND h.holder = COALESCE(s.container, '')
                 CROSS JOIN call c ON c.id = h.call WHERE s.id = q.value",
         )?;
         for found in tied.query_map([&first], site)? {
@@ -277,7 +278,7 @@ impl<'a> Callers<'a> {
         }
         self.sort_out(&first)?;
         let mut about = self.db.prepare_cached("SELECT file, name, COALESCE(container, '') FROM symbol WHERE id = ?1")?;
-        let mut place = self.db.prepare_cached("SELECT ?1, file, line, caller FROM call WHERE id = ?2")?;
+        let mut place = self.db.prepare_cached("SELECT ?1, file, line, caller, id FROM call WHERE id = ?2")?;
         for symbol in serde_json::from_str::<Vec<i64>>(&first).expect("the list just made") {
             let definition = about.query_row([symbol], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?;
             for call in self.sorted.get(&definition).into_iter().flatten() {
@@ -460,9 +461,16 @@ pub(crate) fn full(holder: Option<&str>, name: &str) -> String {
 pub(crate) fn summary(db: &Connection, found: &[&Found]) -> rusqlite::Result<Option<String>> {
     let calls = calls(db, found)?;
     let own = found[0].2.as_str();
-    let (mut line, mut shown) = (String::new(), 0);
     // What another file defines comes first: the source of this file is at hand.
-    'files: for (path, reached) in by_file(calls.confirmed.iter().filter(|at| at.path != own).chain(calls.confirmed.iter().filter(|at| at.path == own))) {
+    let (line, shown) = in_a_line(own, SUMMARY, calls.confirmed.iter().filter(|at| at.path != own).chain(calls.confirmed.iter().filter(|at| at.path == own)));
+    let left: Vec<String> = [(calls.confirmed.len() - shown, "more"), (calls.unconfirmed.len(), "unconfirmed")].iter().filter(|(n, _)| *n > 0).map(|(n, what)| format!("{n} {what}")).collect();
+    Ok(Some([line, left.join(", ")].iter().filter(|part| !part.is_empty()).cloned().collect::<Vec<_>>().join("; ")).filter(|line| !line.is_empty()))
+}
+
+/// Definitions in one line, by file, and how many of them it holds: the first always, others while they fit in `most` characters. `own` is the file asked about.
+pub(crate) fn in_a_line<'a>(own: &str, most: usize, reached: impl Iterator<Item = &'a Reached>) -> (String, usize) {
+    let (mut line, mut shown) = (String::new(), 0);
+    'files: for (path, reached) in by_file(reached) {
         let mut last = None;
         for one in reached {
             let head = match last {
@@ -475,7 +483,7 @@ pub(crate) fn summary(db: &Connection, found: &[&Found]) -> rusqlite::Result<Opt
                 holder => full(holder.as_deref(), &one.name),
             };
             let item = format!("{head} {name}:{}", one.line);
-            if shown > 0 && line.chars().count() + item.chars().count() > SUMMARY {
+            if shown > 0 && line.chars().count() + item.chars().count() > most {
                 break 'files;
             }
             line.push_str(&item);
@@ -483,8 +491,7 @@ pub(crate) fn summary(db: &Connection, found: &[&Found]) -> rusqlite::Result<Opt
             last = Some(one.holder.as_ref());
         }
     }
-    let left: Vec<String> = [(calls.confirmed.len() - shown, "more"), (calls.unconfirmed.len(), "unconfirmed")].iter().filter(|(n, _)| *n > 0).map(|(n, what)| format!("{n} {what}")).collect();
-    Ok(Some([line, left.join(", ")].iter().filter(|part| !part.is_empty()).cloned().collect::<Vec<_>>().join("; ")).filter(|line| !line.is_empty()))
+    (line, shown)
 }
 
 /// Definitions grouped by file, in the order the files first come.

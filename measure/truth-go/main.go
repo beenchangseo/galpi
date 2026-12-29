@@ -8,6 +8,9 @@
 //	<prefix>.imports.jsonl  one line per import, in the truth format measure/imports-compare.mjs reads.
 //	    module folder (project), file (file), import path (spec), the package's folder in the repository (target, null if outside), whether go list found the package (r).
 //	<prefix>.files.jsonl    one line per .go file on disk: module folder (project), file (file), why the type checker did not read it (why, "" if read).
+//	<prefix>.fields.jsonl   one line per place a struct field is named, in the form measure/properties-compare.mjs reads: file, line, name,
+//	    what the place is (k: `use` for x.name, `key` for a key of a struct literal), the declaration [file, line] if it is in the repository (d), whether it is outside it (o).
+//	    A promoted field is written at the place the embedded struct declares it, and an embedded type is a field of its own name.
 //	stderr: summary, count of unread files per reason, error count per package.
 //
 // All paths are relative to the repository folder, and the repository folder itself is ".". Lines count only line feeds; //line directives are not followed.
@@ -97,6 +100,15 @@ type link struct {
 	R       bool    `json:"r"`
 }
 
+type place struct {
+	File string   `json:"file"`
+	Line int      `json:"line"`
+	Name string   `json:"name"`
+	K    string   `json:"k"`
+	D    [][2]any `json:"d"`
+	O    bool     `json:"o"`
+}
+
 type seen struct {
 	Project *string `json:"project"`
 	File    string  `json:"file"`
@@ -121,6 +133,7 @@ type truth struct {
 	links   map[[2]string]link
 	errors  map[string]string // package ID → error count and first error
 	exprs   int               // call expressions in files read
+	fields  []place           // places a field is named in files read
 }
 
 // Path relative to the repository folder. false if outside the repository.
@@ -387,6 +400,32 @@ func (t *truth) check(dir string, paths []string) {
 				row.D = append(row.D, found)
 				return true
 			})
+			ast.Inspect(file, func(n ast.Node) bool {
+				var name *ast.Ident
+				kind := "use"
+				switch n := n.(type) {
+				case *ast.SelectorExpr:
+					name = n.Sel
+				case *ast.KeyValueExpr:
+					name, _ = n.Key.(*ast.Ident)
+					kind = "key"
+				}
+				if name == nil {
+					return true
+				}
+				field, ok := p.TypesInfo.Uses[name].(*types.Var)
+				if !ok || !field.IsField() {
+					return true
+				}
+				row := place{File: here, Line: line(name.Pos()), Name: name.Name, K: kind, D: [][2]any{}}
+				if at, inside := t.rel(fset.File(field.Pos()).Name()); inside {
+					row.D = append(row.D, [2]any{at, line(field.Pos())})
+				} else {
+					row.O = true
+				}
+				t.fields = append(t.fields, row)
+				return true
+			})
 		}
 		if mine && len(p.Errors) > 0 {
 			t.errors[p.ID] = fmt.Sprintf("%d errors, first: %s", len(p.Errors), p.Errors[0])
@@ -631,6 +670,19 @@ func run(repo, prefix string) error {
 		files = append(files, row)
 	}
 	if err := write(prefix+".files.jsonl", files); err != nil {
+		return err
+	}
+	sort.Slice(t.fields, func(i, j int) bool {
+		a, b := t.fields[i], t.fields[j]
+		if a.File != b.File {
+			return a.File < b.File
+		}
+		if a.Line != b.Line {
+			return a.Line < b.Line
+		}
+		return a.Name < b.Name
+	})
+	if err := write(prefix+".fields.jsonl", t.fields); err != nil {
 		return err
 	}
 	// Every file read must be in the on-disk file list. Otherwise the file-finding rule disagrees with the go command.

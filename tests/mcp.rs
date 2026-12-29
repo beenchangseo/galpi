@@ -180,11 +180,13 @@ fn body(answer: &str) -> Vec<&str> {
     searched(answer).0.into_iter().skip(1).collect()
 }
 
-/// The lines of an answer without those of its text search, and those.
+const COMPLETE: &str = "complete: every line with the name and every override is listed or counted above";
+
+/// The lines of an answer without those of its text search, and those. Neither has the one that says nothing is left out.
 fn searched(answer: &str) -> (Vec<&str>, Vec<&str>) {
     let mut within = false;
-    answer.lines().partition(|line| {
-        within = line.starts_with("text search for the word ") || within && line.starts_with("  ");
+    answer.lines().filter(|line| *line != COMPLETE).partition(|line| {
+        within = line.starts_with("`git grep --untracked -w ") || within && line.starts_with("  ");
         !within
     })
 }
@@ -801,13 +803,16 @@ fn a_cursor_continues_only_for_the_same_name_and_file() {
     for query in [
         json!({ "name": "use0", "file": "src/lib.ts", "cursor": cursor }),
         json!({ "name": "target", "file": "src/app.ts", "cursor": cursor }),
-        json!({ "name": "target", "cursor": cursor }),
     ] {
         let (failed, answer) = client.find(query);
         assert!(failed && error(&answer) == Some("bad_cursor"), "{answer}");
     }
+    // Left out or in a list with others, the file and the name are clear from the cursor.
     let (failed, next) = client.find(json!({ "name": "target", "file": "src/lib.ts", "cursor": cursor }));
     assert!(!failed && !lines_of(&next).is_empty(), "{next}");
+    for query in [json!({ "name": "target", "cursor": cursor }), json!({ "name": "use0, target", "cursor": cursor })] {
+        assert_eq!(client.find(query).1, next);
+    }
     let _ = fs::remove_dir_all(dir);
 }
 
@@ -1303,116 +1308,168 @@ fn unindexed_language_file_and_empty_worktree_state_why_nothing_was_found() {
     let _ = fs::remove_dir_all(dir);
 }
 
+/// The callers in an answer, as `file:line name`, with a `?` where the call is not confirmed.
+fn callers(answer: &str) -> Vec<String> {
+    let (mut file, mut mark, mut found) = ("", "", Vec::new());
+    for line in body(answer).iter().skip_while(|line| !line.starts_with("callers: ")).skip(1) {
+        if let Some(call) = line.strip_prefix("  ") {
+            // Not the lines around a call outside every function.
+            if call.split(' ').next().is_some_and(|number| number.parse::<u32>().is_ok()) {
+                found.push(format!("{file}:{}{mark}", call.split(" | ").next().unwrap()));
+            }
+        } else if line.starts_with("text search ") || *line == "other uses:" {
+            break;
+        } else if let Some(rest) = line.strip_prefix("unconfirmed") {
+            (file, mark) = ("", if rest.is_empty() { "" } else { "?" });
+        } else {
+            file = line;
+        }
+    }
+    found
+}
+
 #[test]
-fn files_that_are_not_read_are_told_when_they_name_what_was_asked_about() {
-    let dir = scratch("unread");
+fn component_files_call_what_they_name() {
+    let dir = scratch("components");
     committed(
         &dir,
         &[
             (".gitignore", "out/\n"),
-            ("src/api.ts", "export function load() { return 1; }\nexport const save = () => load();\nfunction inner() { return 2; }\nexport class Store {\n  reset() { return inner(); }\n}\nexport const store = new Store();\nexport function useList() {\n  const add = () => save();\n  return { add };\n}\nexport default function plain() {}\n"),
-            ("src/api.py", "def load():\n    return 1\n"),
-            ("src/Page.vue", "<script setup lang=\"ts\">\nimport { load, store } from './api';\nload();\nstore.reset();\n</script>\n"),
-            // What a function returns is reached through that function. A word of a text is no use.
-            ("src/List.svelte", "<script lang=\"ts\">\n  import { useList } from './api';\n  const { add } = useList();\n</script>\n<button onclick={add}>load and save</button>\n"),
-            ("src/pages/index.astro", "---\nimport * as api from '../api';\nconst one = api.load();\n---\n<p>{one}</p>\n"),
-            ("out/Old.vue", "<script>\nimport { load, save } from '../src/api';\n</script>\n"),
+            ("src/api.ts", "export function load() { return 1; }\nexport const save = () => load();\nexport class Store {\n  reset() {}\n}\nexport const store = new Store();\nexport function useList() {\n  const add = () => save();\n  return { add };\n}\nexport default function plain() {}\n"),
+            ("src/Page.vue", "<script setup lang=\"ts\">\nimport { load, store } from './api';\nimport { computed } from 'vue';\nload();\nconst held = computed(() => store);\nheld.value.reset();\n</script>\n<template>\n  <p v-if=\"load()\" @click=\"held.reset()\">load</p>\n</template>\n"),
+            // A word of a text is no use.
+            ("src/List.svelte", "<script lang=\"ts\">\n  import { useList } from './api';\n  import Page from './Page.vue';\n  const { add } = useList();\n</script>\n<button onclick={() => add()}>load and save</button>\n<Page />\n"),
+            ("src/pages/index.astro", "---\nimport * as api from '../api';\nconst one = api.load();\n---\n<p>{one}</p>\n{[1].map(() => <b>{api.save()}</b>)}\n"),
+            ("out/Old.vue", "<script>\nimport { load, save } from '../src/api';\nload();\n</script>\n"),
+            // Nuxt and others import components by themselves.
+            ("src/my-card.vue", "<template><b>1</b></template>\n"),
+            ("src/Cards.vue", "<template>\n<my-card />\n<MyCard />\n</template>\n"),
         ],
     );
     let mut client = Client::handshake(&dir, &[]);
-    let told = |answer: &str| answer.lines().find(|line| line.starts_with("not read: ")).map(str::to_string);
-    let load = client.find_settled(json!({ "name": "load", "file": "src/api.ts", "source": false }));
-    let line = "not read: 2 .astro/.vue files name load: src/Page.vue, src/pages/index.astro";
-    assert_eq!(body(&load), ["src/api.ts:1-1 function load", "callers: 1 confirmed, 0 unconfirmed; other uses: 0", line, "src/api.ts", "  2 save | export const save = () => load();"]);
-    for show in ["impact", "tests", "uses"] {
-        let (_, answer) = client.find(json!({ "name": "load", "file": "src/api.ts", "show": show }));
-        assert_eq!(told(&answer).as_deref(), Some(line), "{show}: {answer}");
+    let load = client.find_settled(json!({ "name": "load" }));
+    assert_eq!(callers(&load), ["src/Page.vue:4 -", "src/Page.vue:9 Page", "src/api.ts:2 save", "src/pages/index.astro:3 one"], "{load}");
+    let mut ask = |name: &str| client.find(json!({ "name": name })).1;
+    for (name, want) in [
+        ("save", vec!["src/api.ts:8 useList.add", "src/pages/index.astro:6 Index"]),
+        ("Store.reset", vec!["src/Page.vue:6 -", "src/Page.vue:9 Page"]),
+        ("add", vec!["src/List.svelte:6 List"]),
+        ("Page", vec!["src/List.svelte:7 List"]),
+    ] {
+        let answer = ask(name);
+        assert_eq!(callers(&answer), want, "{answer}");
     }
-    for (name, want) in [("Store.reset", Some("not read: 1 .vue file names reset: src/Page.vue")), ("add", Some("not read: 1 .svelte file names add: src/List.svelte")), ("save", None), ("inner", None), ("plain", None)] {
-        let (_, answer) = client.find(json!({ "name": name }));
-        assert_eq!(told(&answer).as_deref(), want, "{answer}");
-    }
-    let (_, python) = client.find(json!({ "name": "load", "file": "src/api.py" }));
-    assert_eq!(told(&python), None, "{python}");
-    // Every part of an answer has its own, even where that leaves no room for a call.
-    let (_, parts) = client.find(json!({ "name": "load, useList, add", "file": "src/api.ts", "limit": 1 }));
-    assert_eq!(parts.lines().filter(|line| line.starts_with("not read: ")).count(), 3, "{parts}");
-    assert!(parts.lines().count() <= 20, "{parts}");
 
-    // What is in them is read at the time of the question, and which there are is kept up to date.
-    fs::write(dir.join("src/Page.vue"), "<script>\nimport plain, { save } from './api';\n</script>\n").unwrap();
+    let card = ask("MyCard");
+    assert_eq!(searched(&card).1, ["`git grep --untracked -w MyCard`, already done, finds besides these lines: 2 calls not linked to a definition:", "  src/Cards.vue:2 | <my-card />", "  :3 | <MyCard />"], "{card}");
+
+    // An edit shows, and so does what it means for a change.
+    fs::write(dir.join("src/Page.vue"), "<script>\nimport plain, { save } from './api';\nplain(save());\n</script>\n").unwrap();
     fs::remove_file(dir.join("src/pages/index.astro")).unwrap();
-    fs::write(dir.join("src/New.vue"), "<script>\nimport { save as keep } from './api';\n</script>\n").unwrap();
     let began = Instant::now();
     loop {
         let save = client.find_settled(json!({ "name": "save" }));
-        if told(&save).as_deref() == Some("not read: 2 .vue files name save: src/New.vue, src/Page.vue") {
+        if callers(&save) == ["src/Page.vue:3 -", "src/api.ts:8 useList.add"] {
             break;
         }
         assert!(began.elapsed() < WAIT, "{save}");
         std::thread::sleep(Duration::from_millis(20));
     }
-    let (_, load) = client.find(json!({ "name": "load", "file": "src/api.ts" }));
-    assert_eq!(told(&load), None, "{load}");
-    let (_, plain) = client.find(json!({ "name": "plain" }));
-    assert_eq!(told(&plain).as_deref(), Some("not read: 1 .vue file names plain: src/Page.vue"), "{plain}");
-
-    // So does a change: also of what is no longer there, which those files still ask for.
     let api = fs::read_to_string(dir.join("src/api.ts")).unwrap();
-    fs::write(dir.join("src/api.ts"), api.replace("export const save = () => load();\n", "").replace("save()", "load()").replace("plain() {}", "plain() { return 4; }")).unwrap();
-    let ask = |arguments: Value| Client::handshake(&dir, &[]).find_settled(arguments);
-    let changed = ask(json!({ "diff": "HEAD", "file": "src/api.ts" }));
-    assert!(changed.contains(" function plain: no caller found; not read: 1 .vue file names it: src/Page.vue\n"), "{changed}");
-    assert!(changed.contains("  taken out: function save; ") && changed.contains("; not read: 2 .vue files name it: src/New.vue, src/Page.vue\n"), "{changed}");
-    let impact = ask(json!({ "diff": "HEAD", "file": "src/api.ts", "show": "impact" }));
-    assert!(impact.contains("; not read: 3 .svelte/.vue files name what changed: "), "{impact}");
+    fs::write(dir.join("src/api.ts"), api.replace("plain() {}", "plain(one: number) {}")).unwrap();
+    let changed = Client::handshake(&dir, &[]).find_settled(json!({ "diff": "HEAD", "file": "src/api.ts" }));
+    assert!(changed.contains("src/Page.vue") && !changed.contains("not read"), "{changed}");
     let _ = fs::remove_dir_all(dir);
 }
 
 #[test]
-fn files_that_are_not_read_name_a_definition_only_where_their_imports_lead_to_it() {
-    let dir = scratch("unread-paths");
+fn component_files_name_a_definition_only_where_their_imports_lead_to_it() {
+    let dir = scratch("component-paths");
     committed(
         &dir,
         &[
             ("tsconfig.json", "{ \"compilerOptions\": { \"paths\": { \"@/*\": [\"./src/*\"] } } }\n"),
-            ("src/api.ts", "export function load() { return 1; }\nexport interface Props { id: string }\nconst service = makeService();\nexport default service;\nfunction loadUser() { return 2; }\nexport const useUser = createSharedComposable(loadUser);\nexport function importUsers() {}\n"),
+            ("src/api.ts", "export function load() { return 1; }\nconst service = makeService();\nexport default service;\n"),
             // Another file with the same names, and one that exports them again.
-            ("src/other.ts", "export function load() { return 2; }\nexport interface Props { name: string }\nexport default function other() {}\n"),
-            ("src/index.ts", "export * from './api';\nexport { default as first, load as start } from './api';\n"),
-            ("src/main.ts", "import { load } from '@/other';\nexport const main = () => load();\n"),
-            ("src/Near.vue", "<script setup lang=\"ts\">\nimport http, { load } from './api';\n</script>\n"),
-            ("src/Far.vue", "<script setup lang=\"ts\">\nimport { load } from '@/other';\nimport { load as other } from 'load';\nload();\n</script>\n"),
-            ("src/Again.vue", "<script setup lang=\"ts\">\nimport { first, start, importUsers } from '.';\n</script>\n"),
+            ("src/other.ts", "export function load() { return 2; }\nexport default function other() {}\n"),
+            ("src/index.ts", "export * from './api';\nexport { load as start } from './api';\n"),
+            ("src/Near.vue", "<script setup lang=\"ts\">\nimport http, { load } from './api';\nload();\n</script>\n"),
+            ("src/Far.vue", "<script setup lang=\"ts\">\nimport { load } from '@/other';\nimport { load as other } from 'load';\nload();\nother();\n</script>\n"),
+            ("src/Again.vue", "<script setup lang=\"ts\">\nimport { start } from '.';\n</script>\n<template><p :a=\"start()\" /></template>\n"),
             ("src/Whole.svelte", "<script lang=\"ts\">\n  import * as api from '@/api';\n  api.load();\n</script>\n"),
-            ("src/User.vue", "<script setup lang=\"ts\">\nimport { useUser } from '@/api';\nconst { user } = useUser();\n</script>\n"),
-            // Nothing is imported: in a Vue file a framework may do that, unless the name is the file's own.
+            // Nothing is imported: a framework may do that, unless the name is the file's own.
             ("src/Auto.vue", "<script setup lang=\"ts\">\nconst one = load();\n</script>\n"),
-            ("src/Own.vue", "<script lang=\"ts\">\ninterface Props { title: string }\nexport default defineComponent({ methods: { load() { return 3; } } });\n</script>\n<template><p @click=\"load()\" v-if=\"i < load\"></p></template>\n"),
+            ("src/Own.vue", "<script lang=\"ts\">\nexport default defineComponent({ methods: { load() { return 3; } } });\n</script>\n<template><p @click=\"load()\"></p></template>\n"),
             ("src/Auto.svelte", "<script lang=\"ts\">\n  let { load }: { load: () => void } = $props();\n  load();\n</script>\n"),
+            // The names SvelteKit and Nuxt give without a tsconfig that says so.
+            ("kit/svelte.config.js", "export default {};\n"),
+            ("kit/src/lib/deep.ts", "export function deep() {}\n"),
+            ("kit/src/routes/+page.svelte", "<script>\n  import { deep } from '$lib/deep';\n  deep();\n</script>\n"),
+            ("web/nuxt.config.ts", "export default {};\n"),
+            ("web/app/deep.ts", "export function wide() {}\n"),
+            ("web/app/pages/index.vue", "<script setup>\nimport { wide } from '~/deep';\nwide();\n</script>\n"),
         ],
     );
     let mut client = Client::handshake(&dir, &[]);
-    client.find_settled(json!({ "name": "main" }));
-    let mut told = |name: &str, file: &str| {
-        let (_, answer) = client.find(json!({ "name": name, "file": file, "source": false }));
-        answer.lines().find_map(|line| line.strip_prefix("not read: ")).and_then(|line| line.split_once(": ")).map_or(String::new(), |(_, files)| files.to_string())
-    };
+    client.find_settled(json!({ "name": "load" }));
     for (name, file, want) in [
-        ("load", "src/api.ts", "src/Again.vue, src/Auto.vue, src/Near.vue, src/Whole.svelte"),
-        ("load", "src/other.ts", "src/Auto.vue, src/Far.vue"),
-        ("service", "src/api.ts", "src/Again.vue, src/Near.vue"),
-        ("other", "src/other.ts", ""),
-        ("Props", "src/api.ts", ""),
-        ("loadUser", "src/api.ts", "src/User.vue"),
-        ("importUsers", "src/api.ts", "src/Again.vue"),
+        ("load", "src/api.ts", vec!["src/Again.vue:4 Again", "src/Near.vue:3 -", "src/Whole.svelte:3 -"]),
+        ("load", "src/other.ts", vec!["src/Far.vue:4 -"]),
+        ("deep", "kit/src/lib/deep.ts", vec!["kit/src/routes/+page.svelte:3 -"]),
+        ("wide", "web/app/deep.ts", vec!["web/app/pages/index.vue:3 -"]),
     ] {
-        assert_eq!(told(name, file), want, "{name} of {file}");
+        let (_, answer) = client.find(json!({ "name": name, "file": file }));
+        assert_eq!(callers(&answer).into_iter().filter(|call| !call.ends_with('?')).collect::<Vec<_>>(), want, "{answer}");
     }
-    // Also where the whole file is gone.
-    fs::remove_file(dir.join("src/other.ts")).unwrap();
-    let gone = Client::handshake(&dir, &[]).find_settled(json!({ "diff": "HEAD", "file": "src/other.ts" }));
-    assert!(gone.lines().any(|line| line.starts_with("  taken out: function load; ") && line.ends_with("; not read: 2 .vue files name it: src/Auto.vue, src/Far.vue")), "{gone}");
+    let _ = fs::remove_dir_all(dir);
+}
+
+/// Every line that calls `run` here is a call of `Held.run`, found through what Vue, Pinia and Svelte give back.
+#[test]
+fn component_files_are_followed_through_the_types_of_their_framework() {
+    let dir = scratch("component-types");
+    committed(
+        &dir,
+        &[
+            ("src/held.ts", "export class Held {\n  value = 1;\n  run() {}\n}\nexport interface Choice { value: string; run(): void }\n"),
+            ("src/store.ts", "import { defineStore } from 'pinia';\nimport { ref } from 'vue';\nimport { Held } from './held';\nexport const useKept = defineStore('kept', () => {\n  const held = ref(new Held());\n  const act = () => held.value.run();\n  return { held, act };\n});\nexport const useOld = defineStore('old', { state: () => ({ held: new Held() }), actions: { go() {} } });\nexport function useBoth() {\n  const { act } = useKept();\n  return { act };\n}\n"),
+            ("src/Panel.vue", "<script setup lang=\"ts\">\nimport { ref } from 'vue';\nimport { Held, type Choice } from './held';\nconst props = withDefaults(defineProps<{ held: Held; choice: Choice }>(), {});\nprops.held.run();\nprops.choice.run();\nconst inner = ref(new Held());\nfunction focus() {}\ndefineExpose({ focus, inner });\n</script>\n<template>\n  <p @click=\"inner.run()\" />\n</template>\n"),
+            (
+                "src/Page.vue",
+                "<script setup lang=\"ts\">\nimport { computed, ref, toRefs, unref, useTemplateRef, watch, type Ref } from 'vue';\nimport { storeToRefs } from 'pinia';\nimport { Held } from './held';\nimport { useKept, useOld, useBoth } from './store';\nimport Panel from './Panel.vue';\nconst panel = ref<InstanceType<typeof Panel> | null>(null);\nconst again = useTemplateRef<InstanceType<typeof Panel>>('again');\nconst made = computed(() => new Held());\nconst given: Ref<Held | undefined> = ref();\nmade.value.run();\ngiven.value?.run();\nunref(made).run();\nwatch(made, (now) => now.run());\nuseKept().held.run();\nuseOld().held.run();\nstoreToRefs(useKept()).held.value.run();\nconst { act } = useBoth();\nact();\npanel.value?.focus();\npanel.value?.inner.run();\n</script>\n<template>\n  <Panel ref=\"panel\" @click=\"made.run()\" />\n  <Panel ref=\"again\" @click=\"again?.focus()\" />\n</template>\n",
+            ),
+            ("src/Rune.svelte", "<script lang=\"ts\">\n  import { Held } from './held';\n  let { held = $bindable() }: { held: Held } = $props();\n  let one = $state(new Held());\n  const two = $derived(one);\n  held.run();\n  one.run();\n</script>\n<button onclick={() => two.run()}>run</button>\n"),
+        ],
+    );
+    let mut client = Client::handshake(&dir, &[]);
+    client.find_settled(json!({ "name": "Held" }));
+    for (name, want) in [
+        (
+            "Held.run",
+            vec![
+                "src/Page.vue:11 -",
+                "src/Page.vue:12 -",
+                "src/Page.vue:13 -",
+                "src/Page.vue:14 -",
+                "src/Page.vue:15 -",
+                "src/Page.vue:16 -",
+                "src/Page.vue:17 -",
+                "src/Page.vue:21 -",
+                "src/Page.vue:24 Page",
+                "src/Panel.vue:5 -",
+                "src/Panel.vue:12 Panel",
+                "src/Rune.svelte:6 -",
+                "src/Rune.svelte:7 -",
+                "src/Rune.svelte:9 Rune",
+                "src/store.ts:6 useKept.act",
+            ],
+        ),
+        ("focus", vec!["src/Page.vue:20 -", "src/Page.vue:25 Page"]),
+        ("act", vec!["src/Page.vue:19 -"]),
+    ] {
+        let (_, answer) = client.find(json!({ "name": name }));
+        assert_eq!(callers(&answer), want, "{answer}");
+    }
     let _ = fs::remove_dir_all(dir);
 }
 
@@ -1434,14 +1491,26 @@ fn all_callers_come_at_once_and_a_text_search_tells_what_else_has_the_name() {
             ("src/other.ts", "export class Box {\n  load() { return 'load'; }\n}\nexport const own = (box: Box) => box.load();\nexport const names = ['load', 'store'];\nexport const reload = 1;\n"),
             ("src/wide.ts", &format!("import {{ wide }} from './api';\nexport function every() {{\n{}}}\n", "  wide();\n".repeat(300))),
             ("docs/api.md", "Call `load` with an id.\n"),
+            ("src/bare.ts", "export function bare() {}\nexport const entry = {\n  event:\n    'bare',\n  of: 1,\n};\n"),
+            ("src/plain.ts", &format!("export function plain() {{}}\n{}export const q = 'plain()';\n", (0..45).map(|n| format!("export const p{n} = 'plain';\n")).collect::<String>())),
         ],
     );
     let mut client = Client::handshake(&dir, &[]);
     let answer = client.find_settled(json!({ "name": "load", "file": "src/api.ts" }));
     assert_eq!((totals(&answer), lines_of(&answer).len(), more(&answer)), ((80, 0), 80, None), "{answer}");
-    let found = "text search for the word load, already done, finds besides these lines: 1 other definition, 1 call of something else, 1 comment line, 1 in files that are not indexed (docs/api.md), 1 more:";
+    let found = "`git grep --untracked -w load`, already done, finds besides these lines: 1 other definition, 1 call of something else, 1 comment line, 1 in files that are not indexed (docs/api.md), none of them `load(` or `.load`, 1 more:";
     assert_eq!(searched(&answer).1, [found, "  src/other.ts:5 | export const names = ['load', 'store'];"], "{answer}");
     assert!(answer.contains("\nimport and export statements: src/use.ts:1\n"), "{answer}");
+    // Agents went on searching to be sure that this is all, so the answer says it is. Not one with a call that may be of another definition, or without the search.
+    assert_eq!(answer.trim_end().lines().last(), Some(COMPLETE), "it says that nothing is left out");
+    assert!(!client.find(json!({ "name": "load", "file": "src/api.ts", "limit": 20 })).1.contains(COMPLETE));
+    // Nor while an edit waits to be indexed: it may have brought another call. One name or several.
+    let index = Connection::open(default_db(&dir).unwrap()).unwrap();
+    for name in ["load", "every, all"] {
+        let request = Request { name: Some(name.into()), file: Some("src/api.ts".into()).filter(|_| name == "load"), limit: 600, search: true, snippets: true, ..Default::default() };
+        let said = [Pending::default(), Pending { files: [("src/use.ts".to_string(), 1)].into(), ..Pending::default() }].map(|pending| render(&find(&index, &dir, &request, &pending, || {}).unwrap()).contains(COMPLETE));
+        assert_eq!(said, [true, false], "{name}");
+    }
     // Files git does not know yet are searched as well. The two definitions are in two files here.
     fs::write(dir.join("notes.txt"), "load\n").unwrap();
     let (_, both) = client.find(json!({ "name": "load" }));
@@ -1449,6 +1518,12 @@ fn all_callers_come_at_once_and_a_text_search_tells_what_else_has_the_name() {
     // Asking for many lines is asking for all callers, not for more code around each.
     let (_, wide) = client.find(json!({ "name": "load", "file": "src/api.ts", "limit": 500 }));
     assert_eq!(after(&wide, "src/api.ts:2-2 "), after(&answer, "src/api.ts:2-2 "));
+    // Of a word on many lines only those that use it are listed.
+    let (_, plain) = client.find(json!({ "name": "plain" }));
+    assert_eq!(searched(&plain).1, ["`git grep --untracked -w plain`, already done, finds besides these lines: 46 more, 1 of them `plain(` or `.plain`:", "  src/plain.ts:47 | export const q = 'plain()';"], "{plain}");
+    // A line that has nothing but the name comes with the lines around it: they say what it is for.
+    let (_, bare) = client.find(json!({ "name": "bare" }));
+    assert_eq!(searched(&bare).1, ["`git grep --untracked -w bare`, already done, finds besides these lines: 1 more:", "  src/bare.ts:4 | 2| export const entry = { … event: … 'bare', … of: 1, … };"], "{bare}");
     // What does not fit either way comes in pages as before, and a page says nothing of the rest.
     let (_, page) = client.find(json!({ "name": "wide" }));
     assert!(page.lines().count() <= 60 && more(&page).is_some() && searched(&page).1.is_empty(), "{page}");
@@ -1478,17 +1553,18 @@ fn a_text_search_shows_what_is_not_sure_to_be_something_else() {
     let mut client = Client::handshake(&dir, &[]);
     let answer = client.find_settled(json!({ "name": "build", "file": "src/a.ts" }));
     // The method of that name is asked about as well, as it is in the same file.
-    let heading = "text search for the word build, already done, finds besides these lines: 2 comment lines, 9 other uses (`show: \"uses\"`), 1 in files that are not indexed (app/k.kt), 1 call not linked to a definition, 5 more:";
+    let heading = "`git grep --untracked -w build`, already done, finds besides these lines: 2 comment lines, 9 other uses (`show: \"uses\"`), 1 in files that are not indexed (app/k.kt), 1 call not linked to a definition, 5 more:";
     assert_eq!(
         searched(&answer).1,
         [
             heading,
             "  app/alias.ts:2 | build(1);",
-            "  app/alias.ts:1 | import { build } from '@app/a';",
+            "  :1 | import { build } from '@app/a';",
             "  app/ok.ts:7 | /* build */ const w = 2;",
-            "  app/ok.ts:8 | export const say = 'http://host/build';",
+            "  :8 | export const say = 'http://host/build';",
             "  src/gen.ts:1 | export const gen = 'build';",
             "  sub/lib/s.ts:1 | export const s = 'build';",
+            "  app/k.kt:1 | fun main() { build(1) }",
         ],
         "{answer}"
     );
@@ -1496,7 +1572,7 @@ fn a_text_search_shows_what_is_not_sure_to_be_something_else() {
     let (_, size) = client.find(json!({ "name": "size", "file": "lib/size.py", "snippets": false }));
     assert!(size.contains("1 comment line") && size.contains("lib/size.py:6"), "{size}");
     let (_, limit) = client.find(json!({ "name": "limit", "file": "lib/limit.rs" }));
-    assert!(limit.contains("lib/limit.rs:1") && limit.contains("lib/limit.rs:5") && !limit.contains("comment"), "{limit}");
+    assert!(limit.contains("lib/limit.rs:1") && limit.contains("\n  :5 | ") && !limit.contains("comment"), "{limit}");
     let _ = fs::remove_dir_all(dir);
 }
 
@@ -1574,8 +1650,8 @@ fn uses_that_are_not_calls_follow_the_callers_with_the_kind_of_each() {
     assert_eq!(uses(&limit), ["src/app.ts:5 read Circle.area", "src/app.ts:6 read use", "src/app.ts:10 read use", "src/app.ts:11 read use", "src/base.ts:5 read run"], "{limit}");
     let shape = asked("uses-type", &files, json!({ "name": "Shape" }));
     assert_eq!(counted(&shape), "callers: 0 confirmed, 0 unconfirmed; other uses: 1 implements, 2 type, 1 import", "{shape}");
-    // The type that has the ancestor, not the method written on the same line.
-    assert_eq!(uses(&shape), ["src/app.ts:5 implements Circle", "src/app.ts:6 type use", "src/base.ts:6 type Alias"], "{shape}");
+    // What implements it has a line of its own.
+    assert_eq!(uses(&shape), ["src/app.ts:6 type use", "src/base.ts:6 type Alias"], "{shape}");
     let run = asked("uses-function", &files, json!({ "name": "run" }));
     assert_eq!(counted(&run), "callers: 1 confirmed, 0 unconfirmed; other uses: 1 value, 1 import, 1 export", "{run}");
     assert_eq!((lines_of(&run), uses(&run)), (vec!["src/app.ts:8".to_string()], vec!["src/app.ts:7 value use".to_string()]), "{run}");
@@ -1678,6 +1754,500 @@ fn names_a_python_function_imports_for_itself_are_uses() {
     assert_eq!(uses(&answer), ["pkg/view.py:5 value make", "pkg/view.py:6 value,write make", "pkg/view.py:7 value make"], "{answer}");
 }
 
+/// The lines that say what a definition extends, implements and overrides, and what does so to it.
+/// What an answer says of ancestors and overrides, one line each: those with a line of their own joined by `; `, without their code.
+fn kin(answer: &str) -> Vec<String> {
+    let words = ["extends", "implements", "overrides", "extended by", "implemented by", "overridden by"];
+    // What stands in brackets after the count says how many of them are called by themselves.
+    let without = |line: &str| {
+        let line = line.split(" | ").next().unwrap();
+        [" (calls in this answer too)", " (all there are, ", " (the only one, "].iter().find_map(|told| line.split_once(told)).map_or(line.to_string(), |(head, rest)| format!("{head}{}", &rest[rest.find(':').unwrap_or(0)..]))
+    };
+    let mut lines = answer.lines().peekable();
+    let mut found = Vec::new();
+    while let Some(line) = lines.next() {
+        if words.iter().any(|word| line.strip_prefix(word).is_some_and(|rest| rest.starts_with([':', ' ']))) {
+            let items: Vec<String> = std::iter::from_fn(|| lines.next_if(|next| line.ends_with(':') && next.starts_with("  "))).map(|item| without(item.trim_start())).collect();
+            found.push([without(line), items.join("; ")].join(if items.is_empty() { "" } else { " " }));
+        }
+    }
+    found
+}
+
+/// A name, what its answer says of ancestors and overrides, and what the line of counts says after the callers.
+type Kin<'a> = (&'a str, &'a [&'a str], &'a str);
+
+fn related(name: &str, files: &[(&str, &str)], expected: &[Kin]) {
+    let dir = scratch(name);
+    committed(&dir, files);
+    let mut client = Client::handshake(&dir, &[]);
+    for (name, lines, counts) in expected {
+        let answer = client.find_settled(json!({ "name": name }));
+        assert_eq!(kin(&answer), *lines, "{answer}");
+        let counted = counted(&answer);
+        let counted = counted.split_once("; other uses").map_or(counted, |(before, _)| before);
+        assert_eq!(counted, format!("callers: {counts}"), "{answer}");
+    }
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn a_type_says_who_implements_it_and_a_method_whose_calls_may_run_it() {
+    related(
+        "kin-ts",
+        &[
+            (
+                "shape.ts",
+                "export interface Shape { area(): number; name(): string }\nexport interface Solid extends Shape { volume(): number }\nexport class Base { name() { return ''; } static make() {} }\n",
+            ),
+            (
+                "circle.ts",
+                "import { Base, Shape, Solid } from './shape';\nimport * as all from './shape';\nexport class Circle extends all.Base implements Shape {\n  area() { return 1; }\n  name() { return ''; }\n  static make() {}\n}\n\
+                 export class Ball implements Solid { area() { return 2; } name() { return ''; } volume() { return 3; } }\nexport class Ring extends Base { name() { return super.name(); } }\n\
+                 export function half() { return class extends Circle { area() { return 4; } }; }\n",
+            ),
+            ("use.ts", "import { Shape } from './shape';\nimport { Ball } from './circle';\nexport function sum(shape: Shape) { return shape.area(); }\nexport function own(ball: Ball) { return ball.area(); }\n"),
+        ],
+        &[
+            ("Shape", &["extended by: here Solid:2", "implemented by: circle.ts Circle:3"], "0 confirmed, 0 unconfirmed"),
+            ("Circle", &["extends: shape.ts Base:3", "implements: shape.ts Shape:1", "extended by: here class extends Circle:10"], "0 confirmed, 0 unconfirmed"),
+            ("Shape.area", &["implemented by 3: circle.ts:4 Circle.area; :10 half.area; :8 Ball.area"], "1 confirmed, 0 unconfirmed; 1 of what implements it"),
+            ("Circle.area", &["implements: shape.ts Shape.area:1", "overridden by: circle.ts:10 half.area"], "0 confirmed, 0 unconfirmed; 1 through Shape.area; 0 of what overrides it"),
+            ("half.area", &["overrides: here Circle.area:4", "implements: shape.ts Shape.area:1"], "0 confirmed, 0 unconfirmed; 1 through Shape.area"),
+            ("Ball.area", &["implements: shape.ts Shape.area:1"], "1 confirmed, 0 unconfirmed; 1 through Shape.area"),
+            // `super.name()` in Ring runs the method of Base and no other.
+            ("Circle.name", &["overrides: shape.ts Base.name:3", "implements: shape.ts Shape.name:1"], "0 confirmed, 0 unconfirmed"),
+            ("Circle.make", &[], "0 confirmed, 0 unconfirmed"),
+        ],
+    );
+    related(
+        "kin-python",
+        &[
+            ("shape.py", "class Shape:\n    def area(self):\n        return 0\n\n    def name(self):\n        return ''\n\n\nclass Form:\n    class Meta:\n        pass\n"),
+            (
+                "circle.py",
+                "import shape\nfrom shape import Form, Shape\n\n\nclass Circle(Shape):\n    def __init__(self):\n        pass\n\n    def area(self):\n        return 1\n\n    def name(self):\n        return ''\n\n\n\
+                 class Ring(shape.Shape):\n    def __init__(self):\n        pass\n\n    def name(self):\n        return super().name() + Shape.name(self)\n\n\nclass Own(Form):\n    class Meta(Form.Meta):\n        pass\n\n    class Last(Meta):\n        pass\n",
+            ),
+            (
+                "use.py",
+                "from circle import Circle, Ring\nfrom shape import Shape\n\n\ndef total(one: Shape):\n    return one.area()\n\n\ndef ring(one: Ring):\n    return one.area() + Ring().area()\n",
+            ),
+        ],
+        &[
+            ("Shape", &["extended by 2: circle.py Circle:5, Ring:16"], "0 confirmed, 0 unconfirmed"),
+            // A Ring is no Circle.
+            ("Circle.area", &["overrides: shape.py Shape.area:2"], "0 confirmed, 0 unconfirmed; 1 through Shape.area"),
+            ("Circle.name", &["overrides: shape.py Shape.name:5"], "0 confirmed, 0 unconfirmed"),
+            ("Circle.__init__", &[], "0 confirmed, 0 unconfirmed"),
+            ("Form.Meta", &["extended by: circle.py Own.Meta:25"], "0 confirmed, 0 unconfirmed"),
+            ("Own.Meta", &["extends: shape.py Form.Meta:10", "extended by: here Own.Last:28"], "0 confirmed, 0 unconfirmed"),
+        ],
+    );
+    related(
+        "kin-java",
+        &[
+            ("p/Shape.java", "package p;\npublic interface Shape<T> {\n    int area(T of);\n    interface Part {}\n}\n"),
+            ("p/Base.java", "package p;\npublic abstract class Base<A> implements Shape<A> {\n    void own() {}\n    public int area(A of) { return 0; }\n}\n"),
+            (
+                "q/Circle.java",
+                "package q;\nimport p.*;\npublic class Circle extends Base<String> {\n    void own() {}\n    @Override public int area(String of) { return super.area(of); }\n    public int area(Integer of) { return 1; }\n    static class Arc implements Part {}\n    \
+                 Shape<String> other = new Shape<>() { public int area(String of) { return 2; } };\n}\n",
+            ),
+            ("q/Wrong.java", "package q;\nclass Wrong extends p.Base<String> {\n    public int area(Integer of) { return 1; }\n    public int area(int of) { return 1; }\n}\n"),
+            ("q/Use.java", "package q;\nimport p.Shape;\nclass Use {\n    int all(Shape<String> one) { return one.area(\"\"); }\n    int own(Circle one) { return one.area(\"\"); }\n}\n"),
+        ],
+        &[
+            ("Shape", &["implemented by 2: p/Base.java Base:2; q/Circle.java new Shape:8"], "1 confirmed, 0 unconfirmed"),
+            ("Shape.area", &["implemented by 3: p/Base.java:4 Base.area; q/Circle.java:8 Circle.area; :5 Circle.area"], "1 confirmed, 0 unconfirmed; 2 of what implements it"),
+            ("Circle.area", &["overrides: p/Base.java Base.area:4", "implements: p/Shape.java Shape.area:3"], "1 confirmed, 0 unconfirmed; 1 through Shape.area"),
+            // Another package does not see a method without an access word, and T is a String here.
+            ("Circle.own", &[], "0 confirmed, 0 unconfirmed"),
+            ("Wrong.area", &[], "0 confirmed, 0 unconfirmed"),
+            // A member type that Circle has from Shape.
+            ("Shape.Part", &["implemented by: q/Circle.java Circle.Arc:7"], "0 confirmed, 0 unconfirmed"),
+            ("Circle.Arc", &["implements: p/Shape.java Shape.Part:4"], "0 confirmed, 0 unconfirmed"),
+        ],
+    );
+    related(
+        "kin-rust",
+        &[
+            ("Cargo.toml", "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n"),
+            (
+                "src/lib.rs",
+                "mod circle;\npub trait Shape { fn area(&self) -> u8; fn make() -> u8; }\npub trait Round: Shape {}\nimpl<T: Shape> Shape for Vec<T> {\n    fn area(&self) -> u8 { 3 }\n    fn make() -> u8 { 3 }\n}\n\
+                 impl<'a, T: Shape> Shape for &'a T {\n    fn area(&self) -> u8 { 4 }\n    fn make() -> u8 { 4 }\n}\n",
+            ),
+            (
+                "src/circle.rs",
+                "use crate::Shape;\npub struct Circle;\nimpl Shape for Circle {\n    fn area(&self) -> u8 { 1 }\n    fn make() -> u8 { 1 }\n}\npub fn all(shape: &dyn Shape) -> u8 { shape.area() }\npub fn one(circle: &Circle) -> u8 { Shape::area(circle) }\n",
+            ),
+        ],
+        &[
+            ("Shape", &["extended by: here Round:3", "implemented by 3: src/circle.rs Circle:3; here Vec:4, for &'a T:8"], "0 confirmed, 0 unconfirmed"),
+            // `Shape::area(circle)` runs that of Circle, no other.
+            ("Circle.area", &["implements: src/lib.rs Shape.area:2"], "0 confirmed, 0 unconfirmed; 2 through Shape.area"),
+            ("Vec.area", &["implements: here Shape.area:2"], "0 confirmed, 0 unconfirmed; 1 through Shape.area"),
+            ("Shape.make", &["implemented by 3: src/circle.rs:5 Circle.make; src/lib.rs:6 Vec.make; :10 T.make"], "0 confirmed, 0 unconfirmed; 0 of what implements it"),
+        ],
+    );
+}
+
+/// Overloads of one method are named once, the methods of two types or two `impl`s each, though file and name are the same.
+#[test]
+fn what_overrides_a_method_is_named_once_for_each_type() {
+    related(
+        "kin-same-name",
+        &[(
+            "run.py",
+            "class Run:\n    def go(self): ...\n\ndef one():\n    class Own(Run):\n        def go(self): ...\n\ndef two():\n    class Own(Run):\n        def go(self): ...\n",
+        )],
+        &[("Run.go", &["overridden by 2: run.py:6 Own.go; :10 Own.go"], "0 confirmed, 0 unconfirmed; 0 of what overrides it")],
+    );
+    related(
+        "kin-same-type",
+        &[
+            ("Cargo.toml", "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n"),
+            ("src/lib.rs", "pub trait Go { fn go(&self); }\npub struct Of<T>(T);\nimpl Go for Of<u8> { fn go(&self) {} }\nimpl Go for Of<i8> { fn go(&self) {} }\n"),
+        ],
+        &[("Go.go", &["implemented by 2: src/lib.rs:3 Of.go; :4 Of.go"], "0 confirmed, 0 unconfirmed; 0 of what implements it")],
+    );
+}
+
+/// More types than an answer walks through, but few methods of that name.
+#[test]
+fn what_overrides_a_method_of_a_class_with_hundreds_of_heirs_is_counted_to_the_end() {
+    let heirs: String = (0..400).map(|at| format!("class Heir{at}(Run): ...\n")).collect();
+    let run = format!("class Run:\n    def go(self): ...\n    def stay(self): ...\n{heirs}class Last(Heir399):\n    def go(self): ...\nclass Other:\n    def go(self): ...\nLast().go()\n");
+    related("kin-many-heirs", &[("run.py", &run)], &[("Run.go", &["overridden by: run.py:405 Last.go"], "0 confirmed, 0 unconfirmed; 1 of what overrides it"), ("Run.stay", &[], "0 confirmed, 0 unconfirmed")]);
+}
+
+/// pydantic's class has no `go`, so the next ancestor's is meant. What an attribute holds may be a class below the one it was given.
+#[test]
+fn a_python_call_finds_the_ancestor_behind_a_known_library_class_and_may_run_what_overrides_it() {
+    related(
+        "kin-python-calls",
+        &[
+            (
+                "app/base.py",
+                "from pydantic import BaseModel\n\nclass Run:\n    def go(self): ...\n    def __or__(self, other: \"Run\") -> \"Run\": ...\n    @classmethod\n    def build(cls): ...\n\nclass Model(BaseModel, Run): ...\n\n\
+                 class Own(Model):\n    def go(self): ...\n    @classmethod\n    def build(cls): ...\n",
+            ),
+            (
+                "app/use.py",
+                "from app.base import Model\n\ndef use(one: Model):\n    one.go()\n    (one | one).go()\n    one.model_dump()\n    Model.build()\n\nclass Kept:\n    made = Model\n    def make(self):\n        self.made.build()\n",
+            ),
+        ],
+        &[
+            ("Run.go", &["overridden by: app/base.py:12 Own.go"], "2 confirmed, 0 unconfirmed; 0 of what overrides it"),
+            ("Own.go", &["overrides: here Run.go:4"], "0 confirmed, 0 unconfirmed; 2 through Run.go"),
+            // `Model.build()` names the class.
+            ("Own.build", &["overrides: here Run.build:6"], "0 confirmed, 0 unconfirmed; 1 through Run.build"),
+        ],
+    );
+}
+
+/// A call may run a method that overrides the one it names only if it names that overload, is no `super.f()`, and an object can be of both types.
+#[test]
+fn a_java_call_may_run_an_override_of_the_overload_it_names_on_a_type_both_share() {
+    related(
+        "kin-java-calls",
+        &[
+            ("p/Buf.java", "package p;\npublic class Buf {\n    public Buf put(int one) { return this; }\n    public Buf put(String one) { return this; }\n}\n"),
+            ("p/Safe.java", "package p;\npublic class Safe extends Buf {\n    @Override public Buf put(String one) { return this; }\n}\n"),
+            (
+                "p/Use.java",
+                "package p;\nclass Use {\n    void ints(Buf to) { to.put(1); }\n    void texts(Buf to) { to.put(\"\"); }\n    Buf own = new Buf() {\n        @Override public Buf put(String one) { return super.put(one); }\n    };\n}\n",
+            ),
+            ("p/Named.java", "package p;\npublic interface Named { int id(); }\n"),
+            ("p/Row.java", "package p;\npublic interface Row extends Named {}\n"),
+            ("p/Other.java", "package p;\npublic interface Other extends Named {}\n"),
+            ("p/Base.java", "package p;\npublic class Base implements Named {\n    public int id() { return 1; }\n}\n"),
+            ("p/Both.java", "package p;\npublic class Both extends Base implements Row {}\n"),
+            ("p/Ask.java", "package p;\nclass Ask {\n    int row(Row of) { return of.id(); }\n    int other(Other of) { return of.id(); }\n}\n"),
+        ],
+        &[
+            ("Safe.put", &["overrides: p/Buf.java Buf.put:4"], "0 confirmed, 0 unconfirmed; 1 through Buf.put"),
+            // `Both` is a Row and has Base's method; nothing is Base and Other.
+            ("Base.id", &["implements: p/Named.java Named.id:2"], "0 confirmed, 0 unconfirmed; 1 through Named.id"),
+        ],
+    );
+}
+
+#[test]
+fn a_go_type_implements_what_its_method_set_has_all_methods_of() {
+    related(
+        "kin-go",
+        &[
+            ("go.mod", "module example.com/app\n\ngo 1.22\n"),
+            (
+                "api/api.go",
+                "package api\n\nimport \"io\"\n\ntype Request struct{}\ntype Req = Request\n\ntype Store interface {\n\tPut(r *Request) error\n\tClose() error\n}\n\ntype Full interface {\n\tStore\n\tio.Reader\n}\n\n\
+                 type Unknown interface {\n\tClose() error\n\tother.Thing\n}\n\ntype Hidden interface{ close() error }\n",
+            ),
+            (
+                "srv/srv.go",
+                "package srv\n\nimport pb \"example.com/app/api\"\n\ntype base struct{}\n\nfunc (b *base) Close() (err error) { return nil }\n\ntype Server struct {\n\t*base\n\tname string\n}\n\n\
+                 func (s *Server) Put(r *pb.Req) error { return nil }\n\ntype Wrong struct{ base }\n\nfunc (Wrong) Put(r pb.Request) error { return nil }\nfunc (Wrong) close() error { return nil }\n\n\
+                 func use(s pb.Store) { s.Put(nil) }\n",
+            ),
+            ("srv/more.go", "package srv\n\nfunc (s *Server) Read(b []byte) (n int, err error) { return 0, nil }\nfunc (s *Server) String() string { return s.name }\n"),
+        ],
+        &[
+            // Close comes from the type it embeds, Req is another name for Request.
+            ("Store", &["extended by: here Full:13", "implemented by: srv/srv.go Server:9"], "0 confirmed, 0 unconfirmed"),
+            // Read is in another file of the package, io.Reader in the list of the standard library.
+            ("Full", &["extends: here Store:8; not in the index: io.Reader", "implemented by: srv/srv.go Server:9"], "0 confirmed, 0 unconfirmed"),
+            // The interface with the most methods says the most.
+            ("Server", &["extends: here base:5", "implements: api/api.go Full:13, Store:8; not in the index: fmt.Stringer, io.Closer, io.ReadCloser, io.Reader"], "0 confirmed, 0 unconfirmed"),
+            ("Server.Put", &["implements: api/api.go Store.Put:9"], "0 confirmed, 0 unconfirmed; 1 through Store.Put"),
+            ("Server.String", &["implements: not in the index: fmt.Stringer"], "0 confirmed, 0 unconfirmed; may be called through fmt.Stringer, not in the index"),
+            // It takes a Request where a *Request is asked for.
+            ("Wrong.Put", &[], "0 confirmed, 0 unconfirmed"),
+            // A lower-case method belongs to its package.
+            ("Hidden", &[], "0 confirmed, 0 unconfirmed"),
+            ("Unknown", &["extends: not in the index: other.Thing", "implemented by: not known without the methods of other.Thing"], "0 confirmed, 0 unconfirmed"),
+        ],
+    );
+}
+
+/// Whoever changes what a method takes changes those that override it and the calls of these, which name the type that overrides it.
+#[test]
+fn an_answer_about_a_method_has_the_calls_of_what_overrides_it() {
+    let dir = scratch("kin-beneath");
+    let calls = |count: usize| (0..count).map(|n| format!("export function f{n}(disk: Disk) {{ return disk.load('{n}'); }}\n")).collect::<String>();
+    committed(
+        &dir,
+        &[
+            ("src/store.ts", "export interface Store { load(id: string): string }\nexport class Disk implements Store { load(id: string) { return id; } }\nexport class Ram implements Store { load(id: string) { return id; } }\n"),
+            ("src/any.ts", "import { Store } from './store';\nexport function any(store: Store) { return store.load('a'); }\n"),
+            ("src/ram.ts", "import { Ram } from './store';\nexport function ram(ram: Ram) { return ram.load('b'); }\n"),
+            ("src/disk.ts", &format!("import {{ Disk }} from './store';\n{}", calls(2))),
+        ],
+    );
+    let mut client = Client::handshake(&dir, &[]);
+    let answer = client.find_settled(json!({ "name": "Store.load" }));
+    assert_eq!(counted(&answer), "callers: 1 confirmed, 0 unconfirmed; 3 of what implements it", "{answer}");
+    let all = "calls of Disk.load here:2, which implements this one:
+  src/disk.ts:2 f0 | export function f0(disk: Disk) { return disk.load('0'); }
+  :3 f1 | export function f1(disk: Disk) { return disk.load('1'); }
+calls of Ram.load here:3, which implements this one:
+  src/ram.ts:2 ram | export function ram(ram: Ram) { return ram.load('b'); }
+";
+    assert!(answer.contains(all), "{answer}");
+    // The answer grows to hold them all, as it does for the callers, unless a limit was asked for.
+    let settled = |client: &mut Client, count: usize, ask: Value| {
+        fs::write(dir.join("src/disk.ts"), format!("import {{ Disk }} from './store';\n{}", calls(count))).unwrap();
+        let began = Instant::now();
+        loop {
+            let answer = client.find_settled(ask.clone());
+            if answer.contains(&format!("; {}{} of what implements it", (count + 1).min(300), if count < 300 { "" } else { "+" })) {
+                return answer;
+            }
+            assert!(began.elapsed() < Duration::from_secs(5), "{answer}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    };
+    let answer = settled(&mut client, 100, json!({ "name": "Store.load" }));
+    assert!(answer.contains("\n  :101 f99 | ") && answer.contains("  src/ram.ts:2 ram | ") && !answer.contains("more calls of what"), "{answer}");
+    let answer = client.find(json!({ "name": "Store.load", "limit": 40 })).1;
+    assert!(answer.lines().count() <= 40 + 1 && answer.contains(" more calls of what implements this one (`show: \"type_hierarchy\"` names it all): "), "{answer}");
+    let answer = settled(&mut client, 400, json!({ "name": "Store.load" }));
+    assert!(answer.contains("+ more calls of what implements this one ") && answer.contains("\n  2 any | "), "{answer}");
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn a_file_with_a_line_picks_one_of_several_definitions_there() {
+    let dir = scratch("overload-line");
+    let calls = |of: &str| (0..150).map(|n| format!("    void {of}{n}(Store s) {{ s.put({of}); }}\n")).collect::<String>();
+    committed(
+        &dir,
+        &[
+            ("p/Store.java", "package p;\npublic interface Store {\n    void put(int a);\n    void put(String a);\n}\n"),
+            ("p/Mem.java", "package p;\nclass Mem implements Store {\n    public void put(int a) {}\n    public void put(String a) { put(1); this.put(\"\"); }\n}\n"),
+            ("p/Use.java", &format!("package p;\nclass Use {{\n    int i;\n    String t;\n{}{}}}\n", calls("i"), calls("t"))),
+        ],
+    );
+    let mut client = Client::handshake(&dir, &[]);
+    let both = client.find_settled(json!({ "name": "put", "file": "p/Store.java" }));
+    assert!(both.contains("\ncallers: 300 confirmed, 0 unconfirmed; 1 of what implements it; of one definition alone: `file` with its line, `p/Store.java:3`\n"), "{both}");
+    let (_, one) = client.find(json!({ "name": "put", "file": "p/Store.java:4" }));
+    assert!(body(&one)[0] == "p/Store.java:4-4 method Store.put" && one.contains("callers: 150 confirmed, 0 unconfirmed; 1 of what implements it") && one.contains("\nimplemented by (the only one, every call of its own is below): p/Mem.java:4 Mem.put | ") && more(&one).is_none(), "{one}");
+    // A line of nothing says nothing.
+    let (_, none) = client.find(json!({ "name": "put", "file": "p/Store.java:9" }));
+    assert!(none.contains("callers: 300 confirmed"), "{none}");
+    let _ = fs::remove_dir_all(dir);
+}
+
+/// Agents ask for a method by its name alone. If all of that name belong together, choosing one of the files would be a question for nothing.
+#[test]
+fn a_name_whose_definitions_all_override_those_of_one_file_is_answered_at_once() {
+    let dir = scratch("kin-bare");
+    let long: String = (0..220).map(|n| format!("        self.n = {n}\n")).collect();
+    let heir = |n: usize| (format!("app/h{n}.py"), format!("from app.base import Run\n\nclass H{n}(Run):\n    @wrapped\n    def go(\n        self, one):\n        return super().go(one)\n\ndef use{n}(h: H{n}):\n    return h.go(\n        {n})\n"));
+    let heirs: Vec<(String, String)> = (0..5).map(heir).collect();
+    let mut files = vec![("app/base.py", format!("class Run:\n    def go(self, one):\n{long}\ndef go(): ...\n"))];
+    files.extend(heirs.iter().map(|(path, text)| (path.as_str(), text.clone())));
+    committed(&dir, &files.iter().map(|(path, text)| (*path, text.as_str())).collect::<Vec<_>>());
+    let mut client = Client::handshake(&dir, &[]);
+    let answer = client.find_settled(json!({ "name": "go" }));
+    let all = body(&answer);
+    assert_eq!(all[..2], ["app/base.py:2-222 method Run.go", "app/base.py:224-224 function go"], "{answer}");
+    // The long source gives way to what has to change along with it.
+    assert!(answer.contains("\n31|         self.n = 28…[+191 lines]\n224| def go(): ...\n"), "{answer}");
+    assert!(answer.contains("Run.go overridden by 5 (all there are, every call of their own is below):\n  app/h0.py:5 H0.go | def go( … 6| self, one):\n  app/h1.py:5 H1.go | "), "{answer}");
+    assert!(answer.contains("callers: 5 confirmed, 0 unconfirmed; 5 of what overrides it"), "{answer}");
+    assert!(answer.contains("\n  7 H4.go | return super().go(one)\n") && answer.contains("\n  app/h4.py:10 use4 | return h.go( … 11| 4)\n"), "{answer}");
+    assert!(answer.contains("finds besides these lines: nothing"), "{answer}");
+    // With a class of its own in another file there is a choice to make.
+    fs::write(dir.join("app/other.py"), "class Other:\n    def go(self): ...\n").unwrap();
+    let began = Instant::now();
+    while !client.find_settled(json!({ "name": "go" })).contains("\"go\" is defined in 7 files; pass `file` to choose one") {
+        assert!(began.elapsed() < WAIT, "the new file is read");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let (_, list) = client.find(json!({ "name": "go" }));
+    assert!(list.contains("choose one, and its answer has what overrides it too\n") && list.contains("\napp/h0.py:4-7 method in H0, overrides the one in Run\n") && list.contains("\napp/other.py:2-2 method in Other\n"), "{list}");
+    let _ = fs::remove_dir_all(dir);
+}
+
+/// Code that holds an interface runs what implements it, so following a change goes through the interface. A call that says which method it runs does not count.
+#[test]
+fn calls_through_an_interface_are_listed_and_followed_unless_they_name_another_type() {
+    let dir = scratch("kin-walk");
+    committed(
+        &dir,
+        &[
+            (
+                "src/store.ts",
+                "export interface Store { load(id: string): string }\nexport class Disk implements Store { load(id: string) { return id; } }\nexport class Memory implements Store { load(id: string) { return id; } }\n\
+                 export class Cached extends Memory { load(id: string) { return super.load(id); } }\n",
+            ),
+            (
+                "src/service.ts",
+                "import { Memory, Store } from './store';\nexport function read(store: Store) { return store.load('a'); }\nexport function own(memory: Memory) { return memory.load('b'); }\nexport function made() { return new Memory().load('c'); }\n",
+            ),
+            ("src/app.ts", "import { read } from './service';\nimport { Disk } from './store';\nexport function main() { read(new Disk()); }\n"),
+            ("src/app.test.ts", "import { main } from './app';\nit('one', () => { main(); });\n"),
+        ],
+    );
+    let mut client = Client::handshake(&dir, &[]);
+    let cached = client.find_settled(json!({ "name": "Cached.load" }));
+    let want = [
+        "src/store.ts:4-4 method Cached.load",
+        "4| export class Cached extends Memory { load(id: string) { return super.load(id); } }",
+        "overrides: here Memory.load:3",
+        "implements: here Store.load:1",
+        "calls: here Memory.load:3",
+        "tests: src/app.test.ts (3 calls away, may run it)",
+        "callers: 0 confirmed, 0 unconfirmed; 2 through Memory.load and Store.load; other uses: 0",
+        "calls of Memory.load here:3, which may run this one:",
+        "  src/service.ts:3 own | export function own(memory: Memory) { return memory.load('b'); }",
+        "calls of Store.load here:1, which may run this one:",
+        "  src/service.ts:2 read | export function read(store: Store) { return store.load('a'); }",
+    ];
+    assert_eq!(body(&cached), want);
+    // A Memory is no Disk.
+    let (_, impact) = client.find(json!({ "name": "Disk.load", "show": "indirect_callers" }));
+    let want = [
+        "src/store.ts:2-2 method Disk.load",
+        "impact: 1 direct and 1 indirect callers in 2 files, and 1 test file; 2 of them only through an interface or base class: may run it",
+        "directly, may run it",
+        "  src/service.ts read:2 > Store.load",
+        "2 calls away, may run it",
+        "  src/app.ts main:3 > read",
+    ];
+    assert_eq!(body(&impact), want);
+    let (_, tests) = client.find(json!({ "name": "Disk.load", "show": "tests" }));
+    assert_eq!(body(&tests)[1..], ["tests: reached by calls from 1 file; 1 of them only through an interface or base class: may run it", "3 calls away, may run it", "  src/app.test.ts 2 > main"]);
+    // `super.load()` runs the method of Memory.
+    let (_, impact) = client.find(json!({ "name": "Memory.load", "show": "indirect_callers" }));
+    let want = ["directly", "  src/service.ts own:3, made:4", "  src/store.ts Cached.load:4", "directly, may run it", "  src/service.ts read:2 > Store.load", "2 calls away, may run it", "  src/app.ts main:3 > read"];
+    assert_eq!(body(&impact)[2..], want, "{impact}");
+    // Both ways are asked in one: which of the two `load` runs is not known.
+    let (_, way) = client.find(json!({ "name": "main -> Disk.load" }));
+    assert!(way.contains("path: main may reach Disk.load in 2 calls"), "{way}");
+    // A changed method nobody names is still run.
+    let store = fs::read_to_string(dir.join("src/store.ts")).unwrap();
+    fs::write(dir.join("src/store.ts"), store.replace("implements Store { load(id: string) { return id; } }\nexport class Memory", "implements Store { load(id: string) { return id + id; } }\nexport class Memory")).unwrap();
+    let began = Instant::now();
+    let changed = loop {
+        let changed = client.find_settled(json!({ "diff": "HEAD" }));
+        if changed.contains("1 changed") || began.elapsed() > WAIT {
+            break changed;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    assert!(changed.contains("  2-2 method Disk.load: no direct caller found, 1 file importing Disk: src/app.ts; 1 through Store.load: src/service.ts read:2\n"), "{changed}");
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn everything_below_and_above_a_type_is_listed_on_request_page_by_page() {
+    let dir = scratch("kin-all");
+    let below: String = (0..30).map(|n| format!("export class C{n} extends {} {{ run() {{}} }}\n", if n == 0 { "Base".to_string() } else { format!("C{}", (n - 1) / 2) })).collect();
+    committed(&dir, &[("src/base.ts", "import { Far } from 'far';\nexport interface Top { run(): void }\nexport class Base extends Far implements Top { run() {} }\n"), ("src/app.ts", &format!("import {{ Base }} from './base';\n{below}"))]);
+    let mut client = Client::handshake(&dir, &[]);
+    let answer = client.find_settled(json!({ "name": "Base" }));
+    assert_eq!(kin(&answer), ["extends: not in the index: Far", "implements: here Top:2", "extended by: src/app.ts C0:2"], "{answer}");
+    let answer = client.find(json!({ "name": "Base.run" })).1;
+    let [_, line] = &kin(&answer)[..] else { panic!("{answer}") };
+    assert!(line.starts_with("overridden by 30: src/app.ts:2 C0.run; :3 C1.run; ") && line.ends_with("; :31 C29.run") && answer.contains("\n  :4 C2.run | export class C2 extends C0 { run() {} }\n"), "whoever changes it needs them all: {answer}");
+
+    // Nobody asks for the ones of a method and not for its calls next, so `hierarchy` of it gives the same. With few lines, or for overloads, it is the bare list.
+    assert!(answer.contains("\noverridden by 30 (all there are, without calls of their own):\n"), "{answer}");
+    assert_eq!(body(&client.find(json!({ "name": "Base.run", "show": "type_hierarchy" })).1), body(&answer));
+    // The names of 0.3 are still taken.
+    for (before, now) in [("hierarchy", "type_hierarchy"), ("impact", "indirect_callers")] {
+        let [before, now] = [before, now].map(|show| client.find(json!({ "name": "Base", "show": show })).1);
+        assert_eq!(before, now);
+    }
+    let few = client.find(json!({ "name": "Base.run", "show": "type_hierarchy", "limit": 20 })).1;
+    assert!(few.contains("\nhierarchy: implements 1, overridden by 30\n"), "{few}");
+
+    let whole = client.find(json!({ "name": "Base", "show": "type_hierarchy", "limit": 100 })).1;
+    assert_eq!(body(&whole)[1..8], [
+        "hierarchy: extends 1, implements 1, extended by 30",
+        "extends",
+        "  Far (not in the index)",
+        "implements",
+        "  src/base.ts:2-2 Top | export interface Top { run(): void }",
+        "extended by",
+        "  src/app.ts:2-2 C0 | export class C0 extends Base { run() {} }",
+    ], "{whole}");
+    assert!(whole.contains("\n  :4-4 C2 via C0 | export class C2 extends C0 { run() {} }\n"), "{whole}");
+    // A page names the file again.
+    let items = |answer: &str| body(answer).into_iter().filter(|line| line.starts_with("  ")).map(|line| line.trim_start().trim_start_matches("src/app.ts").to_string()).collect::<Vec<_>>();
+    let (mut seen, mut answer) = (Vec::new(), client.find(json!({ "name": "Base", "show": "type_hierarchy", "limit": 20 })).1);
+    loop {
+        assert!(answer.lines().count() <= 20 + 1, "{answer}");
+        seen.extend(items(&answer));
+        let Some((_, cursor)) = more(&answer) else { break };
+        answer = client.find(json!({ "name": "Base", "show": "type_hierarchy", "limit": 20, "cursor": cursor })).1;
+    }
+    assert_eq!((seen.len(), &seen), (32, &items(&whole)));
+
+    // An answer about the type itself does not load every heir a popular one has, and says so.
+    let wide: String = (0..310).map(|n| format!("export class W{n:03} implements Wide {{ go() {{}} }}\n")).collect();
+    fs::write(dir.join("src/wide.ts"), format!("export interface Wide {{ go(): void }}\n{wide}")).unwrap();
+    let began = Instant::now();
+    let answer = loop {
+        let answer = client.find_settled(json!({ "name": "Wide" }));
+        if answer.contains("interface Wide") {
+            break answer;
+        }
+        assert!(began.elapsed() < Duration::from_secs(5), "{answer}");
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    assert!(kin(&answer)[0].starts_with("implemented by 300+: here W000:2, W001:3, "), "{answer}");
+    let answer = client.find(json!({ "name": "Wide.go" })).1;
+    assert!(kin(&answer)[0].starts_with("implemented by 300+: here W000.go:2, ") && kin(&answer)[0].ends_with(" more (`show: \"type_hierarchy\"`)"), "{answer}");
+    let (_, whole) = client.find(json!({ "name": "Wide", "show": "type_hierarchy" }));
+    assert_eq!(body(&whole)[1], "hierarchy: implemented by 310", "{whole}");
+    let _ = fs::remove_dir_all(dir);
+}
+
 #[test]
 fn a_page_with_other_uses_also_goes_on_to_the_next_unconfirmed_call() {
     let app = "import { run } from './base';\nexport const a = [run];\nexport const b = [run];\nexport const c = [run];\nexport function go(x: any) {\n  x.run();\n  x.run();\n}\n";
@@ -1751,6 +2321,7 @@ fn what_a_definition_calls_follows_its_source_and_can_be_listed_in_full() {
     assert_eq!(after(&whole, "12| ")[1..], ["calls: src/store.ts Store.save:2, Cache.save:9, Store.load:3; here local:3; 1 unconfirmed", "callers: 0 confirmed, 0 unconfirmed; other uses: 0"], "{whole}");
     let (_, saved) = client.find(json!({ "name": "save", "file": "src/store.ts", "source": false }));
     assert_eq!((totals(&saved), lines_of(&saved)), ((1, 2), ["src/main.ts:5", "src/main.ts:8", "src/main.ts:9"].map(String::from).to_vec()), "a line that calls both is one call site of the name: {saved}");
+    assert!(!saved.contains(COMPLETE), "{saved}");
     let (_, saved) = client.find(json!({ "name": "Cache.save", "source": false }));
     assert_eq!((totals(&saved), &lines_of(&saved)[..1]), ((1, 2), &["src/main.ts:5".to_string()][..]), "{saved}");
     // Nothing is said of a definition that calls nothing, or when only callers are asked.
@@ -1767,7 +2338,7 @@ fn what_a_definition_calls_follows_its_source_and_can_be_listed_in_full() {
         "  2-2 Store.save | save(a: string) { return a; }",
         "  9-9 Cache.save | save(a: string) { return a; }",
         // The line with the name, not the decorator above it.
-        "  3-6 Store.load | load = (",
+        "  3-6 Store.load | 4| load = ( … 5| key: string,",
         "src/main.ts",
         "  3-3 local | function local() { return 1; }",
         "unconfirmed: which of the definitions of that name is called is not known",
@@ -1810,7 +2381,7 @@ fn a_change_is_followed_to_indirect_callers_and_to_the_tests_that_reach_it() {
         ],
     );
     let mut client = Client::handshake(&dir, &[]);
-    let impact = client.find_settled(json!({ "name": "query", "show": "impact" }));
+    let impact = client.find_settled(json!({ "name": "query", "show": "indirect_callers" }));
     let want = [
         "src/db.ts:1-1 function query",
         "impact: 2 direct and 2 indirect callers in 3 files, and 1 test file; 1 more import query",
@@ -1836,12 +2407,12 @@ fn a_change_is_followed_to_indirect_callers_and_to_the_tests_that_reach_it() {
     let (_, answer) = client.find(json!({ "name": "main" }));
     assert!(!answer.contains("\ntests: "), "{answer}");
     // Pages join without a gap here too, and a kind of answer there is not is refused with those there are.
-    let (_, first) = client.find(json!({ "name": "query", "show": "impact", "limit": 2 }));
-    let (_, next) = client.find(json!({ "name": "query", "show": "impact", "limit": 100, "cursor": more(&first).unwrap().1 }));
+    let (_, first) = client.find(json!({ "name": "query", "show": "indirect_callers", "limit": 2 }));
+    let (_, next) = client.find(json!({ "name": "query", "show": "indirect_callers", "limit": 100, "cursor": more(&first).unwrap().1 }));
     let items = |answer: &str| body(answer).into_iter().filter(|line| line.starts_with("  ")).map(String::from).collect::<Vec<_>>();
     assert_eq!([items(&first), items(&next)].concat(), items(&impact));
     let refused = client.request("tools/call", json!({ "name": "find_symbol", "arguments": { "name": "query", "show": "everything" } }));
-    assert!(refused["error"]["message"].as_str().is_some_and(|message| message.contains("callers, calls, impact, tests")), "{refused}");
+    assert!(refused["error"]["message"].as_str().is_some_and(|message| message.contains("callers, calls, indirect_callers, tests")), "{refused}");
     let _ = fs::remove_dir_all(dir);
 }
 
@@ -2014,7 +2585,7 @@ fn callers_of_what_a_wrapper_makes_are_given_apart_with_the_line_that_makes_it()
     let want = [
         "path: end reaches base in 2 calls",
         "  src/circle.ts:4 end | export const end = () => two();",
-        "  src/circle.ts:3 two | export const two = wrap(one, () => base());",
+        "  :3 two | export const two = wrap(one, () => base());",
         "  src/circle.ts:1-1 function base",
     ];
     assert_eq!(body(&circle), want);
@@ -2045,7 +2616,7 @@ fn callers_of_what_a_wrapper_makes_are_given_apart_with_the_line_that_makes_it()
     }
 
     // What follows calls goes on through the wrapper and says so.
-    let (_, impact) = client.find(json!({ "name": "load", "show": "impact" }));
+    let (_, impact) = client.find(json!({ "name": "load", "show": "indirect_callers" }));
     let want = [
         "impact: 1 direct and 5 indirect callers in 3 files, and 1 test file",
         "directly",
@@ -2065,8 +2636,8 @@ fn callers_of_what_a_wrapper_makes_are_given_apart_with_the_line_that_makes_it()
         "path: Page reaches load in 2 calls",
         "  src/page.tsx:3 Page | return <Avatar />;",
         "  src/Avatar.tsx:7 default | export default observer(Small);",
-        "  src/Avatar.tsx:6 Small | export const Small = memo(Avatar);",
-        "  src/Avatar.tsx:4 Avatar | return load();",
+        "  :6 Small | export const Small = memo(Avatar);",
+        "  :4 Avatar | return load();",
         "  src/Avatar.tsx:8-8 function load",
     ];
     assert_eq!(body(&way), want);
@@ -2075,7 +2646,7 @@ fn callers_of_what_a_wrapper_makes_are_given_apart_with_the_line_that_makes_it()
     let want = [
         "path: Small reaches load in 1 call",
         "  src/Avatar.tsx:6 Small | export const Small = memo(Avatar);",
-        "  src/Avatar.tsx:4 Avatar | return load();",
+        "  :4 Avatar | return load();",
         "  src/Avatar.tsx:8-8 function load",
     ];
     assert_eq!(body(&way), want);
@@ -2106,6 +2677,7 @@ fn several_names_share_an_answer_and_the_way_between_two_is_shown_call_by_call()
             ("src/store.ts", "import { write } from './write';\nexport class Store {\n  save() { return write('x'); }\n}\n"),
             ("src/write.ts", &long),
             ("src/many.ts", &format!("import {{ write }} from './write';\n{callers}")),
+            ("src/kin.ts", "export interface Shape { area(): number }\nexport class Disc implements Shape { area() { return 3; } }\nexport class Tile implements Shape { area() { return 4; } }\nexport const size = (shape: Shape) => shape.area();\n"),
         ],
     );
     let mut client = Client::handshake(&dir, &[]);
@@ -2113,7 +2685,7 @@ fn several_names_share_an_answer_and_the_way_between_two_is_shown_call_by_call()
     let want = [
         "path: start reaches write in 3 calls",
         "  src/steps.ts:2 start | export function start() { return middle(); }",
-        "  src/steps.ts:3 middle | export function middle() { return new Store().save(); }",
+        "  :3 middle | export function middle() { return new Store().save(); }",
         "  src/store.ts:3 Store.save | save() { return write('x'); }",
         "  src/write.ts:1-42 function write",
     ];
@@ -2137,6 +2709,10 @@ fn several_names_share_an_answer_and_the_way_between_two_is_shown_call_by_call()
     let (_, next) = client.find(json!({ "name": "write", "cursor": cursor }));
     let top_level = |answer: &str| answer.matches(" - | write('").count();
     assert_eq!((top_level(&answer) + top_level(&next), next.contains("\n42| }\n"), more(&next)), (30, true, None), "{answer}{next}");
+    // Two methods that override one have the same calls, and one word is searched for once.
+    let (_, both) = client.find(json!({ "name": "Disc.area, Tile.area" }));
+    assert!(both.contains("calls of Shape.area here:1, which may run this one:\n  src/kin.ts:4 size | ") && both.contains("\ncalls of Shape.area here:1: listed above\n"), "{both}");
+    assert_eq!((both.matches("size | ").count(), both.matches("`git grep").count()), (1, 1), "{both}");
     let (_, few) = client.find(json!({ "name": "write, start, middle, Store, save, loose", "limit": 20 }));
     assert!(few.lines().count() <= 20 && few.ends_with("left out for lack of lines: Store, save, loose\n"), "{few}");
     let _ = fs::remove_dir_all(dir);
@@ -2196,7 +2772,7 @@ fn a_folder_tells_what_is_in_it_and_a_file_who_uses_it() {
     assert_eq!(body(&asked(json!({ "file": "src/lib/unused.ts" })))[0], "src/lib/unused.ts: 1 definitions; imported or called by no indexed file");
     assert_eq!(body(&asked(json!({ "file": "src/store.ts" })))[0], "src/store.ts: 2 definitions; imported or called by 2 files");
     assert_eq!(body(&asked(json!({ "file": "src/lib/dates.test.ts" })))[0], "src/lib/dates.test.ts: 0 definitions");
-    let impact = asked(json!({ "file": "src/lib/dates.ts", "show": "impact" }));
+    let impact = asked(json!({ "file": "src/lib/dates.ts", "show": "indirect_callers" }));
     let want = [
         "src/lib/dates.ts: impact: 2 direct and 0 indirect callers in 2 files, and 1 test file; 1 more import it",
         "directly",
@@ -2464,7 +3040,7 @@ fn a_change_since_a_commit_is_told_by_definition_with_what_calls_it() {
     let short = ask(json!({ "diff": "HEAD", "limit": 26 }));
     assert_eq!(body(&short)[15..], ["code of what changed:", "src/inner.ts", "  1| export function inner() {", "  2| }", "src/price.ts", "  2| export function price(x: number) {", "  3|   return x * RATE + 1;", "  4| }", "no room for the code of 4 more definitions; ask with `file`"], "{short}");
     // The same change, followed to indirect callers and to the tests to run.
-    let impact = ask(json!({ "diff": "HEAD", "show": "impact" }));
+    let impact = ask(json!({ "diff": "HEAD", "show": "indirect_callers" }));
     assert_eq!(body(&impact)[0], format!("{since}: definitions 3 changed, 3 new, 3 taken out, in 4 files; impact: 1 direct and 0 indirect callers in 1 file, and 1 test file"));
     assert!(body(&impact)[1].ends_with("; taken out, their callers are not here: drop, sent, gone"), "{impact}");
     let tests = ask(json!({ "diff": "HEAD", "show": "tests" }));
@@ -2535,8 +3111,7 @@ fn names_of_properties_libraries_and_files_are_answered() {
     assert_eq!(
         body(&status),
         [
-            "property status; declared in 2 places; 3 writes, 1 read; 1 write of a type that is not known",
-            "not read: 1 .vue file names status: web/state.vue",
+            "property status; declared in 2 places; 3 writes, 1 read; 1 write, 1 read of a type that is not known",
             "  Order.status src/order.ts:1: 2 writes, 1 read | export interface Order { status: string; done: boolean }",
             "src/use.ts",
             "  5 write use | order.status = 'paid';",
@@ -2547,6 +3122,8 @@ fn names_of_properties_libraries_and_files_are_answered() {
             "  7 write use | task.status++;",
             "src/use.ts (of a type that is not known)",
             "  8 write use | any.status = 1;",
+            "web/state.vue (of a type that is not known)",
+            "  1 read State | <template>{{ order.status }}</template>",
         ],
         "{status}"
     );
@@ -2636,10 +3213,10 @@ fn answers_about_properties_and_libraries_count_what_is_there_and_say_what_is_no
     let status = ask(json!({ "name": "status", "show": "uses" }));
     assert!(status.contains("property status; declared in 1 place; 1 read") && status.contains("defined in app/both.py; "), "{status}");
 
-    // What a file passes on from a library counts, and so does what is not read.
+    // What a file passes on from a library counts, and so does what a component file imports.
     assert!(ask(json!({ "name": "rxjs" })).contains("  src/again.ts: exports * again"));
     let debounce = ask(json!({ "name": "debounce" }));
-    assert!(debounce.contains("not read: 1 .svelte file names debounce: src/page.svelte; ") && debounce.contains("  src/again.ts: exports debounce again"), "{debounce}");
+    assert!(!debounce.contains("not read") && debounce.contains("src/page.svelte") && debounce.contains("  src/again.ts: exports debounce again"), "{debounce}");
 
     // `file` chooses among the files of one name as well.
     assert_eq!(body(&ask(json!({ "name": "index.ts", "file": "x/index.ts" }))), body(&ask(json!({ "file": "x/index.ts" }))));
@@ -2669,6 +3246,258 @@ fn code_around_calls_close_together_has_no_gap() {
 }
 
 /// More files have the name than one question reads. The answer says so instead of "not defined" or "not used".
+/// Fields of the languages whose rule files say where one is declared and used (`rules/members/`).
+#[test]
+fn fields_of_other_languages_are_answered_by_the_type_that_declares_them() {
+    let dir = scratch("fields");
+    committed(
+        &dir,
+        &[
+            ("go.mod", "module example.com/shop\n\ngo 1.22\n"),
+            (
+                "shop/order.go",
+                "package shop\n\ntype Base struct{ ID int }\n\ntype Order struct {\n\tBase\n\tcount int\n\tnext  []func(*Order)\n\tat    int\n}\n\ntype Desk struct{ count int }\n\nfunc (o *Order) Add() { o.count++ }\nfunc New() Order { return Order{count: 1} }\nfunc Total(o Order, d Desk) int { return o.count + d.count + o.ID }\n",
+            ),
+            (
+                "shop/more.go",
+                "package shop\n\nimport \"strings\"\n\nfunc Sum(orders []Order, byName map[string]*Order) int {\n\ttotal := 0\n\tfor _, o := range orders {\n\t\ttotal += o.count\n\t}\n\tbyName[\"a\"].count = 2\n\trows := []struct{ count int }{{count: 3}}\n\tkeys := map[string]int{strings.ToUpper(\"count\"): rows[0].count}\n\t_ = lost().count\n\t_ = keys\n\treturn total\n}\n\nfunc (o *Order) Run() {\n\to.next[o.at](o)\n}\n",
+            ),
+        ],
+    );
+    let mut client = Client::handshake(&dir, &[]);
+    let mut ask = |arguments: Value| client.find_settled(arguments);
+    // Each struct has its own places: a struct without a name too, and what is not known is counted apart (`lost` is defined nowhere). A key of a map is no field.
+    let count = ask(json!({ "name": "count" }));
+    assert_eq!(
+        body(&count),
+        [
+            "property count; declared in 3 places; 4 writes, 4 reads; 1 read of a type that is not known",
+            "  count shop/more.go:11: 1 write, 1 read | rows := []struct{ count int }{{count: 3}}",
+            "shop/more.go",
+            "  11 write Sum | rows := []struct{ count int }{{count: 3}}",
+            "  12 read Sum | keys := map[string]int{strings.ToUpper(\"count\"): rows[0].count}",
+            "  Order.count shop/order.go:7: 3 writes, 2 reads | count int",
+            "shop/more.go",
+            "  8 read Sum | total += o.count",
+            "  10 write Sum | byName[\"a\"].count = 2",
+            "shop/order.go",
+            "  14 write Order.Add | func (o *Order) Add() { o.count++ }",
+            "  15 write New | func New() Order { return Order{count: 1} }",
+            "  16 read Total | func Total(o Order, d Desk) int { return o.count + d.count + o.ID }",
+            "  Desk.count shop/order.go:12: 1 read | type Desk struct{ count int }",
+            "shop/order.go",
+            "  16 read Total | func Total(o Order, d Desk) int { return o.count + d.count + o.ID }",
+            "shop/more.go (of a type that is not known)",
+            "  13 read Sum | _ = lost().count",
+        ],
+        "{count}"
+    );
+    let one = ask(json!({ "name": "Desk.count" }));
+    assert!(body(&one)[0].starts_with("property Desk.count; declared in 1 place; 1 read"), "{one}");
+    // A field of an embedded struct is found through the struct that embeds it, and the embedded type is a field of its own name.
+    let id = ask(json!({ "name": "ID" }));
+    assert_eq!(body(&id)[..2], ["property ID; declared in 1 place; 1 read", "  Base.ID shop/order.go:3: 1 read | type Base struct{ ID int }"], "{id}");
+    // `o.next[o.at](o)` is read by the grammar as a conversion to a type with a type argument.
+    let at = ask(json!({ "name": "Order.at" }));
+    assert!(body(&at).contains(&"  19 read Order.Run | o.next[o.at](o)"), "{at}");
+    let _ = fs::remove_dir_all(dir);
+}
+
+/// Fields, record components and enum constants of Java, by the class that declares them (`rules/members/java.scm`).
+#[test]
+fn fields_of_java_are_answered_by_the_class_that_declares_them() {
+    let dir = scratch("java-fields");
+    committed(
+        &dir,
+        &[
+            ("shop/Order.java", "package shop;\n\nimport static shop.Color.GREEN;\n\npublic class Order extends Base {\n    private int count;\n    Order next;\n    Color color = Color.RED;\n\n    void add(int by) {\n        count += by;\n        this.count++;\n        next.count = id;\n    }\n\n    int total(Desk desk, Order[] all) {\n        int count = 0;\n        for (Order one : all) {\n            count += one.count + desk.count;\n        }\n        return count + lost().count + all.length;\n    }\n\n    boolean green() {\n        switch (color) {\n            case RED:\n                return false;\n            default:\n                return color == GREEN;\n        }\n    }\n\n    Runnable later() {\n        return new Runnable() {\n            int count;\n\n            public void run() {\n                count++;\n                Order.this.count--;\n            }\n        };\n    }\n}\n"),
+            ("shop/Base.java", "package shop;\n\npublic class Base {\n    protected int id;\n    private int seen;\n}\n"),
+            ("away/Far.java", "package away;\n\nimport shop.Order;\n\nclass Far {\n    Order next;\n\n    Order made() {\n        return new Order() {\n            Order own() {\n                return next;\n            }\n        };\n    }\n}\n"),
+            ("shop/Log.java", "package shop;\n\nclass Log {\n    private int seen;\n\n    class Entry extends Base {\n        int next() {\n            return seen++;\n        }\n    }\n\n    int kept(int kind) {\n        switch (kind) {\n            case 0:\n                int seen = 0;\n            default:\n                seen = 1;\n                return seen;\n        }\n    }\n\n    Base made(int seen) {\n        return new Base() {\n            int own() {\n                return seen;\n            }\n        };\n    }\n}\n"),
+            ("shop/Color.java", "package shop;\n\npublic enum Color {\n    RED, GREEN\n}\n"),
+            ("shop/Desk.java", "package shop;\n\nimport org.away.Thing;\n\nclass Desk extends Thing {\n    int count = 1;\n\n    int left(Thing thing) {\n        return size + thing.count;\n    }\n}\n\nrecord Point(int x, int y) {\n    Point {\n        if (x < 0) throw new IllegalArgumentException();\n    }\n\n    int sum() {\n        return x + this.y;\n    }\n}\n"),
+        ],
+    );
+    let mut client = Client::handshake(&dir, &[]);
+    let mut ask = |arguments: Value| client.find_settled(arguments);
+    // Each class has its own places: a class without a name too. A local of the name is no field (`total`), a declaration that gives a value writes it,
+    // and what is not known is counted apart (`lost` is defined nowhere), as is a field of a type outside the repository (`thing.count`).
+    let count = ask(json!({ "name": "count" }));
+    assert_eq!(
+        body(&count),
+        [
+            "property count; declared in 3 places; 6 writes, 2 reads; 1 read of a type that is not known; 1 read on library types",
+            "  Desk.count shop/Desk.java:6: 1 write, 1 read | int count = 1;",
+            "shop/Desk.java",
+            "  6 write Desk | int count = 1;",
+            "shop/Order.java",
+            "  19 read Order.total | count += one.count + desk.count;",
+            "  Order.count shop/Order.java:6: 4 writes, 1 read | private int count;",
+            "shop/Order.java",
+            "  11 write Order.add | count += by;",
+            "  12 write Order.add | this.count++;",
+            "  13 write Order.add | next.count = id;",
+            "  19 read Order.total | count += one.count + desk.count;",
+            "  39 write later.run | Order.this.count--;",
+            "  count shop/Order.java:35: 1 write | int count;",
+            "shop/Order.java",
+            "  38 write later.run | count++;",
+            "shop/Order.java (of a type that is not known)",
+            "  21 read Order.total | return count + lost().count + all.length;",
+        ],
+        "{count}"
+    );
+    let one = ask(json!({ "name": "Desk.count" }));
+    assert!(body(&one)[0].starts_with("property Desk.count; declared in 1 place; 1 write, 1 read"), "{one}");
+    // An inherited field is found through the class that inherits it, by a name written alone.
+    let id = ask(json!({ "name": "id" }));
+    assert_eq!(body(&id)[..2], ["property id; declared in 1 place; 1 read", "  Base.id shop/Base.java:4: 1 read | protected int id;"], "{id}");
+    // A private field is not inherited: the name in a class that extends its class is the field of the class around, and in a class without a name the parameter around.
+    // A local of one group of `case`s is that local in the groups after it (`kept`).
+    let seen = ask(json!({ "name": "seen" }));
+    assert_eq!(
+        body(&seen),
+        ["property seen; declared in 2 places; 1 write", "  Base.seen shop/Base.java:5: not used | private int seen;", "  Log.seen shop/Log.java:4: 1 write | private int seen;", "shop/Log.java", "  8 write Entry.next | return seen++;"],
+        "{seen}"
+    );
+    // A field without an access modifier is not inherited outside its package: in `away` the name is the field of the class around.
+    let far = ask(json!({ "name": "Far.next" }));
+    assert_eq!(body(&far), ["property Far.next; declared in 1 place; 1 read", "  Far.next away/Far.java:6: 1 read | Order next;", "away/Far.java", "  11 read made.own | return next;"], "{far}");
+    // An enum constant: selected from the enum, a `case` label of a switch on it, and a name a static import brings.
+    let red = ask(json!({ "name": "RED" }));
+    assert_eq!(body(&red)[..2], ["property RED; declared in 1 place; 2 reads", "  Color.RED shop/Color.java:4: 2 reads | RED, GREEN"], "{red}");
+    assert!(body(&red).contains(&"  26 read Order.green | case RED:"), "{red}");
+    let green = ask(json!({ "name": "GREEN" }));
+    assert!(body(&green).contains(&"  29 read Order.green | return color == GREEN;"), "{green}");
+    // A record component is a field of the record. In a compact constructor its name is the parameter.
+    let x = ask(json!({ "name": "x" }));
+    assert_eq!(body(&x), ["property x; declared in 1 place; 1 read", "  Point.x shop/Desk.java:13: 1 read | record Point(int x, int y) {", "shop/Desk.java", "  19 read Point.sum | return x + this.y;"], "{x}");
+    // A class with an ancestor outside the repository may inherit the name: nothing is confirmed.
+    let size = ask(json!({ "name": "size" }));
+    assert_eq!(body(&size)[0], "property size; not declared by a type here; 1 read of a type that is not known", "{size}");
+    let _ = fs::remove_dir_all(dir);
+}
+
+/// Fields of Rust structs, of variants written with braces and of unions (`rules/members/rust.scm`).
+#[test]
+fn fields_of_rust_are_answered_by_the_struct_that_declares_them() {
+    let dir = scratch("rust-fields");
+    committed(
+        &dir,
+        &[
+            ("Cargo.toml", "[package]\nname = \"shop\"\nversion = \"0.1.0\"\nedition = \"2021\"\n"),
+            (
+                "src/lib.rs",
+                "mod more;\n\npub struct Order {\n    pub count: u32,\n    pub next: Vec<u32>,\n    pub run: fn(u32) -> u32,\n}\n\npub struct Desk {\n    pub count: u32,\n}\n\npub enum Step {\n    Wait { count: u32 },\n    Done,\n}\n\npub union Bits {\n    pub count: u32,\n    pub raw: [u8; 4],\n}\n\nimpl Order {\n    pub fn new(count: u32) -> Self {\n        Self { count, next: Vec::new(), run: |n| n }\n    }\n    pub fn add(&mut self) {\n        self.count += 1;\n    }\n    pub fn ran(&self) -> u32 {\n        (self.run)(self.count)\n    }\n}\n",
+            ),
+            (
+                "src/more.rs",
+                "use crate::{Bits, Desk, Order, Step};\nuse std::rc::Rc;\n\npub fn total(order: Rc<Order>, desk: &Desk, step: Step) -> u32 {\n    let Desk { count } = desk;\n    let waited = match step {\n        Step::Wait { count: n } => n,\n        Step::Done => 0,\n    };\n    assert_eq!(order.count, order.next.iter().count() as u32);\n    order.count + count + waited + lost().count\n}\n\npub fn bits() -> Bits {\n    Bits { count: 1 }\n}\n",
+            ),
+        ],
+    );
+    let mut client = Client::handshake(&dir, &[]);
+    let mut ask = |arguments: Value| client.find_settled(arguments);
+    // Each struct, variant and union has its own places: `Self { count, .. }` writes the field of the `impl`'s type, a pattern reads it, `Rc<Order>` is looked through, and a macro's arguments are read.
+    // The method `count()` of an iterator is no field, and what `lost()` gives is not known (it is defined nowhere).
+    let count = ask(json!({ "name": "count" }));
+    assert_eq!(
+        body(&count),
+        [
+            "property count; declared in 4 places; 3 writes, 5 reads; 1 read of a type that is not known",
+            "  Order.count src/lib.rs:4: 2 writes, 3 reads | pub count: u32,",
+            "src/lib.rs",
+            "  25 write Order.new | Self { count, next: Vec::new(), run: |n| n }",
+            "  28 write Order.add | self.count += 1;",
+            "  31 read Order.ran | (self.run)(self.count)",
+            "src/more.rs",
+            "  10 read total | assert_eq!(order.count, order.next.iter().count() as u32);",
+            "  11 read total | order.count + count + waited + lost().count",
+            "  Desk.count src/lib.rs:10: 1 read | pub count: u32,",
+            "src/more.rs",
+            "  5 read total | let Desk { count } = desk;",
+            "  Wait.count src/lib.rs:14: 1 read | Wait { count: u32 },",
+            "src/more.rs",
+            "  7 read total | Step::Wait { count: n } => n,",
+            "  Bits.count src/lib.rs:19: 1 write | pub count: u32,",
+            "src/more.rs",
+            "  15 write bits | Bits { count: 1 }",
+            "src/more.rs (of a type that is not known)",
+            "  11 read total | order.count + count + waited + lost().count",
+        ],
+        "{count}"
+    );
+    let one = ask(json!({ "name": "Wait.count" }));
+    assert!(body(&one)[0].starts_with("property Wait.count; declared in 1 place; 1 read"), "{one}");
+    // A field that holds a function is called with parentheses around it.
+    let run = ask(json!({ "name": "run" }));
+    assert_eq!(body(&run)[..2], ["property run; declared in 1 place; 1 write, 1 call", "  Order.run src/lib.rs:6: 1 write, 1 call | pub run: fn(u32) -> u32,"], "{run}");
+    assert!(body(&run).contains(&"  31 call Order.ran | (self.run)(self.count)"), "{run}");
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn fields_of_python_are_answered_by_the_class_that_declares_them() {
+    let dir = scratch("fields-python");
+    committed(
+        &dir,
+        &[
+            ("shop/__init__.py", ""),
+            (
+                "shop/order.py",
+                "from enum import Enum\n\n\nclass Status(Enum):\n    NEW = 1\n    PAID = 2\n\n\nclass Base:\n    status: Status = Status.NEW\n    __slots__ = (\"note\",)\n\n    def __init__(self):\n        self.count = 0\n\n    def reset(self):\n        self.count = 0\n\n\n\
+                 class Order(Base):\n    def __init__(self):\n        super().__init__()\n        self.status = Status.PAID\n        self.count += 1\n\n    def total(self):\n        return self.count\n\n\nclass Desk:\n    def __init__(self):\n        self.count = 0\n",
+            ),
+            (
+                "shop/more.py",
+                "from . import order\nfrom .order import Desk, Order, Status\n\n\ndef sum_up(orders: list[Order], desk: Desk, lost):\n    total = desk.count\n    for one in orders:\n        total += one.count\n        one.count = 0\n        one.note = one.total()\n\
+                 \x20   if lost.count:\n        total += 1\n    return total, Status.NEW, order.Status\n",
+            ),
+        ],
+    );
+    let mut client = Client::handshake(&dir, &[]);
+    let mut ask = |arguments: Value| client.find_settled(arguments);
+    // Each class has its own places. A class that writes no type declares the attribute where it first gives it a value, and a class below it that only sets it does not declare it again.
+    let count = ask(json!({ "name": "count" }));
+    assert_eq!(
+        body(&count),
+        [
+            "property count; declared in 2 places; 5 writes, 3 reads; 1 read of a type that is not known",
+            "  Desk.count shop/order.py:32: 1 write, 1 read | self.count = 0",
+            "shop/order.py",
+            "  32 write Desk.__init__ | self.count = 0",
+            "shop/more.py",
+            "  6 read sum_up | total = desk.count",
+            "  Base.count shop/order.py:14: 4 writes, 2 reads | self.count = 0",
+            "shop/more.py",
+            "  8 read sum_up | total += one.count",
+            "  9 write sum_up | one.count = 0",
+            "shop/order.py",
+            "  14 write Base.__init__ | self.count = 0",
+            "  17 write Base.reset | self.count = 0",
+            "  24 write Order.__init__ | self.count += 1",
+            "  27 read Order.total | return self.count",
+            "shop/more.py (of a type that is not known)",
+            "  11 read sum_up | if lost.count:",
+        ],
+        "{count}"
+    );
+    let one = ask(json!({ "name": "Desk.count" }));
+    assert!(body(&one)[0].starts_with("property Desk.count; declared in 1 place; 1 write, 1 read"), "{one}");
+    // The class that writes a type declares it for the classes below, which write it.
+    let status = ask(json!({ "name": "status" }));
+    assert_eq!(body(&status)[..2], ["property status; declared in 1 place; 2 writes", "  Base.status shop/order.py:10: 2 writes | status: Status = Status.NEW"], "{status}");
+    // A member of an enum is an attribute of its class, and a name of `__slots__` is declared there.
+    let new = ask(json!({ "name": "NEW" }));
+    assert_eq!(body(&new)[..2], ["property NEW; declared in 1 place; 1 write, 2 reads", "  Status.NEW shop/order.py:5: 1 write, 2 reads | NEW = 1"], "{new}");
+    let note = ask(json!({ "name": "note" }));
+    assert_eq!(body(&note)[..2], ["property note; declared in 1 place; 1 write", "  Base.note shop/order.py:11: 1 write | __slots__ = (\"note\",)"], "{note}");
+    // A class reached through its module, and a method, are definitions: no attribute of that name is made up.
+    let class = ask(json!({ "name": "Status", "show": "uses" }));
+    assert!(!class.contains("property Status"), "{class}");
+    let _ = fs::remove_dir_all(dir);
+}
+
 #[test]
 fn a_property_in_too_many_files_says_what_was_not_read() {
     let dir = scratch("many-files");
@@ -2681,5 +3510,55 @@ fn a_property_in_too_many_files_says_what_was_not_read() {
     assert!(known.contains("other uses: 1 read") && known.contains("2 more files have this name and were not read"), "{known}");
     let unknown = client.find_settled(json!({ "name": "Other.ident" }));
     assert!(unknown.contains("property Other.ident: no declaration in the files that were read") && unknown.contains("2 more files have this name and were not read"), "{unknown}");
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn a_parameter_is_added_everywhere_and_the_next_answer_shows_it() {
+    let dir = scratch("change");
+    repo(&dir, 3);
+    let mut client = Client::handshake(&dir, &[]);
+    let tools = client.request("tools/list", json!({}));
+    let tool = &tools["result"]["tools"][1];
+    assert_eq!((&tool["name"], &tool["annotations"]["readOnlyHint"]), (&json!("change_signature"), &json!(false)), "{tools}");
+    // The first index may not be done: the server waits for it.
+    let mut change = |arguments: Value| {
+        let answer = client.request("tools/call", json!({ "name": "change_signature", "arguments": arguments }));
+        (answer["error"].is_object() || answer["result"]["isError"] == true, answer.to_string())
+    };
+    for wrong in [json!({ "name": "target" }), json!({ "parameter": "a: number" }), json!({ "name": "target", "remove": true, "parameter": "a: number" }), json!({ "name": "target", "parameter": "a: number", "position": -1 })] {
+        assert!(change(wrong.clone()).0, "{wrong}");
+    }
+    assert!(!fs::read_to_string(dir.join("src/lib.ts")).unwrap().contains("a: number"));
+    let (failed, answer) = change(json!({ "name": "target", "file": "src/lib.ts", "parameter": "a: number", "argument": "7" }));
+    assert!(!failed && answer.contains("changed 1 definition and 3 calls of target in 2 files") && answer.contains("complete:"), "{answer}");
+    assert!(fs::read_to_string(dir.join("src/lib.ts")).unwrap().starts_with("export function target(a: number) {"));
+    assert_eq!(fs::read_to_string(dir.join("src/app.ts")).unwrap().matches("target(7)").count(), 3);
+    let began = Instant::now();
+    while !client.find_settled(json!({ "name": "target" })).contains("target(7)") {
+        assert!(began.elapsed() < WAIT, "the change was not indexed");
+    }
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn code_nested_thousands_deep_is_indexed_and_answered() {
+    let dir = scratch("deep");
+    // Each of these takes one frame for each step in a function that calls itself: a chain of calls, calls in arguments, `else if`.
+    // As deep as ended the server before, and no deeper: Rust at 800, TypeScript between 2,000 and 5,000. The time grows with the square of the depth.
+    let nest = |depth: usize| ("m(".repeat(depth), ")".repeat(depth));
+    let (chain, rust, nested, python, branches) = (".m()".repeat(1000), nest(1000), nest(5000), nest(2000), "if (m(a)) {} else ".repeat(5000));
+    committed(&dir, &[
+        ("Cargo.toml", "[package]\nname = \"deep\"\nversion = \"0.1.0\"\nedition = \"2021\"\n"),
+        ("src/lib.rs", &format!("pub struct S;\nimpl S {{ pub fn m(self) -> S {{ self }} }}\npub fn chain() {{ S{chain}; }}\npub fn one(a: u8) -> u8 {{ a }}\npub fn nested() {{ {}1{}; }}\n", rust.0.replace("m(", "one("), rust.1)),
+        ("a.ts", &format!("export function m(a: any) {{ return a }}\nexport const nested = {}1{}\nexport function branches(a: any) {{ {branches}{{}} }}\n", nested.0, nested.1)),
+        ("a.py", &format!("def m(a):\n    return a\nx = {}1{}\n", python.0, python.1)),
+    ]);
+    let mut client = Client::handshake(&dir, &[]);
+    // Calls on one line count once.
+    for (file, name, lines) in [("src/lib.rs", "one", 1), ("src/lib.rs", "m", 1), ("a.ts", "m", 2), ("a.py", "m", 1)] {
+        let (confirmed, unconfirmed) = totals(&client.find_settled(json!({ "name": name, "file": file, "source": false, "limit": 20 })));
+        assert_eq!(confirmed + unconfirmed, lines, "{file}");
+    }
     let _ = fs::remove_dir_all(dir);
 }

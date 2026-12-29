@@ -146,6 +146,7 @@ New in 0.3.0. The answers were compared with the same compiler links, for defini
 | `diff`: what still calls a removed definition | 180 functions and 180 methods removed in each of five repositories | every removed definition is named, and no other. Of the calls left behind 1,844 of 1,854 are listed for functions and 1,330 of 1,352 for methods |
 | `not read:`: `.vue` and `.svelte` files that import a definition | every definition of immich, directus and elk (0.3.1) | all 3,269 are named, and one that imports another definition of the same name |
 | A field or property (`Order.status`): where it is written, read and called | 150 property names in each of six repositories (0.3.2) | in five, 0.5–1.7% of the compiler's places are missed and 0–0.5% of those listed are of another declaration. In vue-core 13.6% are missed and none is wrong |
+| The same for fields of Go, Java, Rust and Python | 150 names in each of 23 repositories and of four that were not looked at before (0.4.0) | per language, 0.2–1.7% of the checker's places are missed and 0–0.1% of those listed are of another declaration. In the four not looked at, 0–0.8% and 0–0.8% |
 | `show: "cycles"`: files that import each other | seven repositories | the same groups as the compiler or parser finds, but for one extra file in sqlalchemy |
 
 - Of the callers `impact` lists beyond the compiler's, two contradict it (both in django). For the others the compiler resolved nothing at the call.
@@ -171,6 +172,46 @@ Measured on 2026-12-25 with 0.3.2. [properties-truth.mjs](properties-truth.mjs) 
 - typeorm and vue-core were added after the rules were written. One rule was changed after looking at them: a literal passed where its own type is inferred declares its properties itself.
 - Not counted: places the compiler gives no declaration for, and keys of object literals written for no type, which declare the property themselves. A key of a literal in a list counts as right if galpi names that key and the compiler the same key of the literal before it.
 - Of the 207 places missed in vue-core, 93 are `h(Teleport, { to: … })`, where the overload decides what the literal is written for, 36 are declared under a computed name (`[LifecycleHooks.BEFORE_UNMOUNT]`), and 24 are read from `this` in a component's options.
+
+Fields of Go, Java, Rust and Python were measured on 2026-12-29 with 0.4.0, in the same way. The checker of each language says which declaration a place belongs to: go/types ([truth-go.sh](truth-go.sh)), javac ([truth-java.sh](truth-java.sh)), rust-analyzer ([truth-rust.sh](truth-rust.sh)) and pyright ([calls-truth.py](calls-truth.py) with `fields`). The last repository of each language was not looked at while the rules were written and was measured once.
+
+| Repository | Places the checker decides | Missed | galpi's own | Wrong | Middle / slowest answer |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| cobra | 2,136 | 0.37% | 2,128 | 0.00% | 17 / 43 ms |
+| gin | 1,704 | 0.53% | 1,695 | 0.00% | 14 / 59 ms |
+| caddy | 4,470 | 0.00% | 4,472 | 0.00% | 18 / 115 ms |
+| etcd | 7,878 | 0.58% | 7,832 | 0.00% | 17 / 159 ms |
+| prometheus | 18,916 | 0.30% | 18,860 | 0.00% | 95 / 557 ms |
+| hugo | 30,542 | 0.01% | 30,541 | 0.00% | 45 / 207 ms |
+| traefik (not looked at) | 37,322 | 0.00% | 37,324 | 0.00% | 45 / 640 ms |
+| petclinic | 296 | 0.00% | 298 | 0.00% | 1 / 40 ms |
+| gson | 2,243 | 0.04% | 2,242 | 0.04% | 11 / 119 ms |
+| commons-lang | 2,403 | 0.00% | 2,407 | 0.17% | 21 / 235 ms |
+| junit | 1,627 | 0.12% | 1,625 | 0.31% | 13 / 161 ms |
+| rxjava | 7,502 | 0.00% | 7,502 | 0.00% | 46 / 510 ms |
+| netty | 2,804 | 1.64% | 2,758 | 0.11% | 26 / 510 ms |
+| mybatis (not looked at) | 4,439 | 0.00% | 4,439 | 0.00% | 11 / 83 ms |
+| fd | 391 | 0.00% | 391 | 0.00% | 11 / 85 ms |
+| ripgrep | 2,558 | 0.00% | 2,558 | 0.00% | 69 / 286 ms |
+| serde | 1,565 | 0.38% | 1,560 | 0.00% | 31 / 233 ms |
+| helix | 3,696 | 3.46% | 3,568 | 0.00% | 64 / 312 ms |
+| tokio | 2,540 | 2.09% | 2,676 | 0.00% | 32 / 277 ms |
+| clap (not looked at) | 1,697 | 0.53% | 1,704 | 0.00% | 49 / 278 ms |
+| flask | 665 | 0.00% | 665 | 0.00% | 10 / 56 ms |
+| fastapi | 1,258 | 0.00% | 1,258 | 0.00% | 23 / 204 ms |
+| pytest | 2,001 | 0.35% | 1,994 | 0.10% | 24 / 166 ms |
+| django | 4,449 | 0.00% | 4,449 | 0.00% | 82 / 571 ms |
+| sqlalchemy | 3,260 | 2.82% | 3,168 | 0.22% | 140 / 1,219 ms |
+| langchain | 2,311 | 0.74% | 2,301 | 0.39% | 43 / 433 ms |
+| scrapy (not looked at) | 1,544 | 0.84% | 1,543 | 0.78% | 11 / 159 ms |
+
+- Without the four that were not looked at, Go misses 123 of 65,646 places (0.19%), Java 49 of 16,875 (0.29%), Rust 187 of 10,750 (1.74%) and Python 116 of 13,944 (0.83%). Wrong are none in Go and Rust, 13 in Java (0.08%) and 18 in Python (0.13%).
+- The times are for 150 names of each repository. In home-assistant, 21,183 files, five of the commonest names (`hass`, `entity_id`, `native_value`, `_attr_name`, `is_on`) take 2.5 to 4.5 s each from the terminal. A question reads 3,000 files at most and says so when it leaves some out.
+- The rules that follow types in Python were written with most of these Python repositories at hand, which is why so little is missed there. scrapy is the one to go by.
+- Go: what is missed is a struct without a name that is reached through a named type (`type T struct{ inner struct{ name string } }`). 38 of the 46 in etcd are in files that are symbolic links, which are not indexed.
+- Java: all 13 wrong are lines such as `public static final int LONG = DateFormat.LONG;`. Such a line declares a field and reads another of the same name, and galpi lists it for both. The truth has no declarations and the comparison knows a place by its line, so it counts the line as wrong. Of the 46 missed in netty, 20 are a name written alone in a class that has an ancestor outside the repository, which could declare the name. The other 25 are places of `ANY` and `is` in files that were not read: a question reads 3,000 files at most, and these words are in more.
+- Rust: missed are values that come through a type of another crate (`editor.config().lsp`), structs made by a macro that calls itself, and parameters of closures without a written type. Fields without a name (`x.0`) and associated constants are not looked for. In tokio the analyzer decides nothing for 189 places, which are not counted.
+- Python: the declaration is the one a type checker names, the first class in the order of ancestors that writes a type for the name, or else the first that gives it a value. In scrapy all 12 wrong are names in `__slots__` that the class also sets in a method: galpi names the line in `__slots__`, pyright the assignments, both in the same class. In langchain and sqlalchemy galpi names a subclass, or one class more, where a value may be of several. What is missed in sqlalchemy is nearly all in its tests: attributes of classes that a test function declares.
 - In vscode (17,044 files) `name` takes 2.1 s, `dispose` 2.6 s and `lineNumber` 0.6 s, because every file with the name is read again. More than 3,000 files are not read for one question, and the answer says so.
 
 ## Uses that are not calls
@@ -240,6 +281,12 @@ Measured on 2026-12-23 with [perf.sh](perf.sh) on an Apple M4 with 24 GB of memo
 - The other three rows are callers of a symbol. CodeGraph's middle query is faster in flask, outline and netty, by up to 0.9 ms. SpannerCG's slowest is faster in flask (0.5 against 0.6 ms). Over all repositories measured, the slowest query takes galpi 1.4 ms, SpannerCG 10.2, Gortex 17.4 and CodeGraph 129.6.
 - Gortex found no callers of one symbol in flask, and SpannerCG none of one in ripgrep. Those cells cover the other two symbols. Gortex was not run on tokio and rust-analyzer, to keep the measurement short.
 - One more first index of each repository of the accuracy tables, in turns and without Gortex: galpi is the fastest in 27 of 29 (nest counts with and without its packages linked). It takes 1.07 times as long as the fastest in tokio and 1.06 times in rust-analyzer. Over all of them CodeGraph takes 1.78 and SpannerCG 1.61 times as long as galpi (medians).
+- 0.4.0 was compared with 0.3.3 on 2026-12-29 with [gate.sh](gate.sh) in outline, django, prometheus, junit, netty and ripgrep, three rounds in turns.
+    - The first index takes 0.41 to 0.63 times as long. Its peak memory falls in four of them (291 to 182 MB in netty) and rises in prometheus (90 to 122 MB) and ripgrep (37 to 77 MB). The index has the same size.
+    - After an edit in prometheus a new function shows after 133 ms instead of 99 with a server running, and after 116 instead of 98 by the command. In the other five these times change by -15 to +11%.
+    - Of the 18 symbols asked, three answers take longer: `SSL_getTask` (22.5 ms instead of 12.4) and `formatErrorMessage` (16.3 instead of 13.0) in netty, where tests are now looked for through what overrides a method too, and `errToString` in outline (2.0 instead of 1.1). The other 15 are within 1.3 ms.
+    - A name that is no symbol is looked for as a field in every file. Asked of a running server, a name that is nowhere takes 0.40 s instead of 0.18 in home-assistant (21,183 files), 34 ms instead of 19 in netty, 31 instead of 19 in django and 14 instead of 10 in prometheus.
+    - The gate of this repository ([gate.sh](gate.sh)) counts the memory, the edit in prometheus and the two netty answers as failures. They come with reading on several threads, with following overrides and with looking for fields, and are not bugs.
 - 0.3.2 was compared with 0.3.1 on 2026-12-25. The index of 14 repositories in all five languages has the same size and the same links. Of 200 symbols in each of nine repositories the middle answer takes as long as before (0.2 to 0.5 ms, 2.3 ms in immich). The slowest twentieth goes from 0.6 to 11 ms in nest and from 1.1 to 2.2 ms in outline, because a member that nothing calls is looked for as a property. The mean answer has 6 (flask) to 40% (vue-core) more characters, for the code around the calls.
 - 0.3.1 was compared with 0.3.0 in outline, immich, gin, flask, gson and fd on 2026-12-24. The first index and both times after an edit are level. The index is 1 to 4% larger, and indexing takes at most 2 MB more memory. Answers about TypeScript and JavaScript take longer, because they also look for wrappers and for files that are not read: callers of a symbol take 1.1 / 1.4 ms instead of 0.8 / 1.1 in outline, and 2.6 ms more in immich, which has 415 `.svelte` files. It shows most for a name used in thousands of files: `URI` in vscode takes 58 ms instead of 25.
 - A new session gets its first right answer after 8 to 10 ms from galpi, 425 to 703 ms from CodeGraph and 263 to 427 ms from SpannerCG (outline, netty and rust-analyzer, index present).
@@ -356,6 +403,93 @@ They were drawn by rule: 8 to 40 calls in at least four files, all calls of that
 
 </details>
 
+### Adding a parameter to a method that several types implement
+
+Measured on 2026-12-28 with paid models, after the design, the bar and the tasks had been written down: a required parameter is added to a method, to everything that implements or overrides it, and every call has to pass a value. Claude Code 2.1.358 had a shell in a sandbox and its editing tools. Galpi 0.4.0 (before its last two fixes, see below), CodeGraph 1.6.7, Gortex 0.64.14, Graphify 0.9.133 and Serena 2.1.0 were set up the way their installers do it, instructions included, with their indexes made beforehand. 40 tasks, eight per language, in 20 public repositories that galpi had not been built or tried on. 1,040 sessions, none left out. The compilers' own lists of declarations and calls graded the edits.
+
+| Model | Tools | Sessions | Everything right | Calls missed | Cost per session | Time | Sessions that used the tool |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Opus 5.6 | Claude Code alone | 80 | 97.5% | 2 of 838 | $0.210 | 19 s | |
+|  | with galpi | 80 | 97.5% | 2 of 838 | **$0.135** | **9 s** | 80 |
+|  | with CodeGraph | 40 | 97.5% | 1 of 419 | $0.283 | 20 s | 16 |
+|  | with Gortex | 40 | 97.5% | 1 of 419 | $0.538 | 44 s | 40 |
+|  | with Graphify | 40 | 97.5% | 1 of 419 | $0.233 | 64 s | 40 |
+|  | with Serena | 40 | 95.0% | 3 of 419 | $0.226 | 20 s | 20 |
+| Haiku 5.5 | Claude Code alone | 120 | 85.0% | 48 of 1,257 | $0.0103 | 33 s | |
+|  | with galpi | 120 | **97.5%** | 3 of 1,257 | **$0.0044** | **10 s** | 120 |
+|  | with CodeGraph | 120 | 84.2% | 15 of 1,257 | $0.0109 | 31 s | 8 |
+|  | with Gortex | 120 | 82.5% | 83 of 1,257 | $0.0289 | 57 s | 118 |
+|  | with Graphify | 120 | 84.2% | 47 of 1,257 | $0.0116 | 80 s | 120 |
+|  | with Serena | 120 | 90.8% | 11 of 1,257 | $0.0101 | 34 s | 5 |
+
+What galpi takes off, with the 95% range (tasks drawn again). The last two columns have the three tasks that a later fix changes measured again.
+
+| Against | Model | Cost | Time | Cost, after the fix | Time, after the fix |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Claude Code alone | Opus 5.6 | -36% (-41 to -30) | -52% (-58 to -47) | -34% | -51% |
+|  | Haiku 5.5 | -57% (-62 to -52) | -69% (-75 to -63) | -54% | -66% |
+| CodeGraph | Opus 5.6 | -52% (-56 to -48) | -54% (-60 to -47) | -51% | -53% |
+|  | Haiku 5.5 | -59% (-64 to -54) | -67% (-74 to -60) | -57% | -64% |
+| Gortex | Opus 5.6 | -75% (-77 to -72) | -79% (-83 to -76) | -74% | -79% |
+|  | Haiku 5.5 | -85% (-87 to -82) | -82% (-86 to -78) | -84% | -80% |
+| Graphify | Opus 5.6 | -42% (-47 to -37) | -86% (-90 to -81) | -40% | -85% |
+|  | Haiku 5.5 | -62% (-66 to -58) | -87% (-90 to -84) | -60% | -86% |
+| Serena | Opus 5.6 | -40% (-45 to -34) | -54% (-60 to -47) | -38% | -53% |
+|  | Haiku 5.5 | -56% (-61 to -51) | -70% (-76 to -63) | -54% | -66% |
+
+- The bar was 20% less cost or time with a range that stays clear of 0, the other of the two no more than 10% higher, and no more than 5 points fewer sessions with everything right. All ten pairs meet it.
+- **This was the third attempt.** Twice before, with 29 and 32 other tasks of this kind and only `find_symbol`, the bar was missed. Against Claude Code alone, cost and time were -19% and -16% with Opus and -14% and -18% with Haiku, then -14% and -30% with Opus (which meets it) and -16% and -19.2% with Haiku. `change_signature` was built after that.
+- **It is the very work `change_signature` does.** Renaming, removing a parameter and questions about code were not measured here. In everyday sessions tried earlier no saving was seen.
+- With Opus the result is as correct with galpi as without it. What it saves is cost and time. With Haiku it is also more often right.
+- CodeGraph and Serena were seldom called, so their rows show mostly what it costs to have them there in this kind of work, not what their answers are worth. Serena's language server found 4 of the 35 calls of one task in containerd. Making the indexes is not in the times.
+- The grader takes one right edit in diesel for a missed call, in nearly all sessions with that task. It was left as it is. Otherwise galpi's 200 sessions are all right.
+- Two defects were found by reading the results. Galpi called a change complete although object literals that implement the interface were left as they were. It lists them now, and agents look at them, which costs more in three of the 40 tasks: 15 sessions, all right, are in the last two columns. And it wrote `audit` where a session had left out the quotes of `"audit"`. It refuses that now, which changes none of the 40 answers.
+- Galpi writes the parameter as it is told, also where a body does not use it. Compilers and linters may warn there. The edited code was not compiled.
+
+**In several worktrees at once.** 33 of these tasks, from the 13 repositories with more than one: a new worktree for each task, all made at the same moment without an index, with one session in each. The time includes what a tool needs to get ready.
+
+| Model | Tools | Sessions | Everything right | Cost per session | Time |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Opus 5.6 | Claude Code alone | 66 | 97.0% | $0.216 | 19 s |
+|  | with galpi | 66 | 97.0% | **$0.138** | **10 s** |
+| Haiku 5.5 | Claude Code alone | 99 | 91.9% | $0.0102 | 33 s |
+|  | with galpi | 99 | 96.0% | **$0.0049** | **12 s** |
+|  | with Serena | 99 | 89.9% | $0.0100 | 33 s |
+
+- Against Claude Code alone: cost -36% (-42 to -30) and time -50% (-57 to -42) with Opus, -52% (-57 to -47) and -63% (-69 to -57) with Haiku. Against Serena with Haiku: -52% (-56 to -47) and -64% (-69 to -58).
+- These three pairs had missed the bar with an earlier build, on other tasks. Of CodeGraph, Gortex and Graphify there is only that earlier measurement, with Haiku: galpi took 53, 70 and 87% less time and 26, 77 and 24% less cost.
+- 264 sessions were planned and 429 ran, as the number of repetitions had been left out of the command. Both counts were judged and both meet the bar.
+
+<details>
+<summary>The 40 tasks (method; its declarations, its calls, and whether the parameter goes last)</summary>
+
+They were drawn by rule: 3 to 15 declarations and 5 to 40 calls in at least four files. Left out before any session: declarations written by a macro, and types with overloads of that name, as the compilers' lists are not reliable there.
+
+| Repository | Methods |
+| --- | --- |
+| BabylonJS/Babylon.js (0bb9879) | `maximizeInPlaceFromFloats` (packages/dev/core/src/Maths/tensor.ts:245; 8, 13), `isTrue` (packages/dev/core/src/Engines/Processors/Expressions/shaderDefineExpression.ts:28; 6, 6) |
+| backstage/backstage (cfde185) | `getIndexer` (plugins/search-backend-node/src/types.ts:107; 5, 10), `readConfigData` (packages/config-loader/src/sources/types.ts:77; 8, 13), `getPrivateSigningKey` (packages/backend-defaults/src/entrypoints/auth/plugin/keys/types.ts:34; 3, 9, last) |
+| mikro-orm/mikro-orm (0b8bba1) | `propertyToColumnName` (packages/core/src/naming-strategy/NamingStrategy.ts:23; 5, 11), `nativeDelete` (packages/core/src/drivers/IDatabaseDriver.ts:129; 4, 12) |
+| microsoft/playwright (854ed01) | `updateExtraHTTPHeaders` (packages/playwright-core/src/server/page.ts:74; 6, 7) |
+| celery/celery (a81ddb8) | `_get_info` (celery/concurrency/base.py:164; 5, 6) |
+| matplotlib/matplotlib (9a6b983) | `set_message` (lib/matplotlib/backend_bases.py:3087; 6, 5, last) |
+| python/mypy (9f6f068) | `visit_comparison_expr` (mypy/visitor.py:75; 15, 5), `record_incomplete_ref` (mypy/semanal_shared.py:113; 3, 8, last) |
+| sympy/sympy (562ebf5) | `emptyPrinter` (sympy/printing/printer.py:351; 10, 11), `exsqrt` (sympy/polys/domains/domain.py:1539; 6, 29) |
+| Textualize/textual (f69e7d7) | `get_optimal_width` (src/textual/visual.py:147; 5, 5, last), `merge` (src/textual/css/styles.py:739; 3, 8, last) |
+| containerd/containerd (fe1c32d) | `Pull` (internal/cri/server/images/service.go:50; 3, 35), `Subscribe` (core/events/events.go:79; 6, 15), `UpdateImage` (internal/cri/server/service.go:105; 3, 5, last), `Transfer` (core/transfer/transfer.go:32; 5, 16) |
+| minio/minio (7aac2a2) | `ReadFile` (cmd/storage-interface.go:93; 6, 9) |
+| hashicorp/terraform (ff79b3b) | `ProvisionOutput` (internal/terraform/hook.go:102; 8, 6), `IsLocalOperations` (internal/command/meta_backend.go:93; 4, 5, last), `LogFindingLatestVersion` (internal/command/views/provider_installation_logger.go:32; 5, 5) |
+| apache/calcite (6ffa084) | `getStructKind` (core/src/main/java/org/apache/calcite/rel/type/RelDataType.java:90; 4, 24, last), `allowLenientCoercion` (core/src/main/java/org/apache/calcite/sql/validate/SqlConformance.java:722; 4, 6), `expandOrderExpr` (core/src/main/java/org/apache/calcite/sql/validate/SqlValidator.java:755; 3, 5, last) |
+| google/guava (8828ed0) | `addOutEdge` (android/guava/src/com/google/common/graph/NetworkConnections.java:76; 5, 5) |
+| jhy/jsoup (d90d575) | `wantsNodes` (src/main/java/org/jsoup/select/Evaluator.java:129; 5, 9) |
+| apache/lucene (022ac71) | `toComponent2D` (lucene/core/src/java/org/apache/lucene/geo/Geometry.java:22; 11, 5), `getNumIndexDimensions` (lucene/core/src/java/org/apache/lucene/index/PointValues.java:490; 12, 17, last) |
+| apache/zookeeper (2af5728) | `waitForNewLeaderAck` (zookeeper-server/src/main/java/org/apache/zookeeper/server/quorum/LearnerMaster.java:145; 3, 5, last) |
+| diesel-rs/diesel (7418251) | `applied_migrations` (diesel_migrations/src/migration_harness.rs:162; 4, 9), `finish` (diesel/src/query_builder/mod.rs:202; 4, 17) |
+| nushell/nushell (0fe8a76) | `collect_data` (crates/nu-explore/src/explore/views/mod.rs:105; 7, 9), `flush` (crates/nu-plugin-core/src/interface/mod.rs:69; 8, 5), `custom_value_partial_cmp` (crates/nu_plugin_polars/src/dataframe/values/mod.rs:346; 3, 8) |
+| wezterm/wezterm (5bd1a6a) | `set_position` (wezterm-gui/src/quad.rs:107; 4, 14), `image_dimensions` (window/src/bitmaps/mod.rs:98; 3, 20, last), `get_current_working_dir` (mux/src/pane.rs:330; 8, 7, last) |
+
+</details>
+
 ### External LLM unprompted MCP evaluation and subagent A/B
 
 These three evaluations call paid models. They were made with galpi 0.1.1 and 0.1.2 and **not repeated with 0.3.0**. The samples are small, so they show what happened in these sessions and are no general claim on cost or success.
@@ -375,7 +509,7 @@ Run from the Galpi repository root. [fetch-corpus.sh](fetch-corpus.sh) downloads
 - [quality.sh](quality.sh) compares import resolution. Its header lists the language flags and compiler dependencies.
 - [calls.sh](calls.sh) builds the tool and compares call links with the compiler or language server. Its header covers `PYTHON=1`, `GO=1`, `JAVA=1`, `RUST=1` and `TRUTH=keep`.
 - [others.sh](others.sh) compares links from the other tools against the same oracle. Run `calls.sh` for the same language first.
-- [properties-truth.mjs](properties-truth.mjs) and [properties-compare.mjs](properties-compare.mjs) compare fields and properties with the TypeScript compiler. Their headers have the usage.
+- [properties-truth.mjs](properties-truth.mjs) and [properties-compare.mjs](properties-compare.mjs) compare fields and properties with the TypeScript compiler. Their headers have the usage. For the other languages the truth tools write the places of fields ([truth-go.sh](truth-go.sh), [truth-java.sh](truth-java.sh) and [truth-rust.sh](truth-rust.sh) as `<prefix>.fields.jsonl`, [calls-truth.py](calls-truth.py) when called with `fields`), and `properties-compare.mjs` reads them.
 - [perf.sh](perf.sh) measures indexing, query latency, size, and edit reflection on macOS and Linux. It writes Markdown and JSON results.
 - [class-edit.py](class-edit.py) adds a member to a much-used class and measures how long each tool works afterwards and how fast it answers meanwhile. Its header has the usage.
 - [gate.sh](gate.sh) runs an interleaved A/B performance and row-level index-parity (`same-index.py`) regression gate comparing a candidate binary (`GALPI`) against a baseline (`GALPI_BASE`). It powers `.github/workflows/perf-gate.yml`.

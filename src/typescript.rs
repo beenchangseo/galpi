@@ -1,5 +1,6 @@
 //! What only TypeScript needs: which config files import resolution read (for the refresh side), and which imports the compiler leaves in the file it writes.
 use std::{
+    borrow::Cow,
     collections::BTreeSet,
     fs, io,
     path::{Component, Path, PathBuf},
@@ -106,8 +107,19 @@ impl TypeScriptImports {
         self.packages.iter().for_each(NodePackages::begin);
     }
 
+    /// The path by which a file is looked for in the tsconfig files. A component file belongs to the project its script would belong to, as its own language tools have it.
+    fn project<'a>(&self, file: &'a Path) -> Cow<'a, Path> {
+        if !file.to_str().is_some_and(lang::is_component) || matches!(self.resolver.find_tsconfig(file), Ok(Some(_))) {
+            return Cow::Borrowed(file);
+        }
+        Cow::Owned(lang::script(file))
+    }
+
     pub(super) fn resolve(&self, from: &Path, spec: &str, indexed: Indexed) -> rusqlite::Result<Option<PathBuf>> {
-        let found = self.resolver.resolve_dts(from, spec).ok().map(|resolution| resolution.path().to_path_buf());
+        let from = &*self.project(from);
+        // The compiler knows no component files. A path to one means that file, and only without it `card.svelte.ts`.
+        let component = lang::is_component(spec).then(|| self.resolver.resolve_file(from, spec).ok()).flatten().filter(|found| found.path().to_str().is_some_and(lang::is_component));
+        let found = component.or_else(|| self.resolver.resolve_dts(from, spec).ok()).map(|resolution| resolution.path().to_path_buf());
         match &self.packages {
             Some(packages) => packages.resolve(self, from, spec, found, indexed),
             None => Ok(found),
@@ -120,7 +132,7 @@ impl TypeScriptImports {
             return within(from.strip_prefix(root).ok()?.parent()?, Path::new(spec));
         }
         let aliased = || {
-            let paths = self.resolver.find_tsconfig(from).ok()??.resolve_path_alias_or_base_url(spec);
+            let paths = self.resolver.find_tsconfig(&*self.project(from)).ok()??.resolve_path_alias_or_base_url(spec);
             paths.iter().find_map(|path| {
                 // A base folder and the alias `*` take the name of every package too: one of the repository begins with a folder that is there.
                 let plain = path.ends_with(spec).then(|| path.ancestors().nth(Path::new(spec).components().count() - 1)).flatten();
@@ -149,7 +161,7 @@ impl TypeScriptImports {
 
     /// From which of `extract::Late` on the project of `file` keeps an import in what it compiles to.
     pub(super) fn keeps(&self, file: &Path) -> u8 {
-        let Ok(Some(config)) = self.resolver.find_tsconfig(file) else { return LOADED };
+        let Ok(Some(config)) = self.resolver.find_tsconfig(&*self.project(file)) else { return LOADED };
         let options = &config.compiler_options;
         let on = |option: Option<bool>| option == Some(true);
         if on(options.verbatim_module_syntax) || on(options.preserve_value_imports) || options.imports_not_used_as_values.as_deref().is_some_and(|what| what != "remove") {

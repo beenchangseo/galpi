@@ -23,11 +23,24 @@
 (composite_literal type: [(type_identifier) @use.new (generic_type type: (type_identifier) @use.new)])
 (composite_literal type: [(qualified_type package: (package_identifier) @use.of name: (type_identifier) @use.new) (generic_type type: (qualified_type package: (package_identifier) @use.of name: (type_identifier) @use.new))])
 
-; A type embedded in a struct or an interface.
+; A type embedded in a struct or an interface. The last rules say in which.
 (field_declaration !name type: [(type_identifier) @use.extends (generic_type type: (type_identifier) @use.extends)])
 (field_declaration !name type: [(qualified_type package: (package_identifier) @use.of name: (type_identifier) @use.extends) (generic_type type: (qualified_type package: (package_identifier) @use.of name: (type_identifier) @use.extends))])
 (interface_type (type_elem . [(type_identifier) @use.extends (generic_type type: (type_identifier) @use.extends)]))
 (interface_type (type_elem . [(qualified_type package: (package_identifier) @use.of name: (type_identifier) @use.extends) (generic_type type: (qualified_type package: (package_identifier) @use.of name: (type_identifier) @use.extends))]))
+
+(type_spec name: (_) @use.by type: (struct_type (field_declaration_list (field_declaration !name type: [
+  (type_identifier) @use.extends
+  (generic_type type: (type_identifier) @use.extends)
+  (qualified_type package: (package_identifier) @use.of name: (type_identifier) @use.extends)
+  (generic_type type: (qualified_type package: (package_identifier) @use.of name: (type_identifier) @use.extends))
+]))))
+(type_spec name: (_) @use.by type: (interface_type (type_elem . [
+  (type_identifier) @use.extends
+  (generic_type type: (type_identifier) @use.extends)
+  (qualified_type package: (package_identifier) @use.of name: (type_identifier) @use.extends)
+  (generic_type type: (qualified_type package: (package_identifier) @use.of name: (type_identifier) @use.extends))
+])))
 
 ; Predeclared names. A package that declares one of them loses its uses.
 ((identifier) @use.not (#any-of? @use.not "_" "append" "cap" "clear" "close" "complex" "copy" "delete" "imag" "len" "make" "max" "min" "new" "panic" "print" "println" "real" "recover"))

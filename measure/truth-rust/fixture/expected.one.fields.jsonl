@@ -1,0 +1,10 @@
+{"file":"app/src/main.rs","line":22,"name":"h","k":"key","d":[["shape/src/lib.rs",30]],"o":false}
+{"file":"app/src/main.rs","line":22,"name":"w","k":"key","d":[["shape/src/lib.rs",29]],"o":false}
+{"file":"app/src/main.rs","line":37,"name":"depth","k":"use","d":[["app/src/main.rs",17]],"o":false}
+{"file":"app/src/util/odd.rs","line":21,"name":"f","k":"use","d":[["app/src/util/odd.rs",7]],"o":false}
+{"file":"shape/src/lib.rs","line":69,"name":"h","k":"use","d":[["shape/src/lib.rs",30]],"o":false}
+{"file":"shape/src/lib.rs","line":69,"name":"w","k":"use","d":[["shape/src/lib.rs",29]],"o":false}
+{"file":"shape/src/solid/mod.rs","line":10,"name":"base","k":"key","d":[["shape/src/solid/mod.rs",5]],"o":false}
+{"file":"shape/src/solid/mod.rs","line":10,"name":"side","k":"key","d":[["shape/src/solid/mod.rs",4]],"o":false}
+{"file":"shape/src/solid/mod.rs","line":14,"name":"side","k":"use","d":[["shape/src/solid/mod.rs",4]],"o":false}
+{"file":"shape/src/solid/mod.rs","line":18,"name":"base","k":"use","d":[["shape/src/solid/mod.rs",5]],"o":false}

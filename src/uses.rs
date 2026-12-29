@@ -26,7 +26,6 @@ use crate::{
     list::{Item, List},
     properties::{self, How},
     query::{Found, Window, exported_as},
-    unread,
 };
 
 /// What the place of a name says of the use. The number is what the index stores.
@@ -53,6 +52,22 @@ pub struct Use {
     pub target: Option<usize>,
     /// Lines and kinds, sorted, each pair once.
     pub at: Vec<(usize, Kind)>,
+}
+
+/// An ancestor a type names.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Ancestor {
+    /// The ancestor, named and settled as in `Use`.
+    pub name: String,
+    pub target: Option<usize>,
+    /// `Extends` or `Implements`.
+    pub kind: Kind,
+    /// The type that has it: a definition of the same file, or else the name this file gives a type of another file (`impl Shape for Circle` in Rust), or `for &T` as written when that is no name of a type.
+    /// Neither for a class without a name (`new Shape() { ... }` in Java, `class extends Shape { ... }` in JavaScript).
+    pub sub: Option<usize>,
+    pub by: String,
+    /// First and last line of the declaration that says so. In Rust it is the `impl`, whose methods are those of the ancestor, and of a class without a name it is all there is.
+    pub lines: (usize, usize),
 }
 
 /// What a rule says of the name it captures (`@use.<...>`).
@@ -90,6 +105,8 @@ pub(crate) struct Name<'a> {
     pub line: usize,
     pub what: What,
     pub among: Among,
+    /// Where the type is named that has this name as an ancestor (`@use.by`), and the lines of the declaration the rule describes.
+    pub by: Option<((usize, usize), (usize, usize))>,
 }
 
 /// The rules of one grammar.
@@ -132,6 +149,8 @@ struct Other {
     texts: Vec<String>,
     /// It is what is written before the name (`@use.of`).
     of: bool,
+    /// It names the type that has the name as an ancestor (`@use.by`).
+    by: bool,
     with: Vec<Other>,
 }
 
@@ -149,6 +168,11 @@ impl Other {
             None if self.first => node.named_child(0).filter(fits),
             None => node.children(&mut node.walk()).find(fits),
         }
+    }
+
+    /// Where the type is named that has the name as an ancestor: `found`, which `find` gave, or a node in it.
+    fn named_by<'t>(&self, found: Node<'t>, source: &str) -> Option<Node<'t>> {
+        if self.by { Some(found) } else { self.with.iter().find_map(|other| other.named_by(other.find(found, None, source)?, source)) }
     }
 }
 
@@ -265,6 +289,7 @@ impl Pattern {
             first: self.first,
             texts: self.texts.clone(),
             of: self.captures.iter().any(|name| name == "@use.of"),
+            by: self.captures.iter().any(|name| name == "@use.by"),
             with: self.inside.iter().map(|inside| inside.beside(language)).collect(),
         }
     }
@@ -295,8 +320,8 @@ impl Rules {
     /// Writes a rule for each name captured in `pattern`. `around` holds the nodes around it, from the outside in.
     fn add(&mut self, language: &Language, pattern: &Pattern, around: &mut Vec<Step>) {
         let (kind, field) = (|name: &str| kind_of(language, name), |name: &String| field_of(language, name));
-        // What is written before a name (`@use.of`) and names of predicates (`@_x`) belong to the step around them.
-        for capture in pattern.captures.iter().filter(|name| *name != "@use.of" && !name.starts_with("@_")) {
+        // What is written before a name (`@use.of`), the type it is an ancestor of (`@use.by`) and names of predicates (`@_x`) belong to the step around them.
+        for capture in pattern.captures.iter().filter(|name| *name != "@use.of" && *name != "@use.by" && !name.starts_with("@_")) {
             let id = usize::from(kind(&pattern.kind).expect("rules/uses: only a node with a kind is captured"));
             let what = match &capture[1..] {
                 "use.import" => What::Use(Kind::Import),
@@ -367,8 +392,9 @@ impl Rules {
             let kind = node.kind_id();
             // A node of a syntax error has a kind past the grammar's own.
             let rules = around.last().and_then(|(_, parent)| self.names.get(kind as usize)?.get(*parent as usize)).map_or(&[][..], Vec::as_slice);
-            if let Some((rule, of)) = rules.iter().find_map(|rule| Some((rule, rule.fits(&cursor, node, &around, source)?))) {
+            if let Some((rule, (of, by))) = rules.iter().find_map(|rule| Some((rule, rule.fits(&cursor, node, &around, source)?))) {
                 let (name, at, line) = (&source[node.byte_range()], node.start_byte(), node.start_position().row + 1);
+                let by = by.map(|by| (by, around[around.len() - rule.steps.len()].0)).map(|(by, whole)| (by, (whole.start_position().row + 1, whole.end_position().row + 1)));
                 let what = if types > 0 && rule.what == What::Use(Kind::Value) { What::Use(Kind::Type) } else { rule.what };
                 selves.retain(|(_, end)| at < *end);
                 let itself = selves.last().map(|(of, _)| *of);
@@ -381,9 +407,9 @@ impl Rules {
                     What::Quoted => names.extend(quoted(name, at, line)),
                     What::Itself => {
                         selves.push((name, around[around.len() - rule.steps.len()].0.end_byte()));
-                        names.push(Name { name, path, at, line, what: What::Use(Kind::Type), among: rule.among });
+                        names.push(Name { name, path, at, line, what: What::Use(Kind::Type), among: rule.among, by });
                     }
-                    _ => names.push(Name { name: itself.filter(|_| name == "Self").unwrap_or(name), path, at, line, what, among: rule.among }),
+                    _ => names.push(Name { name: itself.filter(|_| name == "Self").unwrap_or(name), path, at, line, what, among: rule.among, by }),
                 }
             }
             open |= self.open.get(kind as usize) == Some(&true);
@@ -400,9 +426,12 @@ impl Rules {
     }
 }
 
+/// Where what is written before a name starts, and where the type it is an ancestor of is named, if the rule captures them.
+type Beside = (Option<usize>, Option<(usize, usize)>);
+
 impl Rule {
-    /// Some if the rule fits the name at the cursor, with where what is written before it starts if the rule says so.
-    fn fits(&self, cursor: &TreeCursor, node: Node, around: &[(Node, u16)], source: &str) -> Option<Option<usize>> {
+    /// Some if the rule fits the name at the cursor.
+    fn fits(&self, cursor: &TreeCursor, node: Node, around: &[(Node, u16)], source: &str) -> Option<Beside> {
         // Kinds are compared first: they are at hand, and few rules get past them.
         if around.len() < self.steps.len() || !self.steps.iter().zip(around.iter().rev()).all(|(step, (_, kind))| step.kind.is_none_or(|wanted| wanted == *kind)) {
             return None;
@@ -410,7 +439,7 @@ impl Rule {
         if !self.texts.is_empty() && !self.texts.iter().any(|allowed| *allowed == source[node.byte_range()]) {
             return None;
         }
-        let (mut inner, mut of, mut up) = (node, None, None);
+        let (mut inner, mut of, mut by, mut up) = (node, None, None, None);
         for (at, (step, &(node, _))) in self.steps.iter().zip(around.iter().rev()).enumerate() {
             if let Some(wanted) = step.field {
                 let field = match at {
@@ -435,10 +464,11 @@ impl Rule {
             for other in &step.with {
                 let found = other.find(node, Some(inner), source)?;
                 of = of.or(other.of.then_some(found.start_byte()));
+                by = by.or_else(|| other.named_by(found, source).map(|by| (by.start_byte(), by.end_byte())));
             }
             inner = node;
         }
-        Some(of)
+        Some((of, by))
     }
 }
 
@@ -446,7 +476,7 @@ impl Rule {
 fn quoted(text: &str, start: usize, line: usize) -> impl Iterator<Item = Name<'_>> {
     text.split(|letter: char| !(letter.is_alphanumeric() || letter == '_' || letter == '.')).filter(|word| word.starts_with(|letter: char| letter.is_alphabetic() || letter == '_')).map(move |word| {
         let (path, name) = word.rsplit_once('.').map_or((None, word), |(_, name)| (Some(word.into()), name));
-        Name { name, path, at: start + (name.as_ptr() as usize - text.as_ptr() as usize), line, what: What::Use(Kind::Type), among: Among::Values }
+        Name { name, path, at: start + (name.as_ptr() as usize - text.as_ptr() as usize), line, what: What::Use(Kind::Type), among: Among::Values, by: None }
     })
 }
 
@@ -496,9 +526,9 @@ const WORDS: [(Kind, &str); 8] = [
 /// The uses on one line: the line and its kinds as bits.
 type Place = (usize, u8);
 
-/// Import and export statements only. Another use in the same file says more.
+/// Whether an answer about something else says it already, or another use in the same file says more: import and export statements, and the types that extend and implement it (`hierarchy.rs`).
 fn only_named(kinds: u8) -> bool {
-    kinds & !(1 << Kind::Import as u8 | 1 << Kind::Export as u8) == 0
+    kinds & !(1 << Kind::Import as u8 | 1 << Kind::Export as u8 | 1 << Kind::Extends as u8 | 1 << Kind::Implements as u8) == 0
 }
 
 /// Whether an ancestor of a type is named there.
@@ -586,6 +616,11 @@ impl Uses {
         self.places.iter().flat_map(|(path, lines)| lines.keys().map(move |&line| (path, line)))
     }
 
+    /// Lines that only import or export it, or else those that pass it on.
+    pub fn split(&self, statements: bool) -> impl Iterator<Item = (String, usize)> {
+        self.places.iter().flat_map(move |(path, lines)| lines.iter().filter(move |(_, kinds)| only_named(**kinds) == statements).map(move |(&line, _)| (path.clone(), line)))
+    }
+
     /// How many lines have each kind of use: `2 read, 1 import`, or `0`.
     pub fn counted(&self) -> String {
         let mut count = [0; 8];
@@ -594,7 +629,7 @@ impl Uses {
         if counts.is_empty() { "0".to_string() } else { counts.join(", ") }
     }
 
-    /// The uses by file. With `few`, the first of those that say more than an import statement. Only the ones at the positions `shown` are written out: no others are read.
+    /// The uses by file. With `few`, the first of those that say something new (`only_named`). Only the ones at the positions `shown` are written out: no others are read.
     fn list(&self, db: &Connection, few: bool, shown: Range<usize>) -> rusqlite::Result<List> {
         // The innermost definition around the line. Around the name of an ancestor it is the type that has it, not a member written on the same line.
         let mut around = db.prepare_cached(
@@ -628,9 +663,11 @@ impl Uses {
         let mut part = json!({});
         let shown = self.list(db, true, 0..window.limit)?.write(db, root, window, &mut part)?.at;
         let mut lines = part["lines"].as_array_mut().filter(|_| shown > 0).map(std::mem::take).unwrap_or_default();
-        let all: usize = self.places.values().map(BTreeMap::len).sum();
+        // What only extends or implements it has a line of its own (`hierarchy.rs`).
+        let below = |kinds: u8| only_named(kinds) && names_ancestor(kinds);
+        let all: usize = self.places.values().flat_map(BTreeMap::values).filter(|kinds| !below(**kinds)).count();
         // Whoever renames or moves the definition needs these too, and asked once more for them.
-        let places = |statements: bool| self.places.iter().flat_map(move |(path, lines)| lines.iter().filter(move |(_, kinds)| only_named(**kinds) == statements).map(move |(&line, _)| (path.clone(), line)));
+        let places = |statements: bool| self.places.iter().flat_map(move |(path, lines)| lines.iter().filter(move |(_, kinds)| only_named(**kinds) == statements && !below(**kinds)).map(move |(&line, _)| (path.clone(), line)));
         let statements: Vec<(String, usize)> = places(true).collect();
         let named = (1..=STATEMENTS).contains(&statements.len()) && shown + statements.len() == all && window.lines > lines.len() + window.limit.max(1);
         if shown > 0 {
@@ -649,7 +686,7 @@ const LINES: usize = 8;
 const STATEMENTS: usize = 20;
 
 /// The files that import something called `asked` from outside the repository, or the package `asked`, and where they use it. None if there are none.
-pub(crate) fn imported(db: &Connection, root: &Path, owner: Option<&str>, name: &str, asked: &str, file: Option<&str>) -> rusqlite::Result<Option<List>> {
+pub(crate) fn imported(db: &Connection, owner: Option<&str>, name: &str, asked: &str, file: Option<&str>) -> rusqlite::Result<Option<List>> {
     // A row without a module is a name nothing in the file binds, which need not be of a library. A path from here that leads to no file is none either.
     let within = "AND (?4 IS NULL OR f.path = ?4 OR substr(f.path, 1, length(rtrim(?4, '/')) + 1) = rtrim(?4, '/') || '/')";
     let library = |spec: &str| format!("{spec} NOT LIKE '.%' AND {spec} NOT LIKE '/%' AND {spec} NOT LIKE 'crate::%' AND {spec} NOT LIKE 'super::%' AND {spec} NOT LIKE 'self::%'");
@@ -686,9 +723,8 @@ pub(crate) fn imported(db: &Connection, root: &Path, owner: Option<&str>, name: 
         let text = [named, lines.join("; ")].into_iter().filter(|part| !part.is_empty()).collect::<Vec<_>>().join(": ");
         groups.entry(spec).or_default().entry(path).or_default().push(text);
     }
-    let unread = unread::importing(db, root, asked)?;
     if groups.is_empty() {
-        return Ok(unread.map(|unread| List { summary: format!("\"{asked}\" is imported only by files that are not read"), note: Some(unread), ..List::default() }));
+        return Ok(None);
     }
     let specs: Vec<String> = groups.keys().cloned().collect();
     let files: BTreeSet<&String> = groups.values().flat_map(BTreeMap::keys).collect();
@@ -696,7 +732,7 @@ pub(crate) fn imported(db: &Connection, root: &Path, owner: Option<&str>, name: 
     let scripts = files.iter().any(|path| lang::of(path).is_some_and(|lang| lang.resolver == Resolver::Oxc));
     let item = |(path, texts): (String, Vec<String>)| Item { text: format!("{path}: {}", texts.join(", ")), quote: None };
     let groups = groups.into_iter().map(|(spec, files)| (format!("from \"{spec}\":"), files.into_iter().map(item).collect())).collect();
-    let mut list = List { summary, note: unread, groups };
+    let mut list = List { summary, note: None, groups };
     list.also(scripts.then(|| "`require(…)` and `import(…)` are not looked at".to_string()));
     Ok(Some(list))
 }

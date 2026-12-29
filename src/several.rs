@@ -1,11 +1,11 @@
 //! Questions with more than one name: several names at once, and how one definition reaches another.
-use std::path::Path;
+use std::{collections::HashSet, path::Path};
 
 use rusqlite::Connection;
 use serde_json::{Value, json};
 
 use crate::{
-    query::{Request, Window, by_file, definitions, one_name, query_key, render, reply_room, rest},
+    query::{Request, Window, by_file, definitions, one_name, query_key, render, reply_room, rest, split_owner},
     walk,
 };
 
@@ -14,7 +14,7 @@ const SHARE: usize = 6;
 
 /// Answers a `name` that is a list (`A, B`) or asks for a way (`A -> B`).
 pub(crate) fn answer(tx: &Connection, root: &Path, request: &Request, asked: &str, offset: usize, shown: (bool, bool), now: &str, mut answer: Value) -> rusqlite::Result<Value> {
-    let one = |name: &str| Request { name: Some(name.to_string()), file: request.file.clone(), limit: request.limit, show: request.show, stretch: request.stretch, search: request.search, ..Default::default() };
+    let one = |name: &str| Request { name: Some(name.to_string()), file: request.file.clone(), limit: request.limit, show: request.show, stretch: request.stretch, search: request.search, body: request.body, ..Default::default() };
     if let Some((from, to)) = asked.split_once("->") {
         let mut ends = Vec::new();
         for name in [from.trim(), to.trim()] {
@@ -32,7 +32,7 @@ pub(crate) fn answer(tx: &Connection, root: &Path, request: &Request, asked: &st
         }
         let (to_found, from_found) = (ends.pop().expect("two ends"), ends.pop().expect("two ends"));
         let list = walk::way(tx, from_found, to_found, (from.trim(), to.trim()))?;
-        let window = Window { source: false, snippets: shown.1, offset, limit: request.limit, lines: reply_room(&answer, request.limit, 0), skip_unconfirmed: false };
+        let window = Window { source: 0, snippets: shown.1, offset, limit: request.limit, lines: reply_room(&answer, request.limit, 0), skip_unconfirmed: false };
         let end = list.write(tx, root, &window, &mut answer)?;
         rest(&mut answer, end.at, end.total, query_key(request, request.file.as_deref()), shown, now);
         return Ok(answer);
@@ -56,10 +56,11 @@ pub(crate) fn answer(tx: &Connection, root: &Path, request: &Request, asked: &st
     }
     sizes.sort();
     let mut parts = vec![Value::Null; names.len()];
+    let mut words = HashSet::new();
     for (done, (_, at)) in sizes.iter().enumerate() {
         let share = room / (names.len() - done);
         let part = json!({ "room": share, "ask": format!("name {}", names[*at]) });
-        let mut part = one_name(tx, root, &by_file(tx, &Request { limit: share, ..one(names[*at]) })?, 0, shown, now, part)?;
+        let mut part = one_name(tx, root, &by_file(tx, &Request { limit: share, search: request.search && words.insert(split_owner(names[*at]).1), ..one(names[*at]) })?, 0, shown, now, part)?;
         // Said once for all parts. The line was in the share of the first that has it.
         if let Some(profile) = part.as_object_mut().and_then(|part| part.remove("build_profile")) {
             room -= usize::from(answer.get("build_profile").is_none());
@@ -68,6 +69,27 @@ pub(crate) fn answer(tx: &Connection, root: &Path, request: &Request, asked: &st
         room -= render(&part).lines().count().min(room);
         parts[*at] = part;
     }
+    once(&mut parts);
     answer["answers"] = json!(parts);
     Ok(answer)
+}
+
+/// Methods that override the same one are run by the same calls (`calls of Shape.area path:line, which may run this one:`). The first list of them is enough.
+fn once(parts: &mut [Value]) {
+    let mut seen = HashSet::new();
+    for lines in parts.iter_mut().filter_map(|part| part.get_mut("beside")?.as_array_mut()) {
+        let mut again = false;
+        lines.retain_mut(|line| {
+            let text = line.as_str().unwrap_or_default();
+            if text.starts_with(' ') {
+                return !again;
+            }
+            let of = text.split(", which ").next().unwrap_or_default().to_string();
+            again = text.starts_with("calls of ") && !seen.insert(of.clone());
+            if again {
+                *line = json!(format!("{of}: listed above"));
+            }
+            true
+        });
+    }
 }

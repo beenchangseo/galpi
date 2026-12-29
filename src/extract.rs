@@ -16,8 +16,9 @@ use oxc_syntax::module_record::{ExportExportName, ExportImportName, ExportLocalN
 use tree_sitter::{CaptureQuantifier, Node, Parser, Query, QueryCursor, QueryPredicateArg, StreamingIterator};
 
 use crate::{
+    components,
     lang::{self, Grammar, Imports},
-    uses::{self, Among, Kind, Use, What},
+    uses::{self, Among, Ancestor, Kind, Use, What},
 };
 
 #[derive(Debug, Default, PartialEq)]
@@ -33,6 +34,11 @@ pub struct Facts {
     pub typing: Vec<(String, String)>,
     pub uses: Vec<Use>,
     pub late: Late,
+    pub bases: Vec<Ancestor>,
+    /// What methods take and give, by definition (Go, `go_sets.rs`).
+    pub signatures: Vec<(usize, String)>,
+    /// Where the member asked for (`Extractor::member`) is named: the byte its name starts at, and what it is a member of as the language's reader writes expressions. '' where it is no member.
+    pub places: Vec<(usize, String)>,
 }
 
 /// Imports (string, name) that do not load the other file when this one loads. What is not listed does.
@@ -136,6 +142,7 @@ pub struct Call {
     /// an annotation type, an anonymous class body or an enum constant body. Only these calls link to statically imported methods (STATIC_IMPORTED in query.rs).
     pub free: bool,
     /// "super" on a Python call through super() whose `via` is the class the walk starts after.
+    /// "fixed" on any other call that runs the method it names and never one that overrides it (`super.f()`, `new A().f()`, and `Base.f(self)` in Python).
     pub outer: Option<String>,
     /// What a Java or Rust call is made on and its arguments, as `java.rs` and `rust_read.rs` describe. None for calls of other languages.
     pub expr: Option<String>,
@@ -866,11 +873,31 @@ pub fn warm(grammars: impl IntoIterator<Item = &'static Grammar>) {
 pub struct Extractor {
     /// One per grammar read so far.
     parsers: Vec<(&'static Grammar, Parser)>,
+    /// The macros of other files that the next Rust file calls.
+    pub(crate) given: crate::rust_shared::Macros,
+    /// A field or enum value whose places are asked for (`Facts::places`). Not set while indexing.
+    pub(crate) member: Option<String>,
 }
 
 impl Extractor {
     pub fn extract(&mut self, path: &Path, source: &str) -> Facts {
         let name = path.to_string_lossy();
+        if let Some(source) = components::typescript(&name, source) {
+            let mut facts = self.extract(&lang::script(path), &source);
+            let name = components::name(&name).unwrap_or_default();
+            let component = |known: &mut String| {
+                if known == components::COMPONENT {
+                    known.clone_from(&name);
+                }
+            };
+            facts.symbols.iter_mut().for_each(|symbol| component(&mut symbol.name));
+            facts.exports.iter_mut().flat_map(|export| &mut export.local).for_each(component);
+            // A type or value of that name in the script keeps its row: there is one for each name.
+            let taken = facts.typing.iter().any(|(known, _)| *known == name);
+            facts.typing.retain(|(known, _)| !taken || known != components::COMPONENT);
+            facts.typing.iter_mut().for_each(|(known, _)| component(known));
+            return facts;
+        }
         let Some((lang, grammar)) = lang::of(&name).and_then(|lang| Some((lang, lang.grammar(&name)?))) else {
             return Facts { unreadable: true, ..Facts::default() };
         };
@@ -883,44 +910,48 @@ impl Extractor {
         let parser = &mut self.parsers[at].1;
         if let Imports::Rust = lang.imports {
             // Rust reads expression-position macro arguments as expressions (`rust::open_macros`).
-            let Some(opened) = crate::rust::open_macros(parser, source) else {
+            let Some(opened) = crate::rust::open_macros(parser, source, &self.given) else {
                 return Facts { unreadable: true, ..Facts::default() };
             };
             let mut read = structure(compiled(grammar), &opened.tree, &opened.text, lang.receiver_type, lang.implicit, false);
             crate::rust::keep_calls(&mut read.calls, &mut read.called, &opened);
             crate::rust::keep_uses(&mut read.uses, &opened);
-            let facts = Facts { unreadable: read.broken, symbols: read.symbols, calls: read.calls, typed: read.typed, uses: uses::grouped(read.uses), ..Facts::default() };
-            return crate::rust::enrich(facts, read.called, &read.named, &opened, source);
+            crate::rust::place_bases(&mut read.bases, &read.bases_at, &opened);
+            let facts = Facts { unreadable: read.broken, symbols: read.symbols, calls: read.calls, typed: read.typed, uses: uses::grouped(read.uses), bases: read.bases, ..Facts::default() };
+            return crate::rust::enrich(facts, read.called, &read.named, &opened, source, self.member.as_deref());
         }
         let Some(tree) = parser.parse(source, None) else {
             return Facts { unreadable: true, ..Facts::default() };
         };
         let mut read = structure(compiled(grammar), &tree, source, lang.receiver_type, lang.implicit, matches!(lang.imports, Imports::ModuleRecord));
-        let Structure { mut symbols, mut calls, typed, imports: ts_imports, export_equals, export_aliases, ns_exports, named_at, mut uses, .. } = match lang.imports {
+        let Structure { mut symbols, mut calls, typed, imports: ts_imports, export_equals, export_aliases, ns_exports, named_at, mut uses, bases, .. } = match lang.imports {
             Imports::Captures => {
                 // An import inside a function is there for what the function does with it. No name is spelled like the local one it gets.
-                for (module, name) in crate::python_read::enrich(tree.root_node(), source, &mut read) {
+                let (inside, places) = crate::python_read::enrich(tree.root_node(), source, &mut read, self.member.as_deref());
+                for (module, name) in inside {
                     let alias = Some(format!("{module}:{name}"));
                     read.imports.push(Imported { module, name: Some(name).filter(|name| name != "*"), alias, top: false, apart: false, at: 0 });
                 }
-                return python_facts(read);
+                return Facts { places, ..python_facts(read) };
             }
             Imports::Packages => {
                 let file = path.file_name().and_then(|file| file.to_str()).unwrap_or_default();
                 let aside = lang.build.as_ref().is_some_and(|build| build.excludes(file, source, read.imports.iter().map(|import| import.module.as_str())));
                 let named = package_names(&read.imports);
-                let found = crate::go_read::read(tree.root_node(), source, &named, &read.named_at.0, &read.named_at.1, &mut read.symbols, &mut read.calls);
+                let mut found = crate::go_read::read(tree.root_node(), source, &named, &read.named_at.0, &read.named_at.1, &mut read.symbols, &mut read.calls, self.member.as_deref());
+                let places = std::mem::take(&mut found.places);
+                let signatures = if aside { Vec::new() } else { crate::go_sets::read(tree.root_node(), source, &read.named_at.0) };
                 let library = lang.build.as_ref().map_or(&[][..], |build| build.library);
-                return package_facts(read, aside, crate::walk::is_test(file, None), library, found);
+                return Facts { signatures, places, ..package_facts(read, aside, crate::walk::is_test(file, None), library, found) };
             }
             Imports::Types => {
-                let written = crate::java::read(tree.root_node(), source, &read.named_at.0, &read.named_at.1, &mut read.symbols, &mut read.calls);
+                let (written, places) = crate::java::read(tree.root_node(), source, &read.named_at.0, &read.named_at.1, &mut read.symbols, &mut read.calls, self.member.as_deref());
                 let declared: HashSet<&str> = read.symbols.iter().filter(|symbol| matches!(symbol.kind.as_str(), "class" | "interface" | "enum" | "record" | "annotation")).map(|symbol| symbol.name.as_str()).collect();
                 // A name written with its package gets no import row. A `NAMED` row keeps the file findable by it.
                 let typed = |name: &&String| name.rsplit_once('.').is_some_and(|(_, last)| last.starts_with(|c: char| c.is_ascii_uppercase()));
                 read.typed.extend(written.iter().filter(typed).map(|name| Typed { holder: NAMED.to_string(), name: String::new(), of: name.clone(), rank: 0 }));
                 read.unbound.extend(written.into_iter().filter(|name| name.starts_with(|c: char| c.is_ascii_uppercase()) && !name.contains('.') && !declared.contains(name.as_str())));
-                return type_facts(read);
+                return Facts { places, ..type_facts(read) };
             }
             Imports::Rust | Imports::ModuleRecord => read,
         };
@@ -1016,7 +1047,7 @@ impl Extractor {
             exports.dedup();
         }
         late.retain(|_, how| *how < LOADED);
-        Facts { unreadable, symbols, calls, typed, imports, exports, typing: written.rows, uses: uses::grouped(uses), late }
+        Facts { unreadable, symbols, calls, typed, imports, exports, typing: written.rows, uses: uses::grouped(uses), late, bases, signatures: Vec::new(), places: Vec::new() }
     }
 }
 
@@ -1099,6 +1130,10 @@ pub(crate) struct Structure {
     fallbacks: Vec<Span>,
     /// Uses that are not calls: name, definition of this file, line and place in the text, kind. Without a definition, a name some other file may define.
     uses: Vec<(String, Option<usize>, (usize, usize), Kind)>,
+    /// Ancestors, named as in `uses`.
+    bases: Vec<Ancestor>,
+    /// Where each is named.
+    bases_at: Vec<usize>,
     /// There was a syntax error.
     broken: bool,
 }
@@ -1169,6 +1204,9 @@ fn structure<'a>(rules: &'a Rules, tree: &tree_sitter::Tree, source: &'a str, re
     let mut scopes: Vec<Span> = Vec::new();
     // Scopes that do not show names bound inside them to inner scopes.
     let mut own_scopes: HashSet<Span> = HashSet::new();
+    // Where the bodies of scopes start in a language that has such scopes: what stands before one (ancestors, defaults, written types) is read in the scope around.
+    let mut bodies: HashMap<Span, usize> = HashMap::new();
+    let headed = rules.roles.contains(&Role::ScopeOwn);
     // Positions of parameters that receive this.
     let mut this_names: HashSet<usize> = HashSet::new();
     // Nodes holding members called both on instances and on the holder's name.
@@ -1401,8 +1439,15 @@ fn structure<'a>(rules: &'a Rules, tree: &tree_sitter::Tree, source: &'a str, re
                 Role::Name => name = Some(node),
                 Role::Definition(kind) => definition = Some((node, kind)),
                 Role::Call => call = Some(node),
-                Role::Scope => scopes.push(span(node)),
-                Role::ScopeOwn => drop((scopes.push(span(node)), own_scopes.insert(span(node)))),
+                role @ (Role::Scope | Role::ScopeOwn) => {
+                    scopes.push(span(node));
+                    if *role == Role::ScopeOwn {
+                        own_scopes.insert(span(node));
+                    }
+                    if let Some(body) = node.child_by_field_name("body").filter(|_| headed) {
+                        bodies.insert(span(node), body.start_byte());
+                    }
+                }
                 Role::LocalDefinition => bindings.push((crate::rust::strip_raw(node.utf8_text(text).unwrap_or("")), node.start_byte(), span(node))),
                 Role::Declaration => {
                     let around = node.parent().map_or(span(node), span);
@@ -2114,8 +2159,8 @@ fn structure<'a>(rules: &'a Rules, tree: &tree_sitter::Tree, source: &'a str, re
                     break Some(again.map(|&(.., at)| at).or(latest.map(|&(_, at)| at)).unwrap_or(name_at));
                 }
             }
+            inner &= scope.and_then(|scope| bodies.get(&scopes.spans[scope])).is_some_and(|&body| here.0 < body);
             scope = scopes.parent[scope?];
-            inner = false;
         }
     };
     // A lambda written before the definitions a name is bound by runs after them.
@@ -3055,6 +3100,7 @@ fn structure<'a>(rules: &'a Rules, tree: &tree_sitter::Tree, source: &'a str, re
         let mut receiver = None;
         let mut via: Option<&str> = None;
         let mut outer = None;
+        let mut fixed = false;
         let mut field = None;
         let mut value = None;
         // The node naming the object. Calling a destructured name under its property name (const { f } = x; f()) calls member f of x, and the object is x.
@@ -3173,6 +3219,7 @@ fn structure<'a>(rules: &'a Rules, tree: &tree_sitter::Tree, source: &'a str, re
                         }
                     } else {
                         via = instance(at).and_then(|holder| base_of.get(&holder).copied());
+                        fixed = true;
                     }
                 }
                 Some(Base::Super(..)) => {}
@@ -3184,6 +3231,8 @@ fn structure<'a>(rules: &'a Rules, tree: &tree_sitter::Tree, source: &'a str, re
                             body_of.iter().any(|(body, owner)| *owner == expr && methods_in.contains(&(*body, reference.name)))
                         });
                     via = Some(name).filter(|_| !overridden && bound_at(name, (at, at + name.len())).is_none_or(|name_at| symbol_at.contains_key(&name_at)));
+                    // Made right here (`new A().f()`), it is an A and of no heir.
+                    fixed = rest.is_empty() && through.is_some_and(|(from, to)| from <= at && at < to);
                 }
                 Some(Base::Type(name)) => via = Some(name),
                 Some(Base::Name(name, at)) => match bound_at(name, (at, at + name.len())) {
@@ -3236,6 +3285,7 @@ fn structure<'a>(rules: &'a Rules, tree: &tree_sitter::Tree, source: &'a str, re
                                 None => property.to_string(),
                             });
                         }
+                        fixed = symbol_at.get(&name_at).is_some_and(|&holder| shared_class.contains(&definitions[holder].whole));
                         // A static member the class itself does not have may be an ancestor's.
                         if target.is_none() && via.is_none() && first.is_none() && rest.is_empty() {
                             receiver = symbol_at.get(&name_at).and_then(|&holder| climbs(holder));
@@ -3285,6 +3335,7 @@ fn structure<'a>(rules: &'a Rules, tree: &tree_sitter::Tree, source: &'a str, re
                 (via, value) = (None, None);
             }
         }
+        fixed |= inherits.get(&reference.at) == Some(&true) || qualified.contains_key(&reference.at);
         if let Some(&to_super) = inherits.get(&reference.at).filter(|_| clean && target.is_none() && via.is_none() && receiver.is_none() && value.is_none()) {
             via = holder_of(here, reference.name, reference.lexical, to_super);
             // super(...) is a superclass constructor. Constructors are overloads, so it links to the class. A class declared in this file links here.
@@ -3356,7 +3407,7 @@ fn structure<'a>(rules: &'a Rules, tree: &tree_sitter::Tree, source: &'a str, re
             arg: args_at.get(&reference.at).map(|of| format!("<{of}>")).or_else(|| arg_at.get(&reference.at).map(|of| of.to_string())),
             arity: given,
             free,
-            outer: outer.filter(|_| via.is_some() && target.is_none()),
+            outer: outer.filter(|_| via.is_some() && target.is_none()).or_else(|| fixed.then(|| "fixed".to_string())),
             expr: None,
         });
     }
@@ -3806,24 +3857,23 @@ fn structure<'a>(rules: &'a Rules, tree: &tree_sitter::Tree, source: &'a str, re
     // Unless names may come from other files unnamed, a name this file neither binds nor imports is a global.
     let own: HashSet<&str> = definitions.iter().map(|d| d.name).collect();
     let by_import: HashSet<&str> = use_names.iter().filter(|name| matches!(name.what, What::Module | What::Use(Kind::Import))).map(|name| name.name).collect();
-    let mut uses: Vec<(String, Option<usize>, (usize, usize), Kind)> = Vec::new();
     // What a function or class imports for itself (Python), also if it binds the name in another way too (`except ImportError: x = None`).
     let own_import = |name: &str, here: Span| {
         let at = Some(here).filter(|_| !brought_inside.is_empty()).and_then(|here| nearest(name, here))?;
         let again = scope_of.get(&at).and_then(|scope| multi_bound.get(&(*scope, name)));
         brought_inside.get(&at).or_else(|| again?.iter().find_map(|at| brought_inside.get(at)))
     };
-    for name in use_names {
+    let read = |name: uses::Name, uses: &mut Vec<(String, Option<usize>, (usize, usize), Kind)>| {
         let kind = match name.what {
             What::Use(kind) => kind,
             What::Again => {
                 uses.push((format!(">{}", name.name), None, (name.line, name.at), Kind::Export));
-                continue;
+                return;
             }
-            _ => continue,
+            _ => return,
         };
         if symbol_at.contains_key(&name.at) || call_index.contains_key(&name.at) || lexical_at.contains_key(&name.at) {
-            continue;
+            return;
         }
         let (here, place) = ((name.at, name.at + name.name.len()), (name.line, name.at));
         // A name before a dot is a type unless a variable has it.
@@ -3837,27 +3887,27 @@ fn structure<'a>(rules: &'a Rules, tree: &tree_sitter::Tree, source: &'a str, re
             };
             let plain = path.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'.' | b'$' | b':') || byte >= 0x80);
             if !plain || !path.contains(':') && (hidden || !unnamed && !by_import.contains(first)) {
-                continue;
+                return;
             }
             // Outer.Inner with Outer a type of this file.
             match type_in(first, here).filter(|_| matches!(name.among, Among::Types | Among::Bases) && path.len() == first.len() + 1 + name.name.len()) {
                 Some(outer) => uses.extend(outer.and_then(|outer| member_type(outer, name.name)).map(|index| (name.name.to_string(), Some(index), place, kind))),
                 None => uses.push((own_import(first, here).map_or_else(|| path.to_string(), |of| format!("{of}{}", &path[first.len()..])), None, place, kind)),
             }
-            continue;
+            return;
         }
         // An import statement means what it imports, not a definition of that name in this file (written for when the import fails).
         if kind == Kind::Import {
             uses.push((brought_inside.get(&name.at).map_or(name.name, String::as_str).to_string(), None, place, kind));
-            continue;
+            return;
         }
         if !unnamed && !by_import.contains(name.name) && !own.contains(name.name) {
-            continue;
+            return;
         }
         if let Some(of) = own_import(name.name, here) {
             // Not where another statement binds the name again.
             uses.extend((!scope_of.contains_key(&name.at)).then(|| (of.clone(), None, place, kind)));
-            continue;
+            return;
         }
         let found = match name.among {
             Among::Values | Among::Both => {
@@ -3882,6 +3932,57 @@ fn structure<'a>(rules: &'a Rules, tree: &tree_sitter::Tree, source: &'a str, re
             None if (unnamed || by_import.contains(name.name)) && !scope_of.contains_key(&name.at) => uses.push((name.name.to_string(), None, place, kind)),
             None => {}
         }
+    };
+    let mut uses: Vec<(String, Option<usize>, (usize, usize), Kind)> = Vec::new();
+    let (mut bases, mut bases_at): (Vec<Ancestor>, Vec<usize>) = Default::default();
+    for name in use_names {
+        let (Some((by, lines)), What::Use(kind)) = (name.by, name.what) else {
+            read(name, &mut uses);
+            continue;
+        };
+        let (before, at, whole) = (uses.len(), name.at, name.path.as_deref().unwrap_or(name.name).to_string());
+        let first = whole.split(['.', ':']).next().unwrap_or_default();
+        // An ancestor no file here is known to have (a global, a name of the standard library) is kept too. One held in a variable is not known.
+        let word = name.name;
+        read(name, &mut uses);
+        let (name, target) = match uses.get(before) {
+            Some((name, target, ..)) => (name.clone(), *target),
+            // `new Shape() { ... }` makes one too: a call, which `read` leaves alone.
+            None if call_index.contains_key(&at) => match type_in(first, (at, at)) {
+                Some(of) => match if first.len() == whole.len() { of } else { of.and_then(|outer| member_type(outer, word)) } {
+                    Some(index) => (word.to_string(), Some(index)),
+                    None => continue,
+                },
+                None => (whole, None),
+            },
+            None if bound_at(first, (at, at)).is_none() && type_in(first, (at, at)).is_none() => (whole, None),
+            // A class in a class (`Form.Meta`) is looked for when asked.
+            None if first.len() < whole.len() && bound_at(first, (at, at)).and_then(|at| symbol_at.get(&at)).is_some_and(|&index| definitions[index].kind == "class") => (whole, None),
+            None => continue,
+        };
+        // The body of a class without a name.
+        if text[by.0] == b'{' {
+            bases_at.push(at);
+            bases.push(Ancestor { name, target, kind, sub: None, by: String::new(), lines });
+            continue;
+        }
+        // The type is declared here, or written as a path to a type of this file or another, or it is none: a type parameter (`impl<T> Shape for T`), `&T`, `[T; 4]`.
+        let whole = std::str::from_utf8(&text[by.0..by.1]).unwrap_or("");
+        let written = whole.split('<').next().unwrap_or("").trim_end();
+        let sub = symbol_at.get(&by.0).copied().filter(|&index| !matches!(definitions[index].kind, "function" | "method" | "constructor"));
+        let sub = sub.map(Some).or_else(|| type_in(written, by));
+        let path = written.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b':' | b'#') || byte >= 0x80);
+        let by = match sub {
+            Some(Some(_)) => String::new(),
+            None if path => written.to_string(),
+            // With what stands before it (`&'a T`).
+            _ => {
+                let from = text[..by.0].windows(4).rposition(|word| word == b"for ").unwrap_or(by.0);
+                String::from_utf8_lossy(&text[from..by.1]).split_whitespace().collect::<Vec<_>>().join(" ").chars().take(80).collect()
+            }
+        };
+        bases_at.push(at);
+        bases.push(Ancestor { name, target, kind, sub: sub.flatten(), by, lines });
     }
     let ns_exports: Vec<(String, usize)> = ns_export_at.into_iter().filter_map(|(ns, at)| Some((ns.to_string(), *symbol_at.get(&at)?))).collect();
     Structure {
@@ -3899,6 +4000,8 @@ fn structure<'a>(rules: &'a Rules, tree: &tree_sitter::Tree, source: &'a str, re
         named_at: (symbol_at, call_index),
         fallbacks,
         uses,
+        bases,
+        bases_at,
         broken: tree.root_node().has_error(),
     }
 }
@@ -3943,7 +4046,7 @@ fn broken_outside(node: Node, allowed: &HashSet<Span>) -> bool {
 /// - `import a.b.c` is recorded as importing a, a.b and a.b.c whole. The name used is the dotted name as is (`a.b.c.f()`).
 /// - A name bound at the top level both by an import and by a definition is one of them for other files: the one outside `except`, an import, function or class before a variable, the last of those (pyright's choice).
 fn python_facts(read: Structure) -> Facts {
-    let Structure { symbols, calls, imports: mut read, mut uses, broken, named_at, fallbacks, .. } = read;
+    let Structure { symbols, calls, imports: mut read, mut uses, bases, broken, named_at, fallbacks, .. } = read;
     let mut bound: HashMap<String, Vec<((bool, bool, usize), Option<usize>)>> = HashMap::new();
     let first = |at: usize| !fallbacks.iter().any(|&(start, end)| start <= at && at < end);
     for (index, import) in read.iter().enumerate().filter(|(_, import)| import.top && import.name.as_deref() != Some("*")) {
@@ -4020,7 +4123,7 @@ fn python_facts(read: Structure) -> Facts {
     imports.dedup();
     exports.sort();
     exports.dedup();
-    Facts { unreadable: broken, symbols, calls, imports, exports, uses: uses::grouped(uses), late, ..Facts::default() }
+    Facts { unreadable: broken, symbols, calls, imports, exports, uses: uses::grouped(uses), late, bases, ..Facts::default() }
 }
 
 /// One export row per definition bound at the file's top level.
@@ -4036,10 +4139,14 @@ fn package_names(imports: &[Imported]) -> HashMap<String, String> {
         .map(|import| {
             let mut parts = import.module.rsplit('/');
             let last = parts.next().unwrap_or_default();
-            let version = last.len() > 1 && last.starts_with('v') && last[1..].bytes().all(|digit| digit.is_ascii_digit());
-            (import.alias.clone().unwrap_or_else(|| if version { parts.next().unwrap_or(last) } else { last }.to_string()), import.module.clone())
+            (import.alias.clone().unwrap_or_else(|| if is_version(last) { parts.next().unwrap_or(last) } else { last }.to_string()), import.module.clone())
         })
         .collect()
+}
+
+/// Whether the last segment of a Go import path is a version (v2), not a name.
+pub(crate) fn is_version(last: &str) -> bool {
+    last.len() > 1 && last.starts_with('v') && last[1..].bytes().all(|digit| digit.is_ascii_digit())
 }
 
 /// Turns what was read from one file of a language where one import brings in a whole package (Go) into the form that goes into the graph.
@@ -4062,7 +4169,8 @@ fn package_names(imports: &[Imported]) -> HashMap<String, String> {
 /// - What such a file or a `test` imports is not loaded with the package: whoever imports the folder gets neither.
 /// - A name used without a call that this file does not bind is looked up the same way as one called, except one of the standard library (`library`).
 fn package_facts(read: Structure, aside: bool, test: bool, library: &[&str], found: crate::go_read::Found) -> Facts {
-    let Structure { symbols, calls, imports: read, package, mut uses, broken, .. } = read;
+    let Structure { symbols, calls, imports: read, package, mut uses, mut bases, broken, .. } = read;
+    bases.retain(|_| !aside);
     let named = package_names(&read);
     let late: Late = read.iter().filter(|_| aside || test).map(|import| ((import.module.clone(), "*".to_string()), NEVER)).collect();
     let mut imports: Vec<Import> = read.into_iter().map(|import| Import { spec: import.module, name: "*".to_string(), local: import.alias.unwrap_or_default() }).collect();
@@ -4103,7 +4211,7 @@ fn package_facts(read: Structure, aside: bool, test: bool, library: &[&str], fou
     let mut exports: Vec<Export> = package.map(|package| Export { name: String::new(), local: Some(package), from: None }).into_iter().chain(outermost(&symbols).filter(|_| !aside)).collect();
     exports.sort();
     exports.dedup();
-    Facts { unreadable: broken, symbols, calls, imports, exports, uses: uses::grouped(uses), late, ..Facts::default() }
+    Facts { unreadable: broken, symbols, calls, imports, exports, uses: uses::grouped(uses), late, bases, ..Facts::default() }
 }
 
 /// Turns what was read from one file of a language where one import brings in one type or one package (Java) into the form that goes into the graph.
@@ -4118,7 +4226,7 @@ fn package_facts(read: Structure, aside: bool, test: bool, library: &[&str], fou
 ///   The lookup reads this file's star import rows, so these rows come after them.
 /// - A call whose object is a name from a single static import (`X.f()`) loses its object: the name may be a field, and a field obscures a type of the same name (JLS 6.5.2).
 fn type_facts(read: Structure) -> Facts {
-    let Structure { mut symbols, mut calls, typed, imports: read, package, unbound, mut uses, broken, .. } = read;
+    let Structure { mut symbols, mut calls, typed, imports: read, package, unbound, mut uses, mut bases, broken, .. } = read;
     let mut imports: Vec<Import> = read
         .into_iter()
         .map(|import| {
@@ -4148,7 +4256,7 @@ fn type_facts(read: Structure) -> Facts {
         let named: HashSet<&str> = imports.iter().map(|import| import.local.as_str()).collect();
         let mut unbound = unbound;
         // The package's type beside a member type of the same name (`class R implements Builder { class Builder {} }`) is used by its full name. A row for the simple name would lead every other `Builder` of this file there.
-        for (name, target, ..) in &mut uses {
+        for (name, target) in uses.iter_mut().map(|(name, target, ..)| (name, target)).chain(bases.iter_mut().map(|base| (&mut base.name, &mut base.target))) {
             if target.is_none() && types.contains(name.as_str()) && !named.contains(name.as_str()) {
                 *name = format!("{package}.{name}");
             }
@@ -4181,14 +4289,18 @@ fn type_facts(read: Structure) -> Facts {
         }
     };
     let mut reached: BTreeSet<Import> = BTreeSet::new();
-    uses.retain(|(name, target, ..)| {
+    let mut reach = |name: &str, target: Option<usize>| {
         if target.is_some() || !name.contains('.') {
             return true;
         }
         let spec = path(name);
-        reached.extend(spec.iter().map(|spec| Import { spec: spec.clone(), name: name.rsplit('.').next().unwrap_or(name).to_string(), local: name.clone() }));
+        reached.extend(spec.iter().map(|spec| Import { spec: spec.clone(), name: name.rsplit('.').next().unwrap_or(name).to_string(), local: name.to_string() }));
         spec.is_some()
-    });
+    };
+    uses.retain(|(name, target, ..)| reach(name, *target));
+    for base in &bases {
+        reach(&base.name, base.target);
+    }
     imports.extend(reached);
     // super(...) building a superclass from another file links through a row importing that superclass under the name `super` (IMPORTED in query.rs). Its spec is the single-type import of that name if there is one, else empty.
     // A file may build several superclasses, so there is a row per superclass and the call keeps the superclass's name in `via`; IMPORTED_ONLY matches the two. Dotted names (a.b.C, Outer.Inner) get no row: `java_types.rs` links those.
@@ -4234,7 +4346,7 @@ fn type_facts(read: Structure) -> Facts {
     let mut exports: Vec<Export> = package.map(|package| Export { name: String::new(), local: Some(package), from: None }).into_iter().chain(outer).chain(members).collect();
     exports.sort();
     exports.dedup();
-    Facts { unreadable: broken, symbols, calls, typed, imports, exports, uses: uses::grouped(uses), ..Facts::default() }
+    Facts { unreadable: broken, symbols, calls, typed, imports, exports, uses: uses::grouped(uses), bases, ..Facts::default() }
 }
 
 /// Reads imports and exports. Returns (whether there was a syntax error, imports, exports, how each import loads). `root` is the other parser's tree of the same source.
@@ -4242,7 +4354,9 @@ fn modules(path: &Path, source: &str, root: Node) -> (bool, Vec<Import>, Vec<Exp
     let mut late = Late::new();
     let Ok(source_type) = SourceType::from_path(path) else { return (true, Vec::new(), Vec::new(), late) };
     let allocator = Allocator::default();
-    let parsed = oxc_parser::Parser::new(&allocator, source, source_type).parse();
+    // CommonJS files and the code of Astro components may return at the top.
+    let options = oxc_parser::ParseOptions { allow_return_outside_function: true, ..Default::default() };
+    let parsed = oxc_parser::Parser::new(&allocator, source, source_type).with_options(options).parse();
     let record = &parsed.module_record;
 
     let mut imports: Vec<Import> = record
@@ -5196,7 +5310,7 @@ func more(c *Box[int], i int) {
         const TYPO: lang::Rule = ("rules/typo.scm", "(class_definition name: (identifier) @name) @definiton.class");
         // Names used only in predicates just need to start with `_`.
         const ONLY: lang::Rule = ("rules/only.scm", "((identifier) @_which (#eq? @_which \"x\"))");
-        let python = |rules| Grammar { extensions: &[], language: || tree_sitter_python::LANGUAGE.into(), rules, uses: &[] };
+        let python = |rules| Grammar { extensions: &[], language: || tree_sitter_python::LANGUAGE.into(), rules, uses: &[], lists: &[], members: &[] };
         let error = Rules::new(&python(&[GOOD, TYPO])).err().expect("a misspelled role name was accepted");
         assert!(error.starts_with("rules/typo.scm: ") && error.contains("@definiton.class"), "reports only the wrong name and its file: {error}");
         assert!(Rules::new(&python(&[GOOD, ONLY])).is_ok());

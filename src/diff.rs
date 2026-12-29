@@ -11,13 +11,14 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
 
 use crate::{
+    hierarchy::{self, Kin},
     extract::{Binding, Extractor, Facts, Symbol},
     lang::{self, Resolver},
     links::{Callers, full, reached_by},
     list::{Item, List},
     overview,
+    rust_shared::Shared,
     query::{Found, Request, Show, Window, cut, query_key, reply_room, rest, spare, unchanged},
-    unread::{self, Asked},
     walk::{self, Importing},
 };
 
@@ -54,17 +55,6 @@ enum Touched {
     Is { found: Found, name: String, new: bool },
     /// One that was in the file `path` and is no longer. `names` are what it could be imported by.
     Was { path: String, file: Option<i64>, kind: String, name: String, member: bool, names: Vec<String> },
-}
-
-impl Touched {
-    /// How files that are not read would name it.
-    fn asked(&self, db: &Connection, callers: &mut Callers) -> rusqlite::Result<Option<Asked>> {
-        match self {
-            Touched::Is { found, name, .. } => Asked::new(db, callers, last(name), &[found]),
-            // Its own name comes last, whether it was exported or not.
-            Touched::Was { path, file, name, member, names, .. } => Asked::gone(db, path, *file, name, *member, &names[..names.len() - 1]),
-        }
-    }
 }
 
 pub(crate) fn git(root: &Path, args: &[&str]) -> Option<String> {
@@ -206,7 +196,13 @@ static OLD: LazyLock<Mutex<Extractor>> = LazyLock::new(Mutex::default);
 /// The definitions of one changed file: those its changed lines are in, then those that were taken out. And whether some changed lines are in none. `text` is the file on disk.
 fn compare(db: &Connection, change: &Change, file: Option<i64>, definitions: &[(Found, String)], text: &str) -> rusqlite::Result<(Vec<Touched>, bool)> {
     let read = !change.before.is_empty() && may_lack(change, definitions, text);
-    let before = if read { OLD.lock().unwrap_or_else(PoisonError::into_inner).extract(Path::new(&change.old), &change.before) } else { Facts::default() };
+    let before = if read {
+        let mut old = OLD.lock().unwrap_or_else(PoisonError::into_inner);
+        old.given = if lang::of(&change.old).is_some_and(|lang| matches!(lang.resolver, Resolver::Rust)) { Shared::load(db)?.given(&change.old, &change.before).0 } else { Default::default() };
+        old.extract(Path::new(&change.old), &change.before)
+    } else {
+        Facts::default()
+    };
     let was: HashSet<(Option<&str>, &str)> = before.symbols.iter().map(|symbol| (symbol.container.as_deref(), symbol.name.as_str())).collect();
     let is: HashSet<(Option<&str>, &str)> = definitions.iter().map(|(row, name)| (row.4.as_deref(), name.as_str())).collect();
 
@@ -342,7 +338,7 @@ pub(crate) fn answer(tx: &Connection, root: &Path, request: &Request, asked: &st
         .map(|(what, names)| format!("{what} {}", some(names, FILES)))
         .collect();
     let mut list = match request.show {
-        Show::Callers => List { groups: direct(tx, root, &groups, offset..offset.saturating_add(request.limit))?, ..List::default() },
+        Show::Callers => List { groups: direct(tx, &groups, offset..offset.saturating_add(request.limit))?, ..List::default() },
         show => {
             for (row, name) in &found {
                 importing.extend(walk::importing(tx, &[*row], last(name))?.paths);
@@ -353,20 +349,14 @@ pub(crate) fn answer(tx: &Connection, root: &Path, request: &Request, asked: &st
             let changed: BTreeSet<String> = changes.iter().filter(|change| !change.path.is_empty()).map(|change| change.path.clone()).collect();
             let importing = Importing { what: "what changed".to_string(), paths: importing.difference(&changed).cloned().collect() };
             let walk = walk::callers(tx, &found.iter().map(|row| row.0).collect::<Vec<_>>(), &HashSet::new())?;
-            let mut list = if show == Show::Tests { walk.tests(importing, &changed) } else { walk.impact(importing) };
-            let (mut asked, mut callers) = (Vec::new(), Callers::new(tx)?);
-            for row in groups.iter().flat_map(|group| &group.1) {
-                asked.extend(row.asked(tx, &mut callers)?);
-            }
-            list.also(unread::naming(tx, root, &[&asked])?[0].told("what changed", request.limit));
-            list
+            if show == Show::Tests { walk.tests(importing, &changed) } else { walk.impact(importing) }
         }
     };
     list.summary = if list.summary.is_empty() { head } else { format!("{head}; {}", list.summary) };
     let own = list.note.take();
     list.also((!notes.is_empty()).then(|| format!("also {}", notes.join("; "))));
     list.also(own);
-    let window = Window { source: false, snippets: shown.1, offset, limit: request.limit, lines: reply_room(&answer, request.limit, 0), skip_unconfirmed: false };
+    let window = Window { source: 0, snippets: shown.1, offset, limit: request.limit, lines: reply_room(&answer, request.limit, 0), skip_unconfirmed: false };
     let end = list.write(tx, root, &window, &mut answer)?;
     rest(&mut answer, end.at, end.total, query_key(request, request.file.as_deref()), shown, now);
     if shown.0 && offset == 0 && request.show == Show::Callers && let Some(spare) = spare(&answer, request.limit) {
@@ -409,38 +399,33 @@ fn code(root: &Path, groups: &[(String, Vec<Touched>)], changes: &[Change], room
 }
 
 /// One line for each definition: who calls it, or what still calls one that was taken out. Lines outside of `page` stay empty: they are only counted.
-fn direct(db: &Connection, root: &Path, groups: &[(String, Vec<Touched>)], page: Range<usize>) -> rusqlite::Result<Vec<(String, Vec<Item>)>> {
+fn direct(db: &Connection, groups: &[(String, Vec<Touched>)], page: Range<usize>) -> rusqlite::Result<Vec<(String, Vec<Item>)>> {
     let rows: Vec<(&str, &Touched)> = groups.iter().flat_map(|(heading, rows)| rows.iter().map(|row| (heading.as_str(), row))).collect();
     // Few definitions leave room to name more callers of each.
     let most = (30 / rows.len().max(1)).clamp(FILES, 10);
-    let mut callers = Callers::new(db)?;
-    let mut asked = Vec::new();
-    for (at, (_, row)) in rows.iter().enumerate() {
-        asked.push(if page.contains(&at) { row.asked(db, &mut callers)? } else { None });
-    }
-    let unread = unread::naming(db, root, &asked.iter().map(Option::as_slice).collect::<Vec<_>>())?;
+    let (mut callers, mut kin) = (Callers::new(db)?, Kin::new(db));
     let mut unmet: Option<BTreeMap<String, Vec<Unmet>>> = None;
     let mut lines = Vec::new();
     for (at, (_, row)) in rows.iter().enumerate() {
-        let unread = unread[at].told("it", most).map(|unread| format!("; {unread}")).unwrap_or_default();
         lines.push(match row {
             _ if !page.contains(&at) => String::new(),
             Touched::Is { found, name, new } => {
                 let (calls, unconfirmed) = walk::direct(&mut callers, db, found)?;
+                let through = kin.through(&[found], hierarchy::FEW)?.told(most);
                 let (tests, others): (Vec<_>, Vec<_>) = calls.into_iter().partition(|call| call.1);
                 let places: Vec<String> = others.iter().chain(&tests).map(|call| call.0.clone()).collect();
                 let calls = match (others.len(), tests.len()) {
                     (0, 0) => {
                         let users = walk::importing(db, &[found], last(name))?;
                         let users = if users.paths.is_empty() { String::new() } else { format!(", {} importing {}: {}", count(users.paths.len(), "file"), users.what, some(&users.paths, FILES)) };
-                        format!("no caller found{users}")
+                        format!("no {}caller found{users}", if through.is_empty() { "" } else { "direct " })
                     }
                     (others, 0) => format!("{}: {}", count(others, "caller"), some(&places, most)),
                     (0, tests) => format!("{} in tests: {}", count(tests, "caller"), some(&places, most)),
                     (others, tests) => format!("{} and {tests} in tests: {}", count(others, "caller"), some(&places, most)),
                 };
                 let unconfirmed = if unconfirmed > 0 { format!("; {}", count(unconfirmed, "unconfirmed call")) } else { String::new() };
-                format!("{}-{} {}{} {name}: {calls}{unconfirmed}{unread}", found.6, found.7, if *new { "new " } else { "" }, found.3)
+                format!("{}-{} {}{} {name}: {calls}{unconfirmed}{}", found.6, found.7, if *new { "new " } else { "" }, found.3, through.iter().map(|line| format!("; {line}")).collect::<String>())
             }
             Touched::Was { kind, name, .. } => {
                 let now = rows.iter().find(|(_, row)| matches!(row, Touched::Is { found, name: other, new: true } if other == name && found.3 == *kind));
@@ -449,7 +434,7 @@ fn direct(db: &Connection, root: &Path, groups: &[(String, Vec<Touched>)], page:
                     Some(unmet) => unmet,
                     None => unmet.insert(imports_unmet(db)?),
                 };
-                format!("taken out: {kind} {name}{now}; {}{unread}", left(db, row, unmet, most)?)
+                format!("taken out: {kind} {name}{now}; {}", left(db, row, unmet, most)?)
             }
         });
     }
