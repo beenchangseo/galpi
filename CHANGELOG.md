@@ -23,7 +23,7 @@ Galpi can now make a change, not only tell where it goes: `change_signature` add
   - A line that has nothing but the name (`"on_start",`) comes with the two lines above and below.
   - The instructions, the tool description and the schema are shorter.
   - A cursor may come back without the file that was printed with it.
-- Fixed: one file with code nested very deep ended the server while it indexed, and again after every restart: a chain of 800 method calls in Rust, or 3,000 `else if` in a row in TypeScript. 0.3.2 did the same. Such files are read now, 20,000 deep in our tests.
+- Fixed: one file with code nested very deep ended the server while it indexed, and again after every restart: a chain of 800 method calls in Rust, or 3,000 `else if` in a row in TypeScript. 0.3.2 did the same. Such files are read now: we tried 14,000 deep in Rust and 20,000 in TypeScript. A Rust file nested 20,000 deep still ends it.
 - **Speed.** Files are read on several threads. The first index takes `0.41` to `0.56` times as long as with 0.3.0 in nine repositories, on a machine with ten cores. It uses `1.20` to `1.74` times the processor time, so with few cores it gains less. After a member is added to a class that much depends on, the next answer takes `6.2 s` instead of `18.5 s` (`DisposableStore` in vscode). An index copied for a new worktree is ready in `2.9 s` instead of `6.7 s` in home-assistant.
 
 ## 0.3.3

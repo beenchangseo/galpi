@@ -3483,12 +3483,14 @@ fn a_parameter_is_added_everywhere_and_the_next_answer_shows_it() {
 fn code_nested_thousands_deep_is_indexed_and_answered() {
     let dir = scratch("deep");
     // Each of these takes one frame for each step in a function that calls itself: a chain of calls, calls in arguments, `else if`.
-    let (chain, nested, branches) = (".m()".repeat(5000), ("m(".repeat(5000), ")".repeat(5000)), "if (m(a)) {} else ".repeat(5000));
+    // As deep as ended the server before, and no deeper: Rust at 800, TypeScript between 2,000 and 5,000. The time grows with the square of the depth.
+    let nest = |depth: usize| ("m(".repeat(depth), ")".repeat(depth));
+    let (chain, rust, nested, python, branches) = (".m()".repeat(1000), nest(1000), nest(5000), nest(2000), "if (m(a)) {} else ".repeat(5000));
     committed(&dir, &[
         ("Cargo.toml", "[package]\nname = \"deep\"\nversion = \"0.1.0\"\nedition = \"2021\"\n"),
-        ("src/lib.rs", &format!("pub struct S;\nimpl S {{ pub fn m(self) -> S {{ self }} }}\npub fn chain() {{ S{chain}; }}\npub fn one(a: u8) -> u8 {{ a }}\npub fn nested() {{ {}1{}; }}\n", nested.0.replace("m(", "one("), nested.1)),
+        ("src/lib.rs", &format!("pub struct S;\nimpl S {{ pub fn m(self) -> S {{ self }} }}\npub fn chain() {{ S{chain}; }}\npub fn one(a: u8) -> u8 {{ a }}\npub fn nested() {{ {}1{}; }}\n", rust.0.replace("m(", "one("), rust.1)),
         ("a.ts", &format!("export function m(a: any) {{ return a }}\nexport const nested = {}1{}\nexport function branches(a: any) {{ {branches}{{}} }}\n", nested.0, nested.1)),
-        ("a.py", &format!("def m(a):\n    return a\nx = {}1{}\n", nested.0, nested.1)),
+        ("a.py", &format!("def m(a):\n    return a\nx = {}1{}\n", python.0, python.1)),
     ]);
     let mut client = Client::handshake(&dir, &[]);
     // Calls on one line count once.
