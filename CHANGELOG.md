@@ -26,6 +26,11 @@ Galpi can now make a change, not only tell where it goes: `change_signature` add
   - A cursor may come back without the file that was printed with it.
 - Fixed: one file with code nested very deep ended the server while it indexed, and again after every restart: a chain of 800 method calls in Rust, or 3,000 `else if` in a row in TypeScript. 0.3.2 did the same. Such files are read now: we tried 14,000 deep in Rust and 20,000 in TypeScript. A Rust file nested 20,000 deep still ends it.
 - **Speed.** Files are read on several threads. The first index takes `0.41` to `0.56` times as long as with 0.3.0 in nine repositories, on a machine with ten cores. It uses `1.20` to `1.74` times the processor time, so with few cores it gains less. After a member is added to a class that much depends on, the next answer takes `6.2 s` instead of `18.5 s` (`DisposableStore` in vscode). An index copied for a new worktree is ready in `2.9 s` instead of `6.7 s` in home-assistant.
+- **What it costs**, against 0.3.3 on the same machine ([numbers](measure/README.md#speed-against-the-other-tools)):
+  - The first index takes more memory at its peak in two of six repositories: `122 MB` instead of `90` in prometheus and `77` instead of `37` in ripgrep. In the other four it takes less (`182` instead of `291` in netty).
+  - Tests are looked for through what overrides a method too, and that takes time: `22 ms` instead of `12` for `SSL_getTask` in netty.
+  - After an edit in prometheus, a new function shows after `133 ms` instead of `99` with a server running, and after `116` instead of `98` by the command.
+  - A name that is no symbol is looked for as a field in every file, in every language now: `0.40 s` instead of `0.18` in home-assistant with its 21,183 files, `34 ms` instead of `19` in netty, `14` instead of `10` in prometheus.
 
 ## 0.3.3
 
