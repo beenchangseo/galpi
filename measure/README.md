@@ -146,6 +146,7 @@ New in 0.3.0. The answers were compared with the same compiler links, for defini
 | `diff`: what still calls a removed definition | 180 functions and 180 methods removed in each of five repositories | every removed definition is named, and no other. Of the calls left behind 1,844 of 1,854 are listed for functions and 1,330 of 1,352 for methods |
 | `not read:`: `.vue` and `.svelte` files that import a definition | every definition of immich, directus and elk (0.3.1) | all 3,269 are named, and one that imports another definition of the same name |
 | A field or property (`Order.status`): where it is written, read and called | 150 property names in each of six repositories (0.3.2) | in five, 0.5–1.7% of the compiler's places are missed and 0–0.5% of those listed are of another declaration. In vue-core 13.6% are missed and none is wrong |
+| The same for fields of Go, Java, Rust and Python | 150 names in each of 23 repositories and of four that were not looked at before (0.4.0) | per language, 0.2–1.7% of the checker's places are missed and 0–0.1% of those listed are of another declaration. In the four not looked at, 0–0.8% and 0–0.8% |
 | `show: "cycles"`: files that import each other | seven repositories | the same groups as the compiler or parser finds, but for one extra file in sqlalchemy |
 
 - Of the callers `impact` lists beyond the compiler's, two contradict it (both in django). For the others the compiler resolved nothing at the call.
@@ -171,6 +172,45 @@ Measured on 2026-12-25 with 0.3.2. [properties-truth.mjs](properties-truth.mjs) 
 - typeorm and vue-core were added after the rules were written. One rule was changed after looking at them: a literal passed where its own type is inferred declares its properties itself.
 - Not counted: places the compiler gives no declaration for, and keys of object literals written for no type, which declare the property themselves. A key of a literal in a list counts as right if galpi names that key and the compiler the same key of the literal before it.
 - Of the 207 places missed in vue-core, 93 are `h(Teleport, { to: … })`, where the overload decides what the literal is written for, 36 are declared under a computed name (`[LifecycleHooks.BEFORE_UNMOUNT]`), and 24 are read from `this` in a component's options.
+
+Fields of Go, Java, Rust and Python were measured on 2026-12-29 with 0.4.0, in the same way. The checker of each language says which declaration a place belongs to: go/types ([truth-go.sh](truth-go.sh)), javac ([truth-java.sh](truth-java.sh)), rust-analyzer ([truth-rust.sh](truth-rust.sh)) and pyright ([calls-truth.py](calls-truth.py) with `fields`). The last repository of each language was not looked at while the rules were written and was measured once.
+
+| Repository | Places the checker decides | Missed | galpi's own | Wrong | Middle / slowest answer |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| cobra | 2,136 | 0.37% | 2,128 | 0.00% | 17 / 43 ms |
+| gin | 1,704 | 0.53% | 1,695 | 0.00% | 14 / 59 ms |
+| caddy | 4,470 | 0.00% | 4,472 | 0.00% | 18 / 115 ms |
+| etcd | 7,878 | 0.58% | 7,832 | 0.00% | 17 / 159 ms |
+| prometheus | 18,916 | 0.30% | 18,860 | 0.00% | 95 / 557 ms |
+| hugo | 30,542 | 0.01% | 30,541 | 0.00% | 45 / 207 ms |
+| traefik (not looked at) | 37,322 | 0.00% | 37,324 | 0.00% | 45 / 640 ms |
+| petclinic | 296 | 0.00% | 298 | 0.00% | 1 / 40 ms |
+| gson | 2,243 | 0.04% | 2,242 | 0.04% | 11 / 119 ms |
+| commons-lang | 2,403 | 0.00% | 2,407 | 0.17% | 21 / 235 ms |
+| junit | 1,627 | 0.12% | 1,625 | 0.31% | 13 / 161 ms |
+| rxjava | 7,502 | 0.00% | 7,502 | 0.00% | 46 / 510 ms |
+| netty | 2,804 | 1.64% | 2,758 | 0.11% | 26 / 510 ms |
+| mybatis (not looked at) | 4,439 | 0.00% | 4,439 | 0.00% | 11 / 83 ms |
+| fd | 391 | 0.00% | 391 | 0.00% | 11 / 85 ms |
+| ripgrep | 2,558 | 0.00% | 2,558 | 0.00% | 69 / 286 ms |
+| serde | 1,565 | 0.38% | 1,560 | 0.00% | 31 / 233 ms |
+| helix | 3,696 | 3.46% | 3,568 | 0.00% | 64 / 312 ms |
+| tokio | 2,540 | 2.09% | 2,676 | 0.00% | 32 / 277 ms |
+| clap (not looked at) | 1,697 | 0.53% | 1,704 | 0.00% | 49 / 278 ms |
+| flask | 665 | 0.00% | 665 | 0.00% | 10 / 56 ms |
+| fastapi | 1,258 | 0.00% | 1,258 | 0.00% | 23 / 204 ms |
+| pytest | 2,001 | 0.35% | 1,994 | 0.10% | 24 / 166 ms |
+| django | 4,449 | 0.00% | 4,449 | 0.00% | 82 / 571 ms |
+| sqlalchemy | 3,260 | 2.82% | 3,168 | 0.22% | 140 / 1,219 ms |
+| langchain | 2,311 | 0.74% | 2,301 | 0.39% | 43 / 433 ms |
+| scrapy (not looked at) | 1,544 | 0.84% | 1,543 | 0.78% | 11 / 159 ms |
+
+- Without the four that were not looked at, Go misses 123 of 65,646 places (0.19%), Java 49 of 16,875 (0.29%), Rust 187 of 10,750 (1.74%) and Python 116 of 13,944 (0.83%). Wrong are none in Go and Rust, 13 in Java (0.08%) and 18 in Python (0.13%).
+- The rules that follow types in Python were written with most of these Python repositories at hand, which is why so little is missed there. scrapy is the one to go by.
+- Go: what is missed is a struct without a name that is reached through a named type (`type T struct{ inner struct{ name string } }`). 38 of the 46 in etcd are in files that are symbolic links, which are not indexed.
+- Java: all 13 wrong are lines such as `public static final int LONG = DateFormat.LONG;`. Such a line declares a field and reads another of the same name, and galpi lists it for both. The truth has no declarations and the comparison knows a place by its line, so it counts the line as wrong. Of the 46 missed in netty, 20 are a name written alone in a class that has an ancestor outside the repository, which could declare the name. The other 25 are places of `ANY` and `is` in files that were not read: a question reads 3,000 files at most, and these words are in more.
+- Rust: missed are values that come through a type of another crate (`editor.config().lsp`), structs made by a macro that calls itself, and parameters of closures without a written type. Fields without a name (`x.0`) and associated constants are not looked for. In tokio the analyzer decides nothing for 189 places, which are not counted.
+- Python: the declaration is the one a type checker names, the first class in the order of ancestors that writes a type for the name, or else the first that gives it a value. In scrapy all 12 wrong are names in `__slots__` that the class also sets in a method: galpi names the line in `__slots__`, pyright the assignments, both in the same class. In langchain and sqlalchemy galpi names a subclass, or one class more, where a value may be of several. What is missed in sqlalchemy is nearly all in its tests: attributes of classes that a test function declares.
 - In vscode (17,044 files) `name` takes 2.1 s, `dispose` 2.6 s and `lineNumber` 0.6 s, because every file with the name is read again. More than 3,000 files are not read for one question, and the answer says so.
 
 ## Uses that are not calls
@@ -462,7 +502,7 @@ Run from the Galpi repository root. [fetch-corpus.sh](fetch-corpus.sh) downloads
 - [quality.sh](quality.sh) compares import resolution. Its header lists the language flags and compiler dependencies.
 - [calls.sh](calls.sh) builds the tool and compares call links with the compiler or language server. Its header covers `PYTHON=1`, `GO=1`, `JAVA=1`, `RUST=1` and `TRUTH=keep`.
 - [others.sh](others.sh) compares links from the other tools against the same oracle. Run `calls.sh` for the same language first.
-- [properties-truth.mjs](properties-truth.mjs) and [properties-compare.mjs](properties-compare.mjs) compare fields and properties with the TypeScript compiler. Their headers have the usage.
+- [properties-truth.mjs](properties-truth.mjs) and [properties-compare.mjs](properties-compare.mjs) compare fields and properties with the TypeScript compiler. Their headers have the usage. For the other languages the truth tools write the places of fields ([truth-go.sh](truth-go.sh), [truth-java.sh](truth-java.sh) and [truth-rust.sh](truth-rust.sh) as `<prefix>.fields.jsonl`, [calls-truth.py](calls-truth.py) when called with `fields`), and `properties-compare.mjs` reads them.
 - [perf.sh](perf.sh) measures indexing, query latency, size, and edit reflection on macOS and Linux. It writes Markdown and JSON results.
 - [class-edit.py](class-edit.py) adds a member to a much-used class and measures how long each tool works afterwards and how fast it answers meanwhile. Its header has the usage.
 - [gate.sh](gate.sh) runs an interleaved A/B performance and row-level index-parity (`same-index.py`) regression gate comparing a candidate binary (`GALPI`) against a baseline (`GALPI_BASE`). It powers `.github/workflows/perf-gate.yml`.

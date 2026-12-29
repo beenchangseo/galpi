@@ -63,7 +63,7 @@ Before you search or read code files, use galpi's `find_symbol` tool, or `galpi 
 | 어느 테스트 파일이 여기에 닿는지 | `galpi find Greeter.greet --show tests` |
 | 무엇을 호출하고, 그 정의가 어디 있는지 | `galpi find greetUser --show calls` |
 | 한 심볼에서 다른 심볼로 어떻게 이어지는지 | `galpi find "greetUser -> Greeter.greet"` |
-| 필드나 속성을 어디서 쓰고 어디서 읽는지(TypeScript, JavaScript) | `galpi find Order.status` |
+| 필드나 속성을 어디서 쓰고 어디서 읽는지 | `galpi find Order.status` |
 | 어느 파일이 라이브러리나 그 안의 이름을 쓰는지 | `galpi find lodash` |
 | `main` 이후 바꾼 코드가 어디에 닿는지 | `galpi find --diff main` |
 

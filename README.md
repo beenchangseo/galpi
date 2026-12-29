@@ -63,7 +63,7 @@ Agents ask through one tool, `find_symbol`. The same questions work in the termi
 | Which test files reach it | `galpi find Greeter.greet --show tests` |
 | What it calls, and where that is defined | `galpi find greetUser --show calls` |
 | How one symbol reaches another | `galpi find "greetUser -> Greeter.greet"` |
-| Where a field or property is written and read (TypeScript and JavaScript) | `galpi find Order.status` |
+| Where a field or property is written and read | `galpi find Order.status` |
 | Which files use a library, or a name from it | `galpi find lodash` |
 | What your changes since `main` touch | `galpi find --diff main` |
 

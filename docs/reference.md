@@ -66,7 +66,7 @@ Every question goes to `galpi find` or to the MCP tool `find_symbol`. The middle
 | Callers of its callers | `dispatch_request --show indirect_callers` | `show: "indirect_callers"` |
 | Which test files reach it | `dispatch_request --show tests` | `show: "tests"` |
 | Where it is named without a call | `Flask --show uses` | `show: "uses"` |
-| Where a field or property is written, read and called (TypeScript and JavaScript) | `Order.status`, or `status` for those of every type | `name: "Order.status"` |
+| Where a field, a property or an enum constant is written, read and called | `Order.status`, or `status` for those of every type | `name: "Order.status"` |
 | Which files import a library, or a name from it, and where they use it | `lodash`, `debounce` | `name: "lodash"` |
 | How one symbol reaches another | `"wsgi_app -> dispatch_request"` | `name: "wsgi_app -> dispatch_request"` |
 | A symbol whose name you do not know | `"request dispatch"` | `name: "request dispatch"` |
@@ -78,9 +78,9 @@ Every question goes to `galpi find` or to the MCP tool `find_symbol`. The middle
 | The same in another worktree | `--root <dir>` | `root: "<dir>"` |
 
 - `indirect_callers`, `tests` and `->` follow confirmed calls and calls through a wrapper, such as `memo(Avatar)`. `->` lists the line that makes the wrapper and does not count it as a call. Unconfirmed calls they had to leave out are counted in a `not followed:` line.
-- `uses` covers types, `extends` and `implements`, values passed or read, and imports. It answers for definitions that a file can name directly, and in TypeScript and JavaScript for members too. If a property has the name that was asked for, its places follow.
-- A property is found by the type of what stands before the dot, like a method call. Places whose type is not known are listed apart (`of a type that is not known`), those on types of a library are counted. More than four declarations of a name are listed with their counts, and one is asked for as `Owner.name`. Nothing is stored for this: the files that have the name are read when it is asked for, which takes longer than other questions ([numbers](../measure/README.md#questions-beyond-callers)). In other languages fields are not found.
-- If nothing calls a member of a TypeScript or JavaScript class, the default answer tells what reads it or passes it on, as `show: "uses"` does. If the name is defined in several files, or the repository has more than 5,000 files of these languages, only `show: "uses"` does that.
+- `uses` covers types, `extends` and `implements`, values passed or read, and imports. It answers for definitions that a file can name directly, and in TypeScript and JavaScript for members too. If a property or a field has the name that was asked for, its places follow.
+- A property or field is found by the type of what stands before the dot, like a method call: properties of TypeScript and JavaScript, struct fields of Go, fields of Rust structs, unions and variants written with braces, fields, record components and enum constants of Java, and attributes of Python classes, the members of an `Enum` among them. In Java a name written alone is a field of the class around it or of one it inherits from. In Python the class that declares an attribute is the first in the order of ancestors that writes a type for it, or else the first that gives it a value. Places whose type is not known are listed apart (`of a type that is not known`), those on types of a library are counted. More than four declarations of a name are listed with their counts, and one is asked for as `Owner.name`. Nothing is stored for this: the files that have the name are read when it is asked for, which takes longer than other questions ([numbers](../measure/README.md#fields-and-properties)).
+- If nothing calls a member of a TypeScript or JavaScript class, the default answer tells what reads it or passes it on, as `show: "uses"` does. If the name is defined in several files, or the repository has more than 5,000 indexed files, only `show: "uses"` does that.
 - A name nothing in the index defines is looked for among the files, then among what files import from outside the index, then among properties. If it is none of these, similar names are listed.
 - `cycles` counts an import only if it loads the other file when this one loads. Type-only imports and imports inside functions are named in a note.
 - `diff` compares the files on disk with the commit. It goes with `file` and with `show` set to `callers`, `indirect_callers` or `tests`. With `callers` the changed code follows the list, as far as the line budget goes.
@@ -161,8 +161,8 @@ The answer ends with `complete:` if nothing is left. Nothing is written if the n
 | `:80 …` below a line with a path | Another line of the same file. |
 | `calls of X path:line, which …` | Calls of a method that X overrides or that overrides X. |
 | `number\| …` below a call site | The code around the call: its whole function if that is short, up to 40 lines. It is there when the answer is complete and leaves lines free. |
-| `property name; declared in …` | Where a property is declared, and how often it is written, read and called. The places follow, files that write it first. |
-| `also a property …` | A property has the name of the definition that is shown. |
+| `property name; declared in …` | Where a property or field is declared, and how often it is written, read and called. The places follow, files that write it first. |
+| `also a property …` | A property or field has the name of the definition that is shown. |
 | `"name" is imported from outside the index …` | The files that import a library or a name from it, with the lines that use it. |
 | `code of what changed:` | In an answer to `diff`: the changed lines of the definitions listed, with three lines around them. |
 | `through name: path:line …` | The line where a wrapper takes the definition. The calls below it call `name`, not the definition itself. |
@@ -212,6 +212,7 @@ The answer ends with `complete:` if nothing is left. Nothing is written if the n
 - Of `.vue`, `.svelte` and `.astro` files the scripts, the expressions in the markup and the component tags are read. A tag of a component the file does not import, as Nuxt allows, is not linked. The text search lists it.
 - Which files use a library is read from `import` and `export … from`. `require(…)` and `import(…)` are not looked at, and the answer says so.
 - Without a class field for it, `this.count = 0` in a JavaScript constructor declares nothing: the uses of `count` are listed as of a type that is not known. Properties of imported JSON files are not known either.
+- Not looked for as fields: fields of Rust without a name (`x.0`) and associated constants, `T.super.x` in Java, and what `setattr` sets in Python. A Java class with an ancestor outside the repository may inherit a name written alone in it, so that place is listed as of a type that is not known. A Go struct without a name is known where the file that declares it uses it, not through a named type around it.
 - `callers: 0 confirmed, 0 unconfirmed` is not proof that code is unused. Check `other uses` and search for the name before removing anything.
 
 See the [benchmark notes](../measure/README.md) for measurements and known differences from compiler or language server results.
