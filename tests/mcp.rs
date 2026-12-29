@@ -3437,6 +3437,68 @@ fn fields_of_rust_are_answered_by_the_struct_that_declares_them() {
 }
 
 #[test]
+fn fields_of_python_are_answered_by_the_class_that_declares_them() {
+    let dir = scratch("fields-python");
+    committed(
+        &dir,
+        &[
+            ("shop/__init__.py", ""),
+            (
+                "shop/order.py",
+                "from enum import Enum\n\n\nclass Status(Enum):\n    NEW = 1\n    PAID = 2\n\n\nclass Base:\n    status: Status = Status.NEW\n    __slots__ = (\"note\",)\n\n    def __init__(self):\n        self.count = 0\n\n    def reset(self):\n        self.count = 0\n\n\n\
+                 class Order(Base):\n    def __init__(self):\n        super().__init__()\n        self.status = Status.PAID\n        self.count += 1\n\n    def total(self):\n        return self.count\n\n\nclass Desk:\n    def __init__(self):\n        self.count = 0\n",
+            ),
+            (
+                "shop/more.py",
+                "from . import order\nfrom .order import Desk, Order, Status\n\n\ndef sum_up(orders: list[Order], desk: Desk, lost):\n    total = desk.count\n    for one in orders:\n        total += one.count\n        one.count = 0\n        one.note = one.total()\n\
+                 \x20   if lost.count:\n        total += 1\n    return total, Status.NEW, order.Status\n",
+            ),
+        ],
+    );
+    let mut client = Client::handshake(&dir, &[]);
+    let mut ask = |arguments: Value| client.find_settled(arguments);
+    // Each class has its own places. A class that writes no type declares the attribute where it first gives it a value, and a class below it that only sets it does not declare it again.
+    let count = ask(json!({ "name": "count" }));
+    assert_eq!(
+        body(&count),
+        [
+            "property count; declared in 2 places; 5 writes, 3 reads; 1 read of a type that is not known",
+            "  Desk.count shop/order.py:32: 1 write, 1 read | self.count = 0",
+            "shop/order.py",
+            "  32 write Desk.__init__ | self.count = 0",
+            "shop/more.py",
+            "  6 read sum_up | total = desk.count",
+            "  Base.count shop/order.py:14: 4 writes, 2 reads | self.count = 0",
+            "shop/more.py",
+            "  8 read sum_up | total += one.count",
+            "  9 write sum_up | one.count = 0",
+            "shop/order.py",
+            "  14 write Base.__init__ | self.count = 0",
+            "  17 write Base.reset | self.count = 0",
+            "  24 write Order.__init__ | self.count += 1",
+            "  27 read Order.total | return self.count",
+            "shop/more.py (of a type that is not known)",
+            "  11 read sum_up | if lost.count:",
+        ],
+        "{count}"
+    );
+    let one = ask(json!({ "name": "Desk.count" }));
+    assert!(body(&one)[0].starts_with("property Desk.count; declared in 1 place; 1 write, 1 read"), "{one}");
+    // The class that writes a type declares it for the classes below, which write it.
+    let status = ask(json!({ "name": "status" }));
+    assert_eq!(body(&status)[..2], ["property status; declared in 1 place; 2 writes", "  Base.status shop/order.py:10: 2 writes | status: Status = Status.NEW"], "{status}");
+    // A member of an enum is an attribute of its class, and a name of `__slots__` is declared there.
+    let new = ask(json!({ "name": "NEW" }));
+    assert_eq!(body(&new)[..2], ["property NEW; declared in 1 place; 1 write, 2 reads", "  Status.NEW shop/order.py:5: 1 write, 2 reads | NEW = 1"], "{new}");
+    let note = ask(json!({ "name": "note" }));
+    assert_eq!(body(&note)[..2], ["property note; declared in 1 place; 1 write", "  Base.note shop/order.py:11: 1 write | __slots__ = (\"note\",)"], "{note}");
+    // A class reached through its module, and a method, are definitions: no attribute of that name is made up.
+    let class = ask(json!({ "name": "Status", "show": "uses" }));
+    assert!(!class.contains("property Status"), "{class}");
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
 fn a_property_in_too_many_files_says_what_was_not_read() {
     let dir = scratch("many-files");
     let mut files = vec![("src/zone.ts".to_string(), "export class Zone { get ident() { return 1; } }\nexport const seen = (zone: Zone) => zone.ident;\n".to_string())];

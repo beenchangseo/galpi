@@ -16,6 +16,7 @@ use std::sync::OnceLock;
 use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::hierarchy::On;
+use crate::properties::Held;
 use crate::python_read::{self, enclosed, split};
 use crate::{index, lang};
 
@@ -347,7 +348,7 @@ fn library_read(file: i64) -> &'static python_read::Read {
         let text = library().values().find(|(at, _)| *at == file).map_or("", |(_, text)| text);
         let mut parser = tree_sitter::Parser::new();
         parser.set_language(&tree_sitter_python::LANGUAGE.into()).expect("the grammar loads");
-        parser.parse(text, None).map(|tree| python_read::read(tree.root_node(), text, &HashMap::new())).unwrap_or_default()
+        parser.parse(text, None).map(|tree| python_read::read(tree.root_node(), text, &HashMap::new(), None)).unwrap_or_default()
     })
 }
 
@@ -704,6 +705,86 @@ impl<'a> Rules<'a> {
             }
         }
         Ok(On::Types(types))
+    }
+
+    /// The class that declares attribute `name` of what `expr` is in `file`, as type checkers name it:
+    /// the first in the order of ancestors that writes a type for it, or else the first that gives it a value.
+    pub(crate) fn attribute(&mut self, file: i64, expr: &str, name: &str) -> Read<Held> {
+        let at = self.outside(file)?;
+        self.steps = 0;
+        let of = self.value(expr, &at)?;
+        self.held(&of, name)
+    }
+
+    fn held(&mut self, of: &Ty, name: &str) -> Read<Held> {
+        let slot = match of {
+            // A value of several types has the attribute of each. Parts nothing is known of are left out, and None has no attributes.
+            Ty::Union(parts) => {
+                let mut all = None;
+                for part in parts.iter().filter(|part| **part != Ty::None) {
+                    all = Some(match (all, self.held(part, name)?) {
+                        (Some(Held::By(mut by)), Held::By(more)) => {
+                            by.extend(more);
+                            Held::By(by)
+                        }
+                        (Some(Held::By(by)), _) | (_, Held::By(by)) => Held::By(by),
+                        (Some(Held::Outside), _) | (_, Held::Outside) => Held::Outside,
+                        (Some(Held::Not) | None, Held::Not) => Held::Not,
+                        _ => Held::Unknown,
+                    });
+                }
+                return Ok(all.unwrap_or(Held::Unknown));
+            }
+            Ty::Inst(class, _) => {
+                let slot = self.slot(*class, name, None)?;
+                // A name in `__slots__` declares the attribute for its class, where no class writes a type for it and none nearer gives it a value.
+                // shortcut: the names are read from the value the class row keeps, and only a tuple or one string is whole there (a list keeps four); write them down as fields when the rows are written anew.
+                let until = match &slot {
+                    Slot::At { of, defs, .. } if defs.is_empty() && self.info(*of)?.is_some_and(|info| info.fields.get(name).is_some_and(|field| field.declared.is_none())) => Some(Some(*of)),
+                    Slot::Absent => Some(None),
+                    _ => None,
+                };
+                let listed = format!("\"{name}\"");
+                let info = self.info(*class)?;
+                for (of, _) in info.iter().flat_map(|info| info.order.iter().flatten()).take_while(|(of, _)| until.is_some_and(|until| until != Some(*of))) {
+                    let above = self.info(*of)?;
+                    let Some(slots) = above.as_ref().and_then(|info| info.fields.get("__slots__")) else { continue };
+                    if slots.values.iter().any(|value| value.starts_with(['(', '[', '"']) && value.contains(&listed)) {
+                        return Ok(if of.0 < 0 { Held::Outside } else { Held::By(vec![self.file(of.0)?.defs[of.1 as usize].id]) });
+                    }
+                    // What may name it and is not read whole leaves it not known.
+                    if slots.values.iter().any(|value| !value.starts_with(['(', '"'])) {
+                        return Ok(Held::Unknown);
+                    }
+                }
+                slot
+            }
+            Ty::Super(class, after, _) => self.slot(*class, name, Some(*after))?,
+            // A class has what its instances have.
+            Ty::Type(inner) => return self.held(inner, name),
+            Ty::Var(var) => {
+                let of = self.bound(var)?;
+                return self.held(&of, name);
+            }
+            Ty::Str(_) | Ty::Int(_) | Ty::Bool(_) => {
+                let of = self.wide(of)?;
+                return self.held(&of, name);
+            }
+            Ty::Both(parts) => match self.holder(parts, name)? {
+                Some(part) => return self.held(&part, name),
+                None => return Ok(Held::Unknown),
+            },
+            Ty::Module(_) | Ty::Space(_) => return Ok(Held::Not),
+            Ty::Tuple(_) | Ty::Func(_) | Ty::Callable(..) | Ty::Lambda(_) => return Ok(Held::Outside),
+            _ => return Ok(Held::Unknown),
+        };
+        Ok(match slot {
+            // A method, a property or a class inside.
+            Slot::At { defs, .. } if !defs.is_empty() => Held::Not,
+            Slot::At { of, .. } if of.0 < 0 => Held::Outside,
+            Slot::At { of, .. } => Held::By(vec![self.file(of.0)?.defs[of.1 as usize].id]),
+            Slot::Absent | Slot::Unknown => Held::Unknown,
+        })
     }
 
     /// Whether the class a file calls `name` may have `member`: not if it is one of the library that is listed without it.

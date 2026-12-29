@@ -293,6 +293,7 @@ const RUST_LISTS: Rule = rule!("lists/rust.scm");
 const GO_MEMBERS: Rule = rule!("members/go.scm");
 const RUST_MEMBERS: Rule = rule!("members/rust.scm");
 const JAVA_MEMBERS: Rule = rule!("members/java.scm");
+const PYTHON_MEMBERS: Rule = rule!("members/python.scm");
 
 pub static LANGS: &[Lang] = &[
     // JavaScript and TypeScript. They import each other and resolve with the same config, so they are one language. Only the grammar differs by extension.
@@ -319,7 +320,7 @@ pub static LANGS: &[Lang] = &[
     },
     // Python.
     Lang {
-        grammars: &[Grammar { extensions: &["py"], language: || tree_sitter_python::LANGUAGE.into(), rules: &[PYTHON], uses: &[PYTHON_USES], lists: &[PYTHON_LISTS], members: &[] }],
+        grammars: &[Grammar { extensions: &["py"], language: || tree_sitter_python::LANGUAGE.into(), rules: &[PYTHON], uses: &[PYTHON_USES], lists: &[PYTHON_LISTS], members: &[PYTHON_MEMBERS] }],
         skip_suffixes: &[],
         skip_dirs: &[],
         config: &[],

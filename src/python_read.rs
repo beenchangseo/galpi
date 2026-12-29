@@ -53,6 +53,8 @@ pub struct Read {
     pub calls: Vec<(usize, String, String)>,
     /// (module, name, local name, inside a function or class).
     pub imports: Vec<(String, String, String, bool)>,
+    /// Where the attribute asked for is named: where its name starts, and the value it is an attribute of.
+    pub places: Vec<(usize, String)>,
 }
 
 /// Values changed since a mark. None: no longer bound, or no longer known better than by its owner.
@@ -131,6 +133,9 @@ struct Function {
 struct Reader<'a, 'b> {
     text: &'a [u8],
     numbers: &'b HashMap<usize, usize>,
+    /// An attribute whose places are asked for (`Read::places`).
+    member: Option<&'b str>,
+    places: HashMap<usize, String>,
     exprs: HashMap<usize, (usize, String, String)>,
     defs: Vec<Def>,
     def_at: HashMap<usize, usize>,
@@ -153,10 +158,12 @@ struct Reader<'a, 'b> {
 }
 
 /// Reads one file. `numbers`: calls by where their names start, numbered as the file's call rows are.
-pub fn read<'a>(root: Node<'a>, source: &'a str, numbers: &HashMap<usize, usize>) -> Read {
+pub fn read<'a>(root: Node<'a>, source: &'a str, numbers: &HashMap<usize, usize>, member: Option<&str>) -> Read {
     let mut reader = Reader {
         text: source.as_bytes(),
         numbers,
+        member,
+        places: HashMap::new(),
         exprs: HashMap::new(),
         defs: Vec::new(),
         def_at: HashMap::new(),
@@ -186,9 +193,9 @@ pub fn read<'a>(root: Node<'a>, source: &'a str, numbers: &HashMap<usize, usize>
     reader.finish()
 }
 
-/// Writes what the reader found on the definitions and calls of a file. Returns what its functions import (module, name).
-pub fn enrich(root: Node, source: &str, facts: &mut Structure) -> Vec<(String, String)> {
-    let read = read(root, source, &facts.named_at.1);
+/// Writes what the reader found on the definitions and calls of a file. Returns what its functions import (module, name), and the places of `member`.
+pub fn enrich(root: Node, source: &str, facts: &mut Structure, member: Option<&str>) -> (Vec<(String, String)>, Vec<(usize, String)>) {
+    let read = read(root, source, &facts.named_at.1, member);
     for def in read.defs {
         if let Some(&symbol) = facts.named_at.0.get(&def.at) {
             facts.symbols[symbol].written = Some(def.written);
@@ -204,7 +211,7 @@ pub fn enrich(root: Node, source: &str, facts: &mut Structure) -> Vec<(String, S
             call.expr = Some(text);
         }
     }
-    read.imports.into_iter().filter(|(_, _, local, inside)| *inside && !local.is_empty()).map(|(module, name, ..)| (module, name)).collect()
+    (read.imports.into_iter().filter(|(_, _, local, inside)| *inside && !local.is_empty()).map(|(module, name, ..)| (module, name)).collect(), read.places)
 }
 
 fn level(kind: Kind) -> Level {
@@ -466,7 +473,7 @@ impl<'a> Reader<'a, '_> {
         }
         let mut calls: Vec<(usize, String, String)> = self.exprs.into_values().collect();
         calls.sort();
-        Read { defs: self.defs, calls, imports: self.imports }
+        Read { defs: self.defs, calls, imports: self.imports, places: self.places.into_iter().collect() }
     }
 
     /// Joins the parts of a definition and lists the calls their values name, as long as that is.
@@ -666,7 +673,10 @@ impl<'a> Reader<'a, '_> {
                 match self.kind() {
                     Kind::Module if self.unread == 0 => self.variable(target, None, Some(value.clone())),
                     Kind::Module => self.variable(target, None, None),
-                    Kind::Class(class) if self.unread == 0 => self.fields.push(Field { class, name: name.to_string(), of: format!("={value}") }),
+                    Kind::Class(class) if self.unread == 0 => {
+                        self.place(target, &format!("${}", self.tags[class]));
+                        self.fields.push(Field { class, name: name.to_string(), of: format!("={value}") });
+                    }
                     _ => {}
                 }
                 self.assign_name(name, target.start_byte(), value.clone());
@@ -674,6 +684,7 @@ impl<'a> Reader<'a, '_> {
             "attribute" => {
                 let (Some(object), Some(member)) = (target.child_by_field_name("object"), target.child_by_field_name("attribute")) else { return };
                 let of = self.value(object);
+                self.place(member, &of);
                 self.field(object, member, &format!("={value}"));
                 if let Some(key) = self.key(target) {
                     self.forget(&key);
@@ -728,6 +739,13 @@ impl<'a> Reader<'a, '_> {
         known.1.extend(value);
     }
 
+    /// Notes what the attribute asked for is an attribute of, where it is named. A place read again (a loop) keeps the last value, as calls do.
+    fn place(&mut self, name: Node<'a>, of: &str) {
+        if self.member == Some(self.str(name)) {
+            self.places.insert(name.start_byte(), of.to_string());
+        }
+    }
+
     /// Records what a method sets on its own instance or class.
     fn field(&mut self, object: Node<'a>, member: Node<'a>, of: &str) {
         let (Some((class, _)), true) = (self.class, self.unread == 0) else { return };
@@ -776,6 +794,7 @@ impl<'a> Reader<'a, '_> {
             "attribute" => {
                 let (Some(object), Some(member)) = (node.child_by_field_name("object"), node.child_by_field_name("attribute")) else { return "?".to_string() };
                 let of = self.value(object);
+                self.place(member, &of);
                 if let Some(known) = self.known(node) {
                     return known;
                 }
@@ -1575,7 +1594,10 @@ impl<'a> Reader<'a, '_> {
                 let name = self.str(target);
                 match self.kind() {
                     Kind::Module => self.variable(target, Some(&of), value.clone().filter(|_| !given.is_empty())),
-                    Kind::Class(class) if self.unread == 0 => self.fields.push(Field { class, name: name.to_string(), of: format!(":{of}{given}") }),
+                    Kind::Class(class) if self.unread == 0 => {
+                        self.place(target, &format!("${}", self.tags[class]));
+                        self.fields.push(Field { class, name: name.to_string(), of: format!(":{of}{given}") });
+                    }
                     _ => {}
                 }
                 if given.is_empty() {
@@ -1590,6 +1612,11 @@ impl<'a> Reader<'a, '_> {
             }
             "attribute" => {
                 let (Some(object), Some(member)) = (target.child_by_field_name("object"), target.child_by_field_name("attribute")) else { return };
+                // The value of the object is read only for the question: the rows of the index do not have it.
+                if self.member.is_some() {
+                    let of = self.value(object);
+                    self.place(member, &of);
+                }
                 self.field(object, member, &format!(":{of}{given}"));
                 if let (Some(key), Some(value)) = (self.key(target), value) {
                     self.forget(&key);

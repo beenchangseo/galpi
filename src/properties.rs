@@ -5,6 +5,7 @@
 //! - Go and Rust: a rule file (`rules/members/`) says which names declare a field and which read, write or call one. The language's reader says what each of those is selected from (`Facts::places`),
 //!   and its type rules name the type that declares it (`Held`).
 //! - Java: the same for fields, record components and enum constants. `java.rs` says what each name is selected from or which classes are around a name written alone.
+//! - Python: the same, for the attributes of classes. A class that writes no type for an attribute declares it where it first gives it a value (`@declared.weak` in the rule file).
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
     path::Path,
@@ -22,6 +23,7 @@ use crate::{
     lang::{self, Grammar, Resolver},
     links::full,
     list::{Item, List},
+    python_types,
     query::unchanged,
     rust_shared::Shared,
     rust_types, ts_read,
@@ -111,6 +113,8 @@ struct Told {
     written: Vec<Option<usize>>,
     /// Which of `declared` what inherits from what writes it may not have: nowhere (true, `@private` in the rule file) or outside its package (false, `@package`).
     hidden: Vec<Option<bool>>,
+    /// Where a holder gives the name a value without a type (`@declared.weak`): the holder's name, the line of that name, the line of the place.
+    weak: Vec<(String, usize, usize)>,
     /// Line and use of each place, which of `declared` it is itself, and what the reader says it is a member of.
     places: Vec<(usize, How, Option<usize>, Option<String>)>,
 }
@@ -145,7 +149,7 @@ fn told(extractor: &mut Extractor, parser: &mut Parser, grammar: &'static Gramma
     let rules = members(grammar);
     let roles = rules.capture_names();
     // Where a declaration of the name starts: its line and what writes it. Where a use starts: its line and the use.
-    let (mut declared, mut uses): (BTreeMap<usize, (usize, Option<(String, usize)>, Option<usize>)>, BTreeMap<usize, (usize, How, bool)>) = Default::default();
+    let (mut declared, mut uses): (BTreeMap<usize, (usize, Option<(String, usize)>, Option<usize>, bool)>, BTreeMap<usize, (usize, How, bool)>) = Default::default();
     // What is declared anywhere inside belongs to the holder, unless a scope further in has it.
     let mut scopes: Vec<(std::ops::Range<usize>, (String, usize))> = Vec::new();
     let mut hidden: BTreeMap<usize, bool> = BTreeMap::new();
@@ -171,10 +175,11 @@ fn told(extractor: &mut Extractor, parser: &mut Parser, grammar: &'static Gramma
             // A use the rule file is not sure of counts only where the reader says what it is a member of.
             let (sure, role) = role.strip_prefix("maybe.").map_or((true, role), |role| (false, role));
             let how = match role {
-                "declared" => {
-                    let known = declared.entry(at).or_insert((line, None, None));
+                "declared" | "declared.weak" => {
+                    let known = declared.entry(at).or_insert((line, None, None, true));
                     known.1 = known.1.take().or_else(|| holder.clone().filter(|_| scope.is_none()));
                     known.2 = known.2.or(written);
+                    known.3 &= role != "declared";
                     continue;
                 }
                 "private" | "package" => {
@@ -197,11 +202,16 @@ fn told(extractor: &mut Extractor, parser: &mut Parser, grammar: &'static Gramma
     }
     extractor.member = Some(name.to_string());
     let mut of: HashMap<usize, String> = extractor.extract(Path::new(path), source).places.into_iter().collect();
-    let mut found = Told { file, path: path.to_string(), declared: Vec::new(), holders: Vec::new(), written: Vec::new(), hidden: Vec::new(), places: Vec::new() };
-    for (at, (line, holder, written)) in declared {
+    let mut found = Told { file, path: path.to_string(), declared: Vec::new(), holders: Vec::new(), written: Vec::new(), hidden: Vec::new(), weak: Vec::new(), places: Vec::new() };
+    for (at, (line, holder, written, weak)) in declared {
         let holder = holder.or_else(|| scopes.iter().filter(|(scope, _)| scope.contains(&at)).min_by_key(|(scope, _)| scope.len()).map(|(_, holder)| holder.clone()));
-        // A declaration that gives a value writes the field.
-        if let Some((_, how, true)) = uses.remove(&at) {
+        // Whether it declares the name is known when a use is found to be of its holder (`find`). It stays a use itself.
+        if weak {
+            found.weak.extend(holder.map(|(name, at)| (name, at, line)));
+            continue;
+        }
+        // A declaration that gives a value writes the field. A read the rule file is not sure of is the name itself, taken for a name written alone.
+        if let Some((_, how, _)) = uses.remove(&at).filter(|(_, how, sure)| *sure || *how == How::Write) {
             found.places.push((line, how, Some(found.declared.len()), None));
         }
         found.declared.push(Declared { path: path.to_string(), line, owner: holder.as_ref().map(|(name, _)| name.clone()).unwrap_or_default(), literal: false });
@@ -220,6 +230,7 @@ struct Rules<'a> {
     hidden: Vec<(i64, i64, bool)>,
     go_rules: Option<go_types::Rules<'a>>,
     java_rules: Option<java_types::Rules<'a>>,
+    python_rules: Option<python_types::Rules<'a>>,
     rust_rules: Option<rust_types::Rules<'a>>,
 }
 
@@ -228,6 +239,7 @@ impl<'a> Rules<'a> {
         match lang::of(path).map(|lang| lang.resolver) {
             Some(Resolver::Go) => self.go_rules.get_or_insert_with(|| go_types::Rules::new(self.db)).member(file, expr, name),
             Some(Resolver::Java) => self.java_rules.get_or_insert_with(|| java_types::Rules::new(self.db)).member(file, expr, name, &self.hidden),
+            Some(Resolver::Python) => self.python_rules.get_or_insert_with(|| python_types::Rules::new(self.db)).attribute(file, expr, name),
             Some(Resolver::Rust) => self.rust_rules.get_or_insert_with(|| rust_types::Rules::new(self.db)).member(file, expr),
             _ => Ok(Held::Unknown),
         }
@@ -472,7 +484,8 @@ pub fn find(db: &Connection, root: &Path, name: &str, owner: Option<&str>) -> ru
     reads.sort_unstable_by_key(|(at, _)| *at);
 
     let (mut again, mut rest, mut first) = (Vec::new(), Vec::new(), HashMap::new());
-    let (mut others, mut holders): (Vec<(usize, Told)>, HashMap<(String, String), Vec<(usize, usize)>>) = Default::default();
+    type Holders = HashMap<(String, String), Vec<(usize, usize)>>;
+    let (mut others, mut holders, mut weak): (Vec<(usize, Told)>, Holders, Holders) = Default::default();
     let mut hidden = Vec::new();
     for (_, read) in reads {
         match read {
@@ -488,6 +501,9 @@ pub fn find(db: &Connection, root: &Path, name: &str, owner: Option<&str>) -> ru
                     if let Some(nowhere) = told.hidden[nth] {
                         hidden.push((told.file, line as i64, nowhere));
                     }
+                }
+                for (name, at, line) in std::mem::take(&mut told.weak) {
+                    weak.entry((told.path.clone(), name)).or_default().push((at, line));
                 }
                 let from = found.declared.len();
                 found.declared.append(&mut told.declared);
@@ -509,10 +525,10 @@ pub fn find(db: &Connection, root: &Path, name: &str, owner: Option<&str>) -> ru
             found.places.push(Place { path: path.clone(), line, how, of, outside, own });
         }
     }
-    let mut rules = Rules { db, hidden, go_rules: None, java_rules: None, rust_rules: None };
+    let mut rules = Rules { db, hidden, go_rules: None, java_rules: None, python_rules: None, rust_rules: None };
     // Which of `declared` a definition writes: the one whose holder has its name, in its file and lines.
     let mut written: HashMap<i64, Vec<usize>> = HashMap::new();
-    let mut writes = |symbol: i64| -> rusqlite::Result<Vec<usize>> {
+    let mut writes = |symbol: i64, declared: &mut Vec<Declared>| -> rusqlite::Result<Vec<usize>> {
         if let Some(known) = written.get(&symbol) {
             return Ok(known.clone());
         }
@@ -520,10 +536,20 @@ pub fn find(db: &Connection, root: &Path, name: &str, owner: Option<&str>) -> ru
             .prepare_cached("SELECT f.path, s.name, s.line, s.end_line FROM symbol s JOIN file f ON f.id = s.file WHERE s.id = ?1")?
             .query_row([symbol], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)))
             .optional()?;
-        let within = row.and_then(|(path, name, line, end)| Some(holders.get(&(path, name))?.iter().filter(|(at, _)| (line..=end).contains(at)).copied().collect::<Vec<_>>())).unwrap_or_default();
-        // A type of the same name further in has its name on a later line.
-        let first = within.iter().map(|(at, _)| *at).min();
-        let found: Vec<usize> = within.into_iter().filter(|(at, _)| Some(*at) == first).map(|(_, nth)| nth).collect();
+        let Some((path, name, line, end)) = row else { return Ok(Vec::new()) };
+        let key = (path, name);
+        let first = |all: &Holders| {
+            let within: Vec<(usize, usize)> = all.get(&key).into_iter().flatten().filter(|(at, _)| (line..=end).contains(at)).copied().collect();
+            // A type of the same name further in has its name on a later line.
+            let first = within.iter().map(|(at, _)| *at).min();
+            within.into_iter().filter(|(at, _)| Some(*at) == first).map(|(_, nth)| nth).collect::<Vec<usize>>()
+        };
+        let mut found = first(&holders);
+        // What declares it nowhere declares it at the first place it gives it a value.
+        if let (true, Some(line)) = (found.is_empty(), first(&weak).into_iter().min()) {
+            found.push(declared.len());
+            declared.push(Declared { path: key.0.clone(), line, owner: key.1.clone(), literal: false });
+        }
         written.insert(symbol, found.clone());
         Ok(found)
     };
@@ -544,7 +570,7 @@ pub fn find(db: &Connection, root: &Path, name: &str, owner: Option<&str>) -> ru
                     Held::By(symbols) => {
                         let mut of = Vec::new();
                         for symbol in symbols {
-                            of.extend(writes(symbol)?);
+                            of.extend(writes(symbol, &mut found.declared)?);
                         }
                         Some(of).filter(|of| !of.is_empty())
                     }

@@ -927,11 +927,12 @@ impl Extractor {
         let Structure { mut symbols, mut calls, typed, imports: ts_imports, export_equals, export_aliases, ns_exports, named_at, mut uses, bases, .. } = match lang.imports {
             Imports::Captures => {
                 // An import inside a function is there for what the function does with it. No name is spelled like the local one it gets.
-                for (module, name) in crate::python_read::enrich(tree.root_node(), source, &mut read) {
+                let (inside, places) = crate::python_read::enrich(tree.root_node(), source, &mut read, self.member.as_deref());
+                for (module, name) in inside {
                     let alias = Some(format!("{module}:{name}"));
                     read.imports.push(Imported { module, name: Some(name).filter(|name| name != "*"), alias, top: false, apart: false, at: 0 });
                 }
-                return python_facts(read);
+                return Facts { places, ..python_facts(read) };
             }
             Imports::Packages => {
                 let file = path.file_name().and_then(|file| file.to_str()).unwrap_or_default();
